@@ -233,7 +233,9 @@ internal fun SessionConversation(
     var transcriptJump by remember(sessionId) { mutableIntStateOf(0) }
     val approval = approvals.firstOrNull { it.id == approvalId }
     val turnId = snapshot?.runningTurnId
-    val replyRunning = turnId != null || session?.state?.let(ReplyRunningSessionStates::contains) == true
+    val currentFailure = latestReplyError(snapshot?.transcript.orEmpty())
+    val localReplyFailed = state.local && active && (currentFailure != null || snapshot?.lastFailure != null)
+    val replyRunning = conversationReplyRunning(turnId, session?.state, localReplyFailed)
     val preservingReply = view?.preserveAnswerWhileReloading == true
     val attachDetail = snapshot?.detail
     val approvalReplayIncomplete = attachDetail == ApprovalReplayIncompleteNotice
@@ -438,7 +440,10 @@ internal fun SessionConversation(
             ?.takeIf { latest.sessionSummariesGeneration == expectedGeneration }
         if (latestWindow.generation != expectedGeneration || !latestSnapshot.online ||
             latestSnapshot.runningTurnId != null || latestSnapshot.approvals.isNotEmpty() ||
-            latestSummary?.state?.let(ReplyRunningSessionStates::contains) == true ||
+            conversationReplyRunning(
+                latestSnapshot.runningTurnId, latestSummary?.state,
+                latest.local && (latestReplyError(latestSnapshot.transcript) != null || latestSnapshot.lastFailure != null),
+            ) ||
             latestWindow.answerReloadPending ||
             latestWindow.preserveAnswerWhileReloading && isAnswerReplayPending(latestSnapshot.detail)
         ) return
@@ -684,9 +689,6 @@ internal fun SessionConversation(
             }
             // Failure records remain in the source journal for diagnosis. Only
             // the failure of the latest run is surfaced, as a dismissible notice.
-            val currentFailure = snapshot?.transcript.orEmpty().asReversed()
-                .takeWhile { it.kind != TranscriptKind.USER }
-                .firstOrNull { it.kind == TranscriptKind.ERROR }
             titleFallback?.let { ChatTitleFallbackButton(it, Modifier.padding(horizontal = 15.dp)) }
             val detailedFailure = currentFailure?.text?.takeIf { !replyRunning && isIncompleteResponseNotice(it) }
             val failure = view?.error ?: detailedFailure ?: snapshot?.lastFailure
@@ -989,7 +991,10 @@ internal fun SessionConversation(
                 val retry: (() -> Unit)? = if (interruptedReply && rewindAvailable && retryPrompt != null) {
                     { resend(retryPrompt.id, null) }
                 } else null
-                ChatErrorNotice(window.chatNotices, listOf(connection, state.profile, sessionId, failureId, it), it, retry)
+                ChatErrorNotice(
+                    window.chatNotices, listOf(connection, state.profile, sessionId, failureId, it),
+                    message = it, onRetry = retry, persistent = state.local,
+                )
             }
             val versionsUi = VersionsUi(
                 if (active && versionsLoaded) versions else emptyMap(), viewing,
@@ -1476,6 +1481,13 @@ private val ReplyRunningSessionStates = setOf(
     MobileSessionState.WAITING_FOR_APPROVAL, MobileSessionState.WAITING_FOR_CHILD,
 )
 
+internal fun latestReplyError(transcript: List<TranscriptEntry>): TranscriptEntry? =
+    transcript.asReversed().takeWhile { it.kind != TranscriptKind.USER }
+        .firstOrNull { it.kind == TranscriptKind.ERROR }
+
+internal fun conversationReplyRunning(turnId: String?, summary: MobileSessionState?, failedLocally: Boolean): Boolean =
+    turnId != null || !failedLocally && summary?.let(ReplyRunningSessionStates::contains) == true
+
 private fun isAnswerReplayPending(detail: String?): Boolean = detail == null || detail in setOf(
     "Attaching to session", "Reconnecting to the session stream", "Catching up with the server",
     "Synchronizing the session transcript",
@@ -1510,11 +1522,13 @@ private fun ChatErrorNotice(
     key: Any,
     message: String,
     onRetry: (() -> Unit)? = null,
+    persistent: Boolean = false,
 ) {
-    LaunchedEffect(ledger, key) {
-        val deadline = ledger.show(key)
-        delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
-        ledger.dismiss(key)
+    LaunchedEffect(ledger, key, persistent) {
+        ledger.show(key, persistent)?.let { deadline ->
+            delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            ledger.dismiss(key)
+        }
     }
     if (ledger.isDismissed(key)) return
     Row(

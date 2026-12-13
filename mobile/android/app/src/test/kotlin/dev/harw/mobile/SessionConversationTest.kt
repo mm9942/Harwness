@@ -9,6 +9,7 @@ import org.junit.Test
 import uniffi.harw_mobile_ffi.MobileHolder
 import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.MobileHolderKind
+import uniffi.harw_mobile_ffi.MobileSessionState
 import uniffi.harw_mobile_ffi.TranscriptEntry
 import uniffi.harw_mobile_ffi.TranscriptKind
 
@@ -30,6 +31,34 @@ class SessionConversationTest {
         assertEquals("Wartet auf Freigabe.", chatReplyStatus(true, true, false, false, true))
         assertEquals("Antwortstatus wird abgeglichen …", chatReplyStatus(false, true, true, false, false))
         assertEquals("Antwort wird nachgeladen …", chatReplyStatus(false, false, false, true, false))
+    }
+
+    @Test
+    fun failedLocalReplyOverridesAnOlderRunningSummaryUntilAnotherTurnStarts() {
+        val sent = TranscriptEntry("prompt", TranscriptKind.USER, "Hello", null, emptyList(), null)
+        val failed = TranscriptEntry("error", TranscriptKind.ERROR, "Model unavailable", null, emptyList(), null)
+        val next = sent.copy(id = "next")
+        assertEquals(failed, latestReplyError(listOf(sent, failed)))
+        assertNull(latestReplyError(listOf(sent, failed, next)))
+        assertFalse(conversationReplyRunning(null, MobileSessionState.RUNNING, failedLocally = true))
+        assertTrue(conversationReplyRunning("new-turn", MobileSessionState.RUNNING, failedLocally = true))
+        assertTrue(conversationReplyRunning(null, MobileSessionState.RUNNING, failedLocally = false))
+    }
+
+    @Test
+    fun localModelFailureIsAvailableWhenReopeningTheChatAfterAMinute() {
+        var now = 0L
+        val ledger = ChatNoticeLedger { now }
+        val failure = "local-turn-1"
+        assertNull(ledger.show(failure, persistent = true))
+        ledger.show("transient")
+        now = 120_000L
+        assertFalse(ledger.isDismissed(failure))
+        assertTrue(ledger.isDismissed("transient"))
+        assertNull(ledger.show(failure, persistent = true))
+        ledger.dismiss(failure)
+        assertTrue(ledger.isDismissed(failure))
+        assertFalse(ledger.isDismissed("local-turn-2"))
     }
 
     @Test

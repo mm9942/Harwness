@@ -1,6 +1,10 @@
 package dev.harw.mobile
 
+internal fun WorkspaceState.canStartLocalChatHost(): Boolean =
+    local && !hasConnection && !stopping && canSetUp
+
 internal enum class HomeAction {
+    LocalAssistant,
     PersonalUia,
     Settings,
     Library,
@@ -34,8 +38,10 @@ internal fun homeShortcuts(
     privateLibrary: Boolean = false,
     viewingLocal: Boolean = true, cloudLibrary: Boolean = false,
     cloudFiles: Boolean = false, operatorCommands: Boolean = false, remoteTerminal: Boolean = false,
+    localAssistant: Boolean = false, canPrepareLocalChat: Boolean = false,
 ): List<HomeShortcut> = buildList {
-    add(HomeShortcut(HomeAction.PersonalUia, enabled = true))
+    if (viewingLocal) add(HomeShortcut(HomeAction.LocalAssistant, enabled = localAssistant))
+    else add(HomeShortcut(HomeAction.PersonalUia, enabled = true))
     add(HomeShortcut(HomeAction.Settings, enabled = true))
     if (viewingLocal) add(HomeShortcut(HomeAction.Library, enabled = privateLibrary))
     else {
@@ -44,5 +50,6 @@ internal fun homeShortcuts(
         if (remoteTerminal && online) add(HomeShortcut(HomeAction.RemoteTerminal, enabled = true))
         if (operatorCommands && online) add(HomeShortcut(HomeAction.OperatorCommands, enabled = true))
     }
-    add(HomeShortcut(HomeAction.NewSession, enabled = online && canCreate && !creating))
+    val canOpenDraft = if (online) canCreate else viewingLocal && canPrepareLocalChat
+    add(HomeShortcut(HomeAction.NewSession, enabled = canOpenDraft && !creating))
 }

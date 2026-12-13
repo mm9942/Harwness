@@ -107,6 +107,7 @@ internal fun HomeShortcutLayout(
     onSettings: () -> Unit,
     onNewSession: () -> Unit,
     onPersonalUia: () -> Unit,
+    onLocalAssistant: () -> Unit,
     onLibrary: () -> Unit = {},
     onCloudLibrary: () -> Unit = {},
     onCloudFiles: () -> Unit = {},
@@ -120,7 +121,7 @@ internal fun HomeShortcutLayout(
         content(Modifier.fillMaxSize())
         if (shortcuts.isNotEmpty()) {
             HomeShortcutStack(
-                shortcuts, onSettings, onNewSession, onPersonalUia,
+                shortcuts, onSettings, onNewSession, onPersonalUia, onLocalAssistant,
                 onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal,
                 expanded = menuExpanded,
                 onExpandedChange = onMenuExpandedChange,
@@ -138,6 +139,7 @@ private fun HomeShortcutStack(
     onSettings: () -> Unit,
     onNewSession: () -> Unit,
     onPersonalUia: () -> Unit,
+    onLocalAssistant: () -> Unit,
     onLibrary: () -> Unit,
     onCloudLibrary: () -> Unit,
     onCloudFiles: () -> Unit,
@@ -152,6 +154,11 @@ private fun HomeShortcutStack(
     val newSessionShortcut = shortcuts.firstOrNull { it.action == HomeAction.NewSession }
     val menuButtons = shortcuts.mapNotNull { shortcut ->
         val button = when (shortcut.action) {
+            HomeAction.LocalAssistant -> HomeShortcutButton(
+                R.drawable.hero_sparkles,
+                stringResource(R.string.directory_assistant),
+                onClick = onLocalAssistant,
+            )
             HomeAction.PersonalUia -> HomeShortcutButton(
                 R.drawable.hero_sparkles,
                 stringResource(R.string.personal_uia_title),
@@ -381,6 +388,7 @@ internal fun NewChatScreen(
     onAttach: (DraftImage) -> Unit,
     onDetach: (Int) -> Unit,
     onImageError: (String) -> Unit,
+    onStartLocal: () -> Unit,
     onSend: () -> Unit,
 ) {
     var menu by rememberSaveable { mutableStateOf(false) }
@@ -525,7 +533,18 @@ internal fun NewChatScreen(
                 )
             }
             if (!targetState.online) {
-                StatusMessage(if (draft.local) stringResource(R.string.directory_local_offline) else stringResource(R.string.directory_cloud_offline), error = true)
+                val detail = targetState.detail.takeIf {
+                    draft.local && targetState.phase == uniffi.harw_mobile_ffi.ConnectionPhase.FAILED
+                }
+                StatusMessage(
+                    detail ?: stringResource(if (draft.local) R.string.directory_local_offline else R.string.directory_cloud_offline),
+                    error = true,
+                )
+                if (draft.local) {
+                    OutlinedButton(enabled = targetState.canStartLocalChatHost(), onClick = onStartLocal) {
+                        Text(stringResource(R.string.directory_start_local_host))
+                    }
+                }
             }
         }
         val fileComposer = chatFileComposer(window, connection, targetState, fileSlot) {

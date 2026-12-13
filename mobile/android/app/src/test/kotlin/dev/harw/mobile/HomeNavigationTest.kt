@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.UiaProfile
 
 class HomeNavigationTest {
@@ -33,19 +34,17 @@ class HomeNavigationTest {
     @Test
     fun homeShortcutsAreOrderedFromTopToBottom() {
         assertEquals(
-            listOf(HomeAction.PersonalUia, HomeAction.Settings, HomeAction.Library, HomeAction.NewSession),
+            listOf(HomeAction.LocalAssistant, HomeAction.Settings, HomeAction.Library, HomeAction.NewSession),
             homeShortcuts(online = true, canCreate = true, creating = false).map { it.action },
         )
     }
 
     @Test
-    fun unavailableMediaLibraryDoesNotHideThePersonalUiaEntry() {
-        for (online in listOf(false, true)) {
-            val shortcuts = homeShortcuts(online = online, canCreate = true, creating = false)
-            assertFalse(shortcuts.single { it.action == HomeAction.Library }.enabled)
-            assertTrue(shortcuts.single { it.action == HomeAction.Settings }.enabled)
-            assertTrue(shortcuts.single { it.action == HomeAction.PersonalUia }.enabled)
-        }
+    fun localAssistantIsIndependentOfTheLocalLibrary() {
+        val shortcuts = homeShortcuts(online = true, canCreate = true, creating = false, localAssistant = true)
+        assertFalse(shortcuts.single { it.action == HomeAction.Library }.enabled)
+        assertTrue(shortcuts.single { it.action == HomeAction.Settings }.enabled)
+        assertTrue(shortcuts.single { it.action == HomeAction.LocalAssistant }.enabled)
     }
 
     @Test
@@ -77,14 +76,26 @@ class HomeNavigationTest {
     }
 
     @Test
-    fun personalUiaHasOneStableRouteAcrossWorkspaceAndConnectionChanges() {
-        for (local in listOf(false, true)) {
-            for (online in listOf(false, true)) {
-                val shortcut = homeShortcuts(online, false, false, viewingLocal = local).first()
-                assertEquals(HomeShortcut(HomeAction.PersonalUia, enabled = true), shortcut)
-            }
+    fun localShortcutUsesThePrivateRoomAndCloudShortcutUsesThePersonalUiaRoute() {
+        for (online in listOf(false, true)) {
+            val local = homeShortcuts(online, false, false).first()
+            assertEquals(HomeShortcut(HomeAction.LocalAssistant, enabled = false), local)
+            val cloud = homeShortcuts(online, false, false, viewingLocal = false).first()
+            assertEquals(HomeShortcut(HomeAction.PersonalUia, enabled = true), cloud)
         }
         assertNull(settingsParent(SettingsRoute.PersonalUia))
+    }
+
+    @Test
+    fun localDraftCanOpenBeforeHostStartsWithoutEnablingAnOfflineCloudDraft() {
+        val local = WorkspaceState(local = true, setupPending = false, phase = ConnectionPhase.DISCONNECTED)
+        assertTrue(local.canStartLocalChatHost())
+        assertFalse(local.copy(local = false).canStartLocalChatHost())
+        assertFalse(local.copy(stopping = true).canStartLocalChatHost())
+        assertFalse(local.copy(phase = ConnectionPhase.CONNECTING).canStartLocalChatHost())
+        assertTrue(homeShortcuts(false, false, false, canPrepareLocalChat = true).last().enabled)
+        assertFalse(homeShortcuts(false, false, true, canPrepareLocalChat = true).last().enabled)
+        assertFalse(homeShortcuts(false, false, false, viewingLocal = false, canPrepareLocalChat = true).last().enabled)
     }
 
     @Test

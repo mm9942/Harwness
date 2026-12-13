@@ -875,6 +875,8 @@ internal open class MainActivity : HarwLocaleActivity() {
             homeShortcuts(
                 state.online, state.canCreate, state.creating,
                 privateLibrary = canOpenAssistant,
+                localAssistant = canOpenAssistant,
+                canPrepareLocalChat = localState.canStartLocalChatHost(),
                 viewingLocal = viewLocal,
                 cloudLibrary = availableCloudLibrary != null, cloudFiles = fileOwner(),
                 operatorCommands = PinnedOnionAnchor.of(cloudState) != null,
@@ -1244,6 +1246,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onAttach = window::newChatAttach,
                     onDetach = window::newChatDetach,
                     onImageError = window::newChatError,
+                    onStartLocal = { startLocalChatHost() },
                     onSend = {
                         val message = draft.text.trim()
                         val images = draft.images
@@ -1342,22 +1345,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                             startConnection()
                         }
                     },
-                    onConnectLocal = localConnect@{
+                    onConnectLocal = {
                         connectingFromSetup = false
-                        if (!localState.online && (localState.stopping || !localState.canSetUp)) {
-                            Toast.makeText(this, "Der lokale Host ist gerade nicht verfügbar.", Toast.LENGTH_LONG).show()
-                            return@localConnect
-                        }
-                        connectingLocalFromSetup = true
-                        try {
-                            // Protect the app-owned host before an explicit Local
-                            // connect; do not connect a configured Cloud profile as a side effect.
-                            HarwConnectionService.startLocalFrom(this@MainActivity)
-                        } catch (error: Exception) {
-                            connectingLocalFromSetup = false
-                            onDevice.reportServiceError(error)
-                            Toast.makeText(this, "Der lokale Host ist gerade nicht verfügbar.", Toast.LENGTH_LONG).show()
-                        }
+                        connectingLocalFromSetup = startLocalChatHost()
                     },
                     onDisconnect = {
                         writeManualDisconnect(this@MainActivity, true)
@@ -1401,6 +1391,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 HomeShortcutLayout(
                     shortcuts = if (dodTab != null) emptyList() else shortcuts,
                     onPersonalUia = { openSettings(SettingsRoute.PersonalUia) },
+                    onLocalAssistant = { openLocalPrivate(false) },
                     onLibrary = { openLocalPrivate(true) },
                     onCloudLibrary = ::openCloudLibrary,
                     onCloudFiles = ::openCloudFiles,
@@ -1519,6 +1510,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 HomeShortcutLayout(
                     shortcuts = shortcuts,
                     onPersonalUia = { openSettings(SettingsRoute.PersonalUia) },
+                    onLocalAssistant = { openLocalPrivate(false) },
                     onLibrary = { openLocalPrivate(true) },
                     onCloudLibrary = ::openCloudLibrary,
                     onCloudFiles = ::openCloudFiles,
@@ -1678,6 +1670,20 @@ internal open class MainActivity : HarwLocaleActivity() {
                 authorization.destroy()
                 owner.approvalFailure(sessionId, generation, "This approval is no longer available.")
             }
+        }
+    }
+
+    private fun startLocalChatHost(): Boolean {
+        val current = onDevice.state.value
+        if (current.online || current.hasConnection) return true
+        if (!current.canStartLocalChatHost()) return false
+        return try {
+            HarwConnectionService.startLocalFrom(this)
+            true
+        } catch (error: Exception) {
+            onDevice.reportServiceError(error)
+            Toast.makeText(this, R.string.directory_local_offline, Toast.LENGTH_LONG).show()
+            false
         }
     }
 

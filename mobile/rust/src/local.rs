@@ -83,10 +83,22 @@ pub(crate) async fn open_local(
     features: Vec<String>,
     device: crate::device_tools::DeviceHandles,
 ) -> Result<Backend, MobileError> {
-    use crate::{home::AppHome, providers::ProviderStore};
+    use crate::home::AppHome;
 
     let home = AppHome::open(&files_dir)?;
     home.install_process_home()?;
+    open_local_home(home, keystore, features, device).await
+}
+
+#[cfg(feature = "local-host")]
+async fn open_local_home(
+    home: crate::home::AppHome,
+    keystore: Arc<dyn PlatformKeystore>,
+    features: Vec<String>,
+    device: crate::device_tools::DeviceHandles,
+) -> Result<Backend, MobileError> {
+    use crate::providers::ProviderStore;
+
     let store = ProviderStore::from_parts(home.clone(), keystore);
     let resolver = store.resolver().clone();
     let model_home = home.clone();
@@ -97,19 +109,22 @@ pub(crate) async fn open_local(
     let selected = selection.clone();
     let built = load_model(move || build_selected_model(&model_home, &resolver_for_build, selected.as_ref()))
         .await
-        .map_err(|_| host_task_failed())??;
+        .map_err(|_| host_task_failed())?;
+    let current = match built {
+        Ok(provider) => (ModelCacheKey::Route(selection), fingerprint, revision, provider),
+        // A removed model or unavailable credential must not hide local
+        // transcripts or block selection of a working per-chat model.
+        // The next turn loads exactly its selected route and reports its own
+        // provider error if that route is still unavailable.
+        Err(_) => unloaded_chat_provider(),
+    };
     // The host keeps this wrapper for its whole life: a later provider/model
     // activation is picked up by the next turn (see `SwitchingModel`).
     let model = Arc::new(SwitchingModel {
         home: home.clone(),
         baseline_persona: crate::uia::effective_session_persona(&home, None),
         resolver,
-        current: tokio::sync::Mutex::new((
-            ModelCacheKey::Route(selection),
-            fingerprint,
-            revision,
-            built,
-        )),
+        current: tokio::sync::Mutex::new(current),
     });
     // The device tools follow the profile switch (off by default for the on-device model).
     let (shell, files) = device;
@@ -451,7 +466,7 @@ impl SwitchingModel {
             if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1) {
                 return Err(local_vision_busy());
             }
-            *current = (ModelCacheKey::Route(None), None, None, CachedProvider::Other(Arc::new(NoModel)));
+            *current = unloaded_chat_provider();
             let home = self.home.clone();
             let selected = id.clone();
             let built = load_model(move || build_local_assistant_gguf(&home, &selected))
@@ -875,6 +890,16 @@ fn a_session_persona_replaces_the_original_uias_identity_only() {
 struct NoModel;
 
 #[cfg(feature = "local-host")]
+fn unloaded_chat_provider() -> ProviderCache {
+    (
+        ModelCacheKey::Route(None),
+        None,
+        None,
+        CachedProvider::Other(Arc::new(NoModel)),
+    )
+}
+
+#[cfg(feature = "local-host")]
 impl harw_core::ModelProvider for NoModel {
     fn respond<'a>(&'a self, _request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
         Box::pin(async {
@@ -1133,10 +1158,11 @@ impl Drop for LocalGuard {
 
 #[cfg(all(test, feature = "local-host"))]
 mod tests {
-    use harw_protocol::session_wire::CreateParams;
+    use harw_protocol::SessionFrame;
+    use harw_protocol::session_wire::{AttachParams, CreateParams, StreamProfile};
 
     use super::*;
-    use crate::{backend::BackendKind, home::AppHome};
+    use crate::{backend::BackendKind, home::AppHome, secrets::test_support::MemoryKeystore};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1185,6 +1211,41 @@ mod tests {
             .map_err(MobileError::from)?;
         let listed = backend.port().list().await.map_err(MobileError::from)?;
         assert!(listed.iter().any(|s| s.session_id == summary.session_id));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_default_model_does_not_block_local_host_and_attachment() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        home.set_active_route(crate::home::LOCAL_ROUTE_ID, "removed-model")?;
+
+        let backend = open_local_home(
+            home.clone(),
+            MemoryKeystore::new(),
+            Vec::new(),
+            (None, None),
+        ).await?;
+        assert_eq!(backend.kind(), BackendKind::Local);
+        assert!(backend.granted().steer);
+        let summary = backend.port().create(CreateParams::default()).await?;
+        let (ack, mut frames) = backend.port().attach(AttachParams {
+            session_id: summary.session_id.clone(),
+            from: None,
+            profile: StreamProfile::Full,
+            tail_items: 1,
+        }).await?;
+        assert_eq!(ack.session.session_id, summary.session_id);
+        assert!(ack.granted.steer);
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(2), frames.next()).await??;
+        assert!(ready.is_some_and(|frame| matches!(frame.frame, SessionFrame::Presence { .. })));
+
+        // Opening the host must not rewrite the selection or silently answer
+        // with another provider when a chat actually tries this route.
+        assert_eq!(home.active_local_model()?.as_deref(), Some("removed-model"));
+        let router = backend.hybrid_model.as_ref().ok_or("local provider router missing")?;
+        assert!(router.provider().await.is_err());
+        assert!(backend.port().list().await?.iter().any(|session| session.session_id == summary.session_id));
         Ok(())
     }
 
