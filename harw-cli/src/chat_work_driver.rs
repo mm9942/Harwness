@@ -571,7 +571,7 @@ fn open_worker_log(path: &Path) -> Result<std::fs::File, String> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod real_worker_tests;
+pub(crate) mod real_worker_tests;
 
 #[cfg(test)]
 mod tests {

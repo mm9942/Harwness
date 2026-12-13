@@ -18,13 +18,19 @@ use std::{
 };
 
 use clap::Parser as _;
-use harw_job_runtime::{JobOutcome, JobState, detached::LOCAL_CYCLE_TICKET};
+use harw_job_runtime::{
+    JobOutcome, JobState,
+    detached::{LOCAL_CYCLE_TICKET, detach_command},
+};
+use harw_ops::work_driver::latest_owned_activity_matching;
+use harw_plan::{FileGoalStore, GoalStore};
 use harw_protocol::uia::AssistantCapability;
+use harw_runtime::EntryKind;
 use harw_session_host::{
     HostError, record::RecordStore as HostRecords, uia_grants::PersonalUiaGrantStore,
 };
 use harw_session_store::{JobListQuery, JobStore};
-use harw_types::{ContentDigest, DeviceId, TenantId, WorkId};
+use harw_types::{ContentDigest, DeviceId, IngressSurface, TenantId, WorkId};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{
@@ -41,6 +47,7 @@ use super::{
     ticket_digest,
 };
 use crate::{
+    chat_work_driver::{ordinary_activity_matches, real_worker_tests as goal_worker},
     cli::{Cli, Command as CliCommand, UiaAction},
     personal_uia_cycle::{
         instance,
@@ -87,7 +94,30 @@ fn real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_r
     run_fixture(Some(&PathBuf::from(binary).canonicalize()?), true)
 }
 
+#[test]
+#[ignore = "requires live Tor and HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
+fn real_goal_worker_continues_through_parallel_personal_onion_chat() -> TestResult {
+    let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
+        .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
+    run_overlap_fixture(
+        Some(&PathBuf::from(binary).canonicalize()?),
+        Some(LiveWork::Goal),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum LiveWork {
+    Cycle,
+    Goal,
+}
+
 fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
+    run_overlap_fixture(binary, live_overlap.then_some(LiveWork::Cycle))
+}
+
+fn run_overlap_fixture(binary: Option<&Path>, live: Option<LiveWork>) -> TestResult {
+    let live_overlap = live.is_some();
+    let goal_overlap = matches!(live, Some(LiveWork::Goal));
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let profile_name = if binary.is_some() {
@@ -116,15 +146,34 @@ fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
     let (release_first_reply, first_reply_gate) =
         binary.map(|_| tokio::sync::oneshot::channel()).unzip();
     let foreground = Arc::new(onion_overlap::ForegroundBarrier::default());
-    let (address, requests) = serve_script(
-        &authhub,
-        Arc::clone(&running_work),
-        host_root.clone(),
-        profile.clone(),
-        first_reply_gate,
-        live_overlap,
-        Arc::clone(&foreground),
-    )?;
+    let goal_model = if goal_overlap {
+        Some(
+            goal_worker::serve_model(
+                &authhub,
+                PERSONAL_MODEL,
+                onion_overlap::MESSAGE,
+                onion_overlap::REPLY,
+                onion_overlap::BARRIER,
+            )
+            .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
+    let (address, requests) = if let Some(model) = &goal_model {
+        (model.endpoint, None)
+    } else {
+        let (address, requests) = serve_script(
+            &authhub,
+            Arc::clone(&running_work),
+            host_root.clone(),
+            profile.clone(),
+            first_reply_gate,
+            live_overlap,
+            Arc::clone(&foreground),
+        )?;
+        (address, Some(requests))
+    };
 
     // Only the reviewed catalog route is configured to answer the cycle.
     fs::write(
@@ -149,6 +198,15 @@ fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
             "id = {PERSONAL_MODEL:?}\nprovider = {PERSONAL_PROVIDER:?}\ncontext_window = 32768\n"
         ),
     )?;
+
+    if goal_overlap {
+        fs::write(
+            profile.join("config.toml"),
+            format!(
+                "default_provider = {PERSONAL_PROVIDER:?}\ndefault_model = {PERSONAL_MODEL:?}\n\n[tools.plan]\nenabled = true\npersist = true\n",
+            ),
+        )?;
+    }
 
     let tenant = TenantId::try_from_str("detached-fixture-tenant")?;
     let registry = enroll_fixture(&remote, &tenant)?;
@@ -200,6 +258,23 @@ fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
     permissions.set_readonly(true);
     fs::set_permissions(&readme, permissions)?;
     harw_home::trust::trust_project(&home, &workspace)?;
+    if let Some(model) = goal_model {
+        let live = overlap.take().ok_or("missing Goal fixture host")?;
+        let result = (|| {
+            let visits = authhub.block_on(live.prepare(&instance, record.config_revision))?;
+            run_goal_overlap(
+                binary.ok_or("missing detached Goal binary")?,
+                &home,
+                &workspace,
+                &profile,
+                model,
+                || authhub.block_on(visits.complete_foreground(&instance, record.config_revision)),
+            )
+        })();
+        authhub.block_on(live.shutdown());
+        return result;
+    }
+    let requests = requests.ok_or("missing Intent Cycle model receiver")?;
     let document = root.path().join("completed-turn.json");
     fs::write(
         &document,
@@ -665,6 +740,87 @@ fn model_reply(
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(http::header::CONNECTION, "close")
         .body(Full::new(Bytes::from(body.to_string())))?)
+}
+
+fn run_goal_overlap(
+    binary: &Path,
+    home: &Path,
+    workspace: &Path,
+    profile: &Path,
+    model: goal_worker::ModelBarrier,
+    foreground_turn: impl FnOnce() -> TestResult,
+) -> TestResult {
+    fs::write(workspace.join("Cargo.toml"), "[workspace]\n")?;
+    fs::write(workspace.join("proof.txt"), "verified fixture artifact\n")?;
+    let project = harw_home::project::discover_project(workspace, &[])?;
+    let goals = harw_home::project::ProjectHome::at(&project)
+        .goals_dir()
+        .join(crate::DEFAULT_GOAL_SPACE);
+    let goal_store = FileGoalStore::new(&goals)?;
+    let jobs = JobStore::new(profile);
+    let sandbox = harw_runtime::root_sandbox(EntryKind::Tui, workspace)?;
+    let owner = crate::runtime_entry::local_principal(IngressSurface::Tui);
+    let work = goal_worker::admit(&jobs, &goal_store, sandbox.workspace(), &owner)
+        .map_err(|error| error.to_string())?;
+    let observe = |jobs: &JobStore| {
+        latest_owned_activity_matching(jobs, &owner, sandbox.workspace(), |id| {
+            ordinary_activity_matches(jobs, workspace, id)
+        })
+    };
+    let mut command = isolated_process(binary, home);
+    command
+        .current_dir(workspace)
+        .args(["__local-work-driver", work.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    detach_command(&mut command);
+    let child = command.spawn()?;
+
+    let foreground = (|| -> TestResult {
+        model.entered.recv_timeout(PROCESS_TIMEOUT)?;
+        let before = jobs.get(&work)?;
+        let running = observe(&jobs)?.ok_or("Goal activity is missing")?;
+        assert_eq!(running.work_id, work);
+        assert_eq!(running.state, JobState::Running);
+        assert_eq!(before.lease_epoch, 1);
+        let nonce = before.lease.ok_or("missing Goal attempt")?.nonce;
+
+        foreground_turn()?;
+
+        let after = jobs.get(&work)?;
+        let running = observe(&jobs)?.ok_or("Goal activity disappeared during the conversation")?;
+        assert_eq!(running.work_id, work);
+        assert_eq!(running.state, JobState::Running);
+        assert_eq!(after.lease_epoch, before.lease_epoch);
+        assert_eq!(after.lease.ok_or("Goal attempt disappeared")?.nonce, nonce);
+        Ok(())
+    })();
+    let released = model.release.send(());
+    let exited = goal_worker::wait_child(child).map_err(|error| error.to_string());
+    foreground?;
+    released.map_err(|()| "Goal model gate closed before release")?;
+    assert!(exited?.success());
+
+    let reopened = JobStore::new(profile);
+    let finished = reopened.get(&work)?;
+    assert_eq!(finished.lease_epoch, 1);
+    assert!(matches!(
+        finished.completion.ok_or("missing Goal outcome")?.outcome,
+        JobOutcome::Succeeded { .. },
+    ));
+    let activity = observe(&reopened)?.ok_or("missing completed Goal activity")?;
+    assert_eq!(activity.work_id, work);
+    assert_eq!(activity.state, JobState::Completed);
+    assert_eq!(activity.verification, Some("verification passed"));
+    assert!(
+        goal_store
+            .current()?
+            .evidence
+            .iter()
+            .any(|evidence| evidence.locator == "proof.txt")
+    );
+    assert_eq!(model.first_requests.load(Ordering::SeqCst), 1);
+    Ok(())
 }
 
 fn isolated_process(binary: &Path, home: &Path) -> Command {

@@ -99,7 +99,7 @@ fn detached_goal_worker_keeps_one_attempt_after_launcher_exit() -> TestResult {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let model = serve_model(&runtime)?;
+    let model = serve_model(&runtime, MODEL, FOREGROUND, FOREGROUND_REPLY, TIMEOUT)?;
     let profile = harw_home::profile_dir(&home, PROFILE)?;
     configure_profile(&profile, model.endpoint)?;
 
@@ -231,7 +231,7 @@ fn fixture_command(binary: &Path, home: &Path) -> Command {
     command
 }
 
-fn wait_child(mut child: Child) -> TestResult<ExitStatus> {
+pub(crate) fn wait_child(mut child: Child) -> TestResult<ExitStatus> {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         if let Some(result) = child.try_wait()? {
@@ -274,7 +274,7 @@ fn configure_profile(profile: &Path, endpoint: std::net::SocketAddr) -> TestResu
     Ok(())
 }
 
-fn admit(
+pub(crate) fn admit(
     jobs: &JobStore,
     goal_store: &FileGoalStore,
     workspace: &harw_authority::WorkspaceBinding,
@@ -374,14 +374,34 @@ fn admit(
     Ok(id)
 }
 
-struct ModelBarrier {
-    endpoint: std::net::SocketAddr,
-    entered: mpsc::Receiver<()>,
-    release: tokio::sync::oneshot::Sender<()>,
-    first_requests: Arc<AtomicUsize>,
+pub(crate) struct ModelBarrier {
+    pub(crate) endpoint: std::net::SocketAddr,
+    pub(crate) entered: mpsc::Receiver<()>,
+    pub(crate) release: tokio::sync::oneshot::Sender<()>,
+    pub(crate) first_requests: Arc<AtomicUsize>,
 }
 
-fn serve_model(runtime: &tokio::runtime::Runtime) -> TestResult<ModelBarrier> {
+#[derive(Clone, Copy)]
+struct Script {
+    model: &'static str,
+    foreground: &'static str,
+    reply: &'static str,
+    barrier_timeout: Duration,
+}
+
+pub(crate) fn serve_model(
+    runtime: &tokio::runtime::Runtime,
+    model: &'static str,
+    foreground: &'static str,
+    reply: &'static str,
+    barrier_timeout: Duration,
+) -> TestResult<ModelBarrier> {
+    let script = Script {
+        model,
+        foreground,
+        reply,
+        barrier_timeout,
+    };
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let endpoint = listener.local_addr()?;
     let (signal, entered) = mpsc::sync_channel(1);
@@ -393,7 +413,9 @@ fn serve_model(runtime: &tokio::runtime::Runtime) -> TestResult<ModelBarrier> {
         while let Ok((stream, _)) = listener.accept().await {
             let (gate, signal, count) = (Arc::clone(&gate), signal.clone(), Arc::clone(&count));
             tokio::spawn(async move {
-                let service = service_fn(|request| model_response(request, &gate, &signal, &count));
+                let service = service_fn(|request| {
+                    model_response(request, &gate, &signal, &count, script)
+                });
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
                     .await;
@@ -413,6 +435,7 @@ async fn model_response(
     gate: &tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     entered: &mpsc::SyncSender<()>,
     first_requests: &AtomicUsize,
+    script: Script,
 ) -> TestResult<Response<Full<Bytes>>> {
     if request.method() != Method::POST
         || request.uri().path() != "/v1/chat/completions"
@@ -427,19 +450,19 @@ async fn model_response(
         .await?
         .to_bytes();
     let body: Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(body["model"], MODEL);
+    assert_eq!(body["model"], script.model);
 
     let has_tool_result = body["messages"]
         .as_array()
         .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
     let foreground = body["messages"].as_array().is_some_and(|messages| {
         messages.iter().any(|message| {
-            message["role"] == "user" && message["content"].to_string().contains(FOREGROUND)
+            message["role"] == "user" && message["content"].to_string().contains(script.foreground)
         })
     });
     let (delta, finish) = if foreground {
         (
-            json!({"role": "assistant", "content": FOREGROUND_REPLY}),
+            json!({"role": "assistant", "content": script.reply}),
             "stop",
         )
     } else if has_tool_result {
@@ -461,7 +484,7 @@ async fn model_response(
         first_requests.fetch_add(1, Ordering::SeqCst);
         let release = gate.lock().await.take().ok_or("unexpected second worker")?;
         entered.try_send(())?;
-        tokio::time::timeout(TIMEOUT, release).await??;
+        tokio::time::timeout(script.barrier_timeout, release).await??;
         (
             json!({
                 "role": "assistant",
@@ -477,11 +500,11 @@ async fn model_response(
     let (content_type, payload) = if body["stream"] == true {
         let chunk = json!({
             "id": "workdriver-fixture", "object": "chat.completion.chunk", "created": 1,
-            "model": MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+            "model": script.model, "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
         });
         let finish = json!({
             "id": "workdriver-fixture", "object": "chat.completion.chunk", "created": 1,
-            "model": MODEL, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+            "model": script.model, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
             "usage": {"prompt_tokens": 12, "completion_tokens": 12, "total_tokens": 24}
         });
         (
@@ -498,7 +521,7 @@ async fn model_response(
             }
         }
         ("application/json", json!({
-            "id": "workdriver-fixture", "object": "chat.completion", "created": 1, "model": MODEL,
+            "id": "workdriver-fixture", "object": "chat.completion", "created": 1, "model": script.model,
             "choices": [{"index": 0, "message": message, "finish_reason": finish}],
             "usage": {"prompt_tokens": 12, "completion_tokens": 12, "total_tokens": 24}
         }).to_string())

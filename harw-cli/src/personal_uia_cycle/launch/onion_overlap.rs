@@ -13,7 +13,7 @@ use harw_node_transport::{
 use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
 use harw_protocol::uia::{
     AssistantHistoryRole, AssistantInstanceRef, AssistantJobState, AssistantJobStatusRequest,
-    AssistantSubmitStatus,
+    AssistantSubmitOutcome, AssistantSubmitStatus,
 };
 use harw_registry_defaults::ConfigAgents;
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
@@ -32,7 +32,7 @@ const TOR_STEP: Duration = Duration::from_secs(60);
 pub(super) const BARRIER: Duration = Duration::from_secs(100);
 const FOREGROUND: Duration = Duration::from_secs(40);
 const RESTART: Duration = Duration::from_secs(20);
-const MESSAGE: &str = "Overlap test: please reply with the usual sun canary.";
+pub(super) const MESSAGE: &str = "Overlap test: please reply with the usual sun canary.";
 pub(super) const REPLY: &str = "The usual sun canary is here.";
 
 pub(super) fn is_conversation(request: &Value) -> bool {
@@ -286,11 +286,15 @@ impl LiveHost {
             Ok(())
         }
         .await;
+        self.shutdown().await;
+        verify
+    }
+
+    pub(super) async fn shutdown(mut self) {
         self.server.stop_and_join().await;
         if let Some(ingress) = self.ingress.take() {
             ingress.shutdown().await;
         }
-        verify
     }
 }
 
@@ -320,6 +324,47 @@ pub(super) struct LiveVisits {
 }
 
 impl LiveVisits {
+    pub(super) async fn complete_foreground(
+        mut self,
+        instance: &AssistantInstanceRef,
+        revision: NonZeroU64,
+    ) -> TestResult {
+        tokio::time::timeout(FOREGROUND, async {
+            let page = self
+                .chat
+                .history(instance, revision, None, NonZeroU16::MIN, &self.cancel)
+                .await?;
+            assert!(page.can_submit);
+            let AssistantSubmitOutcome::Completed {
+                user_message,
+                assistant_message,
+            } = self
+                .chat
+                .submit(instance, revision, MESSAGE, &self.cancel)
+                .await?
+            else {
+                return Err("Personal UIA foreground turn did not complete".into());
+            };
+            let limit = NonZeroU16::new(2).ok_or("page size")?;
+            let page = self
+                .history
+                .history(instance, revision, None, limit, &self.cancel)
+                .await?;
+            let [user, assistant] = page.messages.as_slice() else {
+                return Err("Personal UIA history is missing the committed pair".into());
+            };
+            assert_eq!(user.id, user_message);
+            assert_eq!(user.role, AssistantHistoryRole::User);
+            assert_eq!(user.text, MESSAGE);
+            assert_eq!(assistant.id, assistant_message);
+            assert_eq!(assistant.role, AssistantHistoryRole::Assistant);
+            assert_eq!(assistant.text, REPLY);
+            assert!(!user.truncated && !assistant.truncated);
+            Ok(())
+        })
+        .await?
+    }
+
     pub(super) async fn exercise(
         mut self,
         instance: &AssistantInstanceRef,
