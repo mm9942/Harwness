@@ -10,7 +10,9 @@ use harw_core::turn_loop::{check_approval, find_executor};
 use harw_core::{AgentSession, InteractionMode, SessionState};
 use harw_extension_api::ApprovalDecision;
 use harw_operations::OpContext;
-use harw_ops::work_driver::{WorkDriverProposal, is_work_driver_job, proposed_starts};
+use harw_ops::work_driver::{
+    WorkDriverProposal, frozen_start_is_current, is_work_driver_job, proposed_starts,
+};
 use harw_runtime::ServiceSurface;
 use harw_session_store::JobStore;
 use harw_tools::{ToolCall, ToolExecutionContext, ToolName, ToolOutput, TracedToolExecutor};
@@ -363,12 +365,31 @@ impl StartState {
         }
         let Some(executor) = find_executor(session, &call.name) else { return };
         let Some(launcher) = self.launcher.clone() else { return };
+        let frozen = if call.arguments.get("frozen_scope").is_some_and(|scope| !scope.is_null()) {
+            let Some(runtime) = local_runtime(app) else { return };
+            let review = runtime.op_context(
+                ServiceSurface::ModelTool,
+                ctx.session_id().clone(),
+                ctx.turn_id().clone(),
+                ctx.sandbox().clone(),
+            );
+            Some((review, call.arguments.clone()))
+        } else {
+            None
+        };
         let (send, receive) = oneshot::channel();
         self.result = Some(receive);
         tokio::spawn(async move {
             let prepare = Arc::clone(&launcher);
             let id = pending.proposal_id.clone();
             let result = tokio::task::spawn_blocking(move || {
+                if let Some((review, arguments)) = frozen
+                    && !frozen_start_is_current(&review, &id, &arguments)
+                {
+                    return Err(
+                        "The approved plan is unavailable or changed. Review it again.".into(),
+                    );
+                }
                 prepare(&id, WorkDriverLaunchPhase::Prepare)
             })
             .await;

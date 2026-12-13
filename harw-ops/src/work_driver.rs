@@ -641,6 +641,19 @@ fn pinned_graph(
     (verified == *baseline).then_some(plan)
 }
 
+// Only offer a frozen start when the same durable history check used by
+// admission succeeds. Enqueue always repeats this check after user approval.
+fn can_pin_graph(ctx: &OpContext, work_id: &WorkId, plan: &Plan) -> bool {
+    let Some(store) = ctx.plan_store() else {
+        return false;
+    };
+    let plans = ScopedPlanStore::new(store.as_ref(), ctx.tenant().cloned());
+    AdmittedPlanBaseline::capture(plan)
+        .ok()
+        .and_then(|baseline| pinned_graph(&plans, work_id, &baseline))
+        .is_some()
+}
+
 fn unavailable_graph() -> OpError {
     OpError::NotAvailable("approved plan history unavailable for this job".to_owned())
 }
@@ -1739,7 +1752,7 @@ fn proposed_goal_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDr
     if goal.tenant.as_ref().is_some_and(|tenant| tenant != workspace.tenant()) {
         return Ok(None);
     }
-    let plan_revision = match &goal.plan_id {
+    let selected = match &goal.plan_id {
         None if goal.acceptance_criteria.is_empty() => return Ok(None),
         None => None,
         Some(id) => {
@@ -1759,17 +1772,23 @@ fn proposed_goal_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDr
             {
                 return Ok(None);
             }
-            Some(plan.revision.value())
+            Some(plan)
         }
     };
-    let plan = goal.plan_id.as_ref().map(|plan| plan.as_str()).zip(plan_revision);
+    let plan = selected
+        .as_ref()
+        .map(|plan| (plan.id.as_str(), plan.revision.value()));
     let id = proposal_id(workspace, goal.id.as_str(), goal.revision, plan)?;
     match jobs.get(&id) {
         Ok(_) => return Ok(None),
         Err(SessionStoreError::JobNotFound { .. }) => {}
         Err(error) => return Err(OpError::Execution(error.to_string())),
     }
-    if active_run_for_goal(ctx, jobs, goal.id.as_str())?.is_some() {
+    if active_run_for_goal(ctx, jobs, goal.id.as_str())?.is_some()
+        || selected
+            .as_ref()
+            .is_some_and(|plan| !can_pin_graph(ctx, &id, plan))
+    {
         return Ok(None);
     }
     let frozen_scope = plan.map(|(plan_id, plan_revision)| FrozenPlanScope {
@@ -1830,6 +1849,9 @@ fn plan_start_for_snapshot(
         Err(SessionStoreError::JobNotFound { .. }) => {}
         Err(error) => return Err(OpError::Execution(error.to_string())),
     }
+    if !can_pin_graph(ctx, &id, plan) {
+        return Ok(None);
+    }
     let scope = FrozenPlanScope {
         plan_revision: target.plan_revision,
         scope_summary: format!(
@@ -1841,6 +1863,38 @@ fn plan_start_for_snapshot(
         id,
         arguments: serde_json::json!({ "plan_target": target, "frozen_scope": scope }),
     }))
+}
+
+/// Recheck the approved TUI proposal immediately before preparing a detached
+/// launch. A stale selection must not reserve a workspace in the profile ledger.
+/// This read does not grant authority to enqueue or launch a worker.
+#[must_use]
+pub fn frozen_start_is_current(
+    ctx: &OpContext,
+    work_id: &WorkId,
+    arguments: &serde_json::Value,
+) -> bool {
+    let Ok(args) = serde_json::from_value::<WorkDriverEnqueueArgs>(arguments.clone()) else {
+        return false;
+    };
+    let Some(scope) = args.frozen_scope else {
+        return false;
+    };
+    if let Some(digest) = args.reviewed_plan_digest {
+        let Some(target) = args.plan_target else {
+            return false;
+        };
+        return target.plan_revision == scope.plan_revision
+            && review_plan_start(ctx, &target.plan_id, target.plan_revision)
+                .ok()
+                .flatten()
+                .is_some_and(|review| &review.work_id == work_id && review.graph_digest == digest);
+    }
+    proposed_starts(ctx).is_ok_and(|starts| {
+        starts
+            .iter()
+            .any(|start| &start.id == work_id && &start.arguments == arguments)
+    })
 }
 
 /// Exact executable plan preview for a local operator reviewing `plan.exit`.
@@ -2062,7 +2116,7 @@ fn active_work_driver(
     }
 }
 
-/// Loads a visible WorkDriver job by the caller-supplied id.
+/// Loads a WorkDriver job in the caller's bound tenant and workspace for status or stop.
 ///
 /// # Errors
 /// `InvalidArguments` for a missing/malformed id, an unknown (or foreign
@@ -2072,20 +2126,13 @@ fn load_driver_job(
     jobs: &JobStore,
     raw: Option<&str>,
 ) -> Result<StoredJob, OpError> {
-    read_driver_job(raw, |id| crate::job_tenant::get_visible_job(ctx, jobs, id))
-}
-
-fn read_driver_job(
-    raw: Option<&str>,
-    lookup: impl FnOnce(&WorkId) -> Result<StoredJob, SessionStoreError>,
-) -> Result<StoredJob, OpError> {
     let raw = raw
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| OpError::InvalidArguments("job_id is required".to_owned()))?;
     let work_id = WorkId::try_from_str(raw)
         .map_err(|_| OpError::InvalidArguments(format!("malformed job id `{raw}`")))?;
-    let record = match lookup(&work_id) {
+    let record = match crate::job_tenant::get_bound_workspace_job(ctx, jobs, &work_id) {
         Ok(record) => record,
         Err(SessionStoreError::JobNotFound { .. }) => {
             return Err(OpError::InvalidArguments(format!(
@@ -2286,9 +2333,7 @@ async fn work_driver_status(
     let jobs = ctx
         .service::<Arc<JobStore>>()
         .ok_or_else(|| OpError::NotAvailable("durable job store is not configured".to_owned()))?;
-    let record = read_driver_job(args.job_id.as_deref(), |id| {
-        crate::job_tenant::get_bound_workspace_job(ctx, jobs, id)
-    })?;
+    let record = load_driver_job(ctx, jobs, args.job_id.as_deref())?;
     let input = WorkDriverRunInput::from_job(&record).ok();
     let state = read_state_sidecar(jobs, &record.job.id)
         .map_err(|_| OpError::Execution("could not read the work_driver state".to_owned()))?;
@@ -3133,6 +3178,7 @@ judge_role = "critic"
         let dir = tempfile::tempdir().map_err(ctx("plan dir"))?;
         let plans: Arc<dyn PlanStore> =
             Arc::new(FilePlanStore::new(dir.path()).map_err(ctx("plan store"))?);
+        let temporary: Arc<dyn PlanStore> = Arc::new(harw_plan::InMemoryPlanStore::new());
         let id = PlanId::new("frozen-review");
         for action in [
             PlanAction::Create {
@@ -3148,13 +3194,16 @@ judge_role = "critic"
                 reason: None,
             },
         ] {
+            temporary
+                .apply(action.clone(), "test")
+                .map_err(ctx("temporary plan"))?;
             plans.apply(action, "test").map_err(ctx("plan"))?;
         }
-        let context = |owner: &'static str| {
+        let context = |owner: &'static str, selected: &Arc<dyn PlanStore>| {
             let mut services = ServiceMap::new();
             services.insert(Arc::clone(&fx.jobs));
             services.insert(Arc::clone(&goals));
-            services.insert(Arc::clone(&plans));
+            services.insert(Arc::clone(selected));
             services.insert(PlanToolConfig::enabled_defaults());
             services.insert(Principal::trusted_ingress(
                 PrincipalKind::Human,
@@ -3172,28 +3221,95 @@ judge_role = "critic"
             );
             OpContext::new(SessionId::new(), TurnId::new(), sandbox, services)
         };
-        let owner = context("human:owner");
-        let output = run_model(
-            &WorkDriverEnqueueOperation,
+        let owner = context("human:owner", &plans);
+        let volatile = context("human:owner", &temporary);
+        let proposal = proposed_starts(&owner)
+            .map_err(ctx("discover"))?
+            .pop()
+            .ok_or(TestError::Missing("plan proposal"))?;
+        assert!(frozen_start_is_current(
             &owner,
-            serde_json::json!({
-                "plan_target": {"plan_id": id.as_str(), "plan_revision": 3},
-                "frozen_scope": {"plan_revision": 3, "scope_summary": "writer"}
-            }),
-        )
-        .await
-        .map_err(ctx("enqueue"))?;
+            &proposal.id,
+            &proposal.arguments
+        ));
+        assert!(
+            proposed_starts(&volatile)
+                .map_err(ctx("volatile starts"))?
+                .is_empty()
+        );
+        assert!(
+            review_plan_start(&volatile, id.as_str(), 3)
+                .map_err(ctx("volatile review"))?
+                .is_none()
+        );
+        assert!(!frozen_start_is_current(
+            &volatile,
+            &proposal.id,
+            &proposal.arguments
+        ));
+        let review = review_plan_start(&owner, id.as_str(), 3)
+            .map_err(ctx("review"))?
+            .ok_or(TestError::Missing("plan review"))?;
+        let mut args = proposal.arguments;
+        args["reviewed_plan_digest"] = serde_json::json!(harw_types::ContentDigest::of(b"stale"));
+        assert!(!frozen_start_is_current(&owner, &proposal.id, &args));
+        args["reviewed_plan_digest"] = serde_json::json!(review.graph_digest);
+        assert!(frozen_start_is_current(&owner, &proposal.id, &args));
+        let output = run_model(&WorkDriverEnqueueOperation, &owner, args.clone())
+            .await
+            .map_err(ctx("enqueue"))?;
         let work = job_id_of(&output)?;
+        assert_eq!(work, proposal.id);
+        assert!(!frozen_start_is_current(&owner, &work, &args));
         let job = fx.jobs.get(&work).map_err(ctx("job"))?;
         assert!(!job.input.to_string().contains("private objective"));
         plans.archive_plan(&id, "test").map_err(ctx("archive"))?;
         assert!(owned_frozen_plan_for_review(&owner, &work, |_| false).is_none());
-        let other = context("human:other");
+        let other = context("human:other", &plans);
         assert!(owned_frozen_plan_for_review(&other, &work, |_| true).is_none());
         let graph = owned_frozen_plan_for_review(&owner, &work, |id| id == &work)
             .ok_or(TestError::Missing("approved graph"))?;
         assert_eq!(graph.goal_statement, "private objective");
         assert!(plans.current().is_err());
+
+        // The same preflight applies to a goal-bound plan. Clear the active
+        // run first so the independent run guard cannot hide a bad proposal.
+        run_model(
+            &WorkDriverStopOperation,
+            &owner,
+            serde_json::json!({"job_id": work.as_str()}),
+        )
+        .await
+        .map_err(ctx("stop"))?;
+        plans.switch_plan(&id, "test").map_err(ctx("activate"))?;
+        goals
+            .apply(
+                GoalAction::BindPlan {
+                    plan_id: id,
+                    revision: plans.revision(),
+                },
+                "test",
+            )
+            .map_err(ctx("bind plan"))?;
+        let bound = proposed_starts(&owner)
+            .map_err(ctx("discover bound plan"))?
+            .pop()
+            .ok_or(TestError::Missing("goal proposal"))?;
+        assert_eq!(bound.arguments["goal_id"], GOAL);
+        assert!(frozen_start_is_current(&owner, &bound.id, &bound.arguments));
+        assert!(
+            proposed_starts(&volatile)
+                .map_err(ctx("volatile goal"))?
+                .is_empty()
+        );
+        plans
+            .apply(PlanAction::Inspect, "test")
+            .map_err(ctx("advance"))?;
+        assert!(!frozen_start_is_current(
+            &owner,
+            &bound.id,
+            &bound.arguments
+        ));
         Ok(())
     }
 
@@ -3566,7 +3682,7 @@ judge_role = "critic"
     }
 
     #[tokio::test]
-    async fn status_hides_jobs_outside_the_bound_tenant_or_workspace() -> TestResult {
+    async fn status_and_stop_hide_jobs_outside_the_bound_tenant_or_workspace() -> TestResult {
         let fx = fixture(true, GoalStatus::Active)?;
         for (tenant, workspace) in [("other", "ws"), ("test-tenant", "elsewhere")] {
             let id = format!("job-{tenant}-{workspace}");
@@ -3577,14 +3693,16 @@ judge_role = "critic"
                 record.scope.submitter().clone(),
             );
             fx.jobs.admit(&record).map_err(ctx("admit foreign job"))?;
-            let result = run_model(
-                &WorkDriverStatusOperation,
-                &fx.ctx,
-                serde_json::json!({ "job_id": id }),
-            )
-            .await;
-            assert!(matches!(result, Err(OpError::InvalidArguments(message))
-                if message == format!("unknown work_driver job `{id}`")));
+            let before = fx.jobs.get(&record.job.id).map_err(ctx("before"))?;
+            let operations: [&dyn Operation; 2] =
+                [&WorkDriverStatusOperation, &WorkDriverStopOperation];
+            for operation in operations {
+                let result =
+                    run_model(operation, &fx.ctx, serde_json::json!({ "job_id": id })).await;
+                assert!(matches!(result, Err(OpError::InvalidArguments(message))
+                    if message == format!("unknown work_driver job `{id}`")));
+            }
+            assert_eq!(fx.jobs.get(&record.job.id).map_err(ctx("after"))?, before);
         }
         Ok(())
     }
