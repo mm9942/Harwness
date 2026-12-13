@@ -535,6 +535,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn historical_lookup_sends_no_request_to_a_legacy_status_peer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        historical_status_peer(false).await
+    }
+
+    #[tokio::test]
+    async fn historical_lookup_only_sends_exact_status_witness_to_a_current_peer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        historical_status_peer(true).await
+    }
+
+    async fn historical_status_peer(supported: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let host = NodeId::try_from_str("fixture-host")?;
+        let original = AssistantInstanceRef {
+            key: AssistantInstanceKey {
+                scope: AssistantScope {
+                    issuer: host.clone(),
+                    issuer_key_fingerprint: [2; 32],
+                    tenant: TenantId::try_from_str("fixture-tenant")?,
+                    user_id: "fixture-owner".into(),
+                },
+                instance_id: AssistantInstanceId::parse("fixture-assistant")?,
+            },
+            coordinator: CoordinatorRef {
+                node: host.clone(),
+                key_fingerprint: [2; 32],
+                epoch: NonZeroU64::MIN,
+            },
+        };
+        let revision = NonZeroU64::MIN;
+        let mut current = original.clone();
+        current.coordinator.epoch = revision.checked_add(1).ok_or("restarted epoch")?;
+        let epoch = current.coordinator.epoch.get();
+        let source = AssistantReceiptSource::fixture();
+        let scope = AssistantReceiptRecoveryScope::new(source.clone());
+        let request_id = "exact-fixture-request";
+        let digest = ContentDigest::of(b"sealed local message");
+        let original_handle = AssistantSubmitReceiptHandle::new(
+            source.clone(),
+            original.clone(),
+            revision,
+            request_id.to_owned(),
+            digest,
+        );
+        let checkpoint = original_handle.encode_recovery_checkpoint(
+            &original,
+            revision,
+            scope.binding_digest(),
+        )?;
+        let historical = scope.restore_after_reselection(&current, revision, &checkpoint)?;
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (finished, checked) = tokio::sync::oneshot::channel::<()>();
+        let expected = current.clone();
+        let peer = tokio::spawn(async move {
+            let mut socket = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+            let raw = socket
+                .next()
+                .await
+                .ok_or("missing hello")?
+                .map_err(|_| "read hello")?;
+            let Inbound::Request(hello) =
+                decode(raw, &WsLimits::default()).map_err(|_| "decode hello")?
+            else {
+                return Err("expected hello");
+            };
+            assert_eq!(hello.method, METHOD_SESSION_HELLO);
+            let mut features = vec![ASSISTANT_SUBMIT_STATUS_FEATURE.into()];
+            if supported {
+                features.push(ASSISTANT_HISTORICAL_RECEIPT_FEATURE.into());
+            }
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features,
+                host_epoch: epoch,
+                granted: ClientCaps::OBSERVE,
+            };
+            let response = ok_response(
+                hello.id,
+                serde_json::to_value(ack).map_err(|_| "encode hello ack")?,
+            );
+            socket
+                .send(encode_response(&response).map_err(|_| "encode response")?)
+                .await
+                .map_err(|_| "send hello ack")?;
+            if supported {
+                let raw = socket
+                    .next()
+                    .await
+                    .ok_or("missing status")?
+                    .map_err(|_| "read status")?;
+                let Inbound::Request(status) =
+                    decode(raw, &WsLimits::default()).map_err(|_| "decode status")?
+                else {
+                    return Err("expected status");
+                };
+                assert_eq!(status.method, METHOD_ASSISTANT_SUBMIT_STATUS);
+                let request: AssistantSubmitStatusRequest =
+                    serde_json::from_value(status.params)
+                        .map_err(|_| "decode historical witness")?;
+                assert!(request.instance == expected);
+                assert_eq!(request.config_revision, revision);
+                assert_eq!(request.request_id, request_id);
+                let witness = request.historical.ok_or("missing historical witness")?;
+                assert_eq!(witness.original_epoch, NonZeroU64::MIN);
+                assert_eq!(witness.text_digest, digest);
+                let result = AssistantSubmitStatusReply {
+                    instance: request.instance,
+                    config_revision: revision,
+                    request_id: request.request_id,
+                    status: AssistantSubmitStatus::Completed {
+                        user_message: ItemId::from_str("fixture-user-message"),
+                        assistant_message: ItemId::from_str("fixture-assistant-message"),
+                    },
+                };
+                let response = ok_response(
+                    status.id,
+                    serde_json::to_value(result).map_err(|_| "encode status")?,
+                );
+                socket
+                    .send(encode_response(&response).map_err(|_| "encode response")?)
+                    .await
+                    .map_err(|_| "send status")?;
+            }
+            tokio::select! {
+                biased;
+                _frame = socket.next() => Err("unexpected frame during historical lookup"),
+                done = checked => done.map_err(|_| "missing historical lookup assertion"),
+            }
+        });
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let remote = crate::conn::start(ws, &connect_options(), Some(host.clone()), false).await?;
+        let presentation = AssistantPresentationConnection::new(remote, host, [2; 32], source);
+        let connection = AssistantSubmitStatusConnection::new(presentation);
+        let cancellation = ConnectCancellation::new();
+        let reply = connection
+            .lookup_receipt(&current, revision, &historical, &cancellation)
+            .await;
+        if supported {
+            assert!(
+                matches!(reply?, AssistantSubmitStatus::Completed { user_message, assistant_message }
+                if user_message.as_str() == "fixture-user-message"
+                    && assistant_message.as_str() == "fixture-assistant-message")
+            );
+        } else {
+            assert!(matches!(reply, Err(PortError::Denied(_))));
+        }
+        assert!(historical.is_recoverable());
+        assert!(!historical.has_owner_work_reference());
+        assert!(!historical.begin_attempt());
+        finished.send(()).map_err(|_| "legacy peer exited early")?;
+        peer.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn lookup_only_exports_correlated_durable_completion()
     -> Result<(), Box<dyn std::error::Error>> {
         let host = NodeId::try_from_str("fixture-host")?;

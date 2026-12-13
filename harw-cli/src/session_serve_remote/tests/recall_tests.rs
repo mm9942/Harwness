@@ -6,6 +6,7 @@ use std::{
     fs,
     num::{NonZeroU16, NonZeroU64},
     path::Path,
+    sync::Mutex,
 };
 
 use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
@@ -23,6 +24,7 @@ use harw_session_host::{
     uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute, PersonalUiaRecord},
     uia_grants::{PersonalUiaGrantState, PersonalUiaGrantStore},
 };
+use harw_session_store::TranscriptStore;
 use harw_session_remote::{
     AssistantConversationConnection, ConnectCancellation, ConnectionProfile, OnionConnectBudgets,
     OnionConnector,
@@ -127,16 +129,20 @@ async fn run_fixture() -> TestResult {
         })?,
     )?;
 
-    let ingress = start_remote_composed(
-        &serve,
-        None,
-        Arc::new(NoopDriver),
-        None,
-        gateway.local.clone(),
-        Arc::new(TranscriptWrappedVerifier::new(pins)),
-        None,
-    )
-    .await?;
+    let verifier = Arc::new(TranscriptWrappedVerifier::new(pins));
+    let start = async || -> TestResult<RemoteIngress> {
+        Ok(start_remote_composed(
+            &serve,
+            None,
+            Arc::new(NoopDriver),
+            None,
+            gateway.local.clone(),
+            verifier.clone(),
+            None,
+        )
+        .await?)
+    };
+    let mut ingress = Some(start().await?);
     let result = async {
         let epoch = RecordStore::new(&remote.join("host")).durable_epoch()?;
         let instance = AssistantInstanceRef {
@@ -162,7 +168,7 @@ async fn run_fixture() -> TestResult {
             AssistantCapability::SendMessage,
         ];
         let revision = grants.grant(&member, None, expires_at, &capabilities)?;
-        grants.grant(&second_member, None, expires_at, &capabilities)?;
+        let second_grant = grants.grant(&second_member, None, expires_at, &capabilities)?;
         let send = PersonalUiaGrantState {
             node: member.node.clone(),
             key_fingerprint: member.key_fingerprint,
@@ -193,26 +199,39 @@ async fn run_fixture() -> TestResult {
         )?;
         exercise_ingress(
             root.path(),
-            &ingress,
+            &mut ingress,
             &gateway,
             &phone,
             &second_phone,
             &other_owner,
             &instance,
             &record,
+            &TranscriptStore::new(&state.join("transcripts")),
             mock.requests,
             || {
                 let store = open_fact_store(&state, &grant)?;
                 let mut changed = store.read(FACT)?.ok_or("fixture approved fact missing")?;
                 changed.body = format!("{CHANGED_BODY}\n");
                 store.write(&changed)?;
+                grants.grant(
+                    &second_member,
+                    Some(second_grant),
+                    expires_at,
+                    &[
+                        AssistantCapability::Discover,
+                        AssistantCapability::ReadConversation,
+                    ],
+                )?;
                 Ok(())
             },
+            start,
         )
         .await
     }
     .await;
-    ingress.shutdown().await;
+    if let Some(ingress) = ingress {
+        ingress.shutdown().await;
+    }
     result
 }
 
@@ -350,24 +369,30 @@ fn publish_catalog(
 #[allow(clippy::too_many_arguments)]
 async fn exercise_ingress(
     root: &Path,
-    ingress: &RemoteIngress,
+    ingress: &mut Option<RemoteIngress>,
     gateway: &TestNode,
     phone: &TestNode,
     second_phone: &TestNode,
     other_owner: &TestNode,
     instance: &AssistantInstanceRef,
     record: &PersonalUiaRecord,
+    transcripts: &TranscriptStore,
     mut requests: mpsc::Receiver<Value>,
-    change_fact: impl FnOnce() -> TestResult,
+    change_fact_and_make_peer_read_only: impl FnOnce() -> TestResult,
+    restart: impl AsyncFnOnce() -> TestResult<RemoteIngress>,
 ) -> TestResult {
-    let intake = ingress.intake();
+    let initial_intake = ingress.as_ref().ok_or("missing fixture ingress")?.intake();
+    let intake = Arc::new(Mutex::new(Some(initial_intake)));
+    let published = Arc::clone(&intake);
     let onion = OnionServer::launch_verified(
         OnionServerConfig::new(root.join("server-state"), root.join("server-cache")),
         |_| {},
         move |stream| {
-            let intake = intake.clone();
+            let current = published.lock().ok().and_then(|intake| intake.clone());
             async move {
-                let _ = intake.serve_onion(stream, TOR_STEP).await;
+                if let Some(intake) = current {
+                    let _ = intake.serve_onion(stream, TOR_STEP).await;
+                }
             }
         },
     )
@@ -462,8 +487,22 @@ async fn exercise_ingress(
             .history(instance, revision, None, NonZeroU16::MIN, &cancel)
             .await?;
         assert!(page.can_submit);
+        let original_presentation = connector(phone)?
+            .connect_assistant_presentation(&profile, &cancel)
+            .await?;
+        let original_selection = original_presentation
+            .presentation(instance, &cancel)
+            .await?;
+        let original_scope = original_presentation.receipt_recovery_scope()?;
         let intent = authorized.prepare_submit(instance, revision, RECALL)?;
         let receipt = intent.receipt_handle();
+        // Keep only what Android seals before dispatch. The fixture observes
+        // the reply below to know the durable pair, but does not restore that ACK.
+        let checkpoint = receipt.encode_recovery_checkpoint(
+            instance,
+            revision,
+            original_scope.binding_digest(),
+        )?;
         let AssistantSubmitOutcome::Completed {
             user_message,
             assistant_message,
@@ -527,11 +566,120 @@ async fn exercise_ingress(
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
-        change_fact()?;
+        change_fact_and_make_peer_read_only()?;
         assert!(matches!(
             submit(&mut authorized, instance, revision, RECALL, &cancel).await?,
             AssistantSubmitOutcome::RefreshRequired,
         ));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let head = harw_session_store::head(transcripts, &record.canonical_session)?;
+        drop((
+            authorized,
+            different_device,
+            different_owner,
+            original_presentation,
+        ));
+        drop((
+            receipt_reader,
+            origin_history,
+            peer_history,
+            outsider_history,
+        ));
+        receipt.purge();
+        *intake.lock().map_err(|_| "fixture routing lock poisoned")? = None;
+        ingress
+            .take()
+            .ok_or("initial gateway missing")?
+            .shutdown()
+            .await;
+        *ingress = Some(restart().await?);
+        let restarted = ingress.as_ref().ok_or("restarted gateway missing")?;
+        let epoch = NonZeroU64::new(restarted.host.epoch()).ok_or("invalid restarted epoch")?;
+        assert!(epoch > instance.coordinator.epoch);
+        *intake.lock().map_err(|_| "fixture routing lock poisoned")? = Some(restarted.intake());
+        let mut current = instance.clone();
+        current.coordinator.epoch = epoch;
+
+        let (a_presentation, b_presentation) = tokio::try_join!(
+            origin.connect_assistant_presentation(&profile, &cancel),
+            peer.connect_assistant_presentation(&profile, &cancel),
+        )?;
+        let (a_selected, b_selected) = tokio::try_join!(
+            a_presentation.presentation(&current, &cancel),
+            b_presentation.presentation(&current, &cancel),
+        )?;
+        assert!(a_selected.instance == current && b_selected.instance == current);
+        assert!(a_selected.definition == original_selection.definition);
+        assert_eq!(a_selected.config_revision, revision);
+        assert_eq!(b_selected.config_revision, revision);
+        // Presentation projects only Discover on this lane. Confirm B's own
+        // read and send rights with its separate conversation negotiation.
+        let mut b_conversation = peer
+            .connect_assistant_conversation(&profile, &cancel)
+            .await?;
+        let b_page = b_conversation
+            .history(&current, revision, None, limit, &cancel)
+            .await?;
+        assert!(!b_page.can_submit);
+        assert!(b_page.messages == peer_page.messages);
+
+        let a_scope = a_presentation.receipt_recovery_scope()?;
+        let b_scope = b_presentation.receipt_recovery_scope()?;
+        assert!(a_scope.restore(&current, revision, &checkpoint).is_err());
+        assert!(
+            b_scope
+                .restore_after_reselection(&current, revision, &checkpoint)
+                .is_err()
+        );
+        let a_historical = a_scope.restore_after_reselection(&current, revision, &checkpoint)?;
+        // Give the synthetic B fixture the same client request ID and digest
+        // in a checkpoint under its own test-local source. The host must still
+        // derive B's canonical ID from the independently authenticated device.
+        let mut b_fixture: Value = serde_json::from_slice(&checkpoint)?;
+        b_fixture["source"] = serde_json::to_value(b_scope.binding_digest())?;
+        let b_historical = b_scope.restore_after_reselection(
+            &current,
+            revision,
+            &serde_json::to_vec(&b_fixture)?,
+        )?;
+        let (a_status, b_status) = tokio::try_join!(
+            origin.connect_assistant_submit_status(&profile, &cancel),
+            peer.connect_assistant_submit_status(&profile, &cancel),
+        )?;
+        let (a_result, b_result) = tokio::try_join!(
+            a_status.lookup_receipt(&current, revision, &a_historical, &cancel),
+            b_status.lookup_receipt(&current, revision, &b_historical, &cancel),
+        )?;
+        assert!(matches!(
+            a_result,
+            AssistantSubmitStatus::Completed { user_message: user, assistant_message: assistant }
+                if user == user_message && assistant == assistant_message,
+        ));
+        assert!(matches!(b_result, AssistantSubmitStatus::Unknown));
+        let mut wrong_message: Value = serde_json::from_slice(&checkpoint)?;
+        wrong_message["text_digest"] =
+            serde_json::to_value(ContentDigest::of(b"wrong fixture bytes"))?;
+        let wrong_message = a_scope.restore_after_reselection(
+            &current,
+            revision,
+            &serde_json::to_vec(&wrong_message)?,
+        )?;
+        assert!(matches!(
+            a_status
+                .lookup_receipt(&current, revision, &wrong_message, &cancel)
+                .await,
+            Err(PortError::NotFound),
+        ));
+        assert!(!wrong_message.is_recoverable());
+        assert!(!a_historical.has_owner_work_reference());
+        assert!(a_historical.export_owner_work_reference().is_err());
+        assert_eq!(
+            harw_session_store::head(transcripts, &record.canonical_session)?.len,
+            head.len,
+        );
         assert!(matches!(
             requests.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
