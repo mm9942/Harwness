@@ -1431,6 +1431,15 @@ mod tests {
         std::fs::write(&model_path, imported)?;
         store.set_route_synchronous("xai".into(), true)?;
         home.set_active_route("xai", "grok-4.6")?;
+        let layers = harw_home::config_layers_report_at(home.home(), home.workspace())?.layers;
+        let config = harw_config::discover_config(&layers)?;
+        assert_eq!(
+            config.providers.get("xai").and_then(|route| route.stream),
+            Some(false)
+        );
+        assert!(config.models.values().any(|model| {
+            model.id == "grok-4.6" && model.provider == "xai" && model.stream == Some(true)
+        }));
         let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
         let port = backend.port();
         let session = port.create(CreateParams::default()).await?.session_id;
@@ -1444,7 +1453,11 @@ mod tests {
             )
         })
         .await??;
-        assert!(!request["stream"].as_bool().unwrap_or(false));
+        assert!(
+            request
+                .get("stream")
+                .is_none_or(|stream| stream.as_bool() == Some(false))
+        );
         assert_eq!(request["model"], "grok-4.6");
         assert_eq!(reply?, "Synchronous reply");
         store.set_route_synchronous("xai".into(), false)?;

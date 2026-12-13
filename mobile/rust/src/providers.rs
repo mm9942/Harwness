@@ -15,7 +15,6 @@ use zeroize::Zeroizing;
 use crate::home::{AppHome, LOCAL_ROUTE_ID, write_private_atomic};
 use crate::secrets::{
     KeystoreSecretResolver, PlatformKeystore, SecretError, route_secret_slot, route_slot,
-    route_target_slot,
 };
 use crate::types::{
     AppHomeInfo, MobileError, ProviderDefaults, ProviderKind, ProviderRoute, ProviderValidation,
@@ -557,13 +556,6 @@ impl ProviderStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let provider = self.load_route(&route_id)?;
-        if provider.is_some() {
-            match std::fs::remove_file(self.route_path(&route_id)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(internal("could not remove the provider route file")),
-            }
-        }
         let legacy = route_slot(&route_id);
         if let Some(slot) = provider
             .as_ref()
@@ -573,6 +565,15 @@ impl ProviderStore {
             self.secrets.remove(slot).map_err(secret_failure)?;
         }
         self.secrets.remove(&legacy).map_err(secret_failure)?;
+        // A failed Keystore operation must remain retryable. The exact
+        // destination slot is known only while this route file still exists.
+        if provider.is_some() {
+            match std::fs::remove_file(self.route_path(&route_id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(internal("could not remove the provider route file")),
+            }
+        }
         self.home.clear_active_route_if(&route_id)
     }
 
@@ -725,7 +726,12 @@ impl ProviderStore {
             Some(bytes) => {
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| "the API key must be UTF-8 text".to_owned())?;
-                let slot = route_target_slot(&clean.id, api, &clean.base_url);
+                let slot = crate::secrets::next_route_slot(
+                    &clean.id,
+                    &api,
+                    &clean.base_url,
+                    previous_slot,
+                );
                 (
                     Some(SecretString::from(text.to_owned())),
                     Some(bytes),
@@ -1640,6 +1646,67 @@ mod tests {
         );
         reopened.delete_route("xai".to_owned())?;
         assert!(keystore.stored(&staged).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn key_rotation_only_becomes_visible_after_route_commit() -> TestResult {
+        let (_dir, keystore, store) = store()?;
+        let route = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://api.x.ai/v1",
+            "grok-4.6",
+        );
+        let save = |bytes: &[u8]| -> TestResult {
+            let prepared = store.prepare(&route, bytes, &store.read_all()?)?;
+            store.persist_prepared(prepared)?;
+            Ok(())
+        };
+        save(b"original")?;
+        let first = route_target_slot("xai", API_OPENAI_CHAT, &route.base_url);
+        let second =
+            crate::secrets::next_route_slot("xai", API_OPENAI_CHAT, &route.base_url, Some(&first));
+        let marker = store.route_path("xai").with_extension("toml.tmp");
+        std::fs::create_dir(&marker)?;
+        assert!(save(b"failed").is_err());
+        std::fs::remove_dir(marker)?;
+        assert_eq!(keystore.stored(&first).as_deref(), Some(&b"original"[..]));
+        assert!(keystore.stored(&second).is_none());
+        save(b"rotated")?;
+        let saved = store.load_route("xai")?.ok_or("missing route")?;
+        assert_eq!(route_secret_slot("xai", &saved), Some(second.as_str()));
+        assert_eq!(keystore.stored(&second).as_deref(), Some(&b"rotated"[..]));
+        assert!(keystore.stored(&first).is_none());
+        save(b"final")?;
+        assert_eq!(keystore.stored(&first).as_deref(), Some(&b"final"[..]));
+        assert!(keystore.stored(&second).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_keystore_keeps_the_destination_reference_for_delete_retry() -> TestResult {
+        let (_dir, keystore, store) = store()?;
+        let route = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://api.x.ai/v1",
+            "grok-4.6",
+        );
+        let prepared = store.prepare(&route, b"fixture-key", &[])?;
+        let slot = route_secret_slot("xai", &prepared.provider)
+            .ok_or("missing bound reference")?
+            .to_owned();
+        store.persist_prepared(prepared)?;
+        keystore.fail_next(crate::secrets::KeystoreError::Unavailable);
+        assert!(store.delete_route("xai".to_owned()).is_err());
+        assert!(store.load_route("xai")?.is_some());
+        assert!(keystore.stored(&slot).is_some());
+
+        keystore.clear_failure();
+        store.delete_route("xai".to_owned())?;
+        assert!(store.load_route("xai")?.is_none());
+        assert!(keystore.stored(&slot).is_none());
         Ok(())
     }
 

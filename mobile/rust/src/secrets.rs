@@ -79,8 +79,7 @@ pub(crate) fn route_slot(route_id: &str) -> String {
     format!("{ROUTE_SLOT_PREFIX}{route_id}")
 }
 
-/// One reference per exact destination. A replacement endpoint can stage its
-/// key without making it visible to a reader of the previous route file.
+/// A separate credential namespace for each exact destination.
 pub(crate) fn route_target_slot(route_id: &str, api: &str, base_url: &str) -> String {
     let mut digest =
         blake3::Hasher::new_derive_key("Harwness mobile provider credential destination v1");
@@ -90,6 +89,22 @@ pub(crate) fn route_target_slot(route_id: &str, api: &str, base_url: &str) -> St
     }
     let hex = digest.finalize().to_hex();
     format!("route-v-{}", &hex.as_str()[..56])
+}
+
+/// Stage a replacement independently of the current credential. A failed
+/// TOML publication must leave the active key usable even for the same URL.
+pub(crate) fn next_route_slot(
+    route_id: &str,
+    api: &str,
+    base_url: &str,
+    active: Option<&str>,
+) -> String {
+    let first = route_target_slot(route_id, api, base_url);
+    if active == Some(first.as_str()) {
+        first.replacen("route-v-", "route-w-", 1)
+    } else {
+        first
+    }
 }
 
 /// Read the exact reference saved with a route, including installed legacy
@@ -103,8 +118,10 @@ pub(crate) fn route_secret_slot<'a>(
     };
     // Managed legacy IDs were at most 32 bytes. Keep the two namespaces
     // disjoint even if layered config supplies a longer provider name.
+    let first = route_target_slot(id, &provider.api, &provider.base_url);
     ((id.len() <= 32 && slot == &route_slot(id))
-        || slot == &route_target_slot(id, &provider.api, &provider.base_url))
+        || slot == &first
+        || slot == &first.replacen("route-v-", "route-w-", 1))
         .then_some(slot.as_str())
 }
 
@@ -275,6 +292,10 @@ pub(crate) mod test_support {
         /// Every call returns this error while it is set.
         pub(crate) fn fail_next(&self, e: KeystoreError) {
             *self.fail.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+        }
+
+        pub(crate) fn clear_failure(&self) {
+            *self.fail.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
 
         fn check(&self) -> Result<(), KeystoreError> {

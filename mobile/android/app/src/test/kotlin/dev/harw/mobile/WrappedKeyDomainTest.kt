@@ -31,4 +31,13 @@ class WrappedKeyDomainTest {
         assertEquals(16 * 1024, provider.maxPlainBytes)
         assertEquals("dev.harw.mobile.secrets.v1:route-provider", provider.aad("route-provider").decodeToString())
     }
+
+    @Test
+    fun destinationProviderCredentialUsesTheEntireSlotNameLimit() {
+        val slot = "route-v-" + "0".repeat(56)
+        assertTrue(WrappedKeyDomain.Provider.accepts(slot))
+        assertFalse(WrappedKeyDomain.Provider.accepts(slot + "0"))
+        assertFalse(WrappedKeyDomain.FleetHub.accepts(slot))
+    }
+
 }

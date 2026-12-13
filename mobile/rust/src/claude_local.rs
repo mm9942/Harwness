@@ -25,7 +25,8 @@ use zeroize::Zeroizing;
 use crate::home::{AppHome, write_private_atomic};
 use crate::providers::ROUTE_WRITES;
 use crate::secrets::{
-    KeystoreSecretResolver, PlatformKeystore, route_secret_slot, route_slot, route_target_slot,
+    KeystoreSecretResolver, PlatformKeystore, next_route_slot, route_secret_slot, route_slot,
+    route_target_slot,
 };
 use crate::types::MobileError;
 
@@ -169,9 +170,13 @@ impl ClaudeLocal {
         self.secrets
             .remove(&route_slot(ROUTE_ID))
             .map_err(|e| internal(e.diagnostic()))?;
-        self.secrets
-            .remove(&claude_slot())
-            .map_err(|e| internal(e.diagnostic()))?;
+        let primary = claude_slot();
+        let secondary = next_route_slot(ROUTE_ID, ROUTE_API, ROUTE_BASE_URL, Some(&primary));
+        for slot in [primary, secondary] {
+            self.secrets
+                .remove(&slot)
+                .map_err(|e| internal(e.diagnostic()))?;
+        }
         match std::fs::remove_file(self.route_file()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -194,22 +199,31 @@ impl ClaudeLocal {
         }
         let _route = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let previous = self.read_route()?;
-        let slot = claude_slot();
+        let active = previous
+            .as_ref()
+            .and_then(|route| route_secret_slot(ROUTE_ID, route))
+            .map(str::to_owned);
+        let slot = next_route_slot(ROUTE_ID, ROUTE_API, ROUTE_BASE_URL, active.as_deref());
+        let text = if let Some(mut provider) = previous {
+            provider.auth = Some(harw_config::SecretRef::Secrets(slot.clone()));
+            toml::to_string(&provider)
+                .map_err(|_| internal("could not render the Claude route file"))?
+        } else {
+            Self::render_route(&slot)?
+        };
         self.secrets
             .store(
                 &slot,
                 Zeroizing::new(token.as_bytes().to_vec()),
             )
             .map_err(|e| internal(e.diagnostic()))?;
-        if let Some(mut provider) = previous {
-            provider.auth = Some(harw_config::SecretRef::Secrets(slot));
-            let text = toml::to_string(&provider)
-                .map_err(|_| internal("could not render the Claude route file"))?;
-            write_private_atomic(&self.route_file(), text.as_bytes())?;
-        } else {
-            self.write_route(&slot)?;
+        if let Err(error) = write_private_atomic(&self.route_file(), text.as_bytes()) {
+            let _ = self.secrets.remove(&slot);
+            return Err(error);
         }
-        let _ = self.secrets.remove(&route_slot(ROUTE_ID));
+        if let Some(active) = active {
+            let _ = self.secrets.remove(&active);
+        }
         self.read_status()
     }
 
@@ -275,8 +289,7 @@ impl ClaudeLocal {
         Ok(Some(provider))
     }
 
-    fn write_route(&self, slot: &str) -> Result<(), MobileError> {
-        let path = self.route_file();
+    fn render_route(slot: &str) -> Result<String, MobileError> {
         let mut table = toml::Table::new();
         table.insert("name".into(), toml::Value::String(ROUTE_ID.into()));
         table.insert("api".into(), toml::Value::String(ROUTE_API.into()));
@@ -289,8 +302,7 @@ impl ClaudeLocal {
             toml::Value::String(format!("secrets:{slot}")),
         );
         table.insert("models".into(), toml::Value::Array(Vec::new()));
-        let text = toml::to_string(&table).map_err(|_| internal("could not render the route"))?;
-        write_private_atomic(&path, text.as_bytes())
+        toml::to_string(&table).map_err(|_| internal("could not render the route"))
     }
 
     fn read_status(&self) -> Result<ClaudeLocalStatus, MobileError> {
