@@ -193,7 +193,12 @@ pub(crate) struct SwitchingModel {
 }
 
 #[cfg(feature = "local-host")]
-type ProviderCache = (ModelCacheKey, Option<ProjectorFingerprint>, Option<blake3::Hash>, CachedProvider);
+type ProviderCache = (
+    ModelCacheKey,
+    Option<ProjectorFingerprint>,
+    Option<ProviderRevision>,
+    CachedProvider,
+);
 
 #[cfg(feature = "local-host")]
 #[derive(PartialEq, Eq)]
@@ -369,12 +374,19 @@ fn projector_fingerprint(
     Some((path, meta.len(), meta.modified().ok()))
 }
 
-/// The active provider's app-managed route file is atomically replaced on edit.
+#[cfg(feature = "local-host")]
+#[derive(Debug, PartialEq, Eq)]
+struct ProviderRevision {
+    route: Option<blake3::Hash>,
+    credentials: u64,
+}
+
+/// A route edit or an app-keystore update invalidates an online backend.
 #[cfg(feature = "local-host")]
 fn provider_revision(
     home: &crate::home::AppHome,
     selection: Option<&(String, String)>,
-) -> Option<blake3::Hash> {
+) -> Option<ProviderRevision> {
     use std::io::Read;
     let (provider, _) = selection?;
     if provider == crate::home::LOCAL_ROUTE_ID
@@ -385,13 +397,50 @@ fn provider_revision(
         return None;
     }
     let path = home.providers_dir().join(format!("{provider}.toml"));
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(64 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() <= 64 * 1024).then(|| blake3::hash(&bytes))
+    let route = std::fs::File::open(path).ok().and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= 64 * 1024).then(|| blake3::hash(&bytes))
+    });
+    Some(ProviderRevision {
+        route,
+        credentials: crate::secrets::route_credential_epoch(),
+    })
+}
+
+#[cfg(all(test, feature = "local-host"))]
+#[test]
+fn provider_revision_changes_when_only_the_keystore_slot_is_updated()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::secrets::{KeystoreSecretResolver, route_slot, test_support::MemoryKeystore};
+    use zeroize::Zeroizing;
+
+    let directory = tempfile::tempdir()?;
+    let home = crate::home::AppHome::open(directory.path())?;
+    let selection = ("test-provider".to_owned(), "example-model".to_owned());
+    let slot = route_slot(&selection.0);
+    let route = home.providers_dir().join("test-provider.toml");
+    let config = format!("name = 'test-provider'\nauth = 'secrets:{slot}'\n");
+    std::fs::write(&route, config.as_bytes())?;
+    let settings = KeystoreSecretResolver::new(MemoryKeystore::new());
+    settings
+        .store(&slot, Zeroizing::new(b"fixture-one".to_vec()))
+        .map_err(|error| error.diagnostic())?;
+    let before = provider_revision(&home, Some(&selection)).ok_or("missing provider revision")?;
+
+    settings
+        .store(&slot, Zeroizing::new(b"fixture-two".to_vec()))
+        .map_err(|error| error.diagnostic())?;
+    let after = provider_revision(&home, Some(&selection)).ok_or("missing provider revision")?;
+    assert_eq!(std::fs::read(route)?, config.as_bytes());
+    assert_eq!(before.route, after.route);
+    assert_ne!(before, after);
+
+    settings.remove(&slot).map_err(|error| error.diagnostic())?;
+    let removed = provider_revision(&home, Some(&selection)).ok_or("missing provider revision")?;
+    assert_eq!(after.route, removed.route);
+    assert_ne!(after, removed);
+    Ok(())
 }
 
 #[cfg(feature = "local-host")]
@@ -1158,13 +1207,24 @@ impl Drop for LocalGuard {
 
 #[cfg(all(test, feature = "local-host"))]
 mod tests {
-    use harw_protocol::SessionFrame;
-    use harw_protocol::session_wire::{AttachParams, CreateParams, StreamProfile};
+    use std::time::Duration;
+
+    use harw_protocol::session_port::{FrameSource, PortError, SessionPort};
+    use harw_protocol::session_wire::{
+        AttachParams, CreateParams, HistoryParams, StreamProfile, SubmitParams, SubmitResult,
+    };
+    use harw_protocol::{
+        ContentPart, Cursor, HostedState, SessionEvent, SessionFrame, TurnEvent, TurnItem,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
-    use crate::{backend::BackendKind, home::AppHome, secrets::test_support::MemoryKeystore};
+    use crate::{
+        backend::BackendKind, home::AppHome, providers::ProviderStore,
+        secrets::test_support::MemoryKeystore,
+    };
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     fn model() -> Arc<dyn harw_core::ModelProvider> {
         Arc::new(harw_core::EchoModelProvider::new("hi"))
@@ -1215,38 +1275,264 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn missing_default_model_does_not_block_local_host_and_attachment() -> TestResult {
+    async fn local_chat_reports_missing_default_and_answers_with_selected_provider() -> TestResult {
         let dir = tempfile::tempdir()?;
         let home = AppHome::open(dir.path())?;
         home.set_active_route(crate::home::LOCAL_ROUTE_ID, "removed-model")?;
 
-        let backend = open_local_home(
-            home.clone(),
-            MemoryKeystore::new(),
-            Vec::new(),
-            (None, None),
-        ).await?;
+        let keystore = MemoryKeystore::new();
+        let backend =
+            open_local_home(home.clone(), keystore.clone(), Vec::new(), (None, None)).await?;
         assert_eq!(backend.kind(), BackendKind::Local);
         assert!(backend.granted().steer);
-        let summary = backend.port().create(CreateParams::default()).await?;
-        let (ack, mut frames) = backend.port().attach(AttachParams {
-            session_id: summary.session_id.clone(),
+        let port = backend.port();
+        let unavailable = port.create(CreateParams::default()).await?.session_id;
+        let mut frames =
+            send_fixture_turn(port, unavailable.clone(), "Missing default model").await?;
+        let (failure, _) =
+            tokio::time::timeout(Duration::from_secs(10), read_fixture_turn(&mut *frames))
+                .await??;
+        assert!(
+            failure.is_err(),
+            "missing default must report a turn failure"
+        );
+        assert_eq!(home.active_local_model()?.as_deref(), Some("removed-model"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        std::fs::write(
+            home.providers_dir().join("xai.toml"),
+            format!(
+                "name = \"xai\"\napi = \"openai-chat\"\nbase_url = \"http://{}/v1\"\nauth = \"secrets:route-xai\"\nmodels = [\"grok-4.6\"]\n",
+                listener.local_addr()?,
+            ),
+        )?;
+        let store = ProviderStore::from_parts(home, keystore);
+        store
+            .resolver()
+            .store("route-xai", b"rejected-fixture-key".to_vec().into())
+            .map_err(|error| error.diagnostic())?;
+        let selected = port.create(CreateParams::default()).await?.session_id;
+        store.set_chat_model(selected.as_str().into(), Some("xai/grok-4.6".into()))?;
+
+        let (rejected, _) = run_fixture_api_turn(
+            port,
+            &listener,
+            &selected,
+            "First xAI prompt",
+            "rejected-fixture-key",
+            true,
+        )
+        .await?;
+        let reason = rejected.expect_err("a rejected bearer key must fail the turn");
+        assert!(
+            reason.contains("401"),
+            "unexpected provider failure: {reason}"
+        );
+        assert!(!reason.contains("rejected-fixture-key"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if port.list().await?.iter().any(|session| {
+                    session.session_id == selected && session.state == HostedState::Idle
+                }) {
+                    return Ok::<(), PortError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+
+        store
+            .resolver()
+            .store("route-xai", b"rotated-fixture-key".to_vec().into())
+            .map_err(|error| error.diagnostic())?;
+        let (reply, completed) = run_fixture_api_turn(
+            port,
+            &listener,
+            &selected,
+            "Second xAI prompt",
+            "rotated-fixture-key",
+            false,
+        )
+        .await?;
+        assert_eq!(reply?, "Local fixture reply");
+        let history = port
+            .history(HistoryParams {
+                session_id: selected,
+                before: completed,
+                limit: 32,
+            })
+            .await?;
+        assert!(
+            history
+                .iter()
+                .any(|frame| fixture_assistant_text(&frame.frame).as_deref()
+                    == Some("Local fixture reply"))
+        );
+        assert!(
+            port.list()
+                .await?
+                .iter()
+                .any(|session| session.session_id == unavailable)
+        );
+        Ok(())
+    }
+
+    async fn run_fixture_api_turn(
+        port: &dyn SessionPort,
+        listener: &tokio::net::TcpListener,
+        session_id: &harw_types::SessionId,
+        prompt: &str,
+        expected_key: &str,
+        reject: bool,
+    ) -> TestResult<(Result<String, String>, Cursor)> {
+        let (request, result) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(serve_fixture_reply(listener, expected_key, reject), async {
+                let mut frames = send_fixture_turn(port, session_id.clone(), prompt).await?;
+                Ok(read_fixture_turn(&mut *frames).await?)
+            })
+        })
+        .await??;
+        assert_eq!(request["model"], "grok-4.6");
+        assert_eq!(request["stream"], true);
+        assert!(request["messages"].to_string().contains(prompt));
+        Ok(result)
+    }
+
+    async fn send_fixture_turn(
+        port: &dyn SessionPort,
+        session_id: harw_types::SessionId,
+        prompt: &str,
+    ) -> Result<Box<dyn FrameSource>, PortError> {
+        let (ack, frames) = port.attach(AttachParams {
+            session_id: session_id.clone(),
             from: None,
             profile: StreamProfile::Full,
-            tail_items: 1,
+            tail_items: 0,
         }).await?;
-        assert_eq!(ack.session.session_id, summary.session_id);
+        assert_eq!(ack.session.session_id, session_id);
         assert!(ack.granted.steer);
-        let ready = tokio::time::timeout(std::time::Duration::from_secs(2), frames.next()).await??;
-        assert!(ready.is_some_and(|frame| matches!(frame.frame, SessionFrame::Presence { .. })));
+        assert!(matches!(
+            port.submit(SubmitParams {
+                session_id,
+                text: prompt.into(),
+                expect_head: ack.head,
+                client_msg_id: prompt.replace(' ', "-"),
+                force: false,
+                images: Vec::new(),
+                files: Vec::new(),
+                rewind_before: None,
+            })
+            .await?,
+            SubmitResult::Accepted { .. }
+        ));
+        Ok(frames)
+    }
 
-        // Opening the host must not rewrite the selection or silently answer
-        // with another provider when a chat actually tries this route.
-        assert_eq!(home.active_local_model()?.as_deref(), Some("removed-model"));
-        let router = backend.hybrid_model.as_ref().ok_or("local provider router missing")?;
-        assert!(router.provider().await.is_err());
-        assert!(backend.port().list().await?.iter().any(|session| session.session_id == summary.session_id));
-        Ok(())
+    async fn read_fixture_turn(
+        frames: &mut dyn FrameSource,
+    ) -> Result<(Result<String, String>, Cursor), PortError> {
+        let mut text = String::new();
+        while let Some(frame) = frames.next().await? {
+            if let Some(message) = fixture_assistant_text(&frame.frame) {
+                text.push_str(&message);
+            }
+            match frame.frame {
+                SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => {
+                    return Ok((Ok(text), frame.cursor));
+                }
+                SessionFrame::Turn(TurnEvent::TurnFailed { reason, .. })
+                | SessionFrame::Session(SessionEvent::SessionError {
+                    message: reason, ..
+                }) => {
+                    return Ok((Err(reason), frame.cursor));
+                }
+                _ => {}
+            }
+        }
+        Err(PortError::Protocol(
+            "local attachment ended before the accepted turn settled".into(),
+        ))
+    }
+
+    fn fixture_assistant_text(frame: &SessionFrame) -> Option<String> {
+        let SessionFrame::Turn(TurnEvent::ItemAdded {
+            item: TurnItem::AssistantMessage(message),
+            ..
+        }) = frame
+        else {
+            return None;
+        };
+        Some(
+            message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    async fn serve_fixture_reply(
+        listener: &tokio::net::TcpListener,
+        expected_key: &str,
+        reject: bool,
+    ) -> TestResult<serde_json::Value> {
+        let (socket, _) = listener.accept().await?;
+        let mut request = BufReader::new(socket);
+        let mut line = String::new();
+        request.read_line(&mut line).await?;
+        assert!(line.starts_with("POST /v1/chat/completions "), "{line}");
+        let mut length = 0;
+        let mut fixture_key_sent = false;
+        loop {
+            line.clear();
+            if request.read_line(&mut line).await? == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((header, value)) = line.split_once(':') {
+                if header.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse()?;
+                }
+                if header.eq_ignore_ascii_case("authorization") {
+                    fixture_key_sent = value.trim().strip_prefix("Bearer ") == Some(expected_key);
+                }
+            }
+        }
+        assert!(fixture_key_sent);
+        assert!((1..=128 * 1024).contains(&length));
+        let mut payload = vec![0; length];
+        request.read_exact(&mut payload).await?;
+        let payload: serde_json::Value = serde_json::from_slice(&payload)?;
+        let (status, content_type, body) = if reject {
+            (
+                "401 Unauthorized",
+                "application/json",
+                r#"{"error":{"message":"API key rejected","type":"invalid_request_error","code":"invalid_api_key"}}"#,
+            )
+        } else {
+            (
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"grok-4.6\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Local fixture reply\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"grok-4.6\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+            )
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        request.get_mut().write_all(response.as_bytes()).await?;
+        Ok(payload)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

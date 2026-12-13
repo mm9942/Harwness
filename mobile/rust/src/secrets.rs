@@ -8,6 +8,8 @@
 
 use std::fmt;
 use std::sync::Arc;
+#[cfg(feature = "local-host")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use secrecy::SecretString;
 use zeroize::Zeroizing;
@@ -17,6 +19,17 @@ pub const MAX_SECRET_BYTES: usize = 16 * 1024;
 
 /// Slot-name prefix of provider route secrets.
 pub(crate) const ROUTE_SLOT_PREFIX: &str = "route-";
+
+// Settings and the running chat host have separate resolver instances, but
+// they mutate the same app keystore. A non-secret process epoch invalidates
+// cached API headers even when a key change leaves the route file identical.
+#[cfg(feature = "local-host")]
+static ROUTE_CREDENTIAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "local-host")]
+pub(crate) fn route_credential_epoch() -> u64 {
+    ROUTE_CREDENTIAL_EPOCH.load(Ordering::Acquire)
+}
 
 /// Failure reported by the platform keystore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -162,6 +175,10 @@ impl KeystoreSecretResolver {
         }
         self.keystore
             .wrap(slot.to_owned(), std::mem::take(&mut *secret))?;
+        #[cfg(feature = "local-host")]
+        if slot.starts_with(ROUTE_SLOT_PREFIX) {
+            ROUTE_CREDENTIAL_EPOCH.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -170,7 +187,13 @@ impl KeystoreSecretResolver {
             return Err(SecretError::InvalidSlot);
         }
         match self.keystore.delete(slot.to_owned()) {
-            Ok(()) | Err(KeystoreError::Missing) => Ok(()),
+            Ok(()) | Err(KeystoreError::Missing) => {
+                #[cfg(feature = "local-host")]
+                if slot.starts_with(ROUTE_SLOT_PREFIX) {
+                    ROUTE_CREDENTIAL_EPOCH.fetch_add(1, Ordering::Release);
+                }
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }
