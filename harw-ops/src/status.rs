@@ -124,9 +124,7 @@ pub fn format_request_diagnostics(d: &harw_types::RequestDiagnostics) -> String 
     }
     let s = &d.size;
     let observed = d.observed_usage.as_ref();
-    let prompt = observed
-        .map(harw_types::TokenUsage::prompt_tokens)
-        .filter(|tokens| *tokens > 0);
+    let prompt = observed.map(harw_types::TokenUsage::prompt_tokens);
     format!(
         "Letzte Modellrunde (geschätzt): {} Tokens / {} Byte\n  System: {}, Instruktionen: {}, Daten: {}, Verlauf: {}, Medienäquivalent: {}, Tool-Schemas: {} Byte\n  Legacy-Kontext (nicht im HTTP-Prompt): {} Byte\n  Tools: {}, Fragmente: {} aufgenommen / {} ausgelassen, Verlaufseinträge entfernt: {}\n  Gemeldet: Prompt {}, Cache-Read {}, Cache-Write {}, Output {}, Reasoning {} Tokens",
         d.estimated_prompt_tokens,
@@ -695,6 +693,17 @@ mod tests {
         };
         let report = super::format_request_diagnostics(&measured);
         assert!(report.contains("Prompt 17, Cache-Read 5, Cache-Write 2"));
+
+        let zero = harw_types::RequestDiagnostics {
+            observed_usage: Some(harw_types::TokenUsage {
+                cached_tokens: Some(0),
+                cache_write_tokens: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let report = super::format_request_diagnostics(&zero);
+        assert!(report.contains("Prompt 0, Cache-Read 0, Cache-Write 0, Output 0, Reasoning n/v"));
     }
 
     #[test]

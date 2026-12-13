@@ -102,9 +102,9 @@ const NO_SNAPSHOT_MESSAGE: &str = "Für diese Sitzung wurde noch kein Sitzungszu
 /// eine falsche Zahl anzuzeigen. Mit `meta` zeigt „Runden" die echte
 /// `usage_rounds`-Zahl, und eine zusätzliche Zeile listet
 /// `meta.drift_events` je Art (sortiert nach Art, da `BTreeMap`), oder
-/// „keine", wenn die Session bisher kein Wächter-Ereignis hatte. Die
-/// The cache hit rate uses the recorded prompt token count (including separate
-/// cache counters where appropriate). Missing provider counters remain unknown.
+/// „keine", wenn die Session bisher kein Wächter-Ereignis hatte. Eingabe und
+/// Trefferquote beziehen sich auf die gesamte Prompt-Länge inklusive Cache.
+/// Fehlende Cache-Zähler bleiben unbekannt.
 #[must_use]
 fn format_usage(snapshot: &SessionStateSnapshot, meta: Option<&SessionMeta>) -> String {
     let usage = &snapshot.total_usage;
@@ -145,7 +145,7 @@ fn format_usage(snapshot: &SessionStateSnapshot, meta: Option<&SessionMeta>) -> 
          Cache-Treffer: {cache_hits}\n\
          Cache-Schreibvorgänge: {cache_writes}\n\
          Cache-Trefferquote: {hit_rate}{drift_line}",
-        input = usage.input_tokens,
+        input = prompt_tokens,
         output = usage.output_tokens,
     )
 }
@@ -340,6 +340,27 @@ mod tests {
         assert!(report.contains("Cache-Treffer: 50"));
         assert!(report.contains("Cache-Schreibvorgänge: 10"));
         assert!(report.contains("Cache-Trefferquote: 25.0%"));
+    }
+
+    #[test]
+    fn format_usage_counts_separate_cache_tokens_once_in_input_and_hit_rate() {
+        let snapshot = SessionStateSnapshot {
+            version: 1,
+            mode: harw_core::InteractionMode::default(),
+            total_usage: TokenUsage {
+                input_tokens: 10,
+                cached_tokens: Some(80),
+                cache_write_tokens: Some(10),
+                cache_separate: true,
+                ..TokenUsage::default()
+            },
+            executable_snapshot_id: None,
+            base_activation: empty_activation(),
+            activation: empty_activation(),
+        };
+        let report = format_usage(&snapshot, None);
+        assert!(report.contains("Input: 100\n"));
+        assert!(report.contains("Cache-Trefferquote: 80.0%"));
     }
 
     #[test]

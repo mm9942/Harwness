@@ -29,7 +29,7 @@ use crate::ids::SessionId;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Usage {
-    /// Eingabe-Tokens (Provider-Semantik).
+    /// Eingabe-Tokens in Provider-Semantik, bei gemischten Zählern inklusive Cache.
     pub input_tokens: u64,
     /// Ausgabe-Tokens.
     pub output_tokens: u64,
@@ -64,8 +64,17 @@ impl Usage {
         fn optional(before: Option<u64>, after: Option<u64>) -> Option<u64> {
             after.map(|after| after.saturating_sub(before.unwrap_or(0)))
         }
+        // Beim ersten Providerwechsel können die bisherigen Cache-Anteile
+        // in die Eingabesumme wechseln. Beide Stände auf derselben Basis lesen.
+        let input_tokens = if before.cache_separate == after.cache_separate
+            || *before == harw_types::TokenUsage::default()
+        {
+            after.input_tokens.saturating_sub(before.input_tokens)
+        } else {
+            after.prompt_tokens().saturating_sub(before.prompt_tokens())
+        };
         Self {
-            input_tokens: after.input_tokens.saturating_sub(before.input_tokens),
+            input_tokens,
             output_tokens: after.output_tokens.saturating_sub(before.output_tokens),
             reasoning_tokens: optional(before.reasoning_tokens, after.reasoning_tokens),
             cached_tokens: optional(before.cached_tokens, after.cached_tokens),
@@ -907,6 +916,30 @@ mod tests {
         };
         assert!(map_agent_event(internal).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn usage_delta_excludes_prior_cache_when_aggregation_changes_basis() {
+        let separate = TokenUsage {
+            input_tokens: 10,
+            cached_tokens: Some(90),
+            cache_write_tokens: Some(5),
+            cache_separate: true,
+            ..TokenUsage::default()
+        };
+        let inclusive = TokenUsage {
+            input_tokens: 100,
+            cached_tokens: Some(90),
+            ..TokenUsage::default()
+        };
+        let mut mixed = separate.clone();
+        mixed.add(&inclusive);
+        assert_eq!(Usage::delta(&separate, &mixed).input_tokens, 100);
+        assert_eq!(Usage::delta(&inclusive, &mixed).input_tokens, 105);
+        assert_eq!(
+            Usage::delta(&TokenUsage::default(), &separate).input_tokens,
+            10
+        );
     }
 
     #[test]
