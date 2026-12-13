@@ -960,3 +960,96 @@ fn onion_unavailable() -> ConnectFailure {
 fn route_retired() -> ConnectFailure {
     ConnectFailure::new(ConnectStage::Dial, ConnectFailureKind::Cancelled)
 }
+
+#[cfg(all(test, feature = "onion"))]
+mod tests {
+    use super::*;
+    use crate::core::cloud_files::CloudBrowseError;
+    use crate::identity::restore_identity;
+    use crate::{OwnerStatusHubPin, ServerProfile};
+    use harw_protocol::session_wire::{ClientCaps, features};
+
+    #[tokio::test]
+    async fn strict_onion_failure_never_dials_the_advertised_direct_alternate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let direct = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (owner, _) = restore_identity(&[1; 32], "Owner".into())?;
+        let (hub, _) = restore_identity(&[2; 32], "Status Hub".into())?;
+        let (_, device) = restore_identity(&[3; 32], "Phone".into())?;
+        let profile = ValidatedProfile::new(ServerProfile {
+            version: 1,
+            label: "Owner".into(),
+            endpoint: direct.local_addr()?.to_string(),
+            server_node_id: owner.node_id,
+            server_public_key_hex: owner.public_key_hex,
+            onion: Some(
+                "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".into(),
+            ),
+            admin_url: None,
+            owner_status_hub: Some(OwnerStatusHubPin {
+                node_id: hub.node_id,
+                public_key_hex: hub.public_key_hex,
+                onion: "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443".into(),
+            }),
+        })?;
+        // No Tor storage or client is provisioned. The advertised alternate is listening.
+        let dialer = Dialer::default();
+        assert_eq!(
+            available_routes(&profile),
+            vec![ConnectionRoute::Onion, ConnectionRoute::Direct]
+        );
+        let chat_routes = dialer.session_routes(RoutePreference::Onion, &profile, &device)?;
+        assert_eq!(chat_routes, vec![ConnectionRoute::Onion]);
+        let assistant_route = dialer.auxiliary_onion_route(&profile)?;
+        let status_route = dialer.auxiliary_onion_route(&profile)?;
+        let owner_locator = profile.onion.as_ref().ok_or("missing pinned owner")?;
+        let hub_locator = &profile
+            .owner_status_hub
+            .as_ref()
+            .ok_or("missing pinned hub")?
+            .onion;
+        let cancel = ConnectCancellation::new();
+        let budget = Duration::from_secs(5);
+        let mut files_options = ConnectOptions::new("Harw Cloud Files");
+        files_options.requested_caps = Some(ClientCaps::NONE);
+        files_options.features = vec![features::CLOUD_FILES_V1.to_owned()];
+
+        let visits = async {
+            tokio::join!(
+                dialer.connect_session(
+                    chat_routes[0],
+                    &profile,
+                    &device,
+                    ConnectOptions::new("Phone"),
+                ),
+                dialer.connect_assistant_presentation(
+                    &assistant_route,
+                    &profile,
+                    &device,
+                    tokio::time::Instant::now() + budget,
+                    &cancel,
+                ),
+                dialer.connect_file_source(&profile, &profile, &device, files_options, 1, &cancel,),
+                dialer.dial_owner_status_pair(&status_route, owner_locator, hub_locator),
+            )
+        };
+        let (chat, assistant, files, status) = tokio::select! {
+            result = tokio::time::timeout(budget, visits) => result?,
+            connection = direct.accept() => {
+                let (_, peer) = connection?;
+                return Err(format!("a visit dialed the direct alternate from {peer}").into());
+            }
+        };
+        assert!(matches!(chat, Err(RemoteError::Connect(detail)) if detail.starts_with("tor:")));
+        assert!(matches!(assistant, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
+        assert!(matches!(files, Err(CloudBrowseError::Offline)));
+        assert!(matches!(status, Err(MobileError::Connect { .. })));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), direct.accept())
+                .await
+                .is_err(),
+            "a visit left a queued direct connection"
+        );
+        Ok(())
+    }
+}
