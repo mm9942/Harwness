@@ -525,6 +525,15 @@ mod real {
                 logits_index = 0;
                 ctx.decode(&mut batch).map_err(generate_error)?;
             };
+            let finish = if should_stop() {
+                FinishReason::Cancelled
+            } else {
+                finish
+            };
+            let tail = stop_filter.finish(finish);
+            if !tail.is_empty() {
+                on_text(&tail);
+            }
             Ok(GenerateStats { prompt_tokens, completion_tokens: generated, finish })
         }
 
@@ -608,24 +617,29 @@ mod real {
 }
 
 /// Textuelle Endmarken, die manche Modelle als normalen Text ausgeben (statt als Sondertoken).
+#[cfg(any(feature = "engine", test))]
 const STOP_STRINGS: [&str; 5] = ["<|eos|>", "<|im_end|>", "<|endoftext|>", "</s>", "<|end|>"];
 
 /// Filtert Endmarken aus dem Textstrom, auch wenn sie sich auf mehrere Token verteilen.
+#[cfg(any(feature = "engine", test))]
 #[derive(Default)]
 struct StopFilter {
     held: String,
 }
 
+#[cfg(any(feature = "engine", test))]
 impl StopFilter {
     /// Gibt (auszugebender Text, Endmarke gefunden) zurück; ein möglicher Marken-Anfang wird zurückgehalten.
     fn push(&mut self, text: &str) -> (String, bool) {
         self.held.push_str(text);
-        for stop in STOP_STRINGS {
-            if let Some(at) = self.held.find(stop) {
-                let emit = self.held[..at].to_owned();
-                self.held.clear();
-                return (emit, true);
-            }
+        if let Some(at) = STOP_STRINGS
+            .iter()
+            .filter_map(|stop| self.held.find(*stop))
+            .min()
+        {
+            let emit = self.held[..at].to_owned();
+            self.held.clear();
+            return (emit, true);
         }
         // Längstes Ende von `held`, das ein Anfang einer Endmarke sein könnte, zurückhalten.
         let mut keep = 0;
@@ -641,5 +655,69 @@ impl StopFilter {
         let emit = self.held[..cut].to_owned();
         self.held = self.held[cut..].to_owned();
         (emit, false)
+    }
+
+    /// A partial match is ordinary text once no more tokens will arrive.
+    fn finish(self, reason: FinishReason) -> String {
+        if reason == FinishReason::Cancelled {
+            String::new()
+        } else {
+            self.held
+        }
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::{FinishReason, STOP_STRINGS, StopFilter};
+    use crate::stream::Utf8Stream;
+
+    #[test]
+    fn stop_filter_flushes_literal_incomplete_marker_at_generation_end() {
+        for finish in [
+            FinishReason::EndOfGeneration,
+            FinishReason::ContextFull,
+            FinishReason::MaxTokens,
+        ] {
+            let mut filter = StopFilter::default();
+            assert_eq!(filter.push("<"), (String::new(), false));
+            assert_eq!(filter.finish(finish), "<");
+        }
+    }
+
+    #[test]
+    fn stop_filter_removes_exact_split_markers_at_the_first_match() {
+        for marker in STOP_STRINGS {
+            for split in 1..marker.len() {
+                let mut filter = StopFilter::default();
+                let head = format!("Grüße 💬{}", &marker[..split]);
+                assert_eq!(filter.push(&head), ("Grüße 💬".to_owned(), false));
+                let tail = format!("{}ignored", &marker[split..]);
+                assert_eq!(filter.push(&tail), (String::new(), true));
+                assert!(filter.finish(FinishReason::EndOfGeneration).is_empty());
+            }
+        }
+
+        let mut filter = StopFilter::default();
+        assert_eq!(
+            filter.push("Grüße</s>ignored<|eos|>"),
+            ("Grüße".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn stop_filter_keeps_utf8_boundaries_and_discards_cancelled_tail() {
+        let mut decoder = Utf8Stream::default();
+        let mut filter = StopFilter::default();
+        let bytes = "💬<|im_en".as_bytes();
+        assert_eq!(
+            filter.push(&decoder.push(&bytes[..1])),
+            (String::new(), false)
+        );
+        assert_eq!(
+            filter.push(&decoder.push(&bytes[1..])),
+            ("💬".to_owned(), false)
+        );
+        assert!(filter.finish(FinishReason::Cancelled).is_empty());
     }
 }
