@@ -21,12 +21,13 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal class DeviceStore(private val context: Context) {
+internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDisk {
     private val identityFile = AtomicFile(File(context.noBackupFilesDir, "identity.aes"))
     // Replace the legacy document at its original path so there is no stale
     // selector to fall back to after the catalog has been written.
     private val profileFile = AtomicFile(File(context.noBackupFilesDir, "server-profile.json"))
     private val fleetOriginFile = AtomicFile(File(context.noBackupFilesDir, "fleet-origin-v1.json"))
+    private val personalUiaRecoveryFile = AtomicFile(File(context.noBackupFilesDir, "personal-uia-recovery-v1.aes"))
     private val dodAnswerFile = AtomicFile(File(context.noBackupFilesDir, "dod-answer-v1.aes"))
     private val dodCheckpointFile = AtomicFile(File(context.noBackupFilesDir, "dod-reconnect-v1.aes"))
     private val resetMarker = AtomicFile(File(context.noBackupFilesDir, "setup-reset.pending"))
@@ -92,11 +93,21 @@ internal class DeviceStore(private val context: Context) {
         fleetOriginFile.writeAtomically(bytes, durableDirectory = true)
     }
 
-    fun readDodAnswer(): ByteArray? = readDodState(dodAnswerFile, MaxDodAnswerBytes, DodAssociatedData)
+    override fun hasPersonalUiaRecovery(): Boolean = atomicFileExists(personalUiaRecoveryFile.baseFile)
 
-    private class MalformedDodState : IllegalArgumentException("Invalid stored DoD state.")
+    override fun readPersonalUiaRecovery(): ByteArray? =
+        readProtectedState(personalUiaRecoveryFile, MaxPersonalUiaRecoveryBytes, PersonalUiaRecoveryAssociatedData)
 
-    private fun readDodState(file: AtomicFile, maxBytes: Int, associatedData: ByteArray): ByteArray? = file.readIfPresent { input ->
+    override fun writePersonalUiaRecovery(plain: ByteArray) =
+        writeProtectedState(personalUiaRecoveryFile, plain, MaxPersonalUiaRecoveryBytes, PersonalUiaRecoveryAssociatedData)
+
+    override fun clearPersonalUiaRecovery() = personalUiaRecoveryFile.deleteChecked()
+
+    fun readDodAnswer(): ByteArray? = readProtectedState(dodAnswerFile, MaxDodAnswerBytes, DodAssociatedData)
+
+    private class MalformedProtectedState : IllegalArgumentException("Invalid protected connection state.")
+
+    private fun readProtectedState(file: AtomicFile, maxBytes: Int, associatedData: ByteArray): ByteArray? = file.readIfPresent { input ->
         val wrapped = ByteArray(maxBytes + 1 + IvBytes + TagBytes + 1)
         var size = 0
         while (size < wrapped.size) {
@@ -105,7 +116,7 @@ internal class DeviceStore(private val context: Context) {
             size += read
         }
         if (size <= 1 + IvBytes + TagBytes || size >= wrapped.size || wrapped[0] != FormatVersion) {
-            throw MalformedDodState()
+            throw MalformedProtectedState()
         }
         val cipher = Cipher.getInstance(Transformation).apply {
             init(Cipher.DECRYPT_MODE, identityWrappingKey(), GCMParameterSpec(TagBytes * 8, wrapped, 1, IvBytes))
@@ -115,10 +126,10 @@ internal class DeviceStore(private val context: Context) {
     }
 
     fun writeDodAnswer(plain: ByteArray) {
-        writeDodState(dodAnswerFile, plain, MaxDodAnswerBytes, DodAssociatedData)
+        writeProtectedState(dodAnswerFile, plain, MaxDodAnswerBytes, DodAssociatedData)
     }
 
-    private fun writeDodState(file: AtomicFile, plain: ByteArray, maxBytes: Int, associatedData: ByteArray) {
+    private fun writeProtectedState(file: AtomicFile, plain: ByteArray, maxBytes: Int, associatedData: ByteArray) {
         require(plain.size in 1..maxBytes)
         val cipher = Cipher.getInstance(Transformation).apply {
             init(Cipher.ENCRYPT_MODE, identityWrappingKey())
@@ -140,8 +151,8 @@ internal class DeviceStore(private val context: Context) {
     // and Keystore failures propagate without replacing potentially valid rows.
     private fun dodCheckpoints(): DodNotificationCheckpoints? {
         val plain = try {
-            readDodState(dodCheckpointFile, MaxDodCheckpointBytes, DodCheckpointAssociatedData)
-        } catch (_: MalformedDodState) {
+            readProtectedState(dodCheckpointFile, MaxDodCheckpointBytes, DodCheckpointAssociatedData)
+        } catch (_: MalformedProtectedState) {
             return null
         } catch (_: AEADBadTagException) {
             return null
@@ -170,7 +181,7 @@ internal class DeviceStore(private val context: Context) {
         val after = before.record(scope, checkpoint)
         if (!current() || hasPendingReset()) return@synchronized false
         if (after != before) {
-            writeDodState(dodCheckpointFile, after.encode(), MaxDodCheckpointBytes, DodCheckpointAssociatedData)
+            writeProtectedState(dodCheckpointFile, after.encode(), MaxDodCheckpointBytes, DodCheckpointAssociatedData)
         }
         true
     }
@@ -179,7 +190,7 @@ internal class DeviceStore(private val context: Context) {
 
     fun hasSavedIdentity(): Boolean = atomicFileExists(identityFile.baseFile)
 
-    fun hasPendingReset(): Boolean = atomicFileExists(resetMarker.baseFile)
+    override fun hasPendingReset(): Boolean = atomicFileExists(resetMarker.baseFile)
 
     /** Call under the app-wide connection storage lock. Never send the legacy UUID to another gateway. */
     fun chatgptGatewayRegistration(gatewayScope: String, legacyScope: String): GatewaySiwcRegistration {
@@ -248,6 +259,7 @@ internal class DeviceStore(private val context: Context) {
             runCatching { profileFile.deleteChecked() }.exceptionOrNull(),
             runCatching { VpnSettingsStore(context).clearPolicy() }.exceptionOrNull(),
             runCatching { clearDodAnswer() }.exceptionOrNull(),
+            runCatching { clearPersonalUiaRecovery() }.exceptionOrNull(),
             runCatching { synchronized(DodCheckpointStorageLock) { dodCheckpointFile.deleteChecked() } }.exceptionOrNull(),
             runCatching { siwcHostFile.deleteChecked() }.exceptionOrNull(),
             runCatching { siwcRegistrationFile.deleteChecked() }.exceptionOrNull(),
@@ -363,6 +375,7 @@ internal class DeviceStore(private val context: Context) {
         const val MaxDodAnswerBytes = MaxStateDocumentBytes
         const val TagBytes = 16
         val AssociatedData = KeyAlias.toByteArray(Charsets.UTF_8)
+        val PersonalUiaRecoveryAssociatedData = "$KeyAlias:personal-uia-recovery-v1".encodeToByteArray()
         val DodAssociatedData = "$KeyAlias:exact-dod-answer-v1".encodeToByteArray()
         val DodCheckpointAssociatedData = "$KeyAlias:dod-reconnect-v1".encodeToByteArray()
     }

@@ -30,6 +30,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ApprovalDecision
+import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
+import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityStatus
+import uniffi.harw_mobile_ffi.MobilePersonalUiaReceipt
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceiptStatus
 import uniffi.harw_mobile_ffi.MobileApproval
 import uniffi.harw_mobile_ffi.MobileApprovalAuthorization
@@ -437,8 +440,10 @@ internal class HarwConnection(private val context: Context, private val localBac
     private val commands = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(WorkspaceState())
     val state = mutableState.asStateFlow()
-    private val mutablePersonalUiaReceipt = MutableStateFlow<PersonalUiaReceiptEntry?>(null)
-    val personalUiaReceipt = mutablePersonalUiaReceipt.asStateFlow()
+    private val mutablePersonalUiaSelections = MutableStateFlow(PersonalUiaSelections())
+    val personalUiaSelections = mutablePersonalUiaSelections.asStateFlow()
+    private val mutablePersonalUiaReceipts = MutableStateFlow<Map<Any, PersonalUiaReceiptEntry>>(emptyMap())
+    val personalUiaReceipts = mutablePersonalUiaReceipts.asStateFlow()
 
     private val store by lazy { DeviceStore(context) }
     private val onionRollover by lazy { AndroidOnionRollover(context) }
@@ -478,6 +483,7 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private val storageLock = SharedStorageLock
+    private val personalUiaRecovery by lazy { PersonalUiaRecoveryStore(store, storageLock) }
     val dodAnswers by lazy {
         DodAnswerStore(store, storageLock, scope, { dodAlertScope(state.value) }, ::answerDod)
     }
@@ -2165,13 +2171,229 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun personalUiaSourceCurrent(expected: PersonalUiaSource): Boolean =
         !localBackend && gate.generation == expected.generation && personalUiaSource(state.value) == expected
 
-    fun retainPersonalUiaReceipt(expected: PersonalUiaSource, entry: PersonalUiaReceiptEntry): Boolean {
-        if (!personalUiaSourceCurrent(expected) || state.value.personalUiaReceiptScope() != entry.scope) return false
-        return mutablePersonalUiaReceipt.compareAndSet(null, entry)
+    suspend fun rememberPersonalUiaVisit(expected: PersonalUiaSource, access: PersonalUiaAccess): Boolean {
+        if (!personalUiaSourceCurrent(expected)) return false
+        val scope = state.value.personalUiaReceiptScope() ?: return false
+        val reference = access.reference() ?: return false
+        val name = access.presentation()?.displayName ?: return false
+        val selections = personalUiaSelections.value
+        val previous = selections.entries.firstOrNull { it.reference.sameInstance(reference) }
+        if (previous == null && selections.entries.size >= MaxPersonalUiaSelections) return false
+        val exact = previous?.takeIf { it.reference.sameReference(reference) }
+        if (previous != null && exact == null) {
+            personalUiaReceipts.value[previous.slot]?.let { forgetPersonalUiaReceipt(it, persistSelection = false) }
+            previous.completedReceipt?.handle?.purge()
+        }
+        val activity = previous?.takeIf { it.reference.sameConfiguration(reference) }?.activity
+        val entry = PersonalUiaEntry(
+            scope, reference, exact?.slot ?: Any(), expected, name, activity, exact?.completedReceipt,
+        )
+        val entries = if (previous == null) selections.entries + entry else selections.entries.map {
+            if (it === previous) entry else it
+        }
+        val existing = exact?.slot?.let { personalUiaReceipts.value[it] }
+        val restored = access.recoveredReceipt?.takeIf { it.isRecoverable() }
+        val durable = personalUiaRecovery.next()
+        val written = savePersonalUiaRecovery(expected, entry, existing?.handle ?: restored, durable)
+        if (written == PersonalUiaRecoveryWrite.Unchanged || durable != personalUiaRecovery.current() ||
+            !personalUiaSourceCurrent(expected)
+        ) {
+            restored?.purge()
+            return false
+        }
+        mutablePersonalUiaSelections.value = PersonalUiaSelections(entries, entry.slot)
+        if (restored != null && existing == null) {
+            val receipt = PersonalUiaReceiptEntry(scope, entry.slot, restored)
+            mutablePersonalUiaReceipts.value = personalUiaReceipts.value + (entry.slot to receipt)
+        } else {
+            restored?.purge()
+        }
+        return true
     }
 
-    fun forgetPersonalUiaReceipt(entry: PersonalUiaReceiptEntry) {
-        if (mutablePersonalUiaReceipt.compareAndSet(entry, null)) entry.handle.purge()
+    suspend fun personalUiaRecoveryAvailable(): Boolean = personalUiaRecovery.available()
+
+    suspend fun restorePersonalUiaVisit(
+        expected: PersonalUiaSource,
+        reauthorizeSelectionOnly: Boolean = false,
+    ): PersonalUiaAccess? {
+        val native = core ?: return null
+        val owner = state.value.personalUiaReceiptScope()?.recoveryOwner() ?: return null
+        val ticket = personalUiaRecovery.current()
+        fun current() = core === native && ticket == personalUiaRecovery.current() &&
+            personalUiaSourceCurrent(expected) && personalUiaSelections.value.entries.isEmpty()
+        if (!current()) return null
+        val document = personalUiaRecovery.read(owner, ticket) ?: return null
+        val (visit, pending) = try {
+            if (!current()) return null
+            if (reauthorizeSelectionOnly) native.reauthorizePersonalUiaRecovery(expected.profile, document) to null
+            else native.restorePersonalUiaRecovery(expected.profile, document).let { it.visit to it.pending }
+        } finally {
+            document.fill(0)
+        }
+        if (!current()) {
+            pending?.purge()
+            visit.retire()
+            return null
+        }
+        return PersonalUiaAccess(visit, { core === native && personalUiaSourceCurrent(expected) }, pending)
+    }
+
+    private suspend fun savePersonalUiaRecovery(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        pending: MobilePersonalUiaReceipt?,
+        ticket: Long,
+    ): PersonalUiaRecoveryWrite {
+        if (!personalUiaSourceCurrent(expected) || state.value.personalUiaReceiptScope() != entry.scope) {
+            return PersonalUiaRecoveryWrite.Unchanged
+        }
+        val document = try {
+            core?.encodePersonalUiaRecovery(expected.profile, entry.reference, pending)
+        } catch (_: Exception) {
+            null
+        }
+        return personalUiaRecovery.replace(entry.scope.recoveryOwner(), document, ticket)
+    }
+
+    suspend fun persistPendingPersonalUiaReceipt(expected: PersonalUiaSource, receipt: PersonalUiaReceiptEntry) {
+        val selected = personalUiaSelections.value.selected ?: return
+        if (selected.slot !== receipt.selection || personalUiaReceipts.value[receipt.selection] !== receipt) return
+        savePersonalUiaRecovery(expected, selected, receipt.handle, personalUiaRecovery.next())
+    }
+
+    private fun clearPersonalUiaRecovery() {
+        val ticket = personalUiaRecovery.next()
+        scope.launch { personalUiaRecovery.clear(ticket) }
+    }
+
+    private fun persistPersonalUiaSelectionOnly(entry: PersonalUiaEntry) {
+        val expected = personalUiaSource(state.value)
+        if (expected == null) {
+            clearPersonalUiaRecovery()
+            return
+        }
+        val ticket = personalUiaRecovery.next()
+        scope.launch { savePersonalUiaRecovery(expected, entry, null, ticket) }
+    }
+
+    suspend fun removePersonalUiaSelection(entry: PersonalUiaEntry): Boolean {
+        val current = personalUiaSelections.value
+        if (current.entries.none { it.slot === entry.slot }) return false
+        if (current.selectedSlot === entry.slot) {
+            val ticket = personalUiaRecovery.next()
+            if (!personalUiaRecovery.clear(ticket) || ticket != personalUiaRecovery.current()) return false
+        }
+        val latest = personalUiaSelections.value
+        if (latest.entries.none { it.slot === entry.slot }) return false
+        personalUiaReceipts.value[entry.slot]?.let { forgetPersonalUiaReceipt(it, persistSelection = false) }
+        latest.entries.firstOrNull { it.slot === entry.slot }?.completedReceipt?.handle?.purge()
+        mutablePersonalUiaSelections.value = PersonalUiaSelections(
+            latest.entries.filterNot { it.slot === entry.slot }, latest.selectedSlot.takeUnless { it === entry.slot },
+        )
+        return true
+    }
+
+    suspend fun discardPersonalUiaReceipt(entry: PersonalUiaReceiptEntry): Boolean {
+        if (personalUiaSelections.value.selectedSlot !== entry.selection || personalUiaReceipts.value[entry.selection] !== entry) return false
+        val ticket = personalUiaRecovery.next()
+        if (!personalUiaRecovery.clear(ticket) || ticket != personalUiaRecovery.current()) return false
+        if (personalUiaReceipts.value[entry.selection] !== entry) return false
+        forgetPersonalUiaReceipt(entry)
+        return true
+    }
+
+    fun clearPersonalUiaNames() {
+        val current = personalUiaSelections.value
+        mutablePersonalUiaSelections.value = current.copy(entries = current.entries.map { it.withoutPresentation() })
+    }
+
+    fun personalUiaActivityCurrent(expected: PersonalUiaSource, entry: PersonalUiaEntry): Boolean =
+        personalUiaSourceCurrent(expected) && state.value.personalUiaReceiptScope() == entry.scope &&
+            personalUiaSelections.value.selectedSlot === entry.slot
+
+    fun rememberPersonalUiaActivity(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        activity: MobilePersonalUiaActivityReference?,
+    ) {
+        if (!personalUiaActivityCurrent(expected, entry)) return
+        val current = personalUiaSelections.value
+        mutablePersonalUiaSelections.value = current.copy(entries = current.entries.map {
+            if (it.slot === entry.slot) it.withActivity(activity) else it
+        })
+    }
+
+    suspend fun readSavedPersonalUiaActivity(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        reauthorize: Boolean,
+    ): MobilePersonalUiaActivityStatus? {
+        val native = core ?: return null
+        val activity = entry.activity ?: return null
+        fun current() = core === native && personalUiaActivityCurrent(expected, entry) &&
+            personalUiaSelections.value.selected?.activity === activity
+        if (!current()) return null
+        if (!reauthorize) return native.readPersonalUiaActivity(expected.profile, activity).takeIf { current() }
+        val refreshed = native.refreshPersonalUiaActivity(expected.profile, activity)
+        if (!current()) return null
+        rememberPersonalUiaActivity(expected, entry, refreshed.reference)
+        return refreshed.status
+    }
+
+    fun completePersonalUiaReceipt(expected: PersonalUiaSource, entry: PersonalUiaReceiptEntry) {
+        val selected = personalUiaSelections.value
+        val owner = selected.selected ?: return
+        if (!personalUiaActivityCurrent(expected, owner) || owner.slot !== entry.selection || owner.scope != entry.scope) return
+        if (!entry.handle.hasOwnerWorkReference()) {
+            forgetPersonalUiaReceipt(entry)
+            return
+        }
+        val receipts = personalUiaReceipts.value
+        if (receipts[entry.selection] !== entry || !mutablePersonalUiaReceipts.compareAndSet(receipts, receipts - entry.selection)) return
+        owner.completedReceipt?.handle?.purge()
+        mutablePersonalUiaSelections.value = selected.copy(entries = selected.entries.map {
+            if (it.slot === owner.slot) it.withCompletedReceipt(entry) else it
+        })
+        persistPersonalUiaSelectionOnly(owner)
+    }
+
+    fun personalUiaWorkExportCurrent(expected: PersonalUiaSource, entry: PersonalUiaEntry): Boolean {
+        val current = state.value
+        val selected = personalUiaSelections.value.selected
+        return personalUiaSourceCurrent(expected) && current.personalUiaReceiptScope() == entry.scope &&
+            selected?.slot === entry.slot && entry.completedReceipt?.handle?.hasOwnerWorkReference() == true &&
+            selected?.completedReceipt === entry.completedReceipt
+    }
+
+    suspend fun exportPersonalUiaWorkReference(expected: PersonalUiaSource, entry: PersonalUiaEntry): ByteArray? {
+        val native = core ?: return null
+        val receipt = entry.completedReceipt ?: return null
+        if (!personalUiaWorkExportCurrent(expected, entry)) return null
+        val document = native.exportPersonalUiaWorkReference(expected.profile, receipt.handle)
+        if (core !== native || !personalUiaWorkExportCurrent(expected, entry)) {
+            document.fill(0)
+            return null
+        }
+        return document
+    }
+
+    fun retainPersonalUiaReceipt(expected: PersonalUiaSource, entry: PersonalUiaReceiptEntry): Boolean {
+        if (!personalUiaSourceCurrent(expected) || state.value.personalUiaReceiptScope() != entry.scope ||
+            personalUiaSelections.value.selectedSlot !== entry.selection
+        ) return false
+        val receipts = personalUiaReceipts.value
+        return entry.selection !in receipts && mutablePersonalUiaReceipts.compareAndSet(receipts, receipts + (entry.selection to entry))
+    }
+
+    fun forgetPersonalUiaReceipt(entry: PersonalUiaReceiptEntry, persistSelection: Boolean = true) {
+        val receipts = personalUiaReceipts.value
+        if (receipts[entry.selection] === entry && mutablePersonalUiaReceipts.compareAndSet(receipts, receipts - entry.selection)) {
+            entry.handle.purge()
+            if (persistSelection) {
+                personalUiaSelections.value.selected?.takeIf { it.slot === entry.selection }?.let(::persistPersonalUiaSelectionOnly)
+            }
+        }
     }
 
     suspend fun readPersonalUiaReceipt(
@@ -2180,7 +2402,8 @@ internal class HarwConnection(private val context: Context, private val localBac
     ): MobilePersonalUiaReceiptStatus? {
         val native = core ?: return null
         fun current() = core === native && personalUiaSourceCurrent(expected) &&
-            state.value.personalUiaReceiptScope() == entry.scope && personalUiaReceipt.value === entry
+            state.value.personalUiaReceiptScope() == entry.scope && personalUiaSelections.value.selectedSlot === entry.selection &&
+            personalUiaReceipts.value[entry.selection] === entry
         if (!current()) return null
         return native.readPersonalUiaReceipt(expected.profile, entry.handle).takeIf { current() }
     }
@@ -2192,16 +2415,36 @@ internal class HarwConnection(private val context: Context, private val localBac
         val selection = withContext(Dispatchers.IO) {
             requireNotNull(context.contentResolver.openInputStream(uri)).use(::readPersonalUiaSelection)
         }
-        suspend fun verifySelection(): PersonalUiaAccess? {
+        val visit = try {
             if (!current()) return null
-            val visit = native.openPersonalUiaVisit(expected.profile, selection)
-            if (!current()) {
-                visit.retire()
-                return null
-            }
-            return PersonalUiaAccess(visit, ::current, ::verifySelection)
+            native.openPersonalUiaVisit(expected.profile, selection)
+        } finally {
+            selection.fill(0)
         }
-        return verifySelection()
+        if (!current()) {
+            visit.retire()
+            return null
+        }
+        return PersonalUiaAccess(visit, ::current)
+    }
+
+    suspend fun reopenPersonalUiaVisit(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        activityOnly: Boolean = false,
+    ): PersonalUiaAccess? {
+        val native = core ?: return null
+        fun current() = core === native && personalUiaSourceCurrent(expected) &&
+            state.value.personalUiaReceiptScope() == entry.scope &&
+            personalUiaSelections.value.entries.any { it.slot === entry.slot }
+        if (!current()) return null
+        val visit = if (activityOnly) native.reopenPersonalUiaActivityVisit(expected.profile, entry.reference)
+        else native.reopenPersonalUiaVisit(expected.profile, entry.reference)
+        if (!current()) {
+            visit.retire()
+            return null
+        }
+        return PersonalUiaAccess(visit, ::current)
     }
 
     /** Snapshot one explicit status read without changing the ordinary route or profile identity. */
@@ -3760,9 +4003,17 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private inline fun change(transform: (WorkspaceState) -> WorkspaceState) {
-        val next = transform(mutableState.value)
-        mutablePersonalUiaReceipt.value?.let { receipt ->
-            if (next.personalUiaReceiptScope() != receipt.scope) forgetPersonalUiaReceipt(receipt)
+        val before = mutableState.value
+        val next = transform(before)
+        val selected = personalUiaSelections.value
+        if (!localBackend && before.invalidatesPersonalUiaRecovery(next)) clearPersonalUiaRecovery()
+        val nextScope = next.personalUiaReceiptScope()
+        if (selected.entries.any { it.scope != nextScope }) {
+            personalUiaReceipts.value.values.forEach { forgetPersonalUiaReceipt(it, persistSelection = false) }
+            selected.entries.forEach { it.completedReceipt?.handle?.purge() }
+            mutablePersonalUiaSelections.value = PersonalUiaSelections()
+        } else if (selected.entries.any { it.source != null && it.source != personalUiaSource(next) }) {
+            clearPersonalUiaNames()
         }
         mutableState.value = next
     }

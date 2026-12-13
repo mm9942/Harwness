@@ -97,6 +97,17 @@ impl ProtectedOnionClient {
         .await
     }
 
+    /// Open an Owner Status stream using only the current protected relay
+    /// runtime. The caller must enforce the selected peer's application pin.
+    pub async fn dial_owner_status(
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
+    ) -> Result<OnionStream, OnionError> {
+        let scope = super::isolation::owner_status_scope()?;
+        self.dial_hub_isolated(target, scope, timeout).await
+    }
+
     /// Preserves the authenticated Onion route for the session adapter.
     pub async fn dial_hub_files(
         &self,

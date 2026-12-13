@@ -23,5 +23,6 @@ internal fun WorkspaceState.personalUiaReceiptScope(): PersonalUiaReceiptScope? 
 /** This process-local slot holds no draft, request identifier, or displayed name. */
 internal class PersonalUiaReceiptEntry(
     val scope: PersonalUiaReceiptScope,
+    val selection: Any,
     val handle: MobilePersonalUiaReceipt,
 )

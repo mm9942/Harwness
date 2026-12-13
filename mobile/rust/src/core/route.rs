@@ -374,6 +374,38 @@ impl Dialer {
     }
 
     #[cfg(feature = "onion")]
+    pub(super) async fn connect_assistant_activity(
+        &self,
+        route: &OptionalOnionRoute,
+        profile: &ValidatedProfile,
+        local: &LocalNode,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantActivityConnection, ConnectFailure> {
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if let Some(managed) = self.managed_for(profile, local) {
+            return self
+                .connect_managed_assistant_activity(profile, &managed, deadline, cancellation)
+                .await;
+        }
+        let _ = deadline;
+        let target = assistant_target(profile)?;
+        let stream = self
+            .dial_assistant(route, target.locator, cancellation)
+            .await?;
+        harw_session_remote::connect_assistant_activity_over(
+            stream,
+            target,
+            local,
+            &profile.verifier,
+            &onion_transport_options(),
+            cancellation,
+            route.lifetime.clone(),
+        )
+        .await
+    }
+
+    #[cfg(feature = "onion")]
     async fn dial_assistant(
         &self,
         route: &OptionalOnionRoute,
@@ -785,8 +817,8 @@ impl Dialer {
         }
     }
 
-    /// Prepare both explicitly selected status destinations on the device's
-    /// Arti client, using circuit groups dedicated to Owner Status.
+    /// Prepare both pinned status destinations using only the selected Tor
+    /// runtime. Neither status circuit shares the ordinary Chat group.
     #[cfg(feature = "onion")]
     pub(super) async fn dial_owner_status_pair(
         &self,
@@ -797,15 +829,17 @@ impl Dialer {
         if route.lifetime.is_retired() {
             return Err(MobileError::Disconnected);
         }
-        #[cfg(all(feature = "android-vpn", unix))]
-        if route.protected.is_some() {
-            return Err(MobileError::Denied {
-                detail: "Owner status is unavailable on the protected VPN route".into(),
-            });
-        }
         let unavailable = || MobileError::Connect {
             detail: "Could not reach both pinned Onion services for owner status".into(),
         };
+        #[cfg(all(feature = "android-vpn", unix))]
+        if let Some(client) = route.protected.as_ref() {
+            return tokio::try_join!(
+                client.dial_owner_status(owner, ONION_DIAL_TIMEOUT),
+                client.dial_owner_status(hub, ONION_DIAL_TIMEOUT),
+            )
+            .map_err(|_| unavailable());
+        }
         let client = self.tor_client().map_err(|_| unavailable())?;
         tokio::try_join!(
             client.dial_owner_status(owner, ONION_DIAL_TIMEOUT),

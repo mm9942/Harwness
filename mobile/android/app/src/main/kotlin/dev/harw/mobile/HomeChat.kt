@@ -161,7 +161,7 @@ private fun HomeShortcutStack(
             )
             HomeAction.PersonalUia -> HomeShortcutButton(
                 R.drawable.hero_sparkles,
-                stringResource(R.string.personal_uia_title),
+                shortcut.displayName ?: stringResource(R.string.personal_uia_title),
                 onClick = onPersonalUia,
             )
             HomeAction.Settings -> HomeShortcutButton(

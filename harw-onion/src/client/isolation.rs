@@ -59,8 +59,12 @@ mod tests {
         let chat = ServiceIsolation(locator.clone(), IsolationScope::SESSION);
         let status = ServiceIsolation(locator.clone(), owner_status_scope()?);
         let next_status = ServiceIsolation(locator, owner_status_scope()?);
+        let other_locator =
+            "aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibejsqd.onion:443".parse()?;
+        let hub = ServiceIsolation(other_locator, owner_status_scope()?);
         assert!(status.compatible_same_type(&next_status));
         assert!(chat.join_same_type(&status).is_none());
+        assert!(status.join_same_type(&hub).is_none());
         Ok(())
     }
 

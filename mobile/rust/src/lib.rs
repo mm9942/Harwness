@@ -94,10 +94,11 @@ pub use core::cloud_assistant::{
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
 pub use core::{MobileApprovalAuthorization, MobileCore};
 pub use core::personal_uia::{
+    MobilePersonalUiaActivityReference, MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState, MobilePersonalUiaActivityStatus,
     MobilePersonalUiaAvailability, MobilePersonalUiaConversationPage, MobilePersonalUiaHistoryPage,
     MobilePersonalUiaMessage, MobilePersonalUiaMessageRole, MobilePersonalUiaPresentation,
-    MobilePersonalUiaPendingSend, MobilePersonalUiaReceipt, MobilePersonalUiaReceiptStatus,
-    MobilePersonalUiaSubmitResult, MobilePersonalUiaVisit,
+    MobilePersonalUiaPendingSend, MobilePersonalUiaReceipt, MobilePersonalUiaReceiptStatus, MobilePersonalUiaRecovery,
+    MobilePersonalUiaSelection, MobilePersonalUiaSubmitResult, MobilePersonalUiaVisit,
 };
 #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
 pub use core::route::managed::{

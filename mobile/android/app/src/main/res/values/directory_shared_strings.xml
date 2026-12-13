@@ -73,6 +73,28 @@
     <string name="personal_uia_local_definitions">Local UIA definitions</string>
     <string name="personal_uia_unnamed_local_definition">Unnamed local UIA</string>
     <string name="personal_uia_import_selection">Choose personal UIA reference</string>
+    <string name="personal_uia_verify_saved">Verify saved assistant %1$d</string>
+    <string name="personal_uia_distinct_saved">%1$s (selection %2$d)</string>
+    <string name="personal_uia_remove_selection">Remove</string>
+    <string name="personal_uia_activity_import">Import job reference</string>
+    <string name="personal_uia_activity_check">Check job status</string>
+    <string name="personal_uia_activity_checking">Checking job status…</string>
+    <string name="personal_uia_activity_failed_read">Job status could not be verified.</string>
+    <string name="personal_uia_activity_pending">Pending</string>
+    <string name="personal_uia_activity_ready">Ready</string>
+    <string name="personal_uia_activity_running">Running</string>
+    <string name="personal_uia_activity_blocked">Blocked</string>
+    <string name="personal_uia_activity_completed">Completed</string>
+    <string name="personal_uia_activity_failed">Failed</string>
+    <string name="personal_uia_activity_timed_out">Timed out</string>
+    <string name="personal_uia_activity_cancelled">Cancelled</string>
+    <string name="personal_uia_activity_updated">Updated %1$s</string>
+    <string name="personal_uia_activity_reauthorize">Reauthorize saved job</string>
+    <string name="personal_uia_activity_verified_criteria">Verified criteria: %1$d</string>
+    <string name="personal_uia_activity_owner_acceptance">Awaiting owner acceptance</string>
+    <string name="personal_uia_work_export">Export work reference</string>
+    <string name="personal_uia_work_export_done">Work reference saved.</string>
+    <string name="personal_uia_work_export_failed">The work reference could not be exported.</string>
     <string name="personal_uia_requires_onion">Connect to the pinned Onion profile to check a personal UIA.</string>
     <string name="personal_uia_checking">Checking the selected UIA…</string>
     <string name="personal_uia_check_failed">The selected UIA could not be verified.</string>
@@ -102,4 +124,6 @@
     <string name="personal_uia_receipt_failed">Message status could not be verified.</string>
     <string name="personal_uia_receipt_forget">Forget message status</string>
     <string name="personal_uia_verify_again">Verify selection again</string>
+    <string name="personal_uia_reauthorize_selection_action">Reauthorize saved assistant after restart</string>
+    <string name="personal_uia_reauthorize_selection_note">If the coordinator restarted, this restores the selection. It discards any pending receipt from the earlier connection.</string>
 </resources>

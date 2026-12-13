@@ -11,12 +11,14 @@ use harw_node_transport::LocalNode;
 #[cfg(feature = "onion")]
 use harw_protocol::uia::{
     AssistantAvailability, AssistantHistoryMessage, AssistantHistoryRole, AssistantInstanceRef,
-    AssistantSubmitOutcome, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
+    AssistantJobState, AssistantJobStatusReply, AssistantJobStatusRequest, AssistantSubmitOutcome,
+    DefinitionRef, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
 };
 #[cfg(feature = "onion")]
 use harw_session_remote::{
     AssistantConversationConnection, AssistantHistoryConnection, AssistantHistoryCursor,
-    AssistantSubmitIntent, AssistantSubmitReceiptHandle, AssistantSubmitStatus, ConnectCancellation,
+    AssistantReceiptRecoveryScope, AssistantSubmitIntent, AssistantSubmitReceiptHandle,
+    AssistantSubmitStatus, ConnectCancellation,
 };
 #[cfg(feature = "onion")]
 use tokio::{runtime::Handle, time::Instant};
@@ -84,6 +86,8 @@ pub struct MobilePersonalUiaReceipt {
     #[cfg(feature = "onion")]
     config_revision: NonZeroU64,
     #[cfg(feature = "onion")]
+    definition: DefinitionRef,
+    #[cfg(feature = "onion")]
     handle: AssistantSubmitReceiptHandle,
 }
 
@@ -94,6 +98,17 @@ impl MobilePersonalUiaReceipt {
         { self.handle.is_recoverable() }
         #[cfg(not(feature = "onion"))]
         { false }
+    }
+
+    pub fn has_owner_work_reference(&self) -> bool {
+        #[cfg(feature = "onion")]
+        {
+            self.handle.has_owner_work_reference()
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            false
+        }
     }
 
     pub fn purge(&self) {
@@ -143,6 +158,114 @@ impl MobilePersonalUiaPendingSend {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaActivityState {
+    Pending,
+    Ready,
+    Running,
+    Blocked,
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+#[derive(uniffi::Record)]
+pub struct MobilePersonalUiaActivityStatus {
+    pub state: MobilePersonalUiaActivityState,
+    pub updated_at: String,
+    pub verified_criteria: Option<u32>,
+    pub requires_owner_acceptance: bool,
+}
+
+/// The job identifier and revision remain private to the verified read path.
+#[derive(uniffi::Object)]
+pub struct MobilePersonalUiaActivityReference {
+    #[cfg(feature = "onion")]
+    profile: ServerProfile,
+    #[cfg(feature = "onion")]
+    request: AssistantJobStatusRequest,
+    #[cfg(feature = "onion")]
+    last_status: Arc<Mutex<Option<AssistantJobStatusReply>>>,
+}
+
+#[derive(uniffi::Record)]
+pub struct MobilePersonalUiaActivityRefresh {
+    pub reference: Arc<MobilePersonalUiaActivityReference>,
+    pub status: MobilePersonalUiaActivityStatus,
+}
+
+/// A previously verified import. It carries no current grant or cached presentation.
+#[derive(uniffi::Object)]
+pub struct MobilePersonalUiaSelection {
+    #[cfg(feature = "onion")]
+    profile: ServerProfile,
+    #[cfg(feature = "onion")]
+    expected: AssistantInstanceRef,
+    #[cfg(feature = "onion")]
+    config_revision: NonZeroU64,
+    #[cfg(feature = "onion")]
+    definition: DefinitionRef,
+    #[cfg(feature = "onion")]
+    recovery_source: harw_types::ContentDigest,
+    #[cfg(feature = "onion")]
+    recovery_device: harw_types::ContentDigest,
+}
+
+#[uniffi::export]
+impl MobilePersonalUiaSelection {
+    pub fn same_instance(&self, other: Arc<MobilePersonalUiaSelection>) -> bool {
+        #[cfg(feature = "onion")]
+        {
+            self.profile == other.profile && self.expected.key == other.expected.key
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = other;
+            false
+        }
+    }
+
+    pub fn same_reference(&self, other: Arc<MobilePersonalUiaSelection>) -> bool {
+        #[cfg(feature = "onion")]
+        {
+            self.profile == other.profile
+                && self.expected == other.expected
+                && self.config_revision == other.config_revision
+                && self.definition == other.definition
+                && self.recovery_source == other.recovery_source
+                && self.recovery_device == other.recovery_device
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = other;
+            false
+        }
+    }
+
+    /// The same configuration across a coordinator restart may keep its
+    /// read-only activity reference for a fresh, explicit verification.
+    pub fn same_configuration(&self, other: Arc<MobilePersonalUiaSelection>) -> bool {
+        #[cfg(feature = "onion")]
+        {
+            self.profile == other.profile
+                && self.expected.key == other.expected.key
+                && self.expected.coordinator.node == other.expected.coordinator.node
+                && self.expected.coordinator.key_fingerprint
+                    == other.expected.coordinator.key_fingerprint
+                && self.config_revision == other.config_revision
+                && self.definition == other.definition
+                && self.recovery_source == other.recovery_source
+                && self.recovery_device == other.recovery_device
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = other;
+            false
+        }
+    }
+}
+
 /// One verified foreground selection. Its reference and opaque history
 /// continuation stay in Rust for the lifetime of the authenticated visit.
 #[derive(uniffi::Object)]
@@ -153,6 +276,10 @@ pub struct MobilePersonalUiaVisit {
     presentation: MobilePersonalUiaPresentation,
     #[cfg(feature = "onion")]
     config_revision: NonZeroU64,
+    #[cfg(feature = "onion")]
+    definition: DefinitionRef,
+    #[cfg(feature = "onion")]
+    recovery_scope: AssistantReceiptRecoveryScope,
     #[cfg(feature = "onion")]
     history: Arc<Mutex<Option<HistoryLane>>>,
     #[cfg(feature = "onion")]
@@ -186,6 +313,9 @@ struct PersonalUiaReader {
 
 #[cfg(any(test, feature = "onion"))]
 const MAX_SELECTION_BYTES: usize = 4096;
+
+mod recovery;
+pub use recovery::MobilePersonalUiaRecovery;
 
 #[uniffi::export]
 impl MobileCore {
@@ -240,6 +370,106 @@ impl MobileCore {
         }
     }
 
+    /// One explicitly requested export after checking the original completed pair on its pinned source.
+    pub async fn export_personal_uia_work_reference(
+        &self,
+        expected_profile: ServerProfile,
+        receipt: Arc<MobilePersonalUiaReceipt>,
+    ) -> Result<Vec<u8>, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            if expected_profile != receipt.profile || !receipt.has_owner_work_reference() {
+                return Err(unavailable());
+            }
+            let reader = self.personal_uia_reader(expected_profile, receipt.expected.clone())?;
+            reader.run(move |reader, deadline, cancellation| async move {
+                let connection = reader.shared.dialer.connect_assistant_submit_status(
+                    &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
+                ).await.map_err(|_| unavailable())?;
+                if !reader.current() {
+                    return Err(MobileError::Disconnected);
+                }
+                let status = connection.lookup_receipt(
+                    &reader.expected, receipt.config_revision, &receipt.handle, &cancellation,
+                ).await.map_err(|_| unavailable())?;
+                if !matches!(status, AssistantSubmitStatus::Completed { .. }) || !reader.current() {
+                    return Err(unavailable());
+                }
+                let reference = receipt.handle.export_owner_work_reference().map_err(|_| unavailable())?;
+                reference.encode_document().map_err(|_| unavailable())
+            }).await
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected_profile, receipt);
+            Err(unavailable())
+        }
+    }
+
+    pub async fn read_personal_uia_activity(
+        &self,
+        expected_profile: ServerProfile,
+        reference: Arc<MobilePersonalUiaActivityReference>,
+    ) -> Result<MobilePersonalUiaActivityStatus, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            if expected_profile != reference.profile {
+                return Err(unavailable());
+            }
+            let visit = self
+                .open_personal_uia_ref_on(expected_profile, reference.request.instance.clone(), PersonalUiaLane::Activity)
+                .await?;
+            visit.read_activity(reference).await
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected_profile, reference);
+            Err(unavailable())
+        }
+    }
+
+    /// Explicitly reauthorize the original job after the same pinned coordinator restarts.
+    pub async fn refresh_personal_uia_activity(
+        &self,
+        expected_profile: ServerProfile,
+        reference: Arc<MobilePersonalUiaActivityReference>,
+    ) -> Result<MobilePersonalUiaActivityRefresh, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            if expected_profile != reference.profile {
+                return Err(unavailable());
+            }
+            let epoch = self.shared.state().active()?.backend.host_epoch();
+            let expected = refresh_personal_instance(&reference.request.instance, epoch)?;
+            // The common verified path checks the current saved profile, live pin and
+            // freshly authenticated exact instance, prior to the separate activity read.
+            let visit = self
+                .open_personal_uia_ref_on(expected_profile, expected.clone(), PersonalUiaLane::Activity)
+                .await?;
+            if visit.config_revision != reference.request.config_revision {
+                return Err(unavailable());
+            }
+            let refreshed = Arc::new(MobilePersonalUiaActivityReference {
+                profile: reference.profile.clone(),
+                request: AssistantJobStatusRequest {
+                    instance: expected,
+                    ..reference.request.clone()
+                },
+                last_status: Arc::clone(&reference.last_status),
+            });
+            let status = visit.read_activity(Arc::clone(&refreshed)).await?;
+            Ok(MobilePersonalUiaActivityRefresh {
+                reference: refreshed,
+                status,
+            })
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected_profile, reference);
+            Err(unavailable())
+        }
+    }
+
     /// Check the exact requested selection over its own read-only transport.
     pub async fn open_personal_uia_visit(
         &self,
@@ -249,33 +479,41 @@ impl MobileCore {
         #[cfg(feature = "onion")]
         {
             let expected = parse_selection(&selection)?;
-            let reader = self.personal_uia_reader(expected_profile, expected)?;
-            let snapshot = reader.run(|reader, deadline, cancellation| async move {
-                let connection = reader.shared.dialer.connect_assistant_presentation(
-                    &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                ).await.map_err(|_| unavailable())?;
-                if !reader.current() {
-                    return Err(MobileError::Disconnected);
-                }
-                let snapshot = connection.presentation(&reader.expected, &cancellation)
-                    .await.map_err(|_| unavailable())?;
-                if snapshot.instance != reader.expected {
-                    return Err(unavailable());
-                }
-                Ok(snapshot)
-            }).await?;
-            let availability = match snapshot.availability {
-                AssistantAvailability::Available => MobilePersonalUiaAvailability::Available,
-                AssistantAvailability::Connecting => MobilePersonalUiaAvailability::Connecting,
-                AssistantAvailability::Offline => MobilePersonalUiaAvailability::Offline,
-            };
-            Ok(Arc::new(MobilePersonalUiaVisit {
-                reader,
-                presentation: MobilePersonalUiaPresentation { display_name: snapshot.display_name, availability },
-                config_revision: snapshot.config_revision,
-                history: Arc::default(),
-                conversation: Arc::default(),
-            }))
+            self.open_personal_uia_ref(expected_profile, expected).await
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected_profile, selection);
+            Err(unavailable())
+        }
+    }
+
+    /// Reopen a prior approved reference only over an independently authenticated current carrier.
+    pub async fn reopen_personal_uia_visit(
+        &self,
+        expected_profile: ServerProfile,
+        selection: Arc<MobilePersonalUiaSelection>,
+    ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            self.reopen_personal_uia_ref_on(expected_profile, selection, PersonalUiaLane::Conversation).await
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected_profile, selection);
+            Err(unavailable())
+        }
+    }
+
+    /// Authenticate an imported job reference without reserving the chat reader.
+    pub async fn reopen_personal_uia_activity_visit(
+        &self,
+        expected_profile: ServerProfile,
+        selection: Arc<MobilePersonalUiaSelection>,
+    ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            self.reopen_personal_uia_ref_on(expected_profile, selection, PersonalUiaLane::Activity).await
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -287,6 +525,90 @@ impl MobileCore {
 
 #[cfg(feature = "onion")]
 impl MobileCore {
+    async fn reopen_personal_uia_ref_on(
+        &self,
+        expected_profile: ServerProfile,
+        selection: Arc<MobilePersonalUiaSelection>,
+        lane: PersonalUiaLane,
+    ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
+        if expected_profile != selection.profile {
+            return Err(unavailable());
+        }
+        let epoch = self.shared.state().active()?.backend.host_epoch();
+        let expected = refresh_personal_instance(&selection.expected, epoch)?;
+        let visit = self
+            .open_personal_uia_ref_on(expected_profile, expected, lane)
+            .await?;
+        if visit.config_revision < selection.config_revision {
+            return Err(unavailable());
+        }
+        Ok(visit)
+    }
+
+    async fn open_personal_uia_ref(
+        &self,
+        expected_profile: ServerProfile,
+        expected: AssistantInstanceRef,
+    ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
+        self.open_personal_uia_ref_on(expected_profile, expected, PersonalUiaLane::Conversation).await
+    }
+
+    async fn open_personal_uia_ref_on(
+        &self,
+        expected_profile: ServerProfile,
+        expected: AssistantInstanceRef,
+        lane: PersonalUiaLane,
+    ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
+        let reader = self.personal_uia_reader(expected_profile, expected)?;
+        let (snapshot, recovery_scope) = reader
+            .run_on(lane, Duration::from_secs(45), |reader, deadline, cancellation| async move {
+                let connection = reader
+                    .shared
+                    .dialer
+                    .connect_assistant_presentation(
+                        &reader.route,
+                        &reader.profile,
+                        &reader.local,
+                        deadline,
+                        &cancellation,
+                    )
+                    .await
+                    .map_err(|_| unavailable())?;
+                if !reader.current() {
+                    return Err(MobileError::Disconnected);
+                }
+                let snapshot = connection
+                    .presentation(&reader.expected, &cancellation)
+                    .await
+                    .map_err(|_| unavailable())?;
+                if snapshot.instance != reader.expected {
+                    return Err(unavailable());
+                }
+                let recovery_scope = connection
+                    .receipt_recovery_scope()
+                    .map_err(|_| unavailable())?;
+                Ok((snapshot, recovery_scope))
+            })
+            .await?;
+        let availability = match snapshot.availability {
+            AssistantAvailability::Available => MobilePersonalUiaAvailability::Available,
+            AssistantAvailability::Connecting => MobilePersonalUiaAvailability::Connecting,
+            AssistantAvailability::Offline => MobilePersonalUiaAvailability::Offline,
+        };
+        Ok(Arc::new(MobilePersonalUiaVisit {
+            reader,
+            presentation: MobilePersonalUiaPresentation {
+                display_name: snapshot.display_name,
+                availability,
+            },
+            config_revision: snapshot.config_revision,
+            definition: snapshot.definition,
+            recovery_scope,
+            history: Arc::default(),
+            conversation: Arc::default(),
+        }))
+    }
+
     fn personal_uia_reader(
         &self,
         expected_profile: ServerProfile,
@@ -330,6 +652,132 @@ impl MobilePersonalUiaVisit {
             return Some(self.presentation.clone());
         }
         None
+    }
+
+    /// Expose a durable reference only from a successfully verified visit.
+    pub fn selection(&self) -> Option<Arc<MobilePersonalUiaSelection>> {
+        #[cfg(feature = "onion")]
+        if self.reader.current() {
+            return Some(Arc::new(MobilePersonalUiaSelection {
+                profile: self.reader.profile.profile.clone(),
+                expected: self.reader.expected.clone(),
+                config_revision: self.config_revision,
+                definition: self.definition.clone(),
+                recovery_source: self.recovery_scope.binding_digest(),
+                recovery_device: recovery::device_digest(&self.reader.local),
+            }));
+        }
+        None
+    }
+
+    /// Parse an owner-supplied exact reference. It has no authority until read by the host.
+    pub fn import_activity(
+        &self,
+        document: Vec<u8>,
+    ) -> Result<Arc<MobilePersonalUiaActivityReference>, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            if !self.reader.current() {
+                return Err(MobileError::Disconnected);
+            }
+            let request = parse_activity_reference(&document)?;
+            if request.instance != self.reader.expected
+                || request.config_revision != self.config_revision
+            {
+                return Err(unavailable());
+            }
+            Ok(Arc::new(MobilePersonalUiaActivityReference {
+                profile: self.reader.profile.profile.clone(),
+                request,
+                last_status: Arc::default(),
+            }))
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = document;
+            Err(unavailable())
+        }
+    }
+
+    /// One explicit read of the original job on the current authorized instance.
+    pub async fn read_activity(
+        &self,
+        reference: Arc<MobilePersonalUiaActivityReference>,
+    ) -> Result<MobilePersonalUiaActivityStatus, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            if reference.profile != self.reader.profile.profile
+                || reference.request.instance != self.reader.expected
+                || reference.request.config_revision != self.config_revision
+            {
+                return Err(unavailable());
+            }
+            self.reader
+                .run_on(PersonalUiaLane::Activity, Duration::from_secs(45), move |reader, deadline, cancellation| async move {
+                    let connection = reader
+                        .shared
+                        .dialer
+                        .connect_assistant_activity(
+                            &reader.route,
+                            &reader.profile,
+                            &reader.local,
+                            deadline,
+                            &cancellation,
+                        )
+                        .await
+                        .map_err(|_| unavailable())?;
+                    if !reader.current() {
+                        return Err(MobileError::Disconnected);
+                    }
+                    let reply = connection
+                        .job_status(reference.request.clone(), &cancellation)
+                        .await
+                        .map_err(MobileError::from)?;
+                    reply
+                        .validate_for(&reference.request)
+                        .map_err(|_| unavailable())?;
+                    let mut last = reference.last_status.lock().map_err(|_| unavailable())?;
+                    if last
+                        .as_ref()
+                        .is_some_and(|seen| !activity_status_progresses(seen, &reply))
+                    {
+                        return Err(unavailable());
+                    }
+                    let status = MobilePersonalUiaActivityStatus {
+                        state: match reply.state {
+                            AssistantJobState::Pending => MobilePersonalUiaActivityState::Pending,
+                            AssistantJobState::Ready => MobilePersonalUiaActivityState::Ready,
+                            AssistantJobState::Running => MobilePersonalUiaActivityState::Running,
+                            AssistantJobState::Blocked => MobilePersonalUiaActivityState::Blocked,
+                            AssistantJobState::Completed => {
+                                MobilePersonalUiaActivityState::Completed
+                            }
+                            AssistantJobState::Failed => MobilePersonalUiaActivityState::Failed,
+                            AssistantJobState::TimedOut => MobilePersonalUiaActivityState::TimedOut,
+                            AssistantJobState::Cancelled => {
+                                MobilePersonalUiaActivityState::Cancelled
+                            }
+                        },
+                        updated_at: reply.updated_at.to_string(),
+                        verified_criteria: reply
+                            .result
+                            .as_ref()
+                            .map(|result| result.verified_criteria.get()),
+                        requires_owner_acceptance: reply
+                            .result
+                            .as_ref()
+                            .is_some_and(|result| result.requires_owner_acceptance),
+                    };
+                    *last = Some(reply);
+                    Ok(status)
+                })
+                .await
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = reference;
+            Err(unavailable())
+        }
     }
 
     /// Read one bounded page. Older pages use only the continuation stored on
@@ -462,6 +910,7 @@ impl MobilePersonalUiaVisit {
                     profile: self.reader.profile.profile.clone(),
                     expected: self.reader.expected.clone(),
                     config_revision: self.config_revision,
+                    definition: self.definition.clone(),
                     handle: intent.receipt_handle(),
                 }),
                 reader: Arc::clone(&self.reader),
@@ -497,6 +946,28 @@ impl Drop for MobilePersonalUiaVisit {
 }
 
 #[cfg(feature = "onion")]
+#[derive(Clone, Copy)]
+enum PersonalUiaLane { Conversation, Activity }
+
+#[cfg(feature = "onion")]
+impl PersonalUiaLane {
+    fn acquire(self, shared: &Shared) -> Result<tokio::sync::OwnedSemaphorePermit, MobileError> {
+        let slot = match self {
+            Self::Conversation => &shared.personal_uia_reader,
+            Self::Activity => &shared.personal_uia_activity,
+        };
+        Arc::clone(slot.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))))
+            .try_acquire_owned()
+            .map_err(|_| MobileError::Busy {
+                detail: match self {
+                    Self::Conversation => "A personal UIA conversation operation is already running",
+                    Self::Activity => "A personal UIA activity read is already running",
+                }.into(),
+            })
+    }
+}
+
+#[cfg(feature = "onion")]
 impl PersonalUiaReader {
     fn current(&self) -> bool {
         let state = self.shared.state();
@@ -523,14 +994,19 @@ impl PersonalUiaReader {
         F: FnOnce(Arc<Self>, Instant, ConnectCancellation) -> Work + Send + 'static,
         Work: Future<Output = Result<T, MobileError>> + Send + 'static,
     {
+        self.run_on(PersonalUiaLane::Conversation, budget, operation).await
+    }
+
+    async fn run_on<T, F, Work>(self: &Arc<Self>, lane: PersonalUiaLane, budget: Duration, operation: F) -> Result<T, MobileError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Self>, Instant, ConnectCancellation) -> Work + Send + 'static,
+        Work: Future<Output = Result<T, MobileError>> + Send + 'static,
+    {
         if !self.current() {
             return Err(MobileError::Disconnected);
         }
-        let slot = Arc::clone(self.shared.personal_uia_reader.get_or_init(|| {
-            Arc::new(tokio::sync::Semaphore::new(1))
-        })).try_acquire_owned().map_err(|_| MobileError::Busy {
-            detail: "A personal UIA read is already running".into(),
-        })?;
+        let slot = lane.acquire(&self.shared)?;
         let reader = Arc::clone(self);
         let task = self.runtime.spawn(async move {
             let _slot = slot;
@@ -580,6 +1056,42 @@ fn parse_selection(bytes: &[u8]) -> Result<harw_protocol::uia::AssistantInstance
     Ok(selection)
 }
 
+#[cfg(feature = "onion")]
+fn refresh_personal_instance(
+    previous: &AssistantInstanceRef,
+    epoch: u64,
+) -> Result<AssistantInstanceRef, MobileError> {
+    let next = NonZeroU64::new(epoch)
+        .filter(|epoch| *epoch >= previous.coordinator.epoch)
+        .ok_or_else(unavailable)?;
+    let mut expected = previous.clone();
+    expected.coordinator.epoch = next;
+    Ok(expected)
+}
+
+#[cfg(feature = "onion")]
+fn activity_status_progresses(
+    previous: &AssistantJobStatusReply,
+    next: &AssistantJobStatusReply,
+) -> bool {
+    next.job_revision > previous.job_revision
+        || (next.job_revision == previous.job_revision
+            && next.state == previous.state
+            && next.updated_at == previous.updated_at
+            && next.result == previous.result)
+}
+
+#[cfg(feature = "onion")]
+fn parse_activity_reference(bytes: &[u8]) -> Result<AssistantJobStatusRequest, MobileError> {
+    if bytes.is_empty() || bytes.len() > MAX_SELECTION_BYTES {
+        return Err(unavailable());
+    }
+    let request: AssistantJobStatusRequest =
+        serde_json::from_slice(bytes).map_err(|_| unavailable())?;
+    request.validate().map_err(|_| unavailable())?;
+    Ok(request)
+}
+
 fn unavailable() -> MobileError {
     MobileError::Denied { detail: "Personal UIA read unavailable".into() }
 }
@@ -607,4 +1119,163 @@ mod tests {
         assert!(parse_selection(&serde_json::to_vec(&wire)?).is_err());
         Ok(())
     }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn personal_activity_import_is_bounded_and_does_not_accept_a_displayed_status()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut wire = serde_json::json!({
+            "instance": {
+                "key": { "scope": {
+                    "issuer": "issuer", "issuer_key_fingerprint": vec![1; 32],
+                    "tenant": "tenant", "user_id": "owner"
+                }, "instance_id": "named" },
+                "coordinator": { "node": "coordinator", "key_fingerprint": vec![2; 32], "epoch": 1 }
+            },
+            "config_revision": 1, "trigger_id": "approved-trigger", "work_id": "real-work"
+        });
+        let imported = parse_activity_reference(&serde_json::to_vec(&wire)?)?;
+        assert_eq!(imported.work_id.as_str(), "real-work");
+        wire["state"] = serde_json::Value::String("running".into());
+        assert!(parse_activity_reference(&serde_json::to_vec(&wire)?).is_err());
+        assert!(parse_activity_reference(&vec![b' '; MAX_SELECTION_BYTES + 1]).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn personal_reauthorization_preserves_the_original_instance_and_rejects_old_epochs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wire = serde_json::json!({
+            "key": { "scope": {
+                "issuer": "issuer", "issuer_key_fingerprint": vec![1; 32],
+                "tenant": "tenant", "user_id": "owner"
+            }, "instance_id": "named" },
+            "coordinator": { "node": "coordinator", "key_fingerprint": vec![2; 32], "epoch": 5 }
+        });
+        let previous = parse_selection(&serde_json::to_vec(&wire)?)?;
+        let refreshed = refresh_personal_instance(&previous, 6)?;
+        assert!(refreshed.key == previous.key);
+        assert_eq!(
+            refreshed.coordinator.node.as_str(),
+            previous.coordinator.node.as_str()
+        );
+        assert_eq!(
+            refreshed.coordinator.key_fingerprint,
+            previous.coordinator.key_fingerprint
+        );
+        assert_eq!(refreshed.coordinator.epoch.get(), 6);
+        assert!(refresh_personal_instance(&previous, 4).is_err());
+        assert!(refresh_personal_instance(&previous, 0).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn selected_branch_uses_the_epoch_and_configuration_revision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wire = serde_json::json!({
+            "key": { "scope": {
+                "issuer": "issuer", "issuer_key_fingerprint": vec![1; 32],
+                "tenant": "tenant", "user_id": "owner"
+            }, "instance_id": "named" },
+            "coordinator": { "node": "coordinator", "key_fingerprint": vec![2; 32], "epoch": 5 }
+        });
+        let expected = parse_selection(&serde_json::to_vec(&wire)?)?;
+        let profile: ServerProfile = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "label": "fixture",
+            "server_node_id": "coordinator",
+            "server_public_key_hex": "fixture-pin"
+        }))?;
+        let saved = MobilePersonalUiaSelection {
+            profile: profile.clone(),
+            expected: expected.clone(),
+            config_revision: NonZeroU64::MIN,
+            definition: DefinitionRef {
+                id: "fixture".into(),
+                revision: NonZeroU64::MIN,
+                digest: harw_types::ContentDigest::of(b"definition"),
+            },
+            recovery_source: harw_types::ContentDigest::of(b"source"),
+            recovery_device: harw_types::ContentDigest::of(b"device"),
+        };
+        let selection = |expected: AssistantInstanceRef, config_revision| {
+            Arc::new(MobilePersonalUiaSelection {
+                profile: profile.clone(),
+                expected,
+                config_revision,
+                definition: saved.definition.clone(),
+                recovery_source: saved.recovery_source,
+                recovery_device: saved.recovery_device,
+            })
+        };
+
+        let after_reconnect = selection(expected.clone(), NonZeroU64::MIN);
+        assert!(saved.same_reference(after_reconnect));
+        let after_restart = selection(refresh_personal_instance(&expected, 6)?, NonZeroU64::MIN);
+        assert!(saved.same_instance(Arc::clone(&after_restart)));
+        assert!(saved.same_configuration(Arc::clone(&after_restart)));
+        assert!(!saved.same_reference(after_restart));
+        let after_model_change = selection(expected.clone(), NonZeroU64::new(2).ok_or("revision")?);
+        assert!(saved.same_instance(Arc::clone(&after_model_change)));
+        assert!(!saved.same_configuration(Arc::clone(&after_model_change)));
+        assert!(!saved.same_reference(after_model_change));
+        let mut wrong_pin = expected;
+        wrong_pin.coordinator.key_fingerprint = [3; 32];
+        assert!(!saved.same_configuration(selection(wrong_pin, NonZeroU64::MIN)));
+        Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn activity_result_cannot_change_without_a_new_job_revision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut wire = serde_json::json!({
+            "instance": {
+                "key": { "scope": {
+                    "issuer": "issuer", "issuer_key_fingerprint": vec![1; 32],
+                    "tenant": "tenant", "user_id": "owner"
+                }, "instance_id": "named" },
+                "coordinator": { "node": "coordinator", "key_fingerprint": vec![2; 32], "epoch": 1 }
+            },
+            "config_revision": 1, "trigger_id": "approved-trigger", "work_id": "real-work",
+            "job_revision": 3, "state": "completed", "updated_at": "2026-04-04T00:00:00Z",
+            "result": { "attempt_epoch": 1, "sequence": 1, "verified_criteria": 2, "requires_owner_acceptance": true }
+        });
+        let previous: AssistantJobStatusReply = serde_json::from_value(wire.clone())?;
+        wire["instance"]["coordinator"]["epoch"] = 2.into();
+        assert!(activity_status_progresses(
+            &previous,
+            &serde_json::from_value(wire.clone())?
+        ));
+        wire["result"]["verified_criteria"] = 3.into();
+        assert!(!activity_status_progresses(
+            &previous,
+            &serde_json::from_value(wire.clone())?
+        ));
+        wire["job_revision"] = 4.into();
+        assert!(activity_status_progresses(
+            &previous,
+            &serde_json::from_value(wire)?
+        ));
+        Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn busy_activity_and_conversation_limit_only_their_own_operations() -> Result<(), MobileError> {
+        let shared = Shared::default();
+        let activity = PersonalUiaLane::Activity.acquire(&shared)?;
+        assert!(matches!(PersonalUiaLane::Activity.acquire(&shared), Err(MobileError::Busy { .. })));
+        let chat = PersonalUiaLane::Conversation.acquire(&shared)?;
+        assert!(matches!(PersonalUiaLane::Conversation.acquire(&shared), Err(MobileError::Busy { .. })));
+        drop(activity);
+        let _next_activity = PersonalUiaLane::Activity.acquire(&shared)?;
+        assert!(PersonalUiaLane::Conversation.acquire(&shared).is_err());
+        drop(chat);
+        let _next_chat = PersonalUiaLane::Conversation.acquire(&shared)?;
+        Ok(())
+    }
+
 }

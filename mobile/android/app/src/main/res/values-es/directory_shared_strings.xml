@@ -73,6 +73,28 @@
     <string name="personal_uia_local_definitions">Definiciones de UIA locales</string>
     <string name="personal_uia_unnamed_local_definition">UIA local sin nombre</string>
     <string name="personal_uia_import_selection">Elegir referencia de UIA personal</string>
+    <string name="personal_uia_verify_saved">Verificar el asistente guardado %1$d</string>
+    <string name="personal_uia_distinct_saved">%1$s (selección %2$d)</string>
+    <string name="personal_uia_remove_selection">Quitar</string>
+    <string name="personal_uia_activity_import">Importar referencia del trabajo</string>
+    <string name="personal_uia_activity_check">Comprobar el estado del trabajo</string>
+    <string name="personal_uia_activity_checking">Comprobando el estado del trabajo…</string>
+    <string name="personal_uia_activity_failed_read">No se pudo verificar el estado del trabajo.</string>
+    <string name="personal_uia_activity_pending">Pendiente</string>
+    <string name="personal_uia_activity_ready">Listo</string>
+    <string name="personal_uia_activity_running">En ejecución</string>
+    <string name="personal_uia_activity_blocked">Bloqueado</string>
+    <string name="personal_uia_activity_completed">Completado</string>
+    <string name="personal_uia_activity_failed">Fallido</string>
+    <string name="personal_uia_activity_timed_out">Tiempo agotado</string>
+    <string name="personal_uia_activity_cancelled">Cancelado</string>
+    <string name="personal_uia_activity_updated">Actualizado %1$s</string>
+    <string name="personal_uia_activity_reauthorize">Volver a autorizar el trabajo guardado</string>
+    <string name="personal_uia_activity_verified_criteria">Criterios verificados: %1$d</string>
+    <string name="personal_uia_activity_owner_acceptance">En espera de la aprobación del propietario</string>
+    <string name="personal_uia_work_export">Exportar referencia del trabajo</string>
+    <string name="personal_uia_work_export_done">Referencia del trabajo guardada.</string>
+    <string name="personal_uia_work_export_failed">No se pudo exportar la referencia del trabajo.</string>
     <string name="personal_uia_requires_onion">Conéctate al perfil Onion guardado para verificar una UIA personal.</string>
     <string name="personal_uia_checking">Verificando la UIA seleccionada…</string>
     <string name="personal_uia_check_failed">No se pudo verificar la UIA seleccionada.</string>
@@ -102,4 +124,6 @@
     <string name="personal_uia_receipt_failed">No se pudo verificar el estado del mensaje.</string>
     <string name="personal_uia_receipt_forget">Olvidar el estado del mensaje</string>
     <string name="personal_uia_verify_again">Volver a verificar la selección</string>
+    <string name="personal_uia_reauthorize_selection_action">Volver a autorizar el asistente guardado tras el reinicio</string>
+    <string name="personal_uia_reauthorize_selection_note">Si el coordinador se reinició, esta acción restaura la selección y descarta cualquier recibo pendiente de la conexión anterior.</string>
 </resources>

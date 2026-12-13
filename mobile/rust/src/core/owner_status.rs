@@ -31,7 +31,14 @@ impl MobileCore {
                 }
                 profile.clone()
             };
-            self.require_owner_status_route(&profile).is_ok()
+            if self.require_static_owner_status(&profile).is_err() {
+                return false;
+            }
+            #[cfg(all(unix, feature = "android-vpn"))]
+            if crate::android_vpn_jni::hub_route(&profile).is_err() {
+                return false;
+            }
+            true
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -51,9 +58,7 @@ impl MobileCore {
         #[cfg(feature = "onion")]
         {
             let profile = ValidatedProfile::new(expected)?;
-            self.require_owner_status_route(&profile)?;
-            let status_route = self.shared.dialer.auxiliary_onion_route(&profile)
-                .map_err(|_| unavailable())?;
+            self.require_static_owner_status(&profile)?;
             let session = parse_session_id(session_id)?;
             let hub = profile.owner_status_hub.clone().ok_or_else(not_configured)?;
             let owner = profile.onion.as_ref().ok_or_else(not_configured)?.clone();
@@ -79,6 +84,11 @@ impl MobileCore {
                 let worker = view.worker.as_ref().ok_or_else(unopened)?;
                 (link, scope, worker.task.id(), worker.stop.clone(), view_scope)
             };
+            let status_route = self
+                .shared
+                .dialer
+                .auxiliary_onion_route(&profile)
+                .map_err(|_| unavailable())?;
             // Only one explicit status request per mobile core at a time.
             let slot = self.shared.owner_status_active
                 .get_or_init(|| Arc::new(Semaphore::new(1))).clone()
@@ -99,9 +109,11 @@ impl MobileCore {
                         && state.session(&session).ok().and_then(|view| view.worker.as_ref())
                             .is_some_and(|worker| worker.task.id() == attachment)
                 };
+                let visit = CancellationToken::new();
                 on_owner_status_route(
                     &status_route.lifetime,
                     [&stop, &scope, &attachment_stop, &view_scope],
+                    &visit,
                     async {
                         if !still_current() {
                             return Err(MobileError::Disconnected);
@@ -110,6 +122,8 @@ impl MobileCore {
                             .map_err(|_| unavailable())?;
                         let (owner_io, hub_io) = shared.dialer
                             .dial_owner_status_pair(&status_route, &owner, &hub.onion).await?;
+                        let owner_io = harw_onion::scope_onion_stream(owner_io, &visit);
+                        let hub_io = harw_onion::scope_onion_stream(hub_io, &visit);
                         if !still_current() {
                             return Err(MobileError::Disconnected);
                         }
@@ -158,9 +172,11 @@ impl MobileCore {
 async fn on_owner_status_route<T>(
     lifetime: &ChannelLiveness,
     stops: [&CancellationToken; 4],
+    visit: &CancellationToken,
     request: impl std::future::Future<Output = Result<T, MobileError>>,
 ) -> Result<T, MobileError> {
     let [link, profile, attachment, view] = stops;
+    let _close_streams = visit.clone().drop_guard();
     let result = tokio::select! {
         biased;
         () = lifetime.retired() => return Err(MobileError::Disconnected),
@@ -170,7 +186,7 @@ async fn on_owner_status_route<T>(
         () = view.cancelled() => return Err(MobileError::Disconnected),
         result = request => result,
     };
-    if lifetime.is_retired() {
+    if lifetime.is_retired() || stops.iter().any(|stop| stop.is_cancelled()) {
         return Err(MobileError::Disconnected);
     }
     result
@@ -178,17 +194,12 @@ async fn on_owner_status_route<T>(
 
 #[cfg(feature = "onion")]
 impl MobileCore {
-    fn require_owner_status_route(&self, profile: &ValidatedProfile) -> Result<(), MobileError> {
+    fn require_static_owner_status(&self, profile: &ValidatedProfile) -> Result<(), MobileError> {
         #[cfg(all(unix, feature = "android-vpn"))]
         {
             if self.shared.dialer.managed_for(profile, &self.local).is_some() {
                 return Err(MobileError::Denied {
                     detail: "Owner status is unavailable on the managed client route".into(),
-                });
-            }
-            if crate::android_vpn_jni::hub_is_held() {
-                return Err(MobileError::Denied {
-                    detail: "Owner status is unavailable on the protected VPN route".into(),
                 });
             }
         }
@@ -223,7 +234,34 @@ fn unavailable() -> MobileError {
 #[cfg(all(test, feature = "onion"))]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt as _;
     use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn owner_status_failure_closes_both_visit_streams_without_stopping_chat() {
+        let network = CancellationToken::new();
+        let vpn = CancellationToken::new();
+        let lifetime = ChannelLiveness::new(network.clone(), Some(vpn.clone()));
+        let chat = CancellationToken::new();
+        let visit = CancellationToken::new();
+        let (owner, _owner_peer) = tokio::io::duplex(16);
+        let (hub, _hub_peer) = tokio::io::duplex(16);
+        let mut owner = harw_onion::scope_onion_stream(Box::pin(owner), &visit);
+        let mut hub = harw_onion::scope_onion_stream(Box::pin(hub), &visit);
+        let result = on_owner_status_route(&lifetime, [&chat; 4], &visit, async {
+            Err::<(), _>(unavailable())
+        })
+        .await;
+        assert!(matches!(result, Err(MobileError::Session { .. })));
+        for result in [owner.write_all(b"owner").await, hub.write_all(b"hub").await] {
+            assert!(
+                matches!(result, Err(error) if error.kind() == std::io::ErrorKind::NotConnected)
+            );
+        }
+        assert!(!network.is_cancelled());
+        assert!(!vpn.is_cancelled());
+        assert!(!chat.is_cancelled());
+    }
 
     #[tokio::test]
     async fn owner_status_cancels_on_network_or_vpn_change_without_stopping_chat() {
@@ -232,6 +270,7 @@ mod tests {
             let vpn = CancellationToken::new();
             let lifetime = ChannelLiveness::new(network.clone(), Some(vpn.clone()));
             let chat = CancellationToken::new();
+            let visit = CancellationToken::new();
             let started = Notify::new();
             let update = async {
                 started.notified().await;
@@ -242,13 +281,14 @@ mod tests {
                 }
             };
             let (result, ()) = tokio::join!(
-                on_owner_status_route(&lifetime, [&chat; 4], async {
+                on_owner_status_route(&lifetime, [&chat; 4], &visit, async {
                     started.notify_one();
                     std::future::pending::<Result<(), MobileError>>().await
                 }),
                 update,
             );
             assert!(matches!(result, Err(MobileError::Disconnected)));
+            assert!(visit.is_cancelled());
             assert!(!chat.is_cancelled());
         }
     }

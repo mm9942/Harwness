@@ -226,6 +226,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onPause() {
         handledVolumeKeys.clear()
+        cloud.clearPersonalUiaNames()
         window.pauseRemoteTerminal(terminalPresentation)
         window.retireOperatorCommands()
         window.discardPreparedCloudFiles()
@@ -559,6 +560,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     @Composable
     private fun Workspace() {
         val cloudState by cloud.state.collectAsState()
+        val personalSelections by cloud.personalUiaSelections.collectAsState()
         var homeMenuExpanded by rememberSaveable { mutableStateOf(false) }
         val localState by onDevice.state.collectAsState()
         // Capture the concrete backend for this composition and its disposal callbacks.
@@ -877,6 +879,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 privateLibrary = canOpenAssistant,
                 localAssistant = canOpenAssistant,
                 canPrepareLocalChat = localState.canStartLocalChatHost(),
+                selectedPersonalUiaName = personalSelections.selected?.nameFor(personalUiaSource(cloudState)),
                 viewingLocal = viewLocal,
                 cloudLibrary = availableCloudLibrary != null, cloudFiles = fileOwner(),
                 operatorCommands = PinnedOnionAnchor.of(cloudState) != null,

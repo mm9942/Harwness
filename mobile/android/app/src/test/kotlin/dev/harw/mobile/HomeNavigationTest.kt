@@ -99,6 +99,14 @@ class HomeNavigationTest {
     }
 
     @Test
+    fun namedPersonalShortcutKeepsItsRouteAndRemainsSeparateFromThePrivateRoom() {
+        val cloud = homeShortcuts(true, true, false, viewingLocal = false, selectedPersonalUiaName = "Ari")
+        val local = homeShortcuts(true, true, false, localAssistant = true, selectedPersonalUiaName = "Ari")
+        assertEquals("Ari", cloud.single { it.action == HomeAction.PersonalUia }.displayName)
+        assertNull(local.single { it.action == HomeAction.LocalAssistant }.displayName)
+    }
+
+    @Test
     fun localUiaNamePresentationUsesTheNativeProjection() {
         val row = UiaProfile(id = "local-definition", name = "Ari 👩‍💻", active = true)
         assertEquals("Ari 👩‍💻", row.displayName("Unnamed"))
