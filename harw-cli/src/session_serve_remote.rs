@@ -1884,23 +1884,35 @@ mod tests {
         use std::{os::unix::fs::PermissionsExt as _, process::Command};
 
         const CHILD_ROOT: &str = "HARW_TEST_STALE_OWNER_HUB_ROOT";
+        const PREFIX: &str = "harw-owner-hub-fixture-";
         let test_name = format!("session_serve_remote::tests::{test_name}");
         const DONE: &str = "stale Owner Hub fixture completed";
         if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = Path::new(&root);
+            let credentials = std::env::var_os("CREDENTIALS_DIRECTORY")
+                .ok_or("missing private Owner Hub fixture credentials")?;
+            validate_owner_hub_fixture_root(root, Path::new(&credentials), PREFIX)?;
+            // Managed acceptance has multiple sequential cold Tor legs and
+            // a full Hub restart, unlike the one-shot static fixture.
+            let wall_seconds = match (managed, live) {
+                (true, _) => 900,
+                (false, true) => 420,
+                (false, false) => 30,
+            };
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()?
                 .block_on(async {
                     tokio::time::timeout(
-                        Duration::from_secs(if live { 420 } else { 30 }),
+                        Duration::from_secs(wall_seconds),
                         async {
                             #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
                             if managed {
-                                return managed_status_live::exercise(Path::new(&root)).await;
+                                return managed_status_live::exercise(root).await;
                             }
                             let _ = managed;
-                            run_stale_owner_hub_fixture(Path::new(&root), live).await
+                            run_stale_owner_hub_fixture(root, live).await
                         },
                     )
                     .await?
@@ -1909,8 +1921,9 @@ mod tests {
             return Ok(());
         }
 
-        let temp = tempfile::tempdir()?;
-        let credentials = temp.path().join("credentials");
+        let temp = tempfile::Builder::new().prefix(PREFIX).tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let credentials = root.join("credentials");
         private_dir(&credentials)?;
         let seed_file = credentials.join("harw-owner-observe-ml-dsa-65");
         fixture_key(&seed_file, &[31; 32])?;
@@ -1925,7 +1938,8 @@ mod tests {
                 "--nocapture",
             ])
             .env_clear()
-            .env(CHILD_ROOT, temp.path())
+            .current_dir(&root)
+            .env(CHILD_ROOT, &root)
             .env("CREDENTIALS_DIRECTORY", credentials)
             .output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1936,6 +1950,56 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr),
             )
             .into());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    fn validate_owner_hub_fixture_root(
+        root: &Path,
+        credentials: &Path,
+        prefix: &str,
+    ) -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if !root.is_absolute()
+            || root != std::env::current_dir()?.as_path()
+            || root != root.canonicalize()?.as_path()
+            || !root
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with(prefix))
+            || credentials != root.join("credentials")
+        {
+            return Err("Owner Hub fixture root must be selected by its test parent".into());
+        }
+        for directory in [root, credentials] {
+            let descriptor = harw_fsutil::open_dir_nofollow(directory)?;
+            let descriptor = std::fs::File::from(descriptor);
+            harw_fsutil::ensure_owned_directory(&descriptor)?;
+            if descriptor.metadata()?.permissions().mode() & 0o777 != 0o700 {
+                return Err("Owner Hub fixture directories must be private".into());
+            }
+        }
+        let mut entries = std::fs::read_dir(root)?;
+        if !matches!(entries.next().transpose()?, Some(entry) if entry.file_name() == "credentials")
+            || entries.next().is_some()
+        {
+            return Err("Owner Hub fixture refuses an existing test profile".into());
+        }
+        let mut entries = std::fs::read_dir(credentials)?;
+        let Some(entry) = entries.next().transpose()? else {
+            return Err("Owner Hub fixture credential is missing".into());
+        };
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if entry.file_name() != "harw-owner-observe-ml-dsa-65"
+            || entries.next().is_some()
+            || !metadata.is_file()
+            || metadata.permissions().mode() & 0o777 != 0o400
+            || metadata.len() != 32
+            || std::fs::read(entry.path())?.as_slice() != [31; 32]
+        {
+            return Err("Owner Hub fixture requires the synthetic process credential".into());
         }
         Ok(())
     }

@@ -550,10 +550,24 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         .await?;
         let (stop, task) = start_hub(link, source)?;
         drop(wait_for_fixture_onion(&onion.phone, &onion.hub_locator).await?);
-        reporter
-            .fixture_client()
-            .publish_owner_report_once(&placement, || async { true })
-            .await?;
+        // A phone-side readiness dial does not bootstrap the Owner's
+        // independent outbound Tor client. Only retry fixture setup reports.
+        let report_deadline = tokio::time::Instant::now() + BUILD;
+        tokio::time::timeout_at(report_deadline, async {
+            loop {
+                if reporter
+                    .fixture_client()
+                    .publish_owner_report_once(&placement, || async { true })
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await
+        .map_err(|_| "managed Owner report did not reach the fixture Hub")?;
         assert_eq!(
             client
                 .read_managed_owner_status(&profile, session.clone(), deadline(), &cancel)
