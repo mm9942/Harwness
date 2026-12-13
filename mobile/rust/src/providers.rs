@@ -1327,6 +1327,7 @@ impl ProviderStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::route_target_slot;
     use crate::secrets::test_support::MemoryKeystore;
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
