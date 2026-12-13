@@ -17,6 +17,8 @@ Owner goal: one or more independently persistent, user-defined personal UIAs vis
 The selected #178 tip contains exact #177 and entered #180 in signed merge `34724298`. The four plan documents are present at `ebd104fe`. The three-way merge of #179 from `530c0bda` produced 185 conflicting paths (110 content, 75 add/add). Full Git diffs of the source PR ranges count 392 / 178 / 156 paths and 66 direct overlaps. The path-overlap measure uses the PR bases. The conflict measure uses the actual merge base and includes divergent #179 ancestry.
 
 ## Plan compartments
+- [21-unified-endpoint-control-and-diagnostics.md](21-unified-endpoint-control-and-diagnostics.md): bidirectional authorized endpoint management, mobile remote diagnostics, independent capture/subscription leases and UIA incident investigation.
+- [22-assigned-uia-dod-and-decision-learning.md](22-assigned-uia-dod-and-decision-learning.md): optional DoD assistant assignment, incident orientation, decision preferences and independent authority.
 - [20-unified-delivery-ledger.md](20-unified-delivery-ledger.md): reconciled architecture decisions, implementation dependencies and release evidence.
 - [16-reflective-definition-and-user-learning.md](16-reflective-definition-and-user-learning.md): scoped reflection, field bindings and user understanding.
 - [17-multi-uia-fleet-and-cooperation.md](17-multi-uia-fleet-and-cooperation.md): independent persistent assistants, owner-managed groups and governed peer work.
