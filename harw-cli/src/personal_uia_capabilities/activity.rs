@@ -2,7 +2,8 @@
 
 use std::{fs::File, num::NonZeroU64, path::Path};
 
-use harw_job_runtime::{JobDisposition, JobState, StoredJob};
+use harw_job_runtime::{JobDisposition, JobOutcome, JobState, StoredJob};
+use harw_job_store::LEASE_EXPIRED_EXHAUSTED_REASON;
 use harw_protocol::uia::{
     AssistantInstanceRef, AssistantJobState, AssistantWorkDriverStatusReply,
     AssistantWorkDriverStatusRequest, CoordinatorRef,
@@ -19,6 +20,7 @@ use super::{DetachedOrigin, open_target, origin, owner_fingerprint};
 use crate::{cli::GlobalArgs, output::Printer};
 
 const ATTEMPT_EPOCH: u64 = 1;
+const RETIRED_FIRST_ATTEMPT_FENCE: u64 = ATTEMPT_EPOCH + 1;
 
 fn unavailable() -> HostError {
     HostError::NotFound
@@ -30,6 +32,7 @@ pub(crate) struct ApprovedWorkDriver {
     origin: DetachedOrigin,
     origin_member: VerifiedUserMembership,
     job: StoredJob,
+    attempt_epoch: u64,
     record: PersonalUiaRecord,
     admission: ContentDigest,
 }
@@ -64,10 +67,10 @@ impl ApprovedWorkDriver {
             || !matches!(job.scope.submitter(), ApprovalActor::Operator { id } if id == local.id())
             || job.job.retry.max_attempts != 1
             || job.job.attempts > 1
-            || job.lease_epoch > ATTEMPT_EPOCH
         {
             return Err(unavailable());
         }
+        let attempt_epoch = observation_attempt_epoch(&job).ok_or_else(unavailable)?;
         // Both independently persisted work-origin records are checked above.
         // Commit to the job creation and its exact execution policy, excluding
         // only lifecycle and lease renewal fields that are expected to move.
@@ -90,6 +93,7 @@ impl ApprovedWorkDriver {
             origin,
             origin_member: source_member,
             job,
+            attempt_epoch,
             record: record.clone(),
             admission: ContentDigest::of(&binding),
         })
@@ -153,12 +157,46 @@ impl ApprovedWorkDriver {
         let result = AssistantWorkDriverStatusReply {
             request: request.clone(),
             job_revision: self.job.revision,
-            attempt_epoch: self.job.lease_epoch,
+            attempt_epoch: self.attempt_epoch,
             state,
             updated_at: self.job.job.updated_at,
         };
         result.validate_for(request).map_err(|_| unavailable())?;
         Ok(result)
+    }
+}
+
+/// Cancellation or lease-expiry reconciliation advances the store fence
+/// while retiring the first attempt. Only the expected durable terminal
+/// transitions still describe that same attempt.
+fn observation_attempt_epoch(job: &StoredJob) -> Option<u64> {
+    if job.lease_epoch <= ATTEMPT_EPOCH {
+        return Some(job.lease_epoch);
+    }
+    if job.lease_epoch != RETIRED_FIRST_ATTEMPT_FENCE || job.lease.is_some() {
+        return None;
+    }
+    let completion = job
+        .completion
+        .as_ref()
+        .filter(|completion| completion.completed_at == job.job.updated_at)?;
+    match (
+        job.job.state,
+        job.job.attempts,
+        &completion.outcome,
+        &job.cancellation,
+    ) {
+        (JobState::Cancelled, 0, JobOutcome::Cancelled { reason }, Some(cancel))
+            if cancel.cancelled_at == completion.completed_at && &cancel.reason == reason =>
+        {
+            Some(ATTEMPT_EPOCH)
+        }
+        (JobState::Failed, 1, JobOutcome::Failed { reason }, None)
+            if reason == LEASE_EXPIRED_EXHAUSTED_REASON =>
+        {
+            Some(ATTEMPT_EPOCH)
+        }
+        _ => None,
     }
 }
 
@@ -215,7 +253,7 @@ mod tests {
         AssistantInstanceId, AssistantInstanceKey, AssistantScope, DefinitionRef,
     };
     use harw_session_host::uia_catalog::PersonalUiaModelRoute;
-    use harw_session_store::ClaimRequest;
+    use harw_session_store::{CancelRequest, ClaimRequest};
     use harw_tui::WorkDriverLaunchPhase;
     use harw_types::{DeviceId, ModelId, NodeId, ProviderId, SessionId, TenantId, WorkspaceId};
     use jiff::SignedDuration;
@@ -224,6 +262,17 @@ mod tests {
 
     #[test]
     fn personal_status_checks_the_durable_launch_and_same_job_attempt_across_reselection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        exercise_terminal_observation(AssistantJobState::Failed)
+    }
+
+    #[test]
+    fn personal_status_retains_the_original_attempt_after_running_job_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        exercise_terminal_observation(AssistantJobState::Cancelled)
+    }
+
+    fn exercise_terminal_observation(terminal_state: AssistantJobState)
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
@@ -400,6 +449,47 @@ mod tests {
             }
         }
         assert_eq!(jobs.get(&work_id)?.job.state, JobState::Running);
+
+        let terminal_at = claim.lease.expires_at;
+        if terminal_state == AssistantJobState::Cancelled {
+            let transition = jobs.cancel(
+                &work_id,
+                &CancelRequest {
+                    cancelled_at: terminal_at,
+                    cancelled_by: ApprovalActor::Operator {
+                        id: "fixture-operator".to_owned(),
+                    },
+                    reason: "stop fixture worker".to_owned(),
+                },
+            )?;
+            assert_eq!(transition.previous_state, JobState::Running);
+        } else {
+            let page = jobs.reconcile_expired(terminal_at, 1, None)?;
+            assert_eq!(page.expired.len(), 1);
+            assert_eq!(page.expired[0].work_id, work_id);
+            assert!(page.expired[0].retry_scheduled_for.is_none());
+        }
+        let terminal_row = jobs.get(&work_id)?;
+        assert_eq!(terminal_row.lease_epoch, RETIRED_FIRST_ATTEMPT_FENCE);
+        let mut unrelated_fence = terminal_row.clone();
+        unrelated_fence.lease_epoch += 1;
+        assert!(observation_attempt_epoch(&unrelated_fence).is_none());
+        let mut unverified_terminal = terminal_row.clone();
+        unverified_terminal.completion = None;
+        assert!(observation_attempt_epoch(&unverified_terminal).is_none());
+
+        // Both the original viewer and a freshly reauthorized viewer can
+        // read the same terminal row without changing the execution fence.
+        let final_original = recover()?.status(&request, terminal_at)?;
+        let final_repinned = recover()?.status(&repinned, terminal_at)?;
+        assert_eq!(final_original.state, terminal_state);
+        assert_eq!(final_original.attempt_epoch, observed.attempt_epoch);
+        assert_eq!(final_original.job_revision, terminal_row.revision);
+        assert_eq!(final_original.job_revision, final_repinned.job_revision);
+        assert_eq!(final_original.attempt_epoch, final_repinned.attempt_epoch);
+        assert!(final_repinned.follows(&expired));
+        assert!(final_repinned.follows(&final_original));
+        assert_eq!(jobs.get(&work_id)?, terminal_row);
         Ok(())
     }
 }
