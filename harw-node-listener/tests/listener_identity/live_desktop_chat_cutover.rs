@@ -34,6 +34,7 @@ use harw_session_remote::{
     ConnectCancellation, ConnectOptions, ConnectionProfile, OnionConnector, RemotePort,
 };
 use harw_session_store::{RecordKind, TranscriptRecord};
+use harw_session_ws::codec::{CloseReason, peer_close_error};
 use harw_types::{ItemId, ThreadRef};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
@@ -193,7 +194,7 @@ async fn chat_port(owner: &Arc<MountedRollover>, cancel: &ConnectCancellation) -
     Ok(RemotePort::from_rollover_session(connection, Arc::clone(owner)))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Tor reachability and two temporary real Arti publishers"]
 async fn desktop_chat_replays_only_unseen_transcript_after_signed_cutover() -> TestResult {
     exercise_signed_cutover(#[cfg(feature = "live-onion-terminal-rollover")] None).await
@@ -492,6 +493,13 @@ pub(super) async fn exercise_signed_cutover(
         Some(probe) => Some(probe.open(&owner, &cancel).await?),
         None => None,
     };
+    // The unmanaged wire must still answer immediately before the decision.
+    let before = tokio::time::timeout(RPC, predecessor_wire.list()).await??;
+    assert!(
+        before
+            .iter()
+            .any(|entry| entry.session_id == session.session_id)
+    );
     let decided_at_ms = now_ms()?;
     let drain_until_ms = decided_at_ms + 120_000;
     let decision = RouteDecision {
@@ -519,14 +527,17 @@ pub(super) async fn exercise_signed_cutover(
     assert!(primary_publication.is_live(), "the old publisher may still be draining");
     assert!(old.connection().route_retired(), "the old route was not retired locally");
     assert!(!old.connection().peer_revoked(), "locator retirement was misreported as device revocation");
-    assert!(matches!(
-        tokio::time::timeout(RPC, old_frames.next()).await?,
-        Err(harw_protocol::PortError::Transport(_))
-    ), "the retired attachment must fail before releasing any queued frame");
-    assert!(matches!(
-        tokio::time::timeout(RPC, old.list()).await?,
-        Err(harw_protocol::PortError::Transport(_))
-    ), "the retired Session carrier must reject requests locally");
+    let retired = harw_protocol::PortError::Transport("channel route retired".into());
+    assert_eq!(
+        tokio::time::timeout(RPC, old_frames.next()).await?.err(),
+        Some(retired.clone()),
+        "the retired attachment must fail before releasing any queued frame"
+    );
+    assert_eq!(
+        tokio::time::timeout(RPC, old.list()).await?.err(),
+        Some(retired),
+        "the retired Session carrier must reject requests locally"
+    );
     let stale_create = tokio::time::timeout(
         RPC,
         predecessor_wire.create(CreateParams {
@@ -535,9 +546,13 @@ pub(super) async fn exercise_signed_cutover(
         }),
     )
     .await?;
-    assert!(
-        stale_create.is_err(),
-        "the predecessor listener admitted a new session after Commit"
+    // EOF, a Tor failure or revocation cannot establish the listener fence.
+    assert_eq!(
+        stale_create.err(),
+        Some(peer_close_error(Some(
+            CloseReason::Draining.to_close_frame()
+        ))),
+        "the predecessor listener must reject new work with its drain verdict"
     );
     assert!(primary_publication.is_live());
 

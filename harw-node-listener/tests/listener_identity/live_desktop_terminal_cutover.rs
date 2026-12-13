@@ -186,7 +186,7 @@ pub(super) fn terminal_identity_current(
         && registry.enrolled_terminal_identity(identity)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Tor and a disposable non-root Linux VM launcher with delegated cgroup v2"]
 async fn desktop_terminal_recovers_only_the_original_open_on_the_signed_successor() -> TestResult {
     super::live_desktop_chat_cutover::exercise_signed_cutover(Some(Launcher::from_env()?)).await
