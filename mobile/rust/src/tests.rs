@@ -850,6 +850,29 @@ async fn network_available_never_lifts_revocation() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_link_observes_revocation_without_an_attachment_or_probe() -> TestResult {
+    let fixture = HostFixture::start().await?;
+    let core = &fixture.core;
+    core.connect(fixture.profile.clone())?;
+    let enrollment = core.enrollment();
+    fixture
+        .revoker
+        .invalidate_device_policy(&DeviceId::try_from_str("phone-device")?);
+
+    tokio::time::timeout(WAIT, async {
+        while core.status().phase != ConnectionPhase::Revoked {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    core.network_available()?;
+    assert_eq!(core.status().phase, ConnectionPhase::Revoked);
+    assert_eq!(core.status().next_retry_at_ms, None);
+    assert_eq!(core.enrollment(), enrollment);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn network_available_is_noop_when_disconnected() -> TestResult {
     let fixture = HostFixture::start().await?;
     let core = &fixture.core;

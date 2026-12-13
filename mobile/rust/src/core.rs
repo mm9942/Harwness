@@ -309,6 +309,9 @@ impl CoreState {
     /// Applies a revocation the link reported; returns whether it did.
     fn apply_pending_revocation(&mut self) -> bool {
         let revocation = self.link.as_ref().and_then(|link| {
+            if link.backend.peer_revoked() {
+                return Some(LinkIssue::revoked().detail);
+            }
             link.failure
                 .borrow()
                 .as_ref()
@@ -404,13 +407,11 @@ impl Link {
             },
         };
         match &error {
-            PortError::Transport(detail) if revoked_close(detail) => {
-                self.fail(LinkIssue::revoked());
-                return Err(MobileError::Revoked);
-            }
+            // A close revokes the bearer without resolving the outcome of an
+            // outstanding request. Keep the port's original delivery error.
+            _ if self.backend.peer_revoked() => self.fail(LinkIssue::revoked()),
             PortError::Transport(detail) => self.fail(LinkIssue::transport(detail.clone())),
             // A room-scoped membership denial does not revoke gateway login.
-            // Transport-confirmed revocation still takes the branch above.
             PortError::Revoked if revoke_link => self.fail(LinkIssue::revoked()),
             _ => {}
         }
@@ -2539,12 +2540,6 @@ fn dial_failure(error: &RemoteError) -> DialFailure {
     }
 }
 
-fn revoked_close(detail: &str) -> bool {
-    // RemoteConnection currently formats the authenticated close frame as
-    // Debug. Inspect the code field only, never the peer-supplied reason.
-    detail.starts_with("host closed the connection: Close(Some(CloseFrame { code: Library(4004),")
-}
-
 async fn monitor_connection(
     link: &Link,
     mut failure: watch::Receiver<Option<LinkIssue>>,
@@ -2554,6 +2549,7 @@ async fn monitor_connection(
         tokio::select! {
             biased;
             () = run.cancelled() => return None,
+            () = link.backend.wait_for_peer_revocation() => return Some(LinkIssue::revoked()),
             changed = failure.changed() => {
                 changed.ok()?;
                 if let Some(issue) = failure.borrow_and_update().clone() {
@@ -2876,7 +2872,7 @@ async fn drive_attachment(
             };
             let envelope = match frame {
                 Ok(Some(envelope)) => envelope,
-                Err(PortError::Transport(detail)) if revoked_close(&detail) => {
+                Err(PortError::Transport(_)) if link.backend.peer_revoked() => {
                     if let Some(log) = &attachment_lifetime { log.signal(StreamSignal::Revoked); }
                     link.fail(LinkIssue::revoked());
                     return;

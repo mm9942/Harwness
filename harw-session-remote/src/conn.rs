@@ -30,7 +30,7 @@ use std::future::{Future, poll_fn};
 use std::task::Poll;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::{SinkExt, StreamExt};
@@ -177,7 +177,7 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     next_id: AtomicU64,
-    peer_revoked: AtomicBool,
+    peer_revoked: CancellationToken,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -189,7 +189,7 @@ impl Shared {
         Self {
             state: Mutex::new(State::default()),
             next_id: AtomicU64::new(1),
-            peer_revoked: AtomicBool::new(false),
+            peer_revoked: CancellationToken::new(),
         }
     }
 
@@ -632,7 +632,13 @@ impl RemoteConnection {
     /// Request-specific domain errors do not revoke this bearer.
     #[must_use]
     pub fn peer_revoked(&self) -> bool {
-        self.shared.peer_revoked.load(Ordering::Acquire)
+        self.shared.peer_revoked.is_cancelled()
+    }
+
+    /// Wait for an authenticated WebSocket revocation close on this bearer.
+    /// Domain errors, EOF and local retirement leave this signal unset.
+    pub async fn wait_for_peer_revocation(&self) {
+        self.shared.peer_revoked.cancelled().await;
     }
 
     /// Whether this carrier's exact platform route has expired.
@@ -840,7 +846,7 @@ where
                         if frame.as_ref().is_some_and(|frame|
                             u16::from(frame.code) == harw_session_ws::codec::CloseReason::Revoked.code())
                         {
-                            task_shared.peer_revoked.store(true, Ordering::Release);
+                            task_shared.peer_revoked.cancel();
                         }
                         break peer_close_error(frame);
                     }
@@ -1460,7 +1466,10 @@ mod tests {
         let first = connection.request("dod.snapshot", Value::Null, Effect::None).await;
         assert!(matches!(first, Err(PortError::Revoked)));
         assert!(!connection.peer_revoked());
-        let second = connection.request("dod.snapshot", Value::Null, Effect::None).await;
+        let (second, ()) = tokio::join!(
+            connection.request("dod.snapshot", Value::Null, Effect::None),
+            connection.wait_for_peer_revocation(),
+        );
         assert!(matches!(second, Err(PortError::Transport(_))));
         assert!(connection.peer_revoked());
         task.await??;

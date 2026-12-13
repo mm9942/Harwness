@@ -1038,6 +1038,35 @@ async fn retirement_stops_a_private_reply_already_blocked_on_io() -> TestResult 
 }
 
 #[tokio::test]
+async fn revocation_before_the_first_send_poll_reports_the_close_code() -> TestResult {
+    let (server, client) = tokio::io::duplex(8192);
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let (retirement, retired) = watch::channel(None);
+    let mut shutdown = std::pin::pin!(std::future::ready(CloseReason::Revoked));
+
+    let result = super::send(
+        &mut server,
+        Ok(Message::Text("private reply".into())),
+        Duration::from_secs(2),
+        None,
+        &retirement,
+        shutdown.as_mut(),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(ConnectionEnd::Closed(CloseReason::Revoked))
+    ));
+    assert_eq!(*retired.borrow(), Some(CloseReason::Revoked));
+    assert!(matches!(
+        client.next().await,
+        Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == CloseReason::Revoked.code()
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_private_reply_never_flushes_retained_payload() -> TestResult {
     use std::{future::{Future as _, poll_fn}, task::Poll};
     use super::PrivateResponseGuard;
