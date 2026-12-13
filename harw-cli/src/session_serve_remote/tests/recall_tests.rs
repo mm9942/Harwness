@@ -69,7 +69,9 @@ const TOR_STEP: Duration = Duration::from_secs(60);
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires live Tor for production Client Onion admission"]
 async fn live_onion_personal_submit_only_discloses_the_exact_approved_recall() -> TestResult {
-    tokio::time::timeout(Duration::from_secs(720), run_fixture()).await?
+    // The complete ceremony includes several multi-device joins. Keep their
+    // state off the test thread stack in debug builds.
+    tokio::time::timeout(Duration::from_secs(720), Box::pin(run_fixture())).await?
 }
 
 async fn run_fixture() -> TestResult {
@@ -145,7 +147,7 @@ async fn run_fixture() -> TestResult {
         )
         .await?)
     };
-    let mut ingress = Some(start().await?);
+    let mut ingress = Some(Box::pin(start()).await?);
     let result = async {
         let epoch = RecordStore::new(&remote.join("host")).durable_epoch()?;
         let instance = AssistantInstanceRef {
@@ -200,7 +202,7 @@ async fn run_fixture() -> TestResult {
             APPROVED_BODY,
             &processor,
         )?;
-        exercise_ingress(
+        Box::pin(exercise_ingress(
             root.path(),
             &mut ingress,
             &gateway,
@@ -229,7 +231,7 @@ async fn run_fixture() -> TestResult {
                 Ok(())
             },
             start,
-        )
+        ))
         .await
     }
     .await;
@@ -491,7 +493,8 @@ async fn exercise_ingress(
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
-        persona::exercise_admission(persona::AdmissionFixture {
+        drop(different_owner);
+        Box::pin(persona::exercise_admission(persona::AdmissionFixture {
             root,
             owner_device: &phone.id,
             instance,
@@ -500,8 +503,9 @@ async fn exercise_ingress(
             other_device: &mut different_device,
             requests: &mut requests,
             cancel: &cancel,
-        })
+        }))
         .await?;
+        drop(different_device);
 
         correction::commit(
             root,
@@ -552,6 +556,7 @@ async fn exercise_ingress(
             .presentation(instance, &cancel)
             .await?;
         let original_scope = original_presentation.receipt_recovery_scope()?;
+        drop(original_presentation);
         let intent = authorized.prepare_submit(instance, revision, RECALL)?;
         let receipt = intent.receipt_handle();
         // Keep only what Android seals before dispatch. The fixture observes
@@ -578,15 +583,12 @@ async fn exercise_ingress(
         let origin = connector(phone)?;
         let peer = connector(second_phone)?;
         let outsider = connector(other_owner)?;
-        let (receipt_reader, origin_history, peer_history, outsider_history) = tokio::try_join!(
-            origin.connect_assistant_submit_status(&profile, &cancel),
-            origin.connect_assistant_history(&profile, &cancel),
-            peer.connect_assistant_history(&profile, &cancel),
-            outsider.connect_assistant_history(&profile, &cancel),
-        )?;
-        for reader in [&origin_history, &peer_history, &outsider_history] {
-            assert_eq!(reader.coordinator_epoch(), instance.coordinator.epoch.get());
-        }
+        // A keeps the foreground conversation for the processor-change
+        // checks below. Its second slot is shared sequentially by the
+        // receipt lookup and read-only history, just as on a handset.
+        let receipt_reader = origin
+            .connect_assistant_submit_status(&profile, &cancel)
+            .await?;
         let recovered = receipt_reader
             .lookup_receipt(instance, revision, &receipt, &cancel)
             .await?;
@@ -596,6 +598,15 @@ async fn exercise_ingress(
                 if user == user_message && assistant == assistant_message,
         ));
 
+        drop(receipt_reader);
+        let (peer_history, outsider_history) = tokio::try_join!(
+            peer.connect_assistant_history(&profile, &cancel),
+            outsider.connect_assistant_history(&profile, &cancel),
+        )?;
+        let origin_history = origin.connect_assistant_history(&profile, &cancel).await?;
+        for reader in [&origin_history, &peer_history, &outsider_history] {
+            assert_eq!(reader.coordinator_epoch(), instance.coordinator.epoch.get());
+        }
         let limit = NonZeroU16::new(2).ok_or("invalid fixture history page size")?;
         let (origin_page, peer_page) = tokio::try_join!(
             origin_history.history(instance, revision, None, limit, &cancel),
@@ -645,18 +656,7 @@ async fn exercise_ingress(
             Err(mpsc::error::TryRecvError::Empty)
         ));
         let head = harw_session_store::head(transcripts, &record.canonical_session)?;
-        drop((
-            authorized,
-            different_device,
-            different_owner,
-            original_presentation,
-        ));
-        drop((
-            receipt_reader,
-            origin_history,
-            peer_history,
-            outsider_history,
-        ));
+        drop((authorized, origin_history, peer_history, outsider_history));
         receipt.purge();
         *intake.lock().map_err(|_| "fixture routing lock poisoned")? = None;
         ingress
@@ -664,7 +664,7 @@ async fn exercise_ingress(
             .ok_or("initial gateway missing")?
             .shutdown()
             .await;
-        *ingress = Some(restart().await?);
+        *ingress = Some(Box::pin(restart()).await?);
         let restarted = ingress.as_ref().ok_or("restarted gateway missing")?;
         let epoch = NonZeroU64::new(restarted.host.epoch()).ok_or("invalid restarted epoch")?;
         assert!(epoch > instance.coordinator.epoch);
@@ -685,8 +685,8 @@ async fn exercise_ingress(
         assert_eq!(a_selected.config_revision, revision);
         assert_eq!(b_selected.config_revision, revision);
         assert_eq!(b_selected.display_name, persona::REVISION_ONE_NAME);
-        // Presentation projects only Discover on this lane. Confirm B's own
-        // read and send rights with its separate conversation negotiation.
+        // Presentation projects only Discover on this lane. Confirm that B
+        // can still read but can no longer submit on a separate visit.
         let mut b_conversation = peer
             .connect_assistant_conversation(&profile, &cancel)
             .await?;
@@ -715,6 +715,7 @@ async fn exercise_ingress(
             revision,
             &serde_json::to_vec(&b_fixture)?,
         )?;
+        drop((a_presentation, b_presentation, b_conversation));
         let (a_status, b_status) = tokio::try_join!(
             origin.connect_assistant_submit_status(&profile, &cancel),
             peer.connect_assistant_submit_status(&profile, &cancel),
@@ -743,6 +744,7 @@ async fn exercise_ingress(
                 .await,
             Err(PortError::NotFound),
         ));
+        drop((a_status, b_status));
         assert!(!wrong_message.is_recoverable());
         assert!(!a_historical.has_owner_work_reference());
         assert!(a_historical.export_owner_work_reference().is_err());

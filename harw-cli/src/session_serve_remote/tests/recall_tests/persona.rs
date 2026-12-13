@@ -82,17 +82,27 @@ pub(super) async fn owner_cli(home: &Path, device: &NodeId, action: &[&str]) -> 
         "--device",
         device.as_str(),
     ];
-    let cli = crate::cli::Cli::try_parse_from(args.into_iter().chain(action.iter().copied()))?;
-    let Some(crate::cli::Command::Uia {
-        action: crate::cli::UiaAction::Persona(args),
-    }) = cli.command
-    else {
-        return Err("test command did not resolve to owner Persona consent".into());
-    };
-    Ok(tokio::task::spawn_blocking(move || {
-        crate::personal_uia_memory::run_persona_json(&cli.global, args)
+    let argv: Vec<String> = args
+        .into_iter()
+        .chain(action.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    // Parse the full CLI on the blocking pool too. Building its entire
+    // command tree on top of the nested Tor futures overflows a debug test.
+    tokio::task::spawn_blocking(move || -> TestResult<Value> {
+        let cli = crate::cli::Cli::try_parse_from(argv)?;
+        let Some(crate::cli::Command::Uia {
+            action: crate::cli::UiaAction::Persona(args),
+        }) = cli.command
+        else {
+            return Err("test command did not resolve to owner Persona consent".into());
+        };
+        Ok(crate::personal_uia_memory::run_persona_json(
+            &cli.global,
+            args,
+        )?)
     })
-    .await??)
+    .await?
 }
 
 pub(super) struct AdmissionFixture<'a> {
