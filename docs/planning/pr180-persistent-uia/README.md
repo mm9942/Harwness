@@ -62,6 +62,8 @@ The selected #178 tip contains exact #177 and entered #180 in signed merge `3472
 5. Every new wire feature is optional/negotiated; old clients/servers remain compatible. Private local model never silently falls back to cloud. Existing Beta update signing and storage migration remain intact.
 
 ## Implementation ledger
+
+Start integrated acceptance with the [working assistant walkthrough](v0-walkthrough.md). The [29 acceptance cases](20a-acceptance.md) distinguish source, fixtures and actual delivery on one revision. Use the [isolated VM procedure](vm-walkthrough.md) for AC-18–23.
 - [x] Retrieve PR metadata, compare ancestry, retrieve full PR path lists, inspect exact latest commit diffs and targeted source contracts.
 - [x] Start integration branch at pinned #178 HEAD (includes #177).
 - [x] Add source closeout criteria and record the full merge preview.
