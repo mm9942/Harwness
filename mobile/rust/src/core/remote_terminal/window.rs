@@ -434,7 +434,22 @@ async fn send_while_focused(
 #[derive(Debug, PartialEq, Eq)]
 enum FrameAfterEvent {
     Coalesce,
+    CheckEcho,
     PublishNow,
+}
+
+// A receipt may share a socket read with its PTY output. Check once before
+// a due frame or the next FIFO command can start a backpressured write.
+// Never wait for an echo: the remote application may have disabled it.
+async fn ready_after_receipt(
+    retired: impl Future<Output = ()>,
+    event: impl Future<Output = Result<TerminalEvent>>,
+) -> Result<Option<TerminalEvent>> {
+    tokio::select! { biased;
+        () = retired => Err(Error::Unknown),
+        event = event => event.map(Some),
+        () = std::future::ready(()) => Ok(None),
+    }
 }
 
 fn frame_after_event(
@@ -453,7 +468,7 @@ fn frame_after_event(
                 echo.pop_front();
             }
             echo.push_back(now + ECHO_WINDOW);
-            FrameAfterEvent::Coalesce
+            FrameAfterEvent::CheckEcho
         }
         TerminalEvent::OutputGap { .. } => {
             echo.clear();
@@ -929,19 +944,45 @@ impl Worker {
                         }
                         TerminalIo::Event(event) => {
                             prefer_event = false;
-                            let event = event?;
-                            let frame =
-                                frame_after_event(&mut self.input_echo, &event, Instant::now());
-                            if self.update(event)? { return Ok(()); }
-                            if frame == FrameAfterEvent::PublishNow {
-                                // Publish the echo or display boundary before a
-                                // queued write can wait on transport backpressure.
-                                self.dirty = false;
-                                self.publish(true);
-                                render.reset();
+                            if self.handle_event(event?, &mut render).await? {
+                                return Ok(());
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    async fn handle_event(
+        &mut self,
+        mut event: TerminalEvent,
+        render: &mut tokio::time::Interval,
+    ) -> Result<bool> {
+        loop {
+            let frame = frame_after_event(&mut self.input_echo, &event, Instant::now());
+            if self.update(event)? {
+                return Ok(true);
+            }
+            match frame {
+                FrameAfterEvent::Coalesce => return Ok(false),
+                FrameAfterEvent::PublishNow => {
+                    self.dirty = false;
+                    self.publish(true);
+                    render.reset();
+                    return Ok(false);
+                }
+                FrameAfterEvent::CheckEcho => {
+                    // Each repeat consumes a pending input receipt. The in-flight
+                    // limit bounds this loop even if several receipts arrive together.
+                    let Some(next) = ready_after_receipt(self.control.retired(), async {
+                        self.connection.next_event().await.map_err(Error::from)
+                    })
+                    .await?
+                    else {
+                        return Ok(false);
+                    };
+                    event = next;
                 }
             }
         }
@@ -1437,9 +1478,67 @@ mod tests {
         assert_eq!(outcome, Err(Error::Unknown));
     }
 
+    #[tokio::test]
+    async fn buffered_pty_echo_can_publish_before_the_next_queued_key() {
+        use std::future::{pending, ready};
+
+        let (sender, mut inbox) = mpsc::channel(1);
+        assert!(
+            sender
+                .try_send(Command::Input {
+                    lease: 1,
+                    epoch: 1,
+                    bytes: vec![b'b'],
+                    keyboard: true,
+                })
+                .is_ok()
+        );
+        let receipt = TerminalEvent::InputConsumed {
+            offset: 1,
+            bytes: 1,
+        };
+        let mut echo = VecDeque::new();
+        let now = Instant::now();
+        assert_eq!(
+            frame_after_event(&mut echo, &receipt, now),
+            FrameAfterEvent::CheckEcho
+        );
+        let output = TerminalEvent::Output(harwness_sdk::TerminalOutput::new(0, vec![b'a']));
+        let event = tokio::select! { biased;
+            next = ready_after_receipt(pending(), ready(Ok(output))) => next.unwrap().unwrap(),
+            _ = inbox.recv() => panic!("a ready echo was deferred behind a queued write"),
+        };
+        assert_eq!(
+            frame_after_event(&mut echo, &event, now),
+            FrameAfterEvent::PublishNow
+        );
+        assert!(matches!(
+            next_terminal_io(Some(&mut inbox), pending(), false).await,
+            TerminalIo::Command(Some(Command::Input { bytes, .. })) if bytes == b"b"
+        ));
+    }
+
+    #[tokio::test]
+    async fn echo_check_never_waits_or_reads_after_retirement() {
+        use std::future::{pending, ready};
+
+        let empty = tokio::select! { biased;
+            result = ready_after_receipt(pending(), pending()) => result,
+            () = ready(()) => panic!("checking for an echo blocked the next turn"),
+        };
+        assert!(matches!(empty, Ok(None)));
+        let result = ready_after_receipt(ready(()), async {
+            panic!("a retired terminal must not poll the socket")
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Unknown)));
+        let error = ready_after_receipt(pending(), ready(Err(Error::GrantRequired))).await;
+        assert!(matches!(error, Err(Error::GrantRequired)));
+    }
+
     #[test]
     fn consecutive_receipts_give_separate_echo_frames_low_latency() {
-        use FrameAfterEvent::{Coalesce, PublishNow};
+        use FrameAfterEvent::{CheckEcho, Coalesce, PublishNow};
 
         let output = TerminalEvent::Output(harwness_sdk::TerminalOutput::new(0, vec![b'x']));
         let receipt = |offset, bytes| TerminalEvent::InputConsumed { offset, bytes };
@@ -1451,7 +1550,10 @@ mod tests {
         assert_eq!(frame_after_event(&mut echo, &output, now), Coalesce);
 
         for offset in 1..=2 {
-            assert_eq!(frame_after_event(&mut echo, &receipt(offset, 1), now), Coalesce);
+            assert_eq!(
+                frame_after_event(&mut echo, &receipt(offset, 1), now),
+                CheckEcho
+            );
         }
         assert_eq!(frame_after_event(&mut echo, &output, now), PublishNow);
         assert_eq!(frame_after_event(&mut echo, &output, now), PublishNow);
@@ -1469,7 +1571,7 @@ mod tests {
 
     #[test]
     fn delayed_pty_echo_bypasses_the_frame_timer() {
-        use FrameAfterEvent::{Coalesce, PublishNow};
+        use FrameAfterEvent::{CheckEcho, Coalesce, PublishNow};
 
         let now = Instant::now();
         let mut echo = VecDeque::new();
@@ -1478,7 +1580,7 @@ mod tests {
             bytes: 1,
         };
         let output = TerminalEvent::Output(harwness_sdk::TerminalOutput::new(0, vec![b'x']));
-        assert_eq!(frame_after_event(&mut echo, &receipt, now), Coalesce);
+        assert_eq!(frame_after_event(&mut echo, &receipt, now), CheckEcho);
         let arrival = now + Duration::from_millis(80);
         assert_eq!(frame_after_event(&mut echo, &output, arrival), PublishNow);
         assert_eq!(frame_after_event(&mut echo, &output, arrival), Coalesce);
