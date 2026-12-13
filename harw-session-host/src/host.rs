@@ -1044,6 +1044,22 @@ fn revoked_frame(_: &SessionId) -> SessionFrame {
 }
 
 impl HostInner {
+    // A competing epoch writer makes this request retryable. Only a
+    // different published epoch retires the host's approval authority.
+    fn with_approval_epoch<T>(
+        &self,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.records
+            .try_with_current_durable_epoch(|current| {
+                if current.get() != self.epoch {
+                    return Err(HostError::Revoked);
+                }
+                effect()
+            })?
+            .ok_or_else(|| HostError::Busy("approval epoch is being updated".into()))?
+    }
+
     fn with_current_human<T>(&self, identity: &ClientIdentity, effect: impl FnOnce() -> T) -> Option<T> {
         let _decision = self.human_decision.lock().ok()?;
         if identity.principal.kind() != harw_types::PrincipalKind::Human
@@ -2004,9 +2020,13 @@ fn expire_parked_approval(
     if !state.parked || state.approval_deadline.is_none()
         || state.record.state.is_terminal() || host.is_draining()
         || !state.driver_approval.as_ref().is_some_and(|pending| same_approval(pending, request))
-        || !host.approvals.expire(&slot.id, request, now)?
     {
         return Ok(false);
+    }
+    match host.with_approval_epoch(|| host.approvals.expire(&slot.id, request, now)) {
+        Ok(true) => {}
+        Ok(false) | Err(HostError::Revoked) => return Ok(false),
+        Err(error) => return Err(error),
     }
     state.approval_deadline = None;
     state.publish(&slot.id, SessionFrame::ApprovalResolved {
@@ -3010,9 +3030,16 @@ impl HostConnection {
             });
             let mut pending = Vec::new();
             for request in replay.requests {
-                let waiting_turn = state.parked && state.driver_approval.as_ref()
+                let driver_request = state
+                    .driver_approval
+                    .as_ref()
                     .is_some_and(|active| active.id == request.id);
-                if waiting_turn || self.host.tools.is_approval_waiting(&request.id) {
+                if driver_request && state.record.state.is_terminal() {
+                    continue;
+                }
+                if (state.parked && driver_request)
+                    || self.host.tools.is_approval_waiting(&request.id)
+                {
                     pending.push(control(SessionFrame::ApprovalRequested(request)));
                 } else if !state.arbiter.is_running() {
                     match self.host.approvals.is_pending_hosted_turn(&slot.id, &request.id) {
@@ -3030,7 +3057,7 @@ impl HostConnection {
                 .from
                 .filter(|c| c.generation == generation)
                 .map(|c| c.live);
-            if state.ring.active_turn().is_some() {
+            if !state.record.state.is_terminal() && state.ring.active_turn().is_some() {
                 let resumed = live_from.and_then(|live| state.ring.since(live)).is_some_and(|frames| {
                     queue.try_attach(frames.into_iter().map(|(live, frame)| FrameEnvelope {
                         session_id: slot.id.clone(),
@@ -3505,6 +3532,13 @@ impl HostConnection {
         &self,
         params: &ApprovalRespondParams,
     ) -> Result<(RespondResult, Option<Arc<Slot>>), HostError> {
+        // Serialize the last authorization decision and durable response
+        // with host device revocation and connection policy invalidation.
+        let _decision = self
+            .host
+            .human_decision
+            .lock()
+            .map_err(|_| HostError::Storage("human authority gate unavailable".into()))?;
         let granted = self.granted()?;
         // R18: approvals ask a human. An agent principal never resolves
         // one, not even with the `approve` cap (it could approve its own
@@ -3523,6 +3557,9 @@ impl HostConnection {
         let driver_request = state.driver_approval.as_ref().is_some_and(|request| {
             request.id == params.request_id
         });
+        if driver_request && state.record.state.is_terminal() {
+            return Ok((RespondResult::Expired, None));
+        }
         if driver_request && !state.parked {
             return Err(HostError::Busy("The turn is still preparing the request".into()));
         }
@@ -3536,13 +3573,16 @@ impl HostConnection {
         {
             return Err(HostError::Protocol("approval timeout is host-managed".into()));
         }
-        let outcome = self.host.approvals.resolve(
-            &params.request_id,
-            params.decision,
-            params.reason.clone(),
-            &self.identity.actor,
-            jiff::Timestamp::now(),
-        )?;
+        self.require_transport_admission()?;
+        let outcome = self.host.with_approval_epoch(|| {
+            self.host.approvals.resolve(
+                &params.request_id,
+                params.decision,
+                params.reason.clone(),
+                &self.identity.actor,
+                jiff::Timestamp::now(),
+            )
+        })?;
         let result = match outcome {
             ResolveOutcome::Resolved => {
                 // A gateway tool approval wakes its waiting call, never a

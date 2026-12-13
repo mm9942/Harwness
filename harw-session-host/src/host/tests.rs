@@ -801,7 +801,8 @@ async fn expired_parked_approval_resumes_once_and_rejects_late_answers() -> Test
 #[tokio::test]
 async fn restart_expires_only_the_unresumable_hosted_turn_approval() -> TestResult {
     let fx = fixture_with(|driver| driver.park = true)?;
-    let identity = local(1, PermissionTier::Operator);
+    let tenant = TenantId::try_from_str("approval-owner")?;
+    let identity = scoped(1, PermissionTier::Operator, &tenant);
     let first = connect(&fx.host, identity.clone()).await?;
     let session = first.create(CreateParams::default()).await?.session_id;
     let (_, mut frames) = first.attach(attach(&session, None)).await?;
@@ -813,13 +814,23 @@ async fn restart_expires_only_the_unresumable_hosted_turn_approval() -> TestResu
     let mut external = orphan.clone();
     external.id = ApprovalId::new();
     external.work_id = WorkId::new();
+    let question = serde_json::json!({"questions": [{
+        "question": "Which report?",
+        "options": [{"label": "Daily"}, {"label": "Weekly"}]
+    }]});
+    external.kind = ApprovalKind::DynamicTool {
+        turn_id: external.kind.turn_id().clone(),
+        tool_name: "ask_user".into(),
+        arguments: question.clone(),
+    };
     let mut legacy = orphan.clone();
     legacy.id = ApprovalId::new();
     legacy.work_id = WorkId::new();
+    legacy.kind = external.kind.clone();
     let root = fx._dir.path();
     let durable = crate::DurableApprovals::open(root)?;
-    durable.issue(&session, &orphan, &identity.actor, None)?;
-    durable.issue(&session, &external, &identity.actor, None)?;
+    durable.issue(&session, &orphan, &identity.actor, Some(tenant.clone()))?;
+    durable.issue(&session, &external, &identity.actor, Some(tenant.clone()))?;
     let store = harw_session_store::ApprovalStore::new(root);
     store.mark_hosted_turn(&session, &ItemId::try_from_str(orphan.id.as_str())?)?;
     store.issue_with_payload(&harw_session_store::ApprovalRecord {
@@ -828,43 +839,107 @@ async fn restart_expires_only_the_unresumable_hosted_turn_approval() -> TestResu
         call_id: harw_types::ToolCallId::new(),
         actor: identity.actor.clone(),
         issued_at: legacy.requested_at,
-        tenant: None,
+        tenant: Some(tenant.clone()),
     }, &serde_json::to_value(&legacy)?)?;
     drop(frames);
-    drop(first);
 
     let restarted_driver = Arc::new(FakeDriver::new(
         Arc::clone(&fx.driver.transcripts), Arc::new(MemoryApprovals::new()),
     ));
     let second = SessionHost::open(
         HostConfig::new(root.to_path_buf()),
-        restarted_driver,
+        Arc::clone(&restarted_driver) as Arc<dyn TurnDriver>,
         Arc::clone(&fx.driver.transcripts) as Arc<dyn crate::replay::TranscriptSource>,
         Arc::new(crate::DurableApprovals::open(root)?),
     )?;
     let client = connect(&second, identity).await?;
+    let observer = connect(&second, scoped(2, PermissionTier::Observer, &tenant)).await?;
+    let foreign_tenant = TenantId::try_from_str("other-tenant")?;
+    let foreign = connect(&second, scoped(3, PermissionTier::Operator, &foreign_tenant)).await?;
+    assert!(matches!(foreign.attach(attach(&session, None)).await, Err(PortError::NotFound)));
     let (ack, mut frames) = client.attach(attach(&session, None)).await?;
     assert_eq!(ack.session.state, HostedState::Interrupted);
     let mut replayed = Vec::new();
     loop {
         match next_frame(&mut frames).await?.frame {
-            SessionFrame::ApprovalRequested(request) => replayed.push(request.id),
+            SessionFrame::ApprovalRequested(request) => replayed.push(request),
             SessionFrame::Presence { .. } => break,
             _ => {}
         }
     }
-    assert_eq!(replayed, vec![external.id.clone()]);
+    assert_eq!(replayed.len(), 1);
+    let replayed = replayed.first().ok_or("durable question was not replayed")?;
+    assert_eq!(replayed.id, external.id);
+    assert_eq!(replayed.work_id, external.work_id);
+    assert_eq!(replayed.timeout_at, external.timeout_at);
+    assert_eq!(replayed.kind.question_arguments(), Some(&question));
 
     client.resume(session.clone()).await?;
     wait_idle(&client, &session).await?;
+    let answer = serde_json::json!({"answers": [{"question": "Which report?", "selected": ["Weekly"]}]}).to_string();
     let approve = |request_id| ApprovalRespondParams {
         request_id,
         decision: ReviewDecision::Approved,
-        reason: None,
+        reason: Some(answer.clone()),
     };
+    // Even if a replaced listener still has a parked continuation in memory,
+    // it can no longer resolve the request under the previous host epoch.
+    assert!(matches!(first.respond(approve(orphan.id.clone())).await, Err(PortError::Revoked)));
     assert_eq!(client.respond(approve(orphan.id)).await?, RespondResult::Expired);
     assert_eq!(client.respond(approve(legacy.id)).await?, RespondResult::Expired);
-    assert_eq!(client.respond(approve(external.id)).await?, RespondResult::Resolved);
+    assert!(matches!(observer.respond(approve(external.id.clone())).await, Err(PortError::Denied(_))));
+    assert!(matches!(foreign.respond(approve(external.id.clone())).await, Err(PortError::NotFound)));
+    let invalid = ApprovalRespondParams {
+        reason: Some(serde_json::json!({"answers": [{"question": "Which report?", "selected": ["Unlisted"]}]}).to_string()),
+        ..approve(external.id.clone())
+    };
+    assert!(matches!(client.respond(invalid).await, Err(PortError::Denied(_))));
+    let stored_id = ItemId::try_from_str(external.id.as_str())?;
+    second.inner.records.with_current_epoch(second.epoch(), || {
+        assert!(matches!(
+            client.respond_sync(&approve(external.id.clone())),
+            Err(HostError::Busy(_))
+        ));
+    }).ok_or("hold competing host epoch")?;
+    assert!(store.resolution(&session, &stored_id)?.is_none());
+    assert_eq!(client.respond(approve(external.id.clone())).await?, RespondResult::Resolved);
+    assert!(matches!(client.respond(approve(external.id)).await?, RespondResult::AlreadyResolved { .. }));
+    let resolved = store.resolution(&session, &stored_id)?.ok_or("question answer was not persisted")?;
+    assert_eq!(resolved.comment.as_deref(), Some(answer.as_str()));
+    assert_eq!(fx.driver.approval_resumes.load(Ordering::SeqCst), 0);
+    assert_eq!(restarted_driver.approval_resumes.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn closed_parked_request_cannot_be_replayed_or_resolved() -> TestResult {
+    let fx = fixture_with(|driver| driver.park = true)?;
+    let operator = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+    let session = operator.create(CreateParams::default()).await?.session_id;
+    let (_, mut frames) = operator.attach(attach(&session, None)).await?;
+    operator.submit(submit(&session, "park", "close-parked", Cursor::default())).await?;
+    let parked = wait_for(&mut frames, |frame| matches!(frame, SessionFrame::ApprovalRequested(_))).await?;
+    let SessionFrame::ApprovalRequested(request) = parked.frame else {
+        return Err("expected parked request".into());
+    };
+    operator.close(session.clone()).await?;
+    let cursor = Cursor { live: parked.cursor.live.saturating_sub(1), ..parked.cursor };
+    let (ack, mut frames) = operator.attach(attach(&session, Some(cursor))).await?;
+    assert_eq!(ack.session.state, HostedState::Closed);
+    loop {
+        match next_frame(&mut frames).await?.frame {
+            SessionFrame::ApprovalRequested(_) => return Err("closed request was replayed".into()),
+            SessionFrame::Presence { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(operator.respond(ApprovalRespondParams {
+        request_id: request.id,
+        decision: ReviewDecision::Approved,
+        reason: None,
+    }).await?, RespondResult::Expired);
+    assert_eq!(fx.driver.approval_resumes.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
