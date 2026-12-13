@@ -2,7 +2,7 @@
 
 use std::{
     num::NonZeroU64,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -13,7 +13,6 @@ use harw_protocol::{
     },
 };
 use harw_session_host::{AssistantSubmitHorizon, HostConnection};
-use harw_session_ws::dispatch::CarrierDecisionGate;
 use harw_types::ContentDigest;
 
 const PROOF_TTL: Duration = Duration::from_secs(5 * 60);
@@ -32,7 +31,6 @@ pub trait PersonalUiaSubmitPort: Send + Sync {
 
 pub(super) struct Mount {
     pub port: Arc<dyn PersonalUiaSubmitPort>,
-    pub carrier: Arc<OnceLock<CarrierDecisionGate>>,
 }
 
 #[derive(Default)]

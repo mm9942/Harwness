@@ -1,0 +1,129 @@
+//! Held authority for releasing one already authorized personal response.
+
+use std::{sync::Arc, sync::atomic::Ordering};
+
+use harw_protocol::{PortError, uia::AssistantCapability};
+use jiff::Timestamp;
+
+use super::{AssistantSendGate, AssistantSubmitHorizon};
+use super::super::{HostConnection, unavailable};
+use crate::HostError;
+
+/// The authority needed for one response. A turn confirmation still
+/// requires both conversation read and send rights.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AssistantDeliveryScope {
+    History,
+    TurnConfirmation,
+}
+
+impl AssistantDeliveryScope {
+    fn capability(self) -> AssistantCapability {
+        match self {
+            Self::History => AssistantCapability::ReadConversation,
+            Self::TurnConfirmation => AssistantCapability::SendMessage,
+        }
+    }
+}
+
+/// Same-connection response witness. Contains neither the response nor a
+/// transferable grant. Current authority is checked again on every release.
+pub struct AssistantDeliveryGuard {
+    connection: Arc<HostConnection>,
+    proof: AssistantSubmitHorizon,
+    scope: AssistantDeliveryScope,
+}
+
+impl HostConnection {
+    /// Bind the independently ordered delivery gate for a dedicated Assistant
+    /// carrier, including read-only history clients. A normal session socket
+    /// or ordinary transport liveness callback cannot arm this path.
+    #[doc(hidden)]
+    pub fn bind_persistent_uia_delivery_gate(
+        &mut self,
+        gate: AssistantSendGate,
+    ) -> Result<(), HostError> {
+        if self.wire_minor.load(Ordering::Acquire) != 0
+            || self.persistent_uia_client.is_none()
+            || self.transport_admission.is_none()
+            || self.persistent_uia_delivery.is_some()
+        {
+            return Err(unavailable());
+        }
+        self.persistent_uia_delivery = Some(gate);
+        Ok(())
+    }
+
+    /// Retain the exact endpoint, member, grant and catalog provenance from
+    /// the authenticated read. A confirmation may use the consumed pre-turn
+    /// proof because the resulting write is expected to advance the history.
+    pub fn persistent_uia_delivery_guard(
+        self: &Arc<Self>,
+        proof: AssistantSubmitHorizon,
+        scope: AssistantDeliveryScope,
+    ) -> Result<AssistantDeliveryGuard, HostError> {
+        if proof.admission.connection != self.identity.connection
+            || proof.admission.capability != AssistantCapability::ReadConversation
+            || self.persistent_uia_delivery.is_none()
+        {
+            return Err(HostError::Revoked);
+        }
+        self.persistent_uia_authority(scope.capability())?;
+        Ok(AssistantDeliveryGuard { connection: Arc::clone(self), proof, scope })
+    }
+}
+
+impl AssistantDeliveryGuard {
+    /// Run one synchronous transport decision while the original authority is
+    /// held. A nonblocking socket poll may return Pending to its caller, but
+    /// may not retain this guard across that wait. Every poll must re-enter.
+    pub fn release(
+        &self,
+        transmit: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        let connection = &self.connection;
+        let admission = &self.proof.admission;
+        let capability = self.scope.capability();
+        let authority = connection.persistent_uia_authority(capability)?;
+        let mount = authority.writer.get().ok_or(HostError::Revoked)?;
+        let carrier = connection.persistent_uia_delivery.as_ref().ok_or(HostError::Revoked)?;
+        let host = &connection.host;
+        let _decision = host.human_decision.try_lock().map_err(|_| HostError::Revoked)?;
+        if !connection.identity_is_current() || host.is_draining() {
+            return Err(PortError::Revoked);
+        }
+
+        let mut transmit = Some(transmit);
+        let mut outcome = None;
+        carrier(&mut || {
+            // Same lock order as a personal write: host human policy, carrier
+            // and its device policy, membership, grant, owner epoch, catalog.
+            authority.grants.with_current_delivery(
+                &admission.instance,
+                &admission.member,
+                admission.grant_revision,
+                admission.expires_at,
+                capability,
+                &mut || {
+                    let _owner = host.owner_epoch_effect.try_lock().map_err(|_| HostError::Revoked)?;
+                    host.records.with_current_epoch(
+                        admission.instance.coordinator.epoch.get(),
+                        || mount.catalog.with_current_delivery(
+                            &admission.instance,
+                            &self.proof.binding,
+                            || {
+                                if Timestamp::now() >= admission.expires_at {
+                                    return Err(HostError::Revoked);
+                                }
+                                let transmit = transmit.take().ok_or(HostError::Revoked)?;
+                                outcome = Some(transmit());
+                                Ok(())
+                            },
+                        ),
+                    ).ok_or(HostError::Revoked)?
+                },
+            )
+        })?;
+        outcome.ok_or(PortError::Revoked)?
+    }
+}

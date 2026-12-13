@@ -1037,6 +1037,51 @@ async fn retirement_stops_a_private_reply_already_blocked_on_io() -> TestResult 
     Ok(())
 }
 
+#[tokio::test]
+async fn stale_private_reply_never_flushes_retained_payload() -> TestResult {
+    use std::{future::{Future as _, poll_fn}, task::Poll};
+    use super::PrivateResponseGuard;
+
+    for block_first_poll in [false, true] {
+        let (server, client) = tokio::io::duplex(1);
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let authority = Arc::new(std::sync::Mutex::new(block_first_poll));
+        let current = authority.clone();
+        let guard = PrivateResponseGuard::new(move |transmit| {
+            let allowed = current.try_lock().map_err(|_| harw_protocol::PortError::Revoked)?;
+            if *allowed { transmit() } else { Err(harw_protocol::PortError::Revoked) }
+        });
+        let (retirement, retired) = watch::channel(None);
+        let result = {
+            let mut shutdown = std::pin::pin!(std::future::pending());
+            let mut writing = std::pin::pin!(super::send_with_guard(
+                &mut server,
+                Ok(Message::Text("private Assistant history and receipt".into())),
+                Duration::from_secs(2),
+                None,
+                &retirement,
+                shutdown.as_mut(),
+                Some(&guard),
+            ));
+            if block_first_poll {
+                poll_fn(|cx| {
+                    assert!(writing.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                }).await;
+                let mut live = authority.try_lock().expect("authority released on Pending");
+                *live = false;
+            }
+            writing.await
+        };
+        assert!(matches!(result, Err(ConnectionEnd::Closed(CloseReason::Revoked))));
+        assert_eq!(*retired.borrow(), Some(CloseReason::Revoked));
+        drop(server);
+        assert!(!matches!(client.next().await, Some(Ok(Message::Text(_)))));
+    }
+    Ok(())
+}
+
 /// A temporary synchronous denial restores the next authority check, while
 /// the carrier's permanent retirement future deliberately remains pending.
 struct DriverDenial {

@@ -540,6 +540,8 @@ impl UpgradeHandler {
             port.bind_transport_admission(Arc::new(move || scope.current()));
         }
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        let mut assistant_delivery = None;
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
         let mut assistant_submit = None;
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         if let Some(ingress) = files_ingress {
@@ -551,8 +553,6 @@ impl UpgradeHandler {
             }
             if channel == ClientChannel::Assistant
                 && self.host.persistent_uia_history_available()
-                && port.identity().caps.steer
-                && let Some(submit) = self.personal_uia_submit.get()
                 && let Some(scope) = scope.as_ref()
                 && self.mapper.with_human_policy(&mut || {
                     if self.mapper.personal_uia_submit_identity_current(port.identity()) {
@@ -569,9 +569,15 @@ impl UpgradeHandler {
                     closed.clone(),
                     |mapper, identity| mapper.personal_uia_submit_identity_current(identity),
                 )
-                && port.bind_persistent_uia_send_gate(gate).is_ok()
+                && port.bind_persistent_uia_delivery_gate(gate.clone()).is_ok()
             {
-                assistant_submit = Some(assistant_submission::Mount { port: submit.clone(), carrier });
+                assistant_delivery = Some(carrier);
+                if port.identity().caps.steer
+                    && let Some(submit) = self.personal_uia_submit.get()
+                    && port.bind_persistent_uia_send_gate(gate).is_ok()
+                {
+                    assistant_submit = Some(assistant_submission::Mount { port: submit.clone() });
+                }
             }
             if channel == ClientChannel::Session {
                 #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
@@ -693,10 +699,12 @@ impl UpgradeHandler {
                 };
                 #[cfg(all(target_os = "linux", feature = "onion-files"))]
                 let ports = if let Some(host) = assistant_host {
-                    let slot = assistant_submit.as_ref().map(|mount| mount.carrier.clone());
-                    let reader = Arc::new(assistant::Reader::new(port.clone(), host, assistant_submit));
+                    let slot = assistant_delivery.clone();
+                    let reader = Arc::new(assistant::Reader::new(
+                        port.clone(), host, assistant_submit, assistant_delivery,
+                    ));
                     if let Some(slot) = slot {
-                        Ports::assistant_with_submission(port.clone(), reader, move |gate| {
+                        Ports::assistant_with_carrier_gate(port.clone(), reader, move |gate| {
                             let _ = slot.set(gate);
                         })
                     } else {

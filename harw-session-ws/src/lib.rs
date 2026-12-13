@@ -35,6 +35,7 @@ pub mod conn;
 pub mod dispatch;
 pub mod file_chunk;
 pub mod limits;
+pub mod response_guard;
 pub mod upgrade;
 
 pub use conn::{ConnectionEnd, serve_connection, serve_connection_until, serve_connection_with};

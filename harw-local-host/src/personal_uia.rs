@@ -231,6 +231,13 @@ impl PersonalTurnLease for HostTurnLease {
         })
     }
 
+    fn provider_pre_send(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let writer = Arc::downgrade(&self.writer);
+        Some(Arc::new(move || {
+            writer.upgrade().is_some_and(|writer| writer.revalidate().is_ok())
+        }))
+    }
+
     fn load_history(&self) -> ExtFuture<'_, StateStoreResult<ConversationHistory>> {
         let writer = Arc::clone(&self.writer);
         let max_history_bytes = self.max_history_bytes;

@@ -150,6 +150,28 @@ impl PersonalUiaCatalog {
         }))
     }
 
+    /// Admit one outbound poll under the exact immutable catalog revision.
+    /// A concurrent replacement or unrecognized lock refuses delivery.
+    pub(crate) fn with_current_delivery<T>(
+        &self,
+        instance: &AssistantInstanceRef,
+        expected: &PersonalUiaRecord,
+        action: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let fd = self.directory.as_fd();
+        let name = Path::new(LOCK_NAME);
+        let lock = open_beneath(fd, name, OpenMode::read_only())?;
+        ensure_private_regular(&lock)?;
+        lock.try_lock_shared().map_err(|_| HostError::Revoked)?;
+        if lock.metadata()?.nlink() != 1
+            || !same_file_at(fd, name, &lock)?
+            || self.read_for_coordinator(instance)?.as_ref() != Some(expected)
+        {
+            return Err(HostError::Revoked);
+        }
+        action()
+    }
+
     /// Keep the exact coordinator and configuration binding stable for one
     /// short canonical transcript operation. The operation must not mutate
     /// this catalog or invoke another call holding its lock.

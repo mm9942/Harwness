@@ -2078,7 +2078,7 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     };
     use crate::{
         AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider, AssistantTrust,
-        AssistantHistoryRequest, AssistantHistoryRole, AssistantTurnTarget,
+        AssistantDeliveryScope, AssistantHistoryRequest, AssistantHistoryRole, AssistantTurnTarget,
     };
     use crate::membership::{UserMembershipResolver, VerifiedUserMembership};
 
@@ -2163,6 +2163,28 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
                 return Err(HostError::Revoked);
             }
             commit()
+        }
+
+        fn with_current_delivery(
+            &self,
+            instance: &AssistantInstanceRef,
+            member: &VerifiedUserMembership,
+            revision: NonZeroU64,
+            expires_at: jiff::Timestamp,
+            capability: AssistantCapability,
+            deliver: &mut dyn FnMut() -> Result<(), HostError>,
+        ) -> Result<(), HostError> {
+            if capability == AssistantCapability::SendMessage {
+                return self.with_current_send(instance, member, revision, expires_at, deliver);
+            }
+            let _guard = self.policy.try_lock().map_err(|_| HostError::Revoked)?;
+            let grant = self.current_grant(instance, member)?.ok_or(HostError::Revoked)?;
+            if grant.revision != revision || grant.expires_at != expires_at
+                || !grant.capabilities.contains(&AssistantCapability::ReadConversation)
+            {
+                return Err(HostError::Revoked);
+            }
+            deliver()
         }
     }
 
@@ -2360,10 +2382,12 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     // from the ordinary transport liveness callback used for reads.
     let carrier = Arc::new(std::sync::Mutex::new(true));
     let carrier_live = Arc::clone(&carrier);
-    client.persistent_uia_send = Some(Arc::new(move |commit| {
-        let guard = carrier_live.lock().map_err(|_| HostError::Revoked)?;
+    let gate: crate::AssistantSendGate = Arc::new(move |commit| {
+        let guard = carrier_live.try_lock().map_err(|_| HostError::Revoked)?;
         if *guard { commit() } else { Err(HostError::Revoked) }
-    }));
+    });
+    client.persistent_uia_send = Some(Arc::clone(&gate));
+    client.persistent_uia_delivery = Some(gate);
     let client = Arc::new(client);
     let send = AssistantCapability::SendMessage;
     let stale = Cursor { durable: 1, ..Cursor::default() };
@@ -2420,7 +2444,28 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     let proof = page.submit_horizon();
     assert_eq!(client.resolve_persistent_uia_submit_horizon(&proof).await?, stale);
     assert!(other.resolve_persistent_uia_submit_horizon(&proof).await.is_err());
-    grants.read_conversation.store(false, Ordering::Release);
+    let history_delivery = client.persistent_uia_delivery_guard(
+        proof.clone(), AssistantDeliveryScope::History,
+    )?;
+    let confirmation = client.persistent_uia_delivery_guard(
+        proof.clone(), AssistantDeliveryScope::TurnConfirmation,
+    )?;
+    // One socket poll was admitted and returned Pending. No lock is kept
+    // while waiting for the socket. Withdraw grant before the next poll.
+    let mut transmitted = 0;
+    history_delivery.release(&mut || {
+        transmitted += 1;
+        Ok(())
+    })?;
+    {
+        let _policy = grants.policy.lock().map_err(|_| "test grants poisoned")?;
+        grants.read_conversation.store(false, Ordering::Release);
+    }
+    assert!(matches!(history_delivery.release(&mut || {
+        transmitted += 1;
+        Ok(())
+    }), Err(PortError::Revoked)));
+    assert_eq!(transmitted, 1);
     assert!(client.read_persistent_uia_history(history()).await.is_err());
     assert!(client.revalidate_persistent_uia_history(&page).await.is_err());
     grants.read_conversation.store(true, Ordering::Release);
@@ -2430,6 +2475,11 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     assert!(client.read_persistent_uia_history(history()).await.is_err());
     assert!(client.revalidate_persistent_uia_history(&page).await.is_err());
     assert!(client.resolve_persistent_uia_submit_horizon(&proof).await.is_err());
+    assert!(matches!(confirmation.release(&mut || {
+        transmitted += 1;
+        Ok(())
+    }), Err(PortError::Revoked)));
+    assert_eq!(transmitted, 1);
     assert!(writer.append_turn(&reply).is_err());
     drop(writer);
     let renewed = client.acquire_persistent_uia_writer(

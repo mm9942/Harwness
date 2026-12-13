@@ -13,6 +13,7 @@ use harw_core::{
 };
 use harw_extension_api::{ExtFuture, ExtensionRegistryBuilder};
 use harw_protocol::items::{ContentPart, TurnItem};
+use harw_provider_http::ExactRequestAdmission;
 use harw_protocol::session_wire::Cursor;
 use harw_protocol::uia::{AssistantInstanceRef, DefinitionRef};
 use harw_session_store::SessionStoreError;
@@ -74,6 +75,13 @@ pub trait PersonalTurnLease: Send + Sync {
     /// Revalidates disclosure to the exact model route before and after the
     /// provider call. Transcript operations have their own ordered fence.
     fn revalidate(&self) -> PersonalTurnFuture<'_, ()>;
+
+    /// Capture the exact ordered authority for the provider's final dispatch
+    /// check. The callback runs synchronously on the provider's blocking worker
+    /// after queueing. An implementation without this authority refuses send.
+    fn provider_pre_send(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        None
+    }
 
     /// Reads the canonical transcript at the head held by this lease.
     fn load_history(&self) -> ExtFuture<'_, StateStoreResult<ConversationHistory>>;
@@ -323,7 +331,17 @@ impl ModelProvider for AdmittedModel<'_> {
             request.model_id = Some(self.model.clone());
             request.stream = None;
             request.identity = None;
-            let mut response = self.inner.respond(request).await?;
+            let check = self.lease.provider_pre_send().ok_or_else(model_revoked)?;
+            let response = ExactRequestAdmission::with_scope(move || check(), async {
+                self.inner.respond(request).await
+            }).await;
+            let mut response = response.map_err(|error| {
+                if ExactRequestAdmission::is_denied(&error) {
+                    model_revoked()
+                } else {
+                    error
+                }
+            })?;
             self.lease.revalidate().await.map_err(|_| model_revoked())?;
             response.reasoning = None;
             Ok(response)

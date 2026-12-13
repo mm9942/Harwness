@@ -78,6 +78,25 @@ impl GrantRow {
             && self.key_fingerprint == member.key_fingerprint
             && self.membership_revision == member.issued_revision
     }
+
+    fn permits_delivery(
+        &self,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        capability: AssistantCapability,
+    ) -> bool {
+        self.revision == revision
+            && self.expires_at == expires_at
+            && self.capabilities.contains(&AssistantCapability::ReadConversation)
+            && match capability {
+                AssistantCapability::ReadConversation => true,
+                AssistantCapability::SendMessage => {
+                    self.capabilities.contains(&AssistantCapability::SendMessage)
+                }
+                _ => false,
+            }
+    }
+
 }
 
 /// A grant provider mounted against one local coordinator and named UIA.
@@ -344,6 +363,18 @@ impl PersonalUiaGrantStore {
         }
     }
 
+    fn try_delivery_lock(&self) -> Result<File, HostError> {
+        let directory = self.directory.as_fd();
+        let name = Path::new(LOCK);
+        let lock = open_beneath(directory, name, OpenMode::read_only())?;
+        ensure_private_regular(&lock)?;
+        lock.try_lock_shared().map_err(|_| HostError::Revoked)?;
+        if lock.metadata()?.nlink() != 1 || !same_file_at(directory, name, &lock)? {
+            return Err(corrupt());
+        }
+        Ok(lock)
+    }
+
     fn lock(&self) -> Result<File, HostError> {
         let directory = self.directory.as_fd();
         let name = Path::new(LOCK);
@@ -399,16 +430,35 @@ impl AssistantGrantAuthority for PersonalUiaGrantStore {
         self.with_member(member, || {
             let _lock = self.lock()?;
             let row = self.current_row(member)?.ok_or(HostError::Revoked)?;
-            if row.revision != revision
-                || row.expires_at != expires_at
-                || !row.capabilities.contains(&AssistantCapability::ReadConversation)
-                || !row.capabilities.contains(&AssistantCapability::SendMessage)
-            {
+            if !row.permits_delivery(revision, expires_at, AssistantCapability::SendMessage) {
                 return Err(HostError::Revoked);
             }
             commit()
         })
     }
+
+    fn with_current_delivery(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        capability: AssistantCapability,
+        deliver: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if !self.matches_live_instance(instance) || !self.valid_member(member) {
+            return Err(HostError::Revoked);
+        }
+        self.with_member(member, || {
+            let _lock = self.try_delivery_lock()?;
+            let row = self.current_row(member)?.ok_or(HostError::Revoked)?;
+            if !row.permits_delivery(revision, expires_at, capability) {
+                return Err(HostError::Revoked);
+            }
+            deliver()
+        })
+    }
+
 }
 
 fn next_revision(previous: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> {
@@ -521,6 +571,11 @@ mod tests {
         assert!(store.grant(&member, None, expiry, &[Discover, Discover]).is_err());
         assert!(store.grant(&member, None, Timestamp::UNIX_EPOCH, &[Discover]).is_err());
         let first = store.grant(&member, None, expiry, &[Discover, SendMessage])?;
+        assert!(matches!(store.with_current_delivery(
+            &instance, &member, first, expiry, ReadConversation, &mut || {
+                Err(HostError::Protocol("ungranted history reached transport".into()))
+            },
+        ), Err(HostError::Revoked)));
         assert!(store.grant(&member, None, expiry, &[Discover]).is_err());
         let mut committed = false;
         assert!(matches!(
@@ -533,6 +588,17 @@ mod tests {
         assert!(!committed);
 
         let second = store.grant(&member, Some(first), expiry, &[ReadConversation, SendMessage])?;
+        {
+            let _lock = store.lock()?;
+            assert!(matches!(store.with_current_delivery(
+                &instance, &member, second, expiry, ReadConversation, &mut || {
+                    Err(HostError::Protocol("delivery passed a busy write lock".into()))
+                },
+            ), Err(HostError::Revoked)));
+        }
+        store.with_current_delivery(
+            &instance, &member, second, expiry, ReadConversation, &mut || Ok(()),
+        )?;
         let mut new_instance = instance.clone();
         new_instance.coordinator.epoch = second;
         let restarted = PersonalUiaGrantStore::open(directory.path(), new_instance.clone(), roster.clone())?;

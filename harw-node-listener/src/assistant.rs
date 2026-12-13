@@ -1,6 +1,6 @@
 //! Present and read one exact personal UIA through an authenticated carrier.
 
-use std::{collections::VecDeque, sync::{Arc, Mutex}};
+use std::{collections::VecDeque, sync::{Arc, Mutex, OnceLock}};
 
 use harw_protocol::{
     PortError, PortFuture,
@@ -12,10 +12,13 @@ use harw_protocol::{
     },
 };
 use harw_session_host::{
-    AssistantHistoryCursor, AssistantHistoryRequest as HostHistoryRequest,
+    AssistantDeliveryScope, AssistantHistoryCursor, AssistantHistoryRequest as HostHistoryRequest,
     AssistantHistoryRole as HostHistoryRole, HostConnection, HostError, SessionHost,
 };
-use harw_session_ws::dispatch::AssistantPresentationPort;
+use harw_session_ws::{
+    dispatch::{AssistantPresentationPort, AssistantSubmissionResponse, CarrierDecisionGate},
+    response_guard::{PrivateResponse, PrivateResponseGuard},
+};
 use harw_types::ContentDigest;
 
 use crate::assistant_submission::{Mount, SubmitProofSlot};
@@ -27,6 +30,7 @@ pub(super) struct Reader {
     host: Arc<SessionHost>,
     cursors: Mutex<VecDeque<(AssistantHistoryToken, AssistantHistoryCursor)>>,
     submission: Option<Mount>,
+    delivery: Option<Arc<OnceLock<CarrierDecisionGate>>>,
     submit_proof: SubmitProofSlot,
 }
 
@@ -35,12 +39,14 @@ impl Reader {
         connection: Arc<HostConnection>,
         host: Arc<SessionHost>,
         submission: Option<Mount>,
+        delivery: Option<Arc<OnceLock<CarrierDecisionGate>>>,
     ) -> Self {
         Self {
             connection,
             host,
             cursors: Mutex::new(VecDeque::with_capacity(MAX_HISTORY_CURSORS)),
             submission,
+            delivery,
             submit_proof: SubmitProofSlot::default(),
         }
     }
@@ -84,13 +90,14 @@ impl AssistantPresentationPort for Reader {
 
     fn history_available(&self) -> bool {
         self.host.persistent_uia_history_available()
+            && self.delivery.as_ref().is_some_and(|gate| gate.get().is_some())
     }
 
     fn history(
         &self,
         request: AssistantHistoryRequest,
         include_submit_proof: bool,
-    ) -> PortFuture<'_, AssistantHistoryPage> {
+    ) -> PortFuture<'_, PrivateResponse<AssistantHistoryPage>> {
         Box::pin(async move {
             let newest = request.before.is_none();
             let before = request.before.map(|token| self.resolve_cursor(token)).transpose()?;
@@ -142,24 +149,41 @@ impl AssistantPresentationPort for Reader {
             };
             response.validate().map_err(|_| PortError::Protocol("invalid Assistant history page".into()))?;
             self.connection.revalidate_persistent_uia_history(&page).await.map_err(read_error)?;
-            Ok(response)
+            let held = self.connection.persistent_uia_delivery_guard(
+                page.submit_horizon(), AssistantDeliveryScope::History,
+            ).map_err(read_error)?;
+            Ok(PrivateResponse {
+                value: response,
+                guard: PrivateResponseGuard::new(move |transmit| held.release(transmit)),
+            })
         })
     }
 
     fn submit_available(&self) -> bool {
-        self.history_available()
-            && self.submission.as_ref().is_some_and(|mount| mount.carrier.get().is_some())
+        self.history_available() && self.submission.is_some()
     }
 
-    fn submit(&self, request: AssistantSubmitRequest) -> PortFuture<'_, AssistantSubmitOutcome> {
+    fn submit(&self, request: AssistantSubmitRequest) -> PortFuture<'_, AssistantSubmissionResponse> {
         Box::pin(async move {
             let mount = self.submission.as_ref().filter(|_| self.submit_available())
                 .ok_or(PortError::Revoked)?;
             let horizon = self.submit_proof.consume(&request)?;
             // After consumption even an error can represent a partial durable
             // outcome. This path never invokes the composer a second time.
-            Ok(mount.port.submit(self.connection.clone(), horizon, request).await
-                .unwrap_or(AssistantSubmitOutcome::RefreshRequired))
+            let outcome = mount.port.submit(self.connection.clone(), horizon.clone(), request).await;
+            let Ok(AssistantSubmitOutcome::Completed { user_message, assistant_message }) = outcome else {
+                return Ok(AssistantSubmissionResponse::RefreshRequired);
+            };
+            let Ok(held) = self.connection.persistent_uia_delivery_guard(
+                horizon, AssistantDeliveryScope::TurnConfirmation,
+            ) else {
+                return Ok(AssistantSubmissionResponse::RefreshRequired);
+            };
+            Ok(AssistantSubmissionResponse::Completed {
+                user_message,
+                assistant_message,
+                guard: PrivateResponseGuard::new(move |transmit| held.release(transmit)),
+            })
         })
     }
 }

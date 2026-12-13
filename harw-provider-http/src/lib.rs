@@ -535,17 +535,49 @@ pub fn build_exact_backend(
     build_exact_backend_with_admission(config, provider_name, home, resolver, account_scope, None)
 }
 
-/// Trusted local policy evaluated immediately before an exact backend sends a
+type ExactRequestCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+tokio::task_local! {
+    static SCOPED_EXACT_REQUEST_CHECK: ExactRequestCheck;
+}
+
+/// Trusted local policy evaluated immediately before a backend sends a
 /// request, after rate and concurrency waits. The check runs on a blocking worker.
 #[derive(Clone)]
-pub struct ExactRequestAdmission(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+pub struct ExactRequestAdmission(ExactAdmissionSource);
+
+#[derive(Clone)]
+enum ExactAdmissionSource {
+    Local(ExactRequestCheck),
+    RequireScope,
+}
 
 impl ExactRequestAdmission {
     const DENIED: &str = "local exact model request admission denied";
 
     /// Bind the independently configured local policy checker.
     pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(check))
+        Self(ExactAdmissionSource::Local(std::sync::Arc::new(check)))
+    }
+
+    /// Require a call-specific trusted scope at the HTTP dispatch boundary.
+    /// A backend built with this requirement refuses unscoped calls.
+    pub fn require_scope() -> Self {
+        Self(ExactAdmissionSource::RequireScope)
+    }
+
+    /// Run one provider call under a trusted, task-local policy. A nested call
+    /// preserves the outer restriction. Keep the actual HTTP request in this
+    /// future because spawned tasks do not inherit task-local policy.
+    pub async fn with_scope<F: std::future::Future>(
+        check: impl Fn() -> bool + Send + Sync + 'static,
+        future: F,
+    ) -> F::Output {
+        let effective: ExactRequestCheck = match SCOPED_EXACT_REQUEST_CHECK.try_with(std::sync::Arc::clone) {
+            Ok(outer) => std::sync::Arc::new(move || outer() && check()),
+            Err(_) => std::sync::Arc::new(check),
+        };
+        SCOPED_EXACT_REQUEST_CHECK.scope(effective, future).await
     }
 
     /// Identify a request the local policy withheld before HTTP dispatch.
@@ -554,12 +586,23 @@ impl ExactRequestAdmission {
         matches!(error, ModelError::RequestFailed(message) if message == Self::DENIED)
     }
 
-    async fn check(&self) -> Result<(), ModelError> {
-        let check = std::sync::Arc::clone(&self.0);
-        if tokio::task::spawn_blocking(move || check()).await.unwrap_or(false) {
+    async fn check_for_request(admission: Option<&Self>) -> Result<(), ModelError> {
+        let denied = || ModelError::RequestFailed(Self::DENIED.into());
+        let scoped = SCOPED_EXACT_REQUEST_CHECK.try_with(std::sync::Arc::clone).ok();
+        let local = match admission.map(|admission| &admission.0) {
+            Some(ExactAdmissionSource::Local(check)) => Some(std::sync::Arc::clone(check)),
+            Some(ExactAdmissionSource::RequireScope) if scoped.is_none() => return Err(denied()),
+            _ => None,
+        };
+        if local.is_none() && scoped.is_none() {
+            return Ok(());
+        }
+        if tokio::task::spawn_blocking(move || {
+            local.is_none_or(|check| check()) && scoped.is_none_or(|check| check())
+        }).await.unwrap_or(false) {
             Ok(())
         } else {
-            Err(ModelError::RequestFailed(Self::DENIED.into()))
+            Err(denied())
         }
     }
 }
@@ -4775,9 +4818,7 @@ pub(crate) async fn send_with_timeout(
     streaming: bool,
     admission: Option<&ExactRequestAdmission>,
 ) -> Result<reqwest::Response, ModelError> {
-    if let Some(admission) = admission {
-        admission.check().await?;
-    }
+    ExactRequestAdmission::check_for_request(admission).await?;
     harw_core::model::check_model_context_freshness()?;
     let transport_error = |error: reqwest::Error| {
         if error.is_redirect()
@@ -4802,6 +4843,95 @@ pub(crate) async fn send_with_timeout(
                 timeout.as_secs()
             ),
         }),
+    }
+}
+
+#[cfg(test)]
+mod exact_request_admission_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    #[tokio::test]
+    async fn required_scope_checks_revocation_after_a_dispatch_wait() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let request = one_shot_http_client()?.post(format!("http://{}/", listener.local_addr()?));
+        let required = ExactRequestAdmission::require_scope();
+        let initial_request = request.try_clone().ok_or("test request is not cloneable")?;
+        assert!(matches!(
+            send_with_timeout(initial_request, Duration::from_secs(2), false, Some(&required)).await,
+            Err(ref error) if ExactRequestAdmission::is_denied(error)
+        ));
+
+        let eligible = Arc::new(AtomicBool::new(true));
+        let live_policy = Arc::clone(&eligible);
+        let (queued, waiting) = oneshot::channel();
+        let (released, proceed) = oneshot::channel();
+        let dispatch = tokio::spawn(ExactRequestAdmission::with_scope(
+            move || live_policy.load(Ordering::Acquire),
+            async move {
+                queued.send(()).map_err(|_| "queue observer dropped")?;
+                proceed.await?;
+                assert!(matches!(
+                    send_with_timeout(request, Duration::from_secs(2), false, Some(&required)).await,
+                    Err(ref error) if ExactRequestAdmission::is_denied(error)
+                ));
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            },
+        ));
+        waiting.await?;
+        eligible.store(false, Ordering::Release);
+        released.send(()).map_err(|_| "queued request dropped")?;
+        dispatch.await??;
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_scope_cannot_widen_policy_and_exact_http_does_not_redirect() -> TestResult {
+        let required = ExactRequestAdmission::require_scope();
+        let nested = ExactRequestAdmission::with_scope(|| false, async {
+            ExactRequestAdmission::with_scope(|| true, async {
+                ExactRequestAdmission::check_for_request(Some(&required)).await
+            }).await
+        }).await;
+        assert!(matches!(nested, Err(ref error) if ExactRequestAdmission::is_denied(error)));
+
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let alternate = TcpListener::bind("127.0.0.1:0").await?;
+        let alternate_address = alternate.local_addr()?;
+        let request = one_shot_http_client()?.post(format!("http://{}/", origin.local_addr()?));
+        let serve = async {
+            let (socket, _) = origin.accept().await?;
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            while socket.read_line(&mut line).await? != 0 && line != "\r\n" {
+                line.clear();
+            }
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{alternate_address}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            socket.get_mut().write_all(response.as_bytes()).await
+        };
+        let (result, serviced) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                ExactRequestAdmission::with_scope(|| true, async {
+                    send_with_timeout(request, Duration::from_secs(2), false, Some(&required)).await
+                }),
+                serve,
+            )
+        }).await?;
+        serviced?;
+        assert_eq!(result?.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert!(tokio::time::timeout(Duration::from_millis(50), alternate.accept()).await.is_err());
+        Ok(())
     }
 }
 

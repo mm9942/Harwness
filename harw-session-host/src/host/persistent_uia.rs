@@ -7,6 +7,7 @@ use std::{
 
 mod writer;
 pub use writer::{
+    AssistantDeliveryGuard, AssistantDeliveryScope,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
     AssistantHistoryRole, AssistantSendGate, AssistantSubmitHorizon, AssistantTurnTarget,
     AssistantTurnWriter,
@@ -85,6 +86,22 @@ pub trait AssistantGrantAuthority: Send + Sync {
     ) -> Result<(), HostError> {
         Err(HostError::Revoked)
     }
+
+    /// Hold current membership and the exact device grant while admitting a
+    /// short outbound transport poll. History requires ReadConversation and
+    /// confirmation also requires SendMessage. No blocking lock acquisition.
+    fn with_current_delivery(
+        &self,
+        _instance: &AssistantInstanceRef,
+        _member: &VerifiedUserMembership,
+        _revision: NonZeroU64,
+        _expires_at: Timestamp,
+        _capability: AssistantCapability,
+        _deliver: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        Err(HostError::Revoked)
+    }
+
 }
 
 /// Trusted reader for one already authorized instance. Calculate viewer

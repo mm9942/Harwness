@@ -717,6 +717,7 @@ impl SessionHost {
             fleet_turn_onion: None,
             persistent_uia_client: None,
             persistent_uia_send: None,
+            persistent_uia_delivery: None,
             fleet_turn_negotiated: AtomicBool::new(false),
             fenced_direct_owner_status_negotiated: AtomicBool::new(false),
         })
@@ -2156,6 +2157,7 @@ pub struct HostConnection {
     fleet_turn_onion: Option<String>,
     persistent_uia_client: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     persistent_uia_send: Option<persistent_uia::AssistantSendGate>,
+    persistent_uia_delivery: Option<persistent_uia::AssistantSendGate>,
     fleet_turn_negotiated: AtomicBool,
 }
 
@@ -5824,6 +5826,7 @@ pub use endpoint_diagnostics::{
     PassiveMetadataState,
 };
 pub use persistent_uia::{
+    AssistantDeliveryGuard, AssistantDeliveryScope,
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
     AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,

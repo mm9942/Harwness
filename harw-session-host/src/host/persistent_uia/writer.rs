@@ -1,6 +1,8 @@
 //! An exclusive personal transcript writer with ordered per-append authority.
 
+mod delivery;
 mod history;
+pub use delivery::{AssistantDeliveryGuard, AssistantDeliveryScope};
 mod submit_horizon;
 pub use submit_horizon::AssistantSubmitHorizon;
 pub use history::{

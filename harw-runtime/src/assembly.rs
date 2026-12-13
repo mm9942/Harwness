@@ -9900,7 +9900,7 @@ mod tests {
         use harw_types::{ContentDigest, ItemId, NodeId};
 
         struct TestAuthority {
-            available: AtomicBool,
+            available: Arc<AtomicBool>,
             reject_reply: AtomicBool,
             canonical: Arc<harw_core::InMemoryStateStore>,
         }
@@ -9919,6 +9919,11 @@ mod tests {
                         Err(RuntimeError::Trust { detail: "revoked fixture".to_owned() })
                     }
                 })
+            }
+
+            fn provider_pre_send(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+                let available = Arc::clone(&self.authority.available);
+                Some(Arc::new(move || available.load(Ordering::SeqCst)))
             }
 
             fn load_history(&self) -> ExtFuture<'_, StateStoreResult<harw_core::ConversationHistory>> {
@@ -10028,12 +10033,12 @@ mod tests {
         ));
         let canonical = Arc::new(harw_core::InMemoryStateStore::new());
         let first_device = TestAuthority {
-            available: AtomicBool::new(false),
+            available: Arc::new(AtomicBool::new(false)),
             reject_reply: AtomicBool::new(false),
             canonical: Arc::clone(&canonical),
         };
         let second_device = TestAuthority {
-            available: AtomicBool::new(true),
+            available: Arc::new(AtomicBool::new(true)),
             reject_reply: AtomicBool::new(false),
             canonical: Arc::clone(&canonical),
         };

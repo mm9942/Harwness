@@ -22,7 +22,10 @@ pub(super) fn gate(
     identity_current: impl Fn(&dyn IdentityMapper, &ClientIdentity) -> bool + Send + Sync + 'static,
 ) -> Option<(AssistantSendGate, Arc<OnceLock<CarrierDecisionGate>>)> {
     let publication = scope.onion.as_ref()?.publication().clone();
-    if !ingress.is_client() || !publication.same_launch(ingress.publication()) {
+    if !ingress.is_client()
+        || !publication.same_launch(ingress.publication())
+        || publication.with_live(|| ()).is_none()
+    {
         return None;
     }
     let carrier = Arc::new(OnceLock::<CarrierDecisionGate>::new());

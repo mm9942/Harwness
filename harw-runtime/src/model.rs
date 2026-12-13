@@ -268,7 +268,8 @@ pub fn build_root_model_with_backends(
 ///
 /// The caller supplies the approved catalog IDs. The exact backend keeps
 /// configured rate limits and uses the selected provider's own credentials.
-/// A request that supplies a different provider or model is rejected locally.
+/// Requests require the approved provider/model pair and a trusted per-call
+/// admission scope at HTTP dispatch.
 ///
 /// # Errors
 /// Returns [`RuntimeError::Provider`] if the catalog pair is unavailable or
@@ -291,12 +292,13 @@ pub fn build_persistent_uia_model(
     let mut exact_config = config.clone();
     exact_config.harness.default_provider = Some(provider.as_str().to_owned());
     exact_config.harness.default_model = Some(model.as_str().to_owned());
-    let backend = harw_provider_http::build_exact_backend(
+    let backend = harw_provider_http::build_exact_backend_with_admission(
         &exact_config,
         provider.as_str(),
         home,
         resolver,
         None,
+        Some(harw_provider_http::ExactRequestAdmission::require_scope()),
     )
     .map_err(|_| personal_route_error("the selected personal UIA backend could not be built"))?;
     Ok(Arc::new(ExactPersonalUiaModel {

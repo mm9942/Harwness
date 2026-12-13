@@ -46,6 +46,7 @@ use crate::codec::{
 };
 use crate::dispatch::{Dispatched, Ports, dispatch_ports_with_background_results, is_hello};
 use crate::limits::WsLimits;
+use crate::response_guard::PrivateResponseGuard;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const FILE_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -426,6 +427,12 @@ where
                         send(&mut ws, Ok(message), limits.idle_timeout.min(FILE_WRITE_TIMEOUT), admission.as_deref(), &denial_tx, shutdown.as_mut()).await
                     }
                     Dispatched::Response(response) => send(&mut ws, encode_response(&response), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await,
+                    Dispatched::GuardedResponse { response, guard } => {
+                        send_with_guard(
+                            &mut ws, encode_response(&response), WRITE_TIMEOUT,
+                            admission.as_deref(), &denial_tx, shutdown.as_mut(), Some(&guard),
+                        ).await
+                    }
                     Dispatched::Attached { response, session_id, source } => {
                         let sent = send(&mut ws, encode_response(&response), WRITE_TIMEOUT, admission.as_deref(), &denial_tx, shutdown.as_mut()).await;
                         if sent.is_ok() {
@@ -719,6 +726,22 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: Future<Output = CloseReason> + ?Sized,
 {
+    send_with_guard(ws, message, timeout, admission, retirement, shutdown, None).await
+}
+
+async fn send_with_guard<S, F>(
+    ws: &mut WebSocketStream<S>,
+    message: Result<Message, crate::codec::CodecError>,
+    timeout: Duration,
+    admission: Option<&dyn ConnectionAdmission>,
+    retirement: &watch::Sender<Option<CloseReason>>,
+    shutdown: Pin<&mut F>,
+    guard: Option<&PrivateResponseGuard>,
+) -> Result<(), ConnectionEnd>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Future<Output = CloseReason> + ?Sized,
+{
     let message = match message {
         Ok(message) => message,
         Err(error) => {
@@ -733,9 +756,23 @@ where
         }) {
             return Poll::Ready(Err(ConnectionEnd::Closed(reason)));
         }
-        send.as_mut()
-            .poll(cx)
-            .map(|result| result.map_err(|error| ConnectionEnd::Transport(error.to_string())))
+        let mut poll_send = || {
+            send.as_mut()
+                .poll(cx)
+                .map(|result| result.map_err(|error| ConnectionEnd::Transport(error.to_string())))
+        };
+        let Some(guard) = guard else {
+            return poll_send();
+        };
+        match guard.poll(poll_send) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Refuse to flush anything else, even a close frame that
+                // would flush private bytes already staged by tungstenite.
+                let reason = retire_carrier(retirement, CloseReason::Revoked);
+                Poll::Ready(Err(ConnectionEnd::Closed(reason)))
+            }
+        }
     });
     tokio::select! {
         biased;
