@@ -23,11 +23,12 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::session_wire::{
     Cursor, FrameEnvelope, INITIAL_ATTACH_CONTROL_MAX_BYTES, INITIAL_ATTACH_CONTROL_MAX_FRAMES,
     SessionFrame, StreamProfile,
 };
-use harw_protocol::{FrameSource, PortFuture, TurnEvent};
+use harw_protocol::{FrameSource, PortFuture, SessionEvent, TurnEvent};
 use harw_types::SessionId;
 use tokio::sync::Notify;
 
@@ -358,7 +359,7 @@ impl AttachmentQueue {
     /// the oldest undelivered frame, or of `envelope` when nothing was
     /// queued), the attachment is closed and [`PushOutcome::Lagged`] is
     /// returned. The `Lagged` frame itself may exceed the limits.
-    pub fn push(&self, envelope: FrameEnvelope) -> PushOutcome {
+    pub fn push(&self, mut envelope: FrameEnvelope) -> PushOutcome {
         let profile = self.inner.profile;
         if profile_drops(profile, &envelope.frame) {
             return PushOutcome::Filtered;
@@ -368,7 +369,22 @@ impl AttachmentQueue {
             StreamProfile::Compact | StreamProfile::CompactReasoning
         );
         let allow_reasoning = profile != StreamProfile::Compact;
-        let size = frame_bytes(&envelope);
+        let mut size = frame_bytes(&envelope);
+        if matches!(&envelope.frame, SessionFrame::ApprovalRequested(_))
+            && (size == 0 || size > MAX_ATTACH_ENVELOPE_BYTES)
+        {
+            // A live request can arrive just after the initial replay was
+            // sealed. Give it the same per-frame ceiling as the initial
+            // approval roster. Sending a larger frame closes the shared
+            // WebSocket, and truncating its payload would misrepresent the
+            // request being reviewed.
+            envelope.frame = SessionFrame::Session(SessionEvent::SessionError {
+                session_id: envelope.session_id.clone(),
+                message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.to_owned(),
+                retryable: true,
+            });
+            size = frame_bytes(&envelope);
+        }
         let limits = self.inner.limits;
         let Some(mut state) = self.inner.lock() else {
             return PushOutcome::Closed;
@@ -778,6 +794,56 @@ mod tests {
             SessionFrame::Lagged { resume_from } if resume_from == at(3),
         ));
         assert!(stream.recv().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_live_approval_after_attach_keeps_the_stream_open() -> TestResult {
+        use harw_protocol::approvals::{ApprovalKind, ApprovalRequest};
+        use harw_types::{ApprovalId, ReviewDecision, RiskLevel, WorkId};
+        use std::collections::HashMap;
+
+        let (queue, mut stream) = attachment(sid()?, StreamProfile::Compact, QueueLimits::default());
+        assert!(queue.finish_attach(
+            0,
+            [],
+            [],
+            env(1, SessionFrame::Presence { attached: Vec::new() })?,
+            env(1, SessionFrame::Heartbeat)?,
+            false,
+        ));
+        let requested_at = jiff::Timestamp::UNIX_EPOCH;
+        let request = ApprovalRequest {
+            id: ApprovalId::new(),
+            work_id: WorkId::new(),
+            kind: ApprovalKind::Patch {
+                turn_id: tid("turn-large-approval")?,
+                changes: HashMap::from([("notes.txt".into(), "x".repeat(MAX_ATTACH_ENVELOPE_BYTES))]),
+            },
+            summary: "Review the proposed patch".into(),
+            risk: RiskLevel::Medium,
+            requested_at,
+            timeout_at: ApprovalRequest::default_timeout_at(requested_at),
+            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+        };
+        let oversized = env(2, SessionFrame::ApprovalRequested(request))?;
+        assert!(frame_bytes(&oversized) > MAX_ATTACH_ENVELOPE_BYTES);
+        assert!(frame_bytes(&oversized) < QueueLimits::default().max_bytes);
+        assert_eq!(queue.push(oversized), PushOutcome::Queued);
+        assert_eq!(queue.push(env(3, SessionFrame::Heartbeat)?), PushOutcome::Queued);
+
+        assert!(matches!(next_live(&mut stream).await?.1, SessionFrame::Presence { .. }));
+        let notice = stream.recv().await.ok_or("incomplete approval notice missing")?;
+        assert_eq!(notice.session_id, sid()?);
+        assert_eq!(notice.cursor, at(2));
+        assert!(frame_bytes(&notice) <= MAX_ATTACH_ENVELOPE_BYTES);
+        assert!(matches!(
+            notice.frame,
+            SessionFrame::Session(SessionEvent::SessionError { session_id, message, retryable: true })
+                if session_id == notice.session_id && message == APPROVAL_REPLAY_INCOMPLETE_NOTICE
+        ));
+        assert!(matches!(next_live(&mut stream).await?, (3, SessionFrame::Heartbeat)));
+        assert!(!queue.is_closed());
         Ok(())
     }
 
