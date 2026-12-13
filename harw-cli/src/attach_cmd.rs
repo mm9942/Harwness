@@ -383,6 +383,18 @@ fn run_target(
                 .map_err(|error| error.to_string());
         }
         let options = ConnectOptions::new("harw attach").with_background_results();
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let Target::Node { alias, .. } = &target {
+            let home = crate::home::resolve_home(home_override.clone())?;
+            let profile = harw_home::active_profile_name(&home);
+            let state = crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile)?;
+            if hosted::rollover_present(&state, alias)? {
+                require_onion_client_target(&target)?;
+                let source = Arc::new(hosted::PinnedSource::load(home.clone(), target).await?);
+                return run_managed_line_attach(source, home, args.session.as_deref(), options)
+                    .await;
+            }
+        }
         #[cfg(all(unix, feature = "onion-operator-command-client"))]
         let command_home = crate::home::resolve_home(home_override.clone()).ok();
         let port: Arc<dyn SessionPort> = Arc::new(target.connect(home_override, options).await?);
@@ -403,6 +415,60 @@ fn run_target(
         }
         run_attach(port, session).await.map_err(|e| e.to_string())
     })
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+async fn run_managed_line_attach(
+    source: Arc<hosted::PinnedSource>,
+    home: PathBuf,
+    query: Option<&str>,
+    options: ConnectOptions,
+) -> Result<(), String> {
+    use harw_tui::attach::{AttachReconnect, run_attach_with_sources};
+
+    let (port, generation) = source
+        .connect_managed_line_visit(options.clone(), None)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("The enrolled Onion connection was unavailable")?;
+    let port: Arc<dyn SessionPort> = Arc::new(port);
+    let session = match query {
+        Some(query) => Some(
+            resolve_session(port.as_ref(), query)
+                .await
+                .map_err(|error| error.to_string())?,
+        ),
+        None => None,
+    };
+    #[cfg(feature = "onion-operator-command-client")]
+    let commands = Arc::new(
+        crate::operator_command_cmd::WorkspaceSources::new(home).with_hosted(source.clone()),
+    );
+    #[cfg(not(feature = "onion-operator-command-client"))]
+    let _ = home;
+    let reconnect = AttachReconnect::new(generation, move |previous| {
+        let source = source.clone();
+        let options = options.clone();
+        Box::pin(async move {
+            use harw_tui::attach::AttachError;
+            let successor = source
+                .connect_managed_line_visit(options, Some(previous))
+                .await
+                .map_err(AttachError::from)?;
+            Ok(successor
+                .map(|(port, generation)| (Arc::new(port) as Arc<dyn SessionPort>, generation)))
+        })
+    });
+    run_attach_with_sources(
+        port,
+        session,
+        Some(reconnect),
+        None, // The interactive hosted view owns DoD terminal input.
+        #[cfg(feature = "onion-operator-command-client")]
+        Some(commands),
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn load_node_config(

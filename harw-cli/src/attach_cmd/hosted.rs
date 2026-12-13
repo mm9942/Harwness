@@ -378,6 +378,71 @@ impl PinnedSource {
         self.verify_caller().await?;
         Ok(status)
     }
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(super) async fn connect_managed_line_visit(
+        &self,
+        options: ConnectOptions,
+        previous: Option<u64>,
+    ) -> Result<Option<(RemotePort, u64)>, PortError> {
+        self.verify_caller().await?;
+        self.verify()?;
+        let owner = self.rollover().await?.ok_or_else(|| {
+            PortError::Denied("this exact target has no explicitly managed Onion enrollment".into())
+        })?;
+        let cancellation = ConnectCancellation::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        owner
+            .synchronize_channel_before(deadline, &cancellation)
+            .await
+            .map_err(rollover_failure)?;
+        let generation = owner
+            .status()
+            .await
+            .map_err(rollover_failure)?
+            .active_generation;
+        if previous.is_some_and(|previous| generation.get() <= previous) {
+            return Ok(None);
+        }
+        let connection = owner
+            .acquire_channel(
+                harw_protocol::channel::ClientChannel::Session,
+                b"cli-line-session",
+                options,
+                deadline,
+                &cancellation,
+            )
+            .await
+            .map_err(rollover_failure)?;
+        let checked = async {
+            self.verify_caller().await?;
+            self.verify()?;
+            let current = owner
+                .status()
+                .await
+                .map_err(rollover_failure)?
+                .active_generation;
+            let hello = connection.hello_ack();
+            if generation != current
+                || connection.route_retired()
+                || connection.authenticated_node() != Some(&self.node)
+                || !hello.granted.observe
+                || *self.managed_host_epoch.get_or_init(|| hello.host_epoch) != hello.host_epoch
+            {
+                return Err(PortError::Revoked);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = checked {
+            connection.abort_transport();
+            return Err(error);
+        }
+        Ok(Some((
+            RemotePort::from_rollover_session(connection, owner.clone()),
+            generation.get(),
+        )))
+    }
+
     pub(super) async fn connect_port(&self, options: ConnectOptions) -> Result<RemotePort, PortError> {
         self.verify_caller().await?;
         self.verify()?;

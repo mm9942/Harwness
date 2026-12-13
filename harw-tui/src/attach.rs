@@ -216,6 +216,32 @@ pub async fn run_attach_with_commands(
     ).await
 }
 
+/// Runs line attach with independently admitted controls and the exact signed
+/// reconnect selector. Supply DoD only for an authorized interactive view.
+///
+/// # Errors
+/// See [`AttachError`].
+pub async fn run_attach_with_sources(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    reconnect: Option<AttachReconnect>,
+    #[cfg(feature = "onion-dod")] dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
+    #[cfg(all(unix, feature = "onion-operator-command"))] commands: Option<
+        Arc<dyn CommandSourceFactory>,
+    >,
+) -> Result<(), AttachError> {
+    run_stdio(
+        port,
+        session,
+        reconnect,
+        #[cfg(feature = "onion-dod")]
+        dod,
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        commands.map(|factory| Workspace::new(factory, tokio::runtime::Handle::current(), None)),
+    )
+    .await
+}
+
 async fn run_stdio(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
@@ -1323,10 +1349,17 @@ mod tests {
             let port = Arc::clone(&next) as Arc<dyn SessionPort>;
             Box::pin(async move {
                 let _ = tx.send("predecessor text".into());
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                let _ = tx.send("/command share lab".into());
+                #[cfg(feature = "onion-dod")]
+                let _ = tx.send("/dod".into());
                 let _ = tx.send("/detach".into());
                 Ok(Some((port, 5)))
             })
         });
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        let workspace =
+            crate::app::pinned_command::fixture_with_captured_output("kept across rollover")?;
         let mut out = Vec::new();
         let input = AttachInput {
             lines: rx,
@@ -1343,7 +1376,7 @@ mod tests {
                 input,
                 &mut out,
                 #[cfg(all(unix, feature = "onion-operator-command"))]
-                None,
+                Some(workspace),
             ),
         ).await??;
         let attaches = successor.attaches.lock().map_err(|_| "attach lock")?;
@@ -1353,7 +1386,21 @@ mod tests {
         assert!(predecessor.submits.lock().map_err(|_| "submit lock")?.is_empty());
         assert!(successor.submits.lock().map_err(|_| "submit lock")?.is_empty());
         assert_eq!(*successor.detached.lock().map_err(|_| "detach lock")?, 1);
-        assert!(String::from_utf8_lossy(&out).contains("prior view was discarded"));
+        let output = String::from_utf8_lossy(&out);
+        assert!(output.contains("prior view was discarded"));
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        assert!(
+            output.lines().any(|line| {
+                line.starts_with("Untrusted operator command output from lab")
+                    && line.contains("kept across rollover")
+            }),
+            "{output}"
+        );
+        #[cfg(feature = "onion-dod")]
+        assert!(
+            output.contains("DoD requires an interactive pinned Onion attachment"),
+            "{output}"
+        );
         Ok(())
     }
 
