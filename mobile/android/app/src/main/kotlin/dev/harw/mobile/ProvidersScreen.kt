@@ -35,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.foundation.text.KeyboardOptions
@@ -54,6 +55,14 @@ private const val MAX_SHOWN_MODELS = 50
 private const val CHATGPT_DIRECT_LABEL = "ChatGPT direkt"
 
 private data class RouteValidation(val route: ProviderRoute, val result: ProviderValidation)
+
+internal enum class ProviderCredentialAction { Enter, Replace }
+
+internal fun providerCredentialAction(hasSecret: Boolean, imported: Boolean): ProviderCredentialAction? = when {
+    hasSecret -> ProviderCredentialAction.Replace
+    imported -> ProviderCredentialAction.Enter
+    else -> null
+}
 
 private val KIND_CHOICES = listOf(
     ProviderKind.ANTHROPIC to "Claude (Anthropic)",
@@ -226,7 +235,7 @@ internal fun ProvidersScreen(
                                     }
                                 },
                             ) { Text("Prüfen") }
-                            if (keyMissing) {
+                            providerCredentialAction(route.hasSecret, fromCloud)?.let { action ->
                                 OutlinedButton(
                                     enabled = !busy,
                                     onClick = {
@@ -238,7 +247,14 @@ internal fun ProvidersScreen(
                                         presetId = null
                                         scope.launch { scroll.animateScrollTo(scroll.maxValue) }
                                     },
-                                ) { Text("Schlüssel eintragen") }
+                                ) {
+                                    Text(stringResource(when (action) {
+                                        ProviderCredentialAction.Enter -> R.string.provider_key_enter
+                                        ProviderCredentialAction.Replace -> R.string.provider_key_replace
+                                    }))
+                                }
+                            }
+                            if (keyMissing) {
                                 if (route.kind == ProviderKind.OPEN_AI) {
                                     OutlinedButton(onClick = { mode = ProviderMode.ChatGpt }) { Text(CHATGPT_DIRECT_LABEL) }
                                     OutlinedButton(onClick = { mode = ProviderMode.Codex }) { Text("Codex") }

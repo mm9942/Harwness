@@ -704,9 +704,16 @@ impl ProviderStore {
     ) -> Result<Prepared, String> {
         let clean = clean_route(route)?;
         let given = clean_secret(secret)?;
-        if !existing.iter().any(|(stem, _)| *stem == clean.id) && existing.len() >= MAX_ROUTES {
+        let previous = existing
+            .iter()
+            .find(|(stem, _)| *stem == clean.id)
+            .map(|(_, route)| route);
+        if previous.is_none() && existing.len() >= MAX_ROUTES {
             return Err("too many provider routes".to_owned());
         }
+        let api = api_for(clean.kind);
+        let same_target =
+            previous.filter(|route| route.base_url == clean.base_url && route.api == api);
         let slot = route_slot(&clean.id);
         let (key, new_secret, with_auth) = match given {
             Some(bytes) => {
@@ -715,6 +722,15 @@ impl ProviderStore {
                 (Some(SecretString::from(text.to_owned())), Some(bytes), true)
             }
             None if self.secrets.has(&slot) => {
+                if !matches!(
+                    same_target.and_then(|route| route.auth.as_ref()),
+                    Some(SecretRef::Secrets(saved)) if saved == &slot
+                ) {
+                    return Err(
+                        "an API key is required when the provider endpoint or API changes"
+                            .to_owned(),
+                    );
+                }
                 let key = self
                     .secrets
                     .resolve_slot(&slot)
@@ -725,20 +741,22 @@ impl ProviderStore {
             None => return Err("an API key is required for this provider".to_owned()),
         };
         let (mut text, mut provider) = render_route(&clean, with_auth)?;
-        if let Some((_, previous)) = existing.iter().find(|(id, route)| {
-            id == &clean.id && route.base_url == clean.base_url && route.api == provider.api
-        })
-        {
+        if let Some(previous) = same_target {
+            let mut merged_models = provider.models;
             for model in &previous.models {
-                if !provider.models.contains(model) {
-                    provider.models.push(model.clone());
+                if !merged_models.contains(model) {
+                    merged_models.push(model.clone());
                 }
             }
-            let mut table: toml::Table = toml::from_str(&text)
-                .map_err(|_| "the rendered provider route is invalid".to_owned())?;
-            table.insert("models".to_owned(), toml::Value::try_from(&provider.models)
-                .map_err(|_| "could not render the provider model list".to_owned())?);
-            text = toml::to_string(&table)
+            let auth = provider.auth;
+            provider = previous.clone();
+            provider.auth = auth;
+            provider.api_key = None;
+            provider.headers.retain(|name, value| {
+                !ProviderToml::is_sensitive_header_name(name) || value.parse::<SecretRef>().is_ok()
+            });
+            provider.models = merged_models;
+            text = toml::to_string(&provider)
                 .map_err(|_| "could not render the provider route".to_owned())?;
         }
         Ok(Prepared {
@@ -1405,6 +1423,96 @@ mod tests {
             "qwen3-max"
         );
         assert!(provider_defaults(ProviderKind::Anthropic).secret_required);
+    }
+
+    #[test]
+    fn replacing_an_xai_credential_preserves_the_existing_chat_route() -> TestResult {
+        let (_dir, _, store) = store()?;
+        let route = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://api.x.ai/v1",
+            "grok-4.6",
+        );
+        let (_, mut previous) = render_route(&clean_route(&route)?, true)?;
+        previous.stream = Some(false);
+        previous.auth_header = Some("bearer".to_owned());
+        previous.request_timeout_secs = Some(245);
+        previous.max_concurrency = Some(2);
+        previous.models.push("grok-3-mini".to_owned());
+        previous.api_key = Some("legacy-test-credential".to_owned());
+        previous.headers.insert(
+            "Authorization".to_owned(),
+            "header-test-credential".to_owned(),
+        );
+        previous
+            .headers
+            .insert("X-Client-Mode".to_owned(), "chat".to_owned());
+        let prepared = store.prepare(
+            &route,
+            b"new-test-credential",
+            &[(route.id.clone(), previous)],
+        )?;
+        let saved: ProviderToml = toml::from_str(&prepared.text)?;
+        assert_eq!(saved.stream, Some(false));
+        assert_eq!(saved.auth_header.as_deref(), Some("bearer"));
+        assert_eq!(saved.request_timeout_secs, Some(245));
+        assert_eq!(saved.max_concurrency, Some(2));
+        assert_eq!(saved.models, ["grok-4.6", "grok-3-mini"]);
+        assert!(saved.api_key.is_none());
+        assert!(!saved.headers.contains_key("Authorization"));
+        assert_eq!(
+            saved.headers.get("X-Client-Mode").map(String::as_str),
+            Some("chat")
+        );
+        assert!(matches!(saved.auth, Some(SecretRef::Secrets(slot)) if slot == route_slot("xai")));
+        assert!(!prepared.text.contains("test-credential"));
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_endpoint_does_not_reuse_the_original_credential_or_options() -> TestResult {
+        let (_dir, _, store) = store()?;
+        let original = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://api.x.ai/v1",
+            "grok-4.6",
+        );
+        let (_, mut previous) = render_route(&clean_route(&original)?, true)?;
+        previous.stream = Some(false);
+        previous.models.push("grok-3-mini".to_owned());
+        store
+            .secrets
+            .store(
+                &route_slot("xai"),
+                Zeroizing::new(b"original-test-credential".to_vec()),
+            )
+            .map_err(SecretError::diagnostic)?;
+        let replacement = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://other.invalid/v1",
+            "other-model",
+        );
+        let (_, imported) = render_route(&clean_route(&original)?, false)?;
+        assert!(
+            store
+                .prepare(&original, b"", &[(original.id.clone(), imported)])
+                .is_err()
+        );
+        assert!(
+            store
+                .prepare(&original, b"", &[(original.id.clone(), previous.clone())])?
+                .key
+                .is_some()
+        );
+        let existing = [(original.id, previous)];
+        assert!(store.prepare(&replacement, b"", &existing).is_err());
+        let prepared = store.prepare(&replacement, b"new-test-credential", &existing)?;
+        assert_eq!(prepared.provider.stream, None);
+        assert_eq!(prepared.provider.models, ["other-model"]);
+        Ok(())
     }
 
     #[test]

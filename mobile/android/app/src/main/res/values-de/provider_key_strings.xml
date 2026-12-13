@@ -1,0 +1,4 @@
+<resources>
+    <string name="provider_key_enter">Schlüssel eintragen</string>
+    <string name="provider_key_replace">Schlüssel ändern</string>
+</resources>
