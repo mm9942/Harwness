@@ -41,6 +41,8 @@ Each package starts with a real source inventory and ends with a reviewable comm
 
 V0 must be a working vertical prototype, not a UI mock, before adding broad behavior. V1–V9 can overlap after dependency contracts stabilize. No merge to dev based on planning commits or source-only tests.
 
+See [Adaptive defense and isolated incident analysis](23-adaptive-defense-and-isolated-incident-analysis.md#ad7--delivery-and-ownership) for the DoD-specific AD-A onward delivery and acceptance gates. They follow source closeout; the optional live-protection work is separate from baseline containment and incident analysis.
+
 ## 3. Shared contract boundaries
 
 Use existing IDs where semantics match; new typed references must include authenticated owner/issuer and appropriate authority/space/instance binding. Reuse shared vocabulary only where genuinely cross-crate. Runtime/application owns instance coordination, effective profiles, admission and field evolution; DSL owns static declarations; memory/knowledge own evidence and existing stores; job store owns work lifecycle; protocol/SDK expose optional typed operations; clients project state. Do not introduce reverse deps or broaden privileged TCB. Exact storage encryption, schema negotiation and Cargo graph are implementation review items, not assumed complete.

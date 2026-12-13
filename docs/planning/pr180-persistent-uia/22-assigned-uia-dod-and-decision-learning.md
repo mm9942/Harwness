@@ -32,6 +32,8 @@ Suggested duties, independently enabled: Monitor (authorized observations); Orie
 6. Verify: actual DoD/operation receipt, target state and bounded post-action observation. Display proposed, awaiting human, admitted, running, completed, failed, uncertain and verified as distinct. A verdict, answer, accepted request or transport ACK is not evidence that defense happened. Do not retry unknown effect with new ID. Keep actual defense audit original and independently attributable; UIA explanations link to it, never overwrite it.
 7. Learn: consume allowed owner decisions and verified outcomes as observations in 18, with exact context. Do not copy raw security logs or private data into general personal memory or peer context. Report relevant finding to personal chat/inbox if allowed; high/critical alert path still independent.
 
+The complementary [adaptive defense and isolated incident analysis plan](23-adaptive-defense-and-isolated-incident-analysis.md) specifies containment coverage, evidence custody, isolated analysis and recovery. Assignment and learned preferences do not grant enforcement authority.
+
 ## Q4. Decision preferences versus enforceable authority
 
 Keep three layers independent:
