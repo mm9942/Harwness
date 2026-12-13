@@ -30,7 +30,7 @@ pub struct AssistantActivityReference {
 enum Observation {
     #[default]
     Initial,
-    Observed(AssistantActivityStatus),
+    Observed(Box<AssistantJobStatusReply>),
     Retired,
 }
 
@@ -44,6 +44,8 @@ pub enum AssistantActivityState {
     Ready,
     /// An admitted attempt is running.
     Running,
+    /// The worker no longer has a current lease. No outcome is confirmed.
+    OutcomeUnknown,
     /// Progress requires resolution of an outstanding condition.
     Blocked,
     /// The work attempt finished successfully.
@@ -70,8 +72,8 @@ pub struct AssistantActivityResult {
     pub requires_owner_acceptance: bool,
 }
 
-/// A verified read of one existing job. Repeated reads at the same revision
-/// return the same observation. This is neither a job admission nor approval.
+/// A verified read of one existing job. Lease expiry may change a running
+/// observation to an unknown outcome without changing the job revision.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct AssistantActivityStatus {
@@ -164,6 +166,7 @@ impl AssistantActivityReference {
                 WireState::Pending => AssistantActivityState::Pending,
                 WireState::Ready => AssistantActivityState::Ready,
                 WireState::Running => AssistantActivityState::Running,
+                WireState::OutcomeUnknown => AssistantActivityState::OutcomeUnknown,
                 WireState::Blocked => AssistantActivityState::Blocked,
                 WireState::Completed => AssistantActivityState::Completed,
                 WireState::Failed => AssistantActivityState::Failed,
@@ -190,16 +193,10 @@ impl AssistantActivityReference {
         let mut observation = self.observation.lock().map_err(|_| denied())?;
         match &*observation {
             Observation::Retired => return Err(denied()),
-            Observation::Observed(previous) if next.job_revision <= previous.job_revision => {
-                return if &next == previous {
-                    Ok(next)
-                } else {
-                    Err(invalid())
-                };
-            }
+            Observation::Observed(previous) if !reply.follows(previous) => return Err(invalid()),
             Observation::Initial | Observation::Observed(_) => {}
         }
-        *observation = Observation::Observed(next.clone());
+        *observation = Observation::Observed(Box::new(reply));
         Ok(next)
     }
 }
@@ -334,6 +331,33 @@ mod tests {
         let cleared = selection.import_activity(&new)?;
         selection.clear();
         assert!(cleared.request(&selection).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn expired_activity_cannot_return_to_running_at_the_same_revision() -> TestResult {
+        let (selection, document) = fixture()?;
+        let activity = selection.import_activity(&document)?;
+        let mut wire: serde_json::Value = serde_json::from_slice(&document)?;
+        wire["job_revision"] = 2.into();
+        wire["state"] = "running".into();
+        wire["updated_at"] = "2026-04-04T00:00:00Z".into();
+        let running: AssistantJobStatusReply = serde_json::from_value(wire)?;
+        let mut expired = running.clone();
+        expired.state = WireState::OutcomeUnknown;
+        activity.observe(running.clone())?;
+        let status = activity.observe(expired.clone())?;
+        assert_eq!(status.state, AssistantActivityState::OutcomeUnknown);
+        assert!(status.result.is_none());
+        assert_eq!(activity.observe(expired.clone())?, status);
+        assert!(activity.observe(running).is_err());
+        expired.state = WireState::Blocked;
+        assert!(activity.observe(expired.clone()).is_err());
+        expired.job_revision += 1;
+        assert_eq!(
+            activity.observe(expired)?.state,
+            AssistantActivityState::Blocked
+        );
         Ok(())
     }
 

@@ -68,6 +68,32 @@ pub struct AssistantJobStatusReply {
 }
 
 impl AssistantJobStatusReply {
+    /// Compare two independently authorized observations of the same work.
+    /// Caller must also validate each reply against its current selection.
+    /// The coordinator epoch can advance on explicit reselection. Lease expiry
+    /// is the only allowed state change without a new durable job revision.
+    #[must_use]
+    pub fn follows(&self, previous: &Self) -> bool {
+        if self.instance.key != previous.instance.key
+            || self.instance.coordinator.node != previous.instance.coordinator.node
+            || self.instance.coordinator.key_fingerprint
+                != previous.instance.coordinator.key_fingerprint
+            || self.instance.coordinator.epoch < previous.instance.coordinator.epoch
+            || self.config_revision != previous.config_revision
+            || self.trigger_id != previous.trigger_id
+            || self.work_id != previous.work_id
+        {
+            return false;
+        }
+        let expired = previous.state == AssistantJobState::Running
+            && self.state == AssistantJobState::OutcomeUnknown;
+        self.job_revision > previous.job_revision
+            || (self.job_revision == previous.job_revision
+                && (self.state == previous.state || expired)
+                && self.updated_at == previous.updated_at
+                && self.result == previous.result)
+    }
+
     /// Validate that the response describes the exact request on this visit.
     pub fn validate_for(
         &self,

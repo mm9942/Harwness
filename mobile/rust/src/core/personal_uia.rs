@@ -1078,15 +1078,7 @@ fn activity_status_progresses(
     previous: &AssistantJobStatusReply,
     next: &AssistantJobStatusReply,
 ) -> bool {
-    next.job_revision > previous.job_revision
-        || (next.job_revision == previous.job_revision
-            // Liveness can expire between reads without a durable job
-            // revision. Never restore Running at that same revision.
-            && (next.state == previous.state
-                || (previous.state == AssistantJobState::Running
-                    && next.state == AssistantJobState::OutcomeUnknown))
-            && next.updated_at == previous.updated_at
-            && next.result == previous.result)
+    next.follows(previous)
 }
 
 #[cfg(feature = "onion")]
