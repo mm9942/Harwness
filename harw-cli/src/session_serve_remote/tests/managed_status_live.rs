@@ -6,7 +6,10 @@ use super::*;
 use std::{
     collections::BTreeMap,
     num::NonZeroU64,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -14,7 +17,10 @@ use aws_lc_rs::signature::ML_DSA_87_SIGNING;
 use harw_cloud_gateway::{
     owner_direct_link::OwnerDirectLinks,
     owner_directory::{InitialOwner, OwnerDirectory},
-    owner_ingress::{GrantFuture, HubSessionGrants, HubTransportIngress, ManagedStatusSource},
+    owner_ingress::{
+        GrantFuture, HubIngressError, HubSessionGrants, HubTransportIngress, ManagedStatusEvidence,
+        ManagedStatusSource,
+    },
     owner_liveness::HubOwnerRoutes,
     owner_placement::OwnerPlacementLookupError,
     owner_placement_listener::serve_owner_placement_onion,
@@ -76,6 +82,27 @@ impl CheckpointOwner for FixtureClientFloor {
         }
         *floor = Some(next);
         Ok(())
+    }
+}
+
+// Denied can also be returned locally. Count completed reads of the actual
+// Hub floor so each negative report must reach the post-directory check.
+struct ObservedFloor {
+    source: Arc<dyn ManagedStatusSource>,
+    current_reads: AtomicUsize,
+    failed_reads: AtomicUsize,
+}
+
+impl ManagedStatusSource for ObservedFloor {
+    fn current(&self) -> Result<ManagedStatusEvidence, HubIngressError> {
+        let result = self.source.current();
+        let reads = if result.is_ok() {
+            &self.current_reads
+        } else {
+            &self.failed_reads
+        };
+        reads.fetch_add(1, Ordering::Release);
+        result
     }
 }
 
@@ -463,13 +490,19 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
     };
     let directory_path = root.join("fixture-owners");
     let directory = OwnerDirectory::provision(&directory_path)?;
-    let placement = directory.assign_initial(InitialOwner {
-        tenant: tenant.as_str(),
-        session_id: session.as_str(),
-        node_id: owner.id.as_str(),
-        host_instance: "fixture-owner",
-        owner_epoch: 1,
-    })?;
+    // Both fences must be valid in the Hub directory. Only the original
+    // tenant belongs to the independently signed Client enrollment.
+    let assign = |tenant| {
+        directory.assign_initial(InitialOwner {
+            tenant,
+            session_id: session.as_str(),
+            node_id: owner.id.as_str(),
+            host_instance: "fixture-owner",
+            owner_epoch: 1,
+        })
+    };
+    let placement = assign(tenant.as_str())?;
+    let other_tenant = assign("fixture-other-tenant")?;
     let reporter = ingress
         .pending_owner_reporter
         .as_ref()
@@ -549,7 +582,12 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         }
         .select()
         .await?;
-        let (stop, task) = start_hub(link, source)?;
+        let floor = Arc::new(ObservedFloor {
+            source,
+            current_reads: AtomicUsize::new(0),
+            failed_reads: AtomicUsize::new(0),
+        });
+        let (stop, task) = start_hub(link, floor.clone())?;
         drop(wait_for_fixture_onion(&onion.phone, &onion.hub_locator).await?);
         // A phone-side readiness dial does not bootstrap the Owner's
         // independent outbound Tor client. Only retry fixture setup reports.
@@ -603,6 +641,7 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
                 &signed,
                 harw_fsutil::AtomicWriteOptions::private(),
             )?;
+            let failures = floor.failed_reads.load(Ordering::Acquire);
             assert!(
                 matches!(
                     reporter
@@ -612,6 +651,10 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
                     Err(OwnerPlacementLookupError::Denied)
                 ),
                 "a replaced observer artifact must fence reports before Hub restart"
+            );
+            assert!(
+                floor.failed_reads.load(Ordering::Acquire) > failures,
+                "the Hub must observe the withdrawn floor during the report"
             );
             assert!(
                 client
@@ -631,9 +674,34 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
                 !chat.route_retired(),
                 "Hub-only failure retired established Chat"
             );
+        } else {
+            // The restarted Hub just accepted the original placement and
+            // confirmed status. Change only the report's tenant.
+            let reads = floor.current_reads.load(Ordering::Acquire);
+            assert!(
+                matches!(
+                    reporter
+                        .fixture_client()
+                        .publish_owner_report_once(&other_tenant, || async { true })
+                        .await,
+                    Err(OwnerPlacementLookupError::Denied)
+                ),
+                "the signed Client floor must not authorize another tenant's report"
+            );
+            assert!(
+                floor.current_reads.load(Ordering::Acquire) > reads,
+                "the Hub must read the current floor for the other tenant's valid directory row"
+            );
         }
         let _ = stop.send(());
         task.await??;
+        if provision {
+            // The Hub publisher has confirmed shutdown. The same attached
+            // Session connection must answer before any Hub restart begins.
+            let sessions = tokio::time::timeout(RPC, phone_port.list()).await??;
+            assert!(sessions.iter().any(|entry| entry.session_id == session));
+            assert!(!chat.route_retired(), "Hub shutdown retired Chat");
+        }
     }
     drop(attachment);
     drop(phone_port);
