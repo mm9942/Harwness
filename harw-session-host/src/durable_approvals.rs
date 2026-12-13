@@ -15,22 +15,26 @@
 //! - The resolver is the *host-derived actor* of the responding connection.
 //!   It is recorded in the resolution; it is not required to equal the actor
 //!   bound at issuance (the host authorizes responders before calling).
-//! - Expiry is decided by the request's own `timeout_at` against the `now`
-//!   the host passes. The store TTL is set far out so it never undercuts it.
+//! - The durable request's wire deadline is checked at the ledger write.
+//!   The host's timestamp anchors the advancing decision clock. The store
+//!   TTL is set far out so it never undercuts the normal wire deadline.
 //! - Fail closed: an undecodable pending, payload or resolution record is a
 //!   [`HostError::Storage`], never `Resolved`, `NotFound` or "no approvals".
 //! - The store lock is non-blocking. A resolver that loses the lock race
 //!   retries briefly and then reports what the winner persisted.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harw_protocol::ApprovalRequest;
-use harw_session_store::{ApprovalRecord, ApprovalStore, SessionStoreError};
+use harw_session_store::{
+    ApprovalRecord, ApprovalStore, SessionStoreError, approval::HostedApprovalResponse,
+};
 use harw_types::{
     ApprovalActor, ApprovalId, Clock, ItemId, ReviewDecision, SessionId, TenantId, ToolCallId,
 };
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
+use serde::Deserialize;
 
 use crate::approvals::{ApprovalBackend, ApprovalReplay, ResolveOutcome, validate_response};
 use crate::error::HostError;
@@ -49,12 +53,26 @@ pub struct DurableApprovals {
     store: ApprovalStore,
 }
 
-/// Fixed-time clock: the host passes `now` explicitly.
-struct At(jiff::Timestamp);
+/// Fixed time of an already observed host timeout.
+struct At(Timestamp);
 
 impl Clock for At {
-    fn now(&self) -> jiff::Timestamp {
+    fn now(&self) -> Timestamp {
         self.0
+    }
+}
+
+/// Advance from the host's decision timestamp across storage work and retries.
+struct ResolutionClock {
+    initial: Timestamp,
+    started: Instant,
+}
+
+impl Clock for ResolutionClock {
+    fn now(&self) -> Timestamp {
+        let elapsed =
+            SignedDuration::try_from(self.started.elapsed()).unwrap_or(SignedDuration::MAX);
+        self.initial.checked_add(elapsed).unwrap_or(Timestamp::MAX)
     }
 }
 
@@ -122,17 +140,26 @@ impl DurableApprovals {
     /// Wire request of an issued approval; a missing or undecodable payload
     /// is corruption.
     fn load_request(&self, session: &SessionId, id: &ItemId) -> Result<ApprovalRequest, HostError> {
+        self.load_request_payload(session, id)
+            .map(|(request, _)| request)
+    }
+
+    fn load_request_payload(
+        &self,
+        session: &SessionId,
+        id: &ItemId,
+    ) -> Result<(ApprovalRequest, serde_json::Value), HostError> {
         let payload = self
             .store
             .payload(session, id)
             .map_err(storage)?
             .ok_or_else(|| HostError::Storage(format!("approval {id} has no payload")))?;
-        let request: ApprovalRequest = serde_json::from_value(payload)
+        let request = ApprovalRequest::deserialize(&payload)
             .map_err(|error| HostError::Storage(format!("approval {id} payload corrupt: {error}")))?;
         if request.id.as_str() != id.as_str() {
             return Err(HostError::Storage(format!("approval {id} payload is keyed to another id")));
         }
-        Ok(request)
+        Ok((request, payload))
     }
 
     /// `AlreadyResolved` from the persisted resolution, fail-closed.
@@ -152,6 +179,64 @@ impl DurableApprovals {
                     ResolveOutcome::AlreadyResolved { by: actor_label(&resolution.actor) }
                 }
             }))
+    }
+
+    fn resolve_with_clock(
+        &self,
+        request: &ApprovalId,
+        decision: ReviewDecision,
+        reason: Option<String>,
+        actor: &ApprovalActor,
+        clock: &dyn Clock,
+    ) -> Result<ResolveOutcome, HostError> {
+        let id = item_id(request)?;
+        let Some(session) = self.store.find_session(&id).map_err(storage)? else {
+            return Ok(ResolveOutcome::NotFound);
+        };
+        if let Some(done) = self.already_resolved(&session, &id)? {
+            return Ok(done);
+        }
+        let (request, payload) = self.load_request_payload(&session, &id)?;
+        if request.is_expired(clock.now()) {
+            return Ok(ResolveOutcome::Expired);
+        }
+        validate_response(&request, decision, reason.as_deref())?;
+        for attempt in 0..=LOCK_RETRIES {
+            match self.store.resolve_hosted_response(
+                &session,
+                &id,
+                decision,
+                reason.clone(),
+                HostedApprovalResponse {
+                    actor,
+                    payload: &payload,
+                },
+                clock,
+            ) {
+                Ok(_) => return Ok(ResolveOutcome::Resolved),
+                Err(SessionStoreError::ApprovalAlreadyResolved { .. }) => {
+                    return self.already_resolved(&session, &id)?.ok_or_else(|| {
+                        HostError::Storage("resolution vanished after conflict".into())
+                    });
+                }
+                Err(SessionStoreError::ApprovalExpired { .. }) => {
+                    return Ok(ResolveOutcome::Expired);
+                }
+                Err(SessionStoreError::ApprovalNotFound { .. }) => {
+                    return Ok(ResolveOutcome::NotFound);
+                }
+                Err(SessionStoreError::LockContended { .. }) if attempt < LOCK_RETRIES => {
+                    // Another resolver holds the session lock. If it already
+                    // persisted its resolution we lost the race cleanly.
+                    if let Some(done) = self.already_resolved(&session, &id)? {
+                        return Ok(done);
+                    }
+                    std::thread::sleep(LOCK_BACKOFF);
+                }
+                Err(other) => return Err(storage(other)),
+            }
+        }
+        Err(HostError::Storage("approval lock stayed contended".into()))
     }
 
     fn read_pending(
@@ -229,52 +314,11 @@ impl ApprovalBackend for DurableApprovals {
         actor: &ApprovalActor,
         now: jiff::Timestamp,
     ) -> Result<ResolveOutcome, HostError> {
-        let id = item_id(request)?;
-        let Some(session) = self.store.find_session(&id).map_err(storage)? else {
-            return Ok(ResolveOutcome::NotFound);
+        let clock = ResolutionClock {
+            initial: now,
+            started: Instant::now(),
         };
-        if let Some(done) = self.already_resolved(&session, &id)? {
-            return Ok(done);
-        }
-        let request = self.load_request(&session, &id)?;
-        if request.is_expired(now) {
-            return Ok(ResolveOutcome::Expired);
-        }
-        validate_response(&request, decision, reason.as_deref())?;
-        let clock = At(now);
-        for attempt in 0..=LOCK_RETRIES {
-            match self.store.resolve_any_actor(
-                &session,
-                &id,
-                decision,
-                reason.clone(),
-                actor,
-                &clock,
-            ) {
-                Ok(_) => return Ok(ResolveOutcome::Resolved),
-                Err(SessionStoreError::ApprovalAlreadyResolved { .. }) => {
-                    return self.already_resolved(&session, &id)?.ok_or_else(|| {
-                        HostError::Storage("resolution vanished after conflict".into())
-                    });
-                }
-                Err(SessionStoreError::ApprovalExpired { .. }) => {
-                    return Ok(ResolveOutcome::Expired);
-                }
-                Err(SessionStoreError::ApprovalNotFound { .. }) => {
-                    return Ok(ResolveOutcome::NotFound);
-                }
-                Err(SessionStoreError::LockContended { .. }) if attempt < LOCK_RETRIES => {
-                    // Another resolver holds the session lock. If it already
-                    // persisted its resolution we lost the race cleanly.
-                    if let Some(done) = self.already_resolved(&session, &id)? {
-                        return Ok(done);
-                    }
-                    std::thread::sleep(LOCK_BACKOFF);
-                }
-                Err(other) => return Err(storage(other)),
-            }
-        }
-        Err(HostError::Storage("approval lock stayed contended".into()))
+        self.resolve_with_clock(request, decision, reason, actor, &clock)
     }
 
     fn expire(
@@ -296,5 +340,113 @@ impl ApprovalBackend for DurableApprovals {
             Err(SessionStoreError::ApprovalNotFound { .. }) => Ok(false),
             Err(error) => Err(storage(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use harw_protocol::approvals::ApprovalKind;
+    use harw_types::{RiskLevel, TurnId, WorkId};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    struct DeadlineAtCommit {
+        samples: AtomicUsize,
+        before: Timestamp,
+        deadline: Timestamp,
+    }
+
+    impl Clock for DeadlineAtCommit {
+        fn now(&self) -> Timestamp {
+            if self.samples.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.before
+            } else {
+                self.deadline
+            }
+        }
+    }
+
+    #[test]
+    fn wire_approval_expiring_between_preflight_and_ledger_write_is_not_resolved() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let backend = DurableApprovals::open(directory.path())?;
+        let session = SessionId::new();
+        let requested_at = Timestamp::UNIX_EPOCH;
+        let timeout_at = requested_at.checked_add(SignedDuration::from_secs(2))?;
+        let before = requested_at.checked_add(SignedDuration::from_secs(1))?;
+        let request = ApprovalRequest {
+            id: ApprovalId::new(),
+            work_id: WorkId::new(),
+            kind: ApprovalKind::Exec {
+                turn_id: TurnId::new(),
+                command: vec!["true".into()],
+                cwd: "/".into(),
+                reasoning: None,
+            },
+            summary: "Review fixture operation".into(),
+            risk: RiskLevel::Low,
+            requested_at,
+            timeout_at,
+            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+        };
+        let actor = ApprovalActor::Operator {
+            id: "fixture-operator".into(),
+        };
+        backend.issue(&session, &request, &actor, None)?;
+        let clock = DeadlineAtCommit {
+            samples: AtomicUsize::new(0),
+            before,
+            deadline: timeout_at,
+        };
+        let outcome = backend.resolve_with_clock(
+            &request.id,
+            ReviewDecision::Approved,
+            None,
+            &actor,
+            &clock,
+        )?;
+        assert_eq!(outcome, ResolveOutcome::Expired);
+        assert_eq!(clock.samples.load(Ordering::SeqCst), 2);
+        let id = item_id(&request.id)?;
+        assert!(backend.store.resolution(&session, &id)?.is_none());
+
+        // The rejected decision leaves the pending row for the independent
+        // host timer, which can record the exact timeout once.
+        assert!(backend.expire(&session, &request, timeout_at)?);
+        assert!(
+            backend
+                .store
+                .resolution(&session, &id)?
+                .is_some_and(|row| row.is_timeout())
+        );
+
+        let valid = ApprovalRequest {
+            id: ApprovalId::new(),
+            ..request
+        };
+        backend.issue(&session, &valid, &actor, None)?;
+        assert_eq!(
+            backend.resolve_with_clock(
+                &valid.id,
+                ReviewDecision::Approved,
+                None,
+                &actor,
+                &At(before)
+            )?,
+            ResolveOutcome::Resolved,
+        );
+        let valid_id = item_id(&valid.id)?;
+        assert_eq!(
+            backend
+                .store
+                .resolution(&session, &valid_id)?
+                .map(|row| row.resolved_at),
+            Some(before),
+        );
+        Ok(())
     }
 }

@@ -116,9 +116,16 @@ impl ApprovalResolutionRecord {
     }
 }
 
+/// The actor authorized by the host and the exact durable wire payload it reviewed.
+pub struct HostedApprovalResponse<'a> {
+    pub actor: &'a ApprovalActor,
+    pub payload: &'a serde_json::Value,
+}
+
 enum ResolutionCheck<'a> {
     BoundActor(&'a ApprovalActor),
     AnyActor(&'a ApprovalActor),
+    HostedResponse { deadline: Timestamp, expected: HostedApprovalResponse<'a> },
     HostDeadline { deadline: Timestamp, payload: &'a serde_json::Value },
 }
 
@@ -276,6 +283,35 @@ impl ApprovalStore {
         self.resolve_inner(session, request, decision, comment, clock, ResolutionCheck::AnyActor(actor))
     }
 
+    /// Resolve a hosted wire request against its exact payload and inclusive
+    /// timeout. The store checks both under the session lock before writing
+    /// a decision, using the supplied clock at that point.
+    pub fn resolve_hosted_response(
+        &self,
+        session: &SessionId,
+        request: &ItemId,
+        decision: ReviewDecision,
+        comment: Option<String>,
+        expected: HostedApprovalResponse<'_>,
+        clock: &dyn Clock,
+    ) -> SessionStoreResult<ApprovalResolutionRecord> {
+        let deadline = serde_json::from_value(
+            expected
+                .payload
+                .get("timeout_at")
+                .cloned()
+                .unwrap_or_default(),
+        )?;
+        self.resolve_inner(
+            session,
+            request,
+            decision,
+            comment,
+            clock,
+            ResolutionCheck::HostedResponse { deadline, expected },
+        )
+    }
+
     /// Record a rejection at the stored wire deadline for this exact request.
     /// The caller supplies the wire payload it parked on. The comparison and
     /// terminal write happen under the same lock as ordinary responses.
@@ -345,6 +381,14 @@ impl ApprovalStore {
                     request: request.clone(),
                 });
             }
+            if let ResolutionCheck::HostedResponse { expected, .. } = &check
+                && self.payload(session, request)?.as_ref() != Some(expected.payload)
+            {
+                return Err(SessionStoreError::ApprovalNotFound {
+                    session: session.clone(),
+                    request: request.clone(),
+                });
+            }
             let now = clock.now();
             let actor = match check {
                 ResolutionCheck::BoundActor(actor) if &record.actor != actor => {
@@ -361,6 +405,21 @@ impl ApprovalStore {
                         });
                     }
                     actor.clone()
+                }
+                ResolutionCheck::HostedResponse { deadline, expected } => {
+                    let expires_at = self
+                        .expiry_if_expired(&record, now)
+                        .into_iter()
+                        .chain((now >= deadline).then_some(deadline))
+                        .min();
+                    if let Some(expires_at) = expires_at {
+                        return Err(SessionStoreError::ApprovalExpired {
+                            request: request.clone(),
+                            issued_at: record.issued_at,
+                            expires_at,
+                        });
+                    }
+                    expected.actor.clone()
                 }
                 ResolutionCheck::HostDeadline { deadline, payload } => {
                     if now < deadline || self.payload(session, request)?.as_ref() != Some(payload) {
