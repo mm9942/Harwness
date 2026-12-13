@@ -83,6 +83,7 @@
     <string name="personal_uia_activity_pending">En attente</string>
     <string name="personal_uia_activity_ready">Prêt</string>
     <string name="personal_uia_activity_running">En cours</string>
+    <string name="personal_uia_activity_outcome_unknown">Le processus n’a plus de bail actif. Résultat inconnu.</string>
     <string name="personal_uia_activity_blocked">Bloqué</string>
     <string name="personal_uia_activity_completed">Terminé</string>
     <string name="personal_uia_activity_failed">Échec</string>

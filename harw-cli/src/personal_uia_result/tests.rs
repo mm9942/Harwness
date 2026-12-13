@@ -204,7 +204,7 @@ async fn complete_real_read_only_cycle() -> TestResult<CompletedCycle> {
         work_id: work,
         revision: completed.revision,
         updated_at: completed.job.updated_at,
-        state: completed.job.state,
+        state: completed.job.state.into(),
         disposition: completed.disposition(),
     };
     Ok(CompletedCycle { directory, status })

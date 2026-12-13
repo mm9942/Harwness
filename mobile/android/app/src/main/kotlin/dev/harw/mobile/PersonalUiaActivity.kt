@@ -142,6 +142,7 @@ internal fun PersonalUiaActivityPanel(
             MobilePersonalUiaActivityState.PENDING -> R.string.personal_uia_activity_pending
             MobilePersonalUiaActivityState.READY -> R.string.personal_uia_activity_ready
             MobilePersonalUiaActivityState.RUNNING -> R.string.personal_uia_activity_running
+            MobilePersonalUiaActivityState.OUTCOME_UNKNOWN -> R.string.personal_uia_activity_outcome_unknown
             MobilePersonalUiaActivityState.BLOCKED -> R.string.personal_uia_activity_blocked
             MobilePersonalUiaActivityState.COMPLETED -> R.string.personal_uia_activity_completed
             MobilePersonalUiaActivityState.FAILED -> R.string.personal_uia_activity_failed

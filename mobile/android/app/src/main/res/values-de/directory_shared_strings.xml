@@ -83,6 +83,7 @@
     <string name="personal_uia_activity_pending">Ausstehend</string>
     <string name="personal_uia_activity_ready">Bereit</string>
     <string name="personal_uia_activity_running">Läuft</string>
+    <string name="personal_uia_activity_outcome_unknown">Keine aktive Worker-Lease. Ergebnis unklar.</string>
     <string name="personal_uia_activity_blocked">Blockiert</string>
     <string name="personal_uia_activity_completed">Abgeschlossen</string>
     <string name="personal_uia_activity_failed">Fehlgeschlagen</string>

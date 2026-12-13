@@ -33,6 +33,8 @@ pub enum AssistantJobState {
     Pending,
     Ready,
     Running,
+    /// The observed attempt has no current lease and no confirmed outcome.
+    OutcomeUnknown,
     Blocked,
     Completed,
     Failed,
@@ -76,6 +78,7 @@ impl AssistantJobStatusReply {
             || self.config_revision != request.config_revision
             || self.trigger_id != request.trigger_id
             || self.work_id != request.work_id
+            || (self.state == AssistantJobState::OutcomeUnknown && self.job_revision == 0)
             || self.result.is_some_and(|result| {
                 self.state != AssistantJobState::Completed
                     || !result.requires_owner_acceptance

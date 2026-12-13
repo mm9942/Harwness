@@ -2,12 +2,12 @@
 
 use std::{num::NonZeroU64, sync::Arc};
 
-use harw_job_core::{JobDisposition, JobState};
+use harw_job_core::JobDisposition;
 use harw_protocol::uia::{
     AssistantCapability, AssistantCycleResult, AssistantInstanceRef, AssistantJobState,
     AssistantJobStatusReply, AssistantJobStatusRequest,
 };
-use harw_session_store::trigger::{TriggerJobStatus, TriggerKey};
+use harw_session_store::trigger::{TriggerJobState, TriggerJobStatus, TriggerKey};
 use harw_types::WorkId;
 
 use super::super::{HostConnection, SessionHost, unavailable};
@@ -116,14 +116,17 @@ impl HostConnection {
                 .filter(|(status, _)| status.work_id == request.work_id)
                 .ok_or(HostError::NotFound)?;
             let state = match (status.state, status.disposition) {
-                (JobState::Pending, JobDisposition::Active) => AssistantJobState::Pending,
-                (JobState::Ready, JobDisposition::Active) => AssistantJobState::Ready,
-                (JobState::Running, JobDisposition::Active) => AssistantJobState::Running,
-                (JobState::Blocked, JobDisposition::Blocked) => AssistantJobState::Blocked,
-                (JobState::Completed, JobDisposition::Succeeded) => AssistantJobState::Completed,
-                (JobState::Failed, JobDisposition::Failed) => AssistantJobState::Failed,
-                (JobState::Failed, JobDisposition::TimedOut) => AssistantJobState::TimedOut,
-                (JobState::Cancelled, JobDisposition::Cancelled) => AssistantJobState::Cancelled,
+                (TriggerJobState::Pending, JobDisposition::Active) => AssistantJobState::Pending,
+                (TriggerJobState::Ready, JobDisposition::Active) => AssistantJobState::Ready,
+                (TriggerJobState::Running, JobDisposition::Active) => AssistantJobState::Running,
+                (TriggerJobState::OutcomeUnknown, JobDisposition::Active) => {
+                    AssistantJobState::OutcomeUnknown
+                }
+                (TriggerJobState::Blocked, JobDisposition::Blocked) => AssistantJobState::Blocked,
+                (TriggerJobState::Completed, JobDisposition::Succeeded) => AssistantJobState::Completed,
+                (TriggerJobState::Failed, JobDisposition::Failed) => AssistantJobState::Failed,
+                (TriggerJobState::Failed, JobDisposition::TimedOut) => AssistantJobState::TimedOut,
+                (TriggerJobState::Cancelled, JobDisposition::Cancelled) => AssistantJobState::Cancelled,
                 _ => return Err(unavailable()),
             };
             let reply = AssistantJobStatusReply {

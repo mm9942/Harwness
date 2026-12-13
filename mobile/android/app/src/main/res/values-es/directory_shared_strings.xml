@@ -83,6 +83,7 @@
     <string name="personal_uia_activity_pending">Pendiente</string>
     <string name="personal_uia_activity_ready">Listo</string>
     <string name="personal_uia_activity_running">En ejecución</string>
+    <string name="personal_uia_activity_outcome_unknown">No hay una concesión activa para el proceso. Resultado desconocido.</string>
     <string name="personal_uia_activity_blocked">Bloqueado</string>
     <string name="personal_uia_activity_completed">Completado</string>
     <string name="personal_uia_activity_failed">Fallido</string>

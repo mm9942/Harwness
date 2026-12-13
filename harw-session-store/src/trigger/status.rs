@@ -13,16 +13,68 @@ use super::{
     TriggerStoreResult, load, require_fresh_job,
 };
 
-/// A snapshot of one admitted job's durable lifecycle. The revision is for
-/// this exact WorkId. No result, input, failure text, lease, or logs are exposed.
+/// Observed lifecycle of one admitted trigger job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerJobState {
+    Pending,
+    Ready,
+    Running,
+    /// The ledger has an unreconciled attempt with no current lease.
+    OutcomeUnknown,
+    Blocked,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl From<JobState> for TriggerJobState {
+    fn from(state: JobState) -> Self {
+        match state {
+            JobState::Pending => Self::Pending,
+            JobState::Ready => Self::Ready,
+            JobState::Running => Self::Running,
+            JobState::Blocked => Self::Blocked,
+            JobState::Completed => Self::Completed,
+            JobState::Failed => Self::Failed,
+            JobState::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// A snapshot of one admitted job. Revision and disposition describe the
+/// durable ledger; the observed state also accounts for lease liveness.
+/// No result, input, failure text, lease, or logs are exposed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TriggerJobStatus {
     pub work_id: WorkId,
     pub revision: u64,
-    pub state: JobState,
+    pub state: TriggerJobState,
     pub disposition: JobDisposition,
     pub updated_at: Timestamp,
+}
+
+impl TriggerJobStatus {
+    fn observe(job: &StoredJob, now: Timestamp) -> Self {
+        let state = if job.job.state == JobState::Running
+            && job.lease.as_ref().is_none_or(|lease| {
+                lease.work_id != job.job.id
+                    || lease.epoch != job.lease_epoch
+                    || lease.is_expired(now)
+            }) {
+            TriggerJobState::OutcomeUnknown
+        } else {
+            job.job.state.into()
+        };
+        Self {
+            work_id: job.job.id.clone(),
+            revision: job.revision,
+            state,
+            disposition: job.disposition(),
+            updated_at: job.job.updated_at,
+        }
+    }
 }
 
 /// A committed outbox occurrence whose corresponding job was absent when read.
@@ -144,6 +196,7 @@ impl TriggerAdmissionStore {
         let Some(occurrence) = observed_occurrence(&before, expected, work_id, require_ack) else {
             return Ok(None);
         };
+        let observed_at = Timestamp::now();
         let job = match jobs.get(work_id) {
             Ok(job) => job,
             Err(SessionStoreError::JobNotFound { .. }) => return Ok(None),
@@ -165,13 +218,7 @@ impl TriggerAdmissionStore {
         if still_current.is_none_or(|current| current.payload != occurrence.payload) {
             return Ok(None);
         }
-        Ok(Some(TriggerJobStatus {
-            work_id: job.job.id.clone(),
-            revision: job.revision,
-            state: job.job.state,
-            disposition: job.disposition(),
-            updated_at: job.job.updated_at,
-        }))
+        Ok(Some(TriggerJobStatus::observe(&job, observed_at)))
     }
 }
 
@@ -193,8 +240,12 @@ fn observed_occurrence<'a>(
 mod tests {
     use super::*;
     use super::super::tests::{job, schedule};
-    use crate::{CancelRequest, test_support::{TestError, TestResult, ctx}};
+    use crate::{
+        CancelRequest, ClaimRequest,
+        test_support::{TestError, TestResult, ctx},
+    };
     use harw_types::{ApprovalActor, WorkspaceId};
+    use jiff::SignedDuration;
 
     #[test]
     fn reports_the_original_pending_admission_after_pre_jobstore_crash() -> TestResult {
@@ -269,6 +320,65 @@ mod tests {
     }
 
     #[test]
+    fn expired_attempt_is_unknown_without_reconciling_the_job_or_outbox() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let initial = TriggerAdmissionStore::new(root.path());
+        let jobs = JobStore::new(root.path());
+        let schedule = schedule();
+        let job = job(&schedule)?;
+        let work = &job.job.id;
+        let now = Timestamp::UNIX_EPOCH;
+        initial.create(&schedule).map_err(ctx("create trigger"))?;
+        let occurrence = initial
+            .commit_due(&schedule, &job, now)
+            .map_err(ctx("commit exact occurrence"))?;
+        initial
+            .claim(&schedule, &occurrence)
+            .map_err(ctx("claim occurrence"))?
+            .ok_or(TestError::Missing("admission claim"))?
+            .admit_or_reconcile(&jobs, &job)
+            .map_err(ctx("admit exact job"))?;
+        let claim = jobs.claim(
+            work,
+            &ClaimRequest {
+                worker_id: "fixture-worker".to_owned(),
+                lease_ttl: SignedDuration::from_secs(5),
+                now,
+            },
+        )?;
+        let stored = jobs.get(work)?;
+        assert_eq!(
+            TriggerJobStatus::observe(&stored, now).state,
+            TriggerJobState::Running
+        );
+        assert_eq!(
+            TriggerJobStatus::observe(&stored, claim.lease.expires_at).state,
+            TriggerJobState::OutcomeUnknown
+        );
+        let reopened = TriggerAdmissionStore::new(root.path());
+        for _ in 0..2 {
+            let seen = reopened
+                .read_admitted_job(&schedule, &job.scope, &job.job.kind, work, &jobs)
+                .map_err(ctx("observe expired attempt"))?
+                .ok_or(TestError::Missing("job status"))?;
+            assert_eq!(seen.state, TriggerJobState::OutcomeUnknown);
+            assert_eq!(seen.revision, stored.revision);
+            assert_eq!(seen.updated_at, stored.job.updated_at);
+            let wire = serde_json::to_value(seen).map_err(ctx("encode owner status"))?;
+            assert_eq!(wire["state"], "outcome_unknown");
+            assert!(wire.get("lease").is_none());
+        }
+        assert_eq!(jobs.get(work)?, stored);
+        assert_eq!(
+            reopened
+                .get(&schedule.key)
+                .map_err(ctx("reload exact schedule"))?,
+            Some(schedule)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn reattach_projects_only_the_exact_acknowledged_job() -> TestResult {
         let root = tempfile::tempdir()?;
         let initial = TriggerAdmissionStore::new(root.path());
@@ -295,7 +405,7 @@ mod tests {
         let recovered = reopened.read_existing_job(&schedule, scope, kind, work_id, &jobs)
             .map_err(ctx("read exact committed job after restart"))?
             .ok_or(TestError::Missing("existing job status"))?;
-        assert_eq!(recovered.state, JobState::Ready);
+        assert_eq!(recovered.state, TriggerJobState::Ready);
         assert!(status().map_err(ctx("observation did not acknowledge the job"))?.is_none());
         let claim = reopened.claim(&schedule, &occurrence).map_err(ctx("resume admission"))?
             .ok_or(TestError::Missing("resumed admission claim"))?;
@@ -303,7 +413,7 @@ mod tests {
         let ready = status().map_err(ctx("read exact acknowledged job"))?
             .ok_or(TestError::Missing("ready status"))?;
         assert_eq!(ready.work_id, *work_id);
-        assert_eq!(ready.state, JobState::Ready);
+        assert_eq!(ready.state, TriggerJobState::Ready);
 
         let other_scope = JobScope::new(
             schedule.key.tenant.clone(),
@@ -325,7 +435,7 @@ mod tests {
         let stopped = status().map_err(ctx("read after stop"))?
             .ok_or(TestError::Missing("cancelled status"))?;
         assert!(stopped.revision > ready.revision);
-        assert_eq!(stopped.state, JobState::Cancelled);
+        assert_eq!(stopped.state, TriggerJobState::Cancelled);
         assert_eq!(stopped.disposition, JobDisposition::Cancelled);
         let json = serde_json::to_value(&stopped).map_err(ctx("encode bounded status"))?;
         assert_eq!(json.as_object().map(serde_json::Map::len), Some(5));

@@ -10,7 +10,10 @@ use harw_plan_bridge::{
 };
 use harw_protocol::uia::AssistantCycleResult;
 use harw_session_host::HostError;
-use harw_session_store::{ApprovalStore, JobStore, TriggerAdmissionStore, trigger::TriggerJobStatus};
+use harw_session_store::{
+    ApprovalStore, JobStore, TriggerAdmissionStore,
+    trigger::{TriggerJobState, TriggerJobStatus},
+};
 use harw_types::{ContentDigest, WorkId};
 
 use crate::{
@@ -35,7 +38,8 @@ fn verified_checkpoint(
     jobs: &JobStore,
     status: &TriggerJobStatus,
 ) -> Result<Option<(AssistantCycleResult, ContentDigest)>, HostError> {
-    if status.state != JobState::Completed && status.disposition != JobDisposition::Succeeded {
+    if status.state != TriggerJobState::Completed && status.disposition != JobDisposition::Succeeded
+    {
         return Ok(None);
     }
     let job = jobs.get(&status.work_id).map_err(|_| unavailable())?;
@@ -58,13 +62,13 @@ fn verified_checkpoint(
 }
 
 fn matches_completed_attempt(status: &TriggerJobStatus, job: &StoredJob) -> bool {
-    status.state == JobState::Completed
+    status.state == TriggerJobState::Completed
         && status.disposition == JobDisposition::Succeeded
         && status.revision != 0
         && job.job.id == status.work_id
         && job.revision == status.revision
         && job.job.updated_at == status.updated_at
-        && job.job.state == status.state
+        && job.job.state == JobState::Completed
         && job.disposition() == status.disposition
         && job.lease.is_none()
         && job.cancellation.is_none()
@@ -192,7 +196,7 @@ mod tests {
             work_id: WorkId::try_from_str("uia-read-only-result").map_err(ctx("work id"))?,
             revision: 3,
             updated_at: jiff::Timestamp::UNIX_EPOCH,
-            state: JobState::Running,
+            state: TriggerJobState::Running,
             disposition: JobDisposition::Active,
         };
         assert!(
@@ -200,7 +204,13 @@ mod tests {
                 .map_err(ctx("running status"))?
                 .is_none()
         );
-        status.state = JobState::Completed;
+        status.state = TriggerJobState::OutcomeUnknown;
+        assert!(
+            verified(&jobs, &status)
+                .map_err(ctx("unknown outcome"))?
+                .is_none()
+        );
+        status.state = TriggerJobState::Completed;
         assert!(verified(&jobs, &status).is_err());
         status.disposition = JobDisposition::Succeeded;
         assert!(verified(&jobs, &status).is_err());

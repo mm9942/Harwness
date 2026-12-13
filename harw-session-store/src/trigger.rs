@@ -18,7 +18,7 @@ use crate::durability::sync_parent_directory;
 use crate::{JobStore, SessionStoreError};
 
 mod status;
-pub use status::{TriggerJobStatus, TriggerPendingAdmission};
+pub use status::{TriggerJobState, TriggerJobStatus, TriggerPendingAdmission};
 
 const OUTBOX: &str = "admission";
 

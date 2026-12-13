@@ -168,6 +168,7 @@ pub enum MobilePersonalUiaActivityState {
     Failed,
     TimedOut,
     Cancelled,
+    OutcomeUnknown,
 }
 
 #[derive(uniffi::Record)]
@@ -748,6 +749,9 @@ impl MobilePersonalUiaVisit {
                             AssistantJobState::Pending => MobilePersonalUiaActivityState::Pending,
                             AssistantJobState::Ready => MobilePersonalUiaActivityState::Ready,
                             AssistantJobState::Running => MobilePersonalUiaActivityState::Running,
+                            AssistantJobState::OutcomeUnknown => {
+                                MobilePersonalUiaActivityState::OutcomeUnknown
+                            }
                             AssistantJobState::Blocked => MobilePersonalUiaActivityState::Blocked,
                             AssistantJobState::Completed => {
                                 MobilePersonalUiaActivityState::Completed
@@ -1076,7 +1080,11 @@ fn activity_status_progresses(
 ) -> bool {
     next.job_revision > previous.job_revision
         || (next.job_revision == previous.job_revision
-            && next.state == previous.state
+            // Liveness can expire between reads without a durable job
+            // revision. Never restore Running at that same revision.
+            && (next.state == previous.state
+                || (previous.state == AssistantJobState::Running
+                    && next.state == AssistantJobState::OutcomeUnknown))
             && next.updated_at == previous.updated_at
             && next.result == previous.result)
 }
@@ -1259,6 +1267,35 @@ mod tests {
             &previous,
             &serde_json::from_value(wire)?
         ));
+        Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn activity_accepts_lease_expiry_at_the_same_revision_without_resurrection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wire = serde_json::json!({
+            "instance": {
+                "key": { "scope": {
+                    "issuer": "issuer", "issuer_key_fingerprint": vec![1; 32],
+                    "tenant": "tenant", "user_id": "owner"
+                }, "instance_id": "named" },
+                "coordinator": { "node": "coordinator", "key_fingerprint": vec![2; 32], "epoch": 1 }
+            },
+            "config_revision": 1, "trigger_id": "approved-trigger", "work_id": "real-work",
+            "job_revision": 3, "state": "running", "updated_at": "2026-04-04T00:00:00Z"
+        });
+        let running: AssistantJobStatusReply = serde_json::from_value(wire)?;
+        let mut unknown = running.clone();
+        unknown.state = AssistantJobState::OutcomeUnknown;
+        assert!(activity_status_progresses(&running, &unknown));
+        assert!(activity_status_progresses(&unknown, &unknown));
+        assert!(!activity_status_progresses(&unknown, &running));
+        let mut completed = running;
+        completed.state = AssistantJobState::Completed;
+        assert!(!activity_status_progresses(&unknown, &completed));
+        completed.job_revision += 1;
+        assert!(activity_status_progresses(&unknown, &completed));
         Ok(())
     }
 
