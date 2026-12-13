@@ -328,11 +328,7 @@ fn run_overlap_fixture(
     if let Some(model) = goal_model {
         let live = overlap.take().ok_or("missing Goal fixture host")?;
         let result = (|| {
-            let visits = authhub.block_on(live.prepare(
-                &instance,
-                record.config_revision,
-                LiveWork::Goal,
-            ))?;
+            let visits = authhub.block_on(live.prepare_goal())?;
             run_goal_overlap(
                 binary.ok_or("missing detached Goal binary")?,
                 &home,
@@ -357,7 +353,7 @@ fn run_overlap_fixture(
     let visits = overlap
         .as_ref()
         .map(|live| {
-            authhub.block_on(live.prepare(&instance, record.config_revision, LiveWork::Cycle))
+            authhub.block_on(live.prepare_cycle(&instance, record.config_revision))
         })
         .transpose()?;
     let mut cutover = cutover_host

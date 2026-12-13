@@ -277,11 +277,28 @@ impl LiveHost {
         }))
     }
 
-    pub(super) async fn prepare(
+    // The listener has two Assistant slots per device. A Goal needs an
+    // independent reader and a chat on A, no activity visit. Only the Cycle
+    // has a second, read-only device and an exact activity selector.
+    pub(super) async fn prepare_goal(&self) -> TestResult<GoalVisits> {
+        let cancel = ConnectCancellation::new();
+        let (chat, history) = tokio::try_join!(
+            self.connector
+                .connect_assistant_conversation(&self.profile, &cancel),
+            self.connector
+                .connect_assistant_history(&self.profile, &cancel),
+        )?;
+        Ok(GoalVisits {
+            chat,
+            history,
+            cancel,
+        })
+    }
+
+    pub(super) async fn prepare_cycle(
         &self,
         instance: &AssistantInstanceRef,
         revision: NonZeroU64,
-        work: LiveWork,
     ) -> TestResult<LiveVisits> {
         let cancel = ConnectCancellation::new();
         let presentation = self
@@ -292,13 +309,7 @@ impl LiveHost {
         assert!(selected.instance == *instance && selected.config_revision == revision);
         let scope = presentation.receipt_recovery_scope()?;
         drop(presentation);
-        // Only the Cycle fixture grants B read-only access. Keep the
-        // original Goal fixture on its single authorized device.
-        let reader = if matches!(work, LiveWork::Cycle) {
-            self.observer()?
-        } else {
-            self.connector.clone()
-        };
+        let reader = self.observer()?;
         let (mut chat, activity, history) = tokio::try_join!(
             self.connector
                 .connect_assistant_conversation(&self.profile, &cancel),
@@ -349,20 +360,23 @@ impl LiveHost {
         let verify = async {
             let cancel = ConnectCancellation::new();
             let pending = self.pending.take().ok_or("lost pre-dispatch checkpoint")?;
-            let (activity, selection, receipts) = tokio::try_join!(
-                self.connector
-                    .connect_assistant_activity(&self.profile, &cancel),
-                self.connector
-                    .connect_assistant_presentation(&self.profile, &cancel),
-                self.connector
-                    .connect_assistant_submit_status(&self.profile, &cancel),
-            )?;
+            let selection = self
+                .connector
+                .connect_assistant_presentation(&self.profile, &cancel)
+                .await?;
             let selected = selection.presentation(fresh, &cancel).await?;
             assert!(selected.instance == *fresh && selected.config_revision == revision);
             let scope = selection.receipt_recovery_scope()?;
             assert!(scope.restore(fresh, revision, &pending.checkpoint).is_err());
             let historical =
                 scope.restore_after_reselection(fresh, revision, &pending.checkpoint)?;
+            drop(selection);
+            // Recover only after fresh selection, then finish the status
+            // lookup before opening the activity visit on this same device.
+            let receipts = self
+                .connector
+                .connect_assistant_submit_status(&self.profile, &cancel)
+                .await?;
             let recovered = receipts
                 .lookup_receipt(fresh, revision, &historical, &cancel)
                 .await?;
@@ -372,6 +386,11 @@ impl LiveHost {
             ));
             assert!(!historical.has_owner_work_reference());
             assert!(historical.export_owner_work_reference().is_err());
+            drop(receipts);
+            let activity = self
+                .connector
+                .connect_assistant_activity(&self.profile, &cancel)
+                .await?;
             let status = activity
                 .job_status(job_request(fresh, revision, work), &cancel)
                 .await?;
@@ -382,7 +401,7 @@ impl LiveHost {
             assert_eq!(result.attempt_epoch.get(), attempt);
             assert_eq!(result.verified_criteria.get(), 1);
             assert!(result.requires_owner_acceptance);
-            drop((activity, selection, receipts));
+            drop(activity);
             self.discuss_result(fresh, revision, &status, &pending)
                 .await
         }
@@ -413,17 +432,20 @@ impl LiveHost {
             Err(PortError::Denied(_))
         ));
         drop(selection);
-        let (mut author, mut peer, activity) = tokio::try_join!(
-            self.connector
-                .connect_assistant_conversation(&self.profile, &cancel),
-            reader.connect_assistant_conversation(&self.profile, &cancel),
-            reader.connect_assistant_activity(&self.profile, &cancel),
-        )?;
+        let activity = reader
+            .connect_assistant_activity(&self.profile, &cancel)
+            .await?;
         let current = activity
             .job_status(job_request(fresh, revision, &completed.work_id), &cancel)
             .await?;
         assert!(current.follows(&pending.running));
         assert!(current == *completed);
+        drop(activity);
+        let (mut author, mut peer) = tokio::try_join!(
+            self.connector
+                .connect_assistant_conversation(&self.profile, &cancel),
+            reader.connect_assistant_conversation(&self.profile, &cancel),
+        )?;
         // History cursors are bound to a single visit. B must read a new
         // horizon after reconnecting to the successor coordinator.
         assert!(matches!(
@@ -520,7 +542,13 @@ pub(super) struct LiveVisits {
     cancel: ConnectCancellation,
 }
 
-impl LiveVisits {
+pub(super) struct GoalVisits {
+    history: AssistantHistoryConnection,
+    chat: AssistantConversationConnection,
+    cancel: ConnectCancellation,
+}
+
+impl GoalVisits {
     pub(super) async fn complete_foreground(
         mut self,
         instance: &AssistantInstanceRef,
@@ -562,6 +590,9 @@ impl LiveVisits {
         .await?
     }
 
+}
+
+impl LiveVisits {
     pub(super) async fn exercise(
         mut self,
         selector: AssistantJobStatusRequest,
