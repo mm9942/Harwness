@@ -18,7 +18,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from owner_profile_input import is_protected_file, open_input
+from owner_profile_input import is_protected_file, open_input, open_protected_file
 
 
 PHONE = "phone-efce17fa6e840442e9c895ba3a853990"
@@ -118,16 +118,8 @@ def protected_parents(path):
 
 
 @contextmanager
-def open_installed_file(path):
-    protected_parents(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as file:
-        yield file
-
-
-@contextmanager
 def read_protected(path, mode=None, executable=False, input_root=None):
-    source = open_installed_file(path) if input_root is None else open_input(input_root, path)
+    source = open_protected_file(path) if input_root is None else open_input(input_root, path)
     with source as file:
         metadata = os.fstat(file.fileno())
         if (not is_protected_file(metadata)

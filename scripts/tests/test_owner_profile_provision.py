@@ -207,6 +207,71 @@ class ProtectedBuildInputTests(unittest.TestCase):
                 with self.paths.open_input(root, source):
                     self.fail("Opened input through a group-writable directory")
 
+    def test_build_and_installed_reads_refuse_untrusted_entries_before_open(self):
+        with self.fixture_tree() as root:
+            regular = root / "manifest.json"
+            regular.write_text("{}")
+            alias = root / "second-link.json"
+            os.link(regular, alias)
+            writable = root / "writable.json"
+            writable.write_text("{}")
+            writable.chmod(0o660)
+            fifo = root / "fifo"
+            os.mkfifo(fifo, 0o600)
+            real_open = os.open
+
+            def refuse_attempt(name, flags, *args, **kwargs):
+                if Path(name).name in {regular.name, alias.name, fifo.name, writable.name}:
+                    self.fail(f"Opened untrusted leaf {name}")
+                return real_open(name, flags, *args, **kwargs)
+
+            with patch.object(os, "open", refuse_attempt):
+                for path in (regular, alias, fifo, writable):
+                    for bounds in ({}, {"input_root": root}):
+                        with self.subTest(path=path, bounds=bounds):
+                            with self.assertRaises((ValueError, OSError)):
+                                with self.provisioner.read_protected(path, **bounds):
+                                    self.fail("Untrusted leaf accepted")
+
+    def test_entry_replaced_after_selection_is_refused_even_when_protected(self):
+        with self.fixture_tree() as root:
+            actual = root / "manifest.json"
+            replacement = root / "other.json"
+            real_open = os.open
+            for bounds in ({}, {"input_root": root}):
+                actual.write_text("reviewed")
+                replacement.write_text("changed")
+                swapped = []
+
+                def change_entry(name, flags, *args, **kwargs):
+                    if Path(name).name == actual.name:
+                        replacement.replace(actual)
+                        swapped.append(name)
+                    return real_open(name, flags, *args, **kwargs)
+
+                with self.subTest(bounds=bounds), patch.object(os, "open", change_entry):
+                    with self.assertRaisesRegex(ValueError, "changed"):
+                        with self.provisioner.read_protected(actual, **bounds):
+                            self.fail("Read a replacement file")
+                    self.assertEqual(swapped, [actual.name])
+
+    def test_installed_read_uses_the_same_anchored_walk(self):
+        with self.fixture_tree() as root:
+            current = root / "current"
+            current.mkdir(mode=0o700)
+            source = current / "manifest with space.json"
+            source.write_text("{}")
+            source.chmod(0o600)
+            self.assertEqual(self.provisioner.read_json(source), {})
+            with self.assertRaises(FileNotFoundError):
+                self.provisioner.read_json(current / "missing.json")
+            with self.assertRaises(ValueError):
+                self.provisioner.read_json(root / "current" / ".." / source.name)
+            link = root / "alias"
+            link.symlink_to(current)
+            with self.assertRaises(OSError):
+                self.provisioner.read_json(link / source.name)
+
     def test_provisioner_verifies_complete_release_in_explicit_isolated_root(self):
         with self.fixture_tree() as root:
             hashes = {}
