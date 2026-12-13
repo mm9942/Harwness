@@ -36,6 +36,7 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Limited};
 
 const WIRE_STEP: Duration = Duration::from_secs(12);
+const JOB_LEASE: Duration = Duration::from_secs(30 * 60);
 
 // The Internal inlet has no work API. A single, harmless Client turn owns
 // the durable job and observes the receipt through the local fixture store.
@@ -75,6 +76,9 @@ impl ReceiptWorker {
         if self.starts.fetch_add(1, Ordering::SeqCst) != 0 {
             return Err("the Client started the receipt worker twice".into());
         }
+        // Start the wait budget before claiming. Reserve a step for the
+        // receipt read and durable completion under the original lease.
+        let release_by = tokio::time::Instant::now() + (JOB_LEASE - WIRE_STEP);
         let root = self.root.clone();
         let id = self.work_id.clone();
         let (store, claim) = tokio::task::spawn_blocking(move || {
@@ -82,14 +86,14 @@ impl ReceiptWorker {
             let request = ClaimRequest {
                 worker_id: "internal-cutover-reader".into(),
                 now: SystemTime::now().try_into()?,
-                lease_ttl: "1800s".parse()?,
+                lease_ttl: JOB_LEASE.try_into()?,
             };
             // Use the store's serialized admission schema. The store itself
             // creates the lease, fencing epoch and lifecycle notifications.
             let record = serde_json::from_value(serde_json::json!({
                 "job": {
                     "id": id, "kind": "worker", "state": "ready", "attempts": 0,
-                    "budget": {"max_tokens": 0, "max_wall": "1800s", "max_tool_calls": 0},
+                    "budget": {"max_tokens": 0, "max_wall": request.lease_ttl, "max_tool_calls": 0},
                     "usage": {"tokens": 0, "wall": "0s", "tool_calls": 0},
                     "retry": {"max_attempts": 1, "base_delay": "1s", "factor": 2.0, "max_delay": "1s"},
                     "created_at": request.now, "updated_at": request.now
@@ -108,7 +112,7 @@ impl ReceiptWorker {
         tokio::select! {
             biased;
             _ = cancel.wait_for(|cancelled| *cancelled) => return Err("Client turn cancelled during Internal cutover".into()),
-            result = tokio::time::timeout(Duration::from_secs(30 * 60), self.release.notified()) => result?,
+            result = tokio::time::timeout_at(release_by, self.release.notified()) => result?,
         }
         let receipt = self.root.join("confirmed.json");
         tokio::task::spawn_blocking(move || {
@@ -188,7 +192,16 @@ async fn expect_job(
             assert_eq!(&frame.session_id, session);
             match frame.frame {
                 SessionFrame::Holder { .. } => continue,
-                SessionFrame::Job { work_id, kind, state, .. } => {
+                SessionFrame::Job {
+                    work_id,
+                    kind,
+                    state,
+                    summary,
+                } => {
+                    assert!(
+                        summary.is_none(),
+                        "unexpected job payload on the Client stream"
+                    );
                     assert_eq!(work_id, id.as_str());
                     assert_eq!(kind, "worker");
                     assert_eq!(state, expected);
@@ -713,6 +726,9 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         tokio::task::spawn_blocking(move || JobStore::new(&job.root).get(&job.work_id))
     };
     let running = read_job().await??;
+    assert_eq!(serde_json::to_value(&running.job.kind)?, "worker");
+    assert_eq!(serde_json::to_value(running.job.state)?, "running");
+    assert_eq!(running.revision, 1);
     // Attempts count failures. The lease epoch identifies this one claim.
     assert_eq!(running.job.attempts, 0);
     assert_eq!(running.lease_epoch, 1);
@@ -959,6 +975,9 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     expect_job(&mut *chat_frames, &session, &worker.work_id, "completed").await?;
     let completed = read_job().await??;
     assert_eq!(completed.job.id, worker.work_id);
+    assert_eq!(completed.job.kind, running.job.kind);
+    assert_eq!(serde_json::to_value(completed.job.state)?, "completed");
+    assert_eq!(completed.revision, 2);
     assert_eq!(completed.job.attempts, 0);
     assert_eq!(completed.lease_epoch, running.lease_epoch);
     assert!(completed.lease.is_none());
