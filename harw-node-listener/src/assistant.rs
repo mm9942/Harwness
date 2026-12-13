@@ -8,6 +8,7 @@ use harw_protocol::{
         AssistantCapability,
         AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
         AssistantHistoryToken, AssistantInstanceId, AssistantPresentationSnapshot,
+        AssistantJobStatusReply, AssistantJobStatusRequest,
         AssistantSubmitOutcome, AssistantSubmitRequest, AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
     },
 };
@@ -79,6 +80,31 @@ impl Reader {
 }
 
 impl AssistantPresentationPort for Reader {
+    fn job_status_available(&self) -> bool {
+        self.host.persistent_uia_job_status_available()
+            && self
+                .delivery
+                .as_ref()
+                .is_some_and(|gate| gate.get().is_some())
+    }
+
+    fn job_status(
+        &self,
+        request: AssistantJobStatusRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantJobStatusReply>> {
+        Box::pin(async move {
+            let (value, held) = self
+                .connection
+                .read_persistent_uia_job_status(request)
+                .await
+                .map_err(read_error)?;
+            Ok(PrivateResponse {
+                value,
+                guard: PrivateResponseGuard::new(move |transmit| held.release(transmit)),
+            })
+        })
+    }
+
     fn presentation(
         &self,
         instance: AssistantInstanceId,

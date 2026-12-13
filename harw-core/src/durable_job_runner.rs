@@ -405,6 +405,59 @@ impl DurableJobRunner {
             let request = request.clone();
             blocking("claim", move || store.claim(&work_id, &request)).await??
         };
+        self.drive_claim(claim, request.lease_ttl, operation).await
+    }
+
+    /// Drive exactly the lease established by an independently authorized
+    /// claim. Re-read the owned claim from the store before invoking effects.
+    pub async fn run_existing_claim<F, Fut>(
+        &self,
+        token: LeaseToken,
+        lease_ttl: SignedDuration,
+        operation: F,
+    ) -> Result<JobCompletion, DurableJobRunnerError>
+    where
+        F: FnOnce(JobClaim, CancelToken) -> (Arc<dyn ExecutionControl>, Fut),
+        Fut: Future<Output = JobOutcome> + Send,
+    {
+        let store = Arc::clone(&self.store);
+        let claim = blocking("validate existing claim", move || {
+            let held = store.hold_live_lease(&token)?;
+            let record = store.get(&token.work_id)?;
+            let lease = record
+                .lease
+                .ok_or_else(|| SessionStoreError::LeaseTokenMismatch {
+                    work_id: token.work_id.clone(),
+                })?;
+            if lease.ttl != lease_ttl {
+                return Err(SessionStoreError::LeaseTokenMismatch {
+                    work_id: token.work_id,
+                });
+            }
+            held.still_live()?;
+            Ok::<_, SessionStoreError>(JobClaim {
+                job: record.job,
+                scope: record.scope,
+                lease,
+                token,
+            })
+        })
+        .await??;
+        self.drive_claim(claim, lease_ttl, operation).await
+    }
+
+    async fn drive_claim<F, Fut>(
+        &self,
+        claim: JobClaim,
+        lease_ttl: SignedDuration,
+        operation: F,
+    ) -> Result<JobCompletion, DurableJobRunnerError>
+    where
+        F: FnOnce(JobClaim, CancelToken) -> (Arc<dyn ExecutionControl>, Fut),
+        Fut: Future<Output = JobOutcome> + Send,
+    {
+        let id = claim.job.id.clone();
+        let work_id = &id;
         let lease_token: LeaseToken = claim.token.clone();
         let mut lease_expires_at = claim.lease.expires_at;
         let scope = claim.scope.clone();
@@ -412,7 +465,7 @@ impl DurableJobRunner {
         info!(
             work_id = %work_id,
             epoch = lease_token.epoch,
-            ttl = %request.lease_ttl,
+            ttl = %lease_ttl,
             "durable job claimed"
         );
 
@@ -455,9 +508,9 @@ impl DurableJobRunner {
             finished: false,
         };
 
-        let interval = heartbeat_interval(request.lease_ttl);
+        let interval = heartbeat_interval(lease_ttl);
         let retry_after = (interval / 4).max(MIN_HEARTBEAT_INTERVAL);
-        let lock_grace = contention_grace(request.lease_ttl);
+        let lock_grace = contention_grace(lease_ttl);
         let mut operation = std::pin::pin!(operation);
         let mut next_beat = tokio::time::Instant::now() + interval;
         let mut lost: Option<LeaseLoss> = None;

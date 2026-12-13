@@ -387,16 +387,9 @@ pub(super) fn agents_catalog_tool_spec() -> ToolSpec {
 /// Session-Aktivierung genau dieses Werkzeug ausdrücklich abgeschaltet hat
 /// (das Profil ließe es zu, `is_tool_enabled` verneint).
 pub(super) fn may_offer_generated_tool(session: &AgentSession, tools: &[ToolSpec], name: &ToolName) -> bool {
-    if tools.iter().any(|spec| spec.name() == name.as_str()) {
-        return false;
-    }
-    let activation = session.activation();
-    let profile_admits = activation
-        .profile()
-        .allowlist()
-        .as_ref()
-        .is_none_or(|allowlist| allowlist.contains(name));
-    !(profile_admits && !activation.is_tool_enabled(name))
+    !session.activation().explicitly_denies_tool(name)
+        && !tools.iter().any(|spec| spec.name() == name.as_str())
+        && !registry_owns_tool_name(session, name)
 }
 
 /// Ergänzt die Werkzeugliste einer Modellanfrage um die Delegationswerkzeuge
@@ -490,15 +483,6 @@ pub(crate) fn generated_delegation_tool_available(session: &AgentSession, name: 
     if !crate::child_approval::is_generated_delegation_tool(name) {
         return false;
     }
-    // Ein registriertes Werkzeug besitzt seinen Namen, auch ohne Ausführer.
-    if session.registry().tool_providers().iter().any(|provider| {
-        provider
-            .tools()
-            .iter()
-            .any(|spec| spec.name() == name.as_str())
-    }) {
-        return false;
-    }
     let plan_mode = session.mode() == crate::mode::InteractionMode::Plan;
     let Some(Ok(targets)) = session_delegation_targets(session, plan_mode) else {
         return false;
@@ -506,6 +490,16 @@ pub(crate) fn generated_delegation_tool_available(session: &AgentSession, name: 
     let mut tools = Vec::new();
     append_handoff_tools(session, &mut tools, &targets.targets);
     tools.iter().any(|spec| spec.name() == name.as_str())
+}
+
+fn registry_owns_tool_name(session: &AgentSession, name: &ToolName) -> bool {
+    session.registry().tool_providers().iter().any(|provider| {
+        provider.activation_name(name).is_some()
+            || provider
+                .tools()
+                .iter()
+                .any(|spec| spec.name() == name.as_str())
+    })
 }
 
 /// Plan R9, Teil C: schränkt `targets[].role` eines vorhandenen
@@ -732,13 +726,8 @@ pub(super) fn session_delegation_targets(
 {
     let spawner = session.registry().spawner()?;
     let activation = session.activation();
-    let allowlist = activation.profile().allowlist();
     let disabled = |name: &str| {
-        let tool = ToolName::new(format!("{HANDOFF_PREFIX}{name}"));
-        let profile_admits = allowlist
-            .as_ref()
-            .is_none_or(|allowlist| allowlist.contains(&tool));
-        profile_admits && !activation.is_tool_enabled(&tool)
+        activation.explicitly_denies_tool(&ToolName::new(format!("{HANDOFF_PREFIX}{name}")))
     };
     Some(
         spawner
@@ -770,6 +759,21 @@ pub(super) fn delegation_step(
     call: &ToolCall,
 ) -> (Option<(String, serde_json::Value)>, Option<ToolCallResult>) {
     let plan_mode = session.mode() == crate::mode::InteractionMode::Plan;
+    if crate::child_approval::is_generated_delegation_tool(&call.name) {
+        // The registered tool owns this name, including while its source is
+        // disabled or disconnected.
+        if registry_owns_tool_name(session, &call.name) {
+            return (None, None);
+        }
+        if session.activation().explicitly_denies_tool(&call.name) {
+            return (
+                None,
+                Some(ToolCallResult::error(
+                    "Delegation tool is unavailable in this session".to_owned(),
+                )),
+            );
+        }
+    }
     if call.name.as_str() == AGENTS_CATALOG_TOOL && find_executor(session, &call.name).is_none() {
         let result = match session_delegation_targets(session, plan_mode) {
             Some(Ok(targets)) if generated_delegation_tool_available(session, &call.name) => {
@@ -799,6 +803,17 @@ pub(super) fn delegation_step(
     } else {
         return (None, None);
     };
+    if session
+        .activation()
+        .explicitly_denies_tool(&ToolName::new(format!("{HANDOFF_PREFIX}{role}")))
+    {
+        return (
+            None,
+            Some(ToolCallResult::error(
+                "Delegation target is unavailable in this session".to_owned(),
+            )),
+        );
+    }
     if let Some(targets) = session_delegation_targets(session, plan_mode)
         && let Some(message) = delegation_refusal(&targets, &role, strict)
     {

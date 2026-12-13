@@ -142,6 +142,9 @@ pub enum SessionStoreError {
     #[msg("job '{work_id}' is not claimable from state {state:?}")]
     JobNotClaimable { work_id: WorkId, state: JobState },
 
+    #[msg("job '{work_id}' changed since its exact claim was authorized")]
+    JobClaimChanged { work_id: WorkId },
+
     #[msg("job '{work_id}' cannot be cancelled from state {state:?}")]
     JobNotCancellable { work_id: WorkId, state: JobState },
 

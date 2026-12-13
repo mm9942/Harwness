@@ -1,0 +1,254 @@
+//! Resolve one explicitly named Personal UIA fact for a sealed foreground turn.
+//! A memory grant never conveys transport or conversation authority.
+
+use std::sync::Arc;
+
+use harw_core::turn_loop::PersonalTurnPurpose;
+use harw_local_host::personal_uia::{PersonalForegroundMessage, PersonalForegroundRecall};
+use harw_memory::FactScope;
+use harw_protocol::PortError;
+use harw_runtime::{
+    PersonalUiaComposer,
+    personal_recall::{
+        CurrentFactAccess, MemoryStorageScope, PersonalFactNamespace, PersonalRecallAuthority,
+        PersonalRecallCheck, PersonalRecallSendCheck, ProcessorDestination,
+        RemoteProcessingAuthority,
+    },
+};
+use harw_session_host::{
+    AssistantAdmission, AssistantTurnTarget, HostConnection,
+    canonical_persistent_uia_user_message_id, uia_catalog::PersonalUiaRecord,
+};
+use harw_types::{ContentDigest, ItemId};
+use jiff::Timestamp;
+
+use crate::personal_uia_memory::{MemoryRecord, RecallDirectory, valid_fact_name};
+
+/// The directive remains part of the authenticated text. A lost ACK can
+/// therefore only be resolved for the same selection and message bytes.
+fn selection(text: &str) -> Result<Option<&str>, PortError> {
+    let Some(rest) = text.strip_prefix("/recall") else {
+        return Ok(None);
+    };
+    if rest.starts_with(|c: char| !c.is_whitespace()) {
+        return Ok(None);
+    }
+    let Some((name, question)) = rest.trim_start().split_once(char::is_whitespace) else {
+        return Err(unavailable());
+    };
+    if !valid_fact_name(name) || question.trim().is_empty() {
+        return Err(unavailable());
+    }
+    Ok(Some(name))
+}
+
+fn unavailable() -> PortError {
+    // Do not distinguish a missing fact from a different owner or expired grant.
+    PortError::Denied("personal recall unavailable".into())
+}
+
+pub(crate) struct Request {
+    directory: RecallDirectory,
+    record: PersonalUiaRecord,
+    admission: AssistantAdmission,
+    connection: Arc<HostConnection>,
+    target: AssistantTurnTarget,
+    name: String,
+    message_id: ItemId,
+    digest: ContentDigest,
+    route: String,
+}
+
+pub(crate) fn for_message(
+    directory: &RecallDirectory,
+    record: &PersonalUiaRecord,
+    composer: &PersonalUiaComposer,
+    connection: &Arc<HostConnection>,
+    admission: &AssistantAdmission,
+    message: &PersonalForegroundMessage,
+) -> Result<Option<Request>, PortError> {
+    let Some(name) = selection(&message.text)? else {
+        return Ok(None);
+    };
+    let binding = composer.binding();
+    if message.purpose != PersonalTurnPurpose::Converse
+        || &binding.instance != admission.instance()
+        || binding.instance.key != record.instance
+        || binding.config_revision != record.config_revision
+        || binding.definition != record.definition
+        || binding.canonical_session != record.canonical_session
+        || binding.instance.coordinator.node != record.coordinator_node
+        || binding.instance.coordinator.key_fingerprint != record.coordinator_key
+    {
+        return Err(unavailable());
+    }
+    let target = AssistantTurnTarget {
+        instance: binding.instance.clone(),
+        canonical_session: binding.canonical_session.clone(),
+        definition: binding.definition.clone(),
+        config_revision: binding.config_revision,
+        model_route: record.model_route.clone().ok_or_else(unavailable)?,
+        expected_head: message.expected_head,
+    };
+    let message_id = canonical_persistent_uia_user_message_id(
+        &binding.instance.key,
+        connection.identity(),
+        &message.client_message_id,
+    )
+    .map_err(|_| unavailable())?;
+    Ok(Some(Request {
+        directory: directory.clone(),
+        record: record.clone(),
+        admission: admission.clone(),
+        connection: Arc::clone(connection),
+        target,
+        name: name.to_owned(),
+        message_id,
+        digest: ContentDigest::of(message.text.as_bytes()),
+        route: composer
+            .recall_processor_route()
+            .ok_or_else(unavailable)?
+            .to_owned(),
+    }))
+}
+
+impl Request {
+    fn current(&self) -> Option<MemoryRecord> {
+        self.directory
+            .with_current_disclosure(&self.admission.member().device, &self.name, |grant| {
+                self.connection
+                    .revalidate_persistent_uia_send_target(&self.admission, &self.target)?;
+                if !grant.permits(
+                    &self.record,
+                    self.admission.member(),
+                    self.admission.grant_revision(),
+                    self.admission.expires_at(),
+                    &self.route,
+                    Timestamp::now(),
+                ) {
+                    return Err(harw_session_host::HostError::Revoked);
+                }
+                Ok(())
+            })
+            .ok()
+    }
+
+    pub(crate) fn open(self) -> Result<PersonalForegroundRecall, PortError> {
+        let grant = self.current().ok_or_else(unavailable)?;
+        let store = self
+            .directory
+            .open_facts(&grant)
+            .map_err(|_| unavailable())?;
+        let fact_name = self.name.clone();
+        let authority = Arc::new(RecallGrant(Arc::new(BoundGrant {
+            request: self,
+            grant,
+        })));
+        Ok(PersonalForegroundRecall {
+            fact_name,
+            store,
+            authority,
+        })
+    }
+
+    fn matches(&self, check: &PersonalRecallCheck<'_>) -> bool {
+        let turn = check.turn;
+        let binding = turn.binding;
+        let target = &self.target;
+        let namespace = PersonalFactNamespace::from_instance(&target.instance.key);
+        check.name == self.name
+            && binding.instance == target.instance
+            && binding.canonical_session == target.canonical_session
+            && binding.config_revision == target.config_revision
+            && binding.definition == target.definition
+            && turn.expected_head == target.expected_head
+            && turn.message_id == &self.message_id
+            && turn.message_digest == self.digest
+            && turn.purpose == PersonalTurnPurpose::Converse
+            && turn.provider == &target.model_route.provider
+            && turn.model == &target.model_route.model
+            && check.source.owner == namespace.owner
+            && check.source.space == namespace.space
+            && check.source.scope == MemoryStorageScope::LegacyFacts(FactScope::Project)
+            && check.source.storage_node == target.instance.coordinator.node.as_str()
+            && check.route.provider == turn.provider
+            && check.route.model == turn.model
+            && check.route.route == self.route
+            && matches!(check.route.destination, ProcessorDestination::RemoteInference(p)
+                if p.route == self.route && p.provider == turn.provider && p.model == turn.model)
+    }
+}
+
+struct BoundGrant {
+    request: Request,
+    grant: MemoryRecord,
+}
+
+impl BoundGrant {
+    fn is_current(&self) -> bool {
+        self.request.current().as_ref() == Some(&self.grant)
+    }
+}
+
+struct RecallGrant(Arc<BoundGrant>);
+
+impl PersonalRecallAuthority for RecallGrant {
+    fn current_access<'a>(&self, check: &PersonalRecallCheck<'a>) -> Option<CurrentFactAccess<'a>> {
+        let ProcessorDestination::RemoteInference(processor) = check.route.destination else {
+            return None;
+        };
+        if !self.0.request.matches(check) || !self.0.is_current() {
+            return None;
+        }
+        Some(CurrentFactAccess {
+            processor: Some(RemoteProcessingAuthority::from_verified_route(
+                check.source,
+                check.source.storage_node,
+                processor,
+            )),
+        })
+    }
+
+    fn provider_pre_send(
+        &self,
+        check: &PersonalRecallCheck<'_>,
+        fact_digest: ContentDigest,
+    ) -> Option<PersonalRecallSendCheck> {
+        if self.0.grant.fact_digest != fact_digest || !self.0.request.matches(check) {
+            return None;
+        }
+        let bound = Arc::clone(&self.0);
+        Some(Arc::new(move || bound.is_current()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selection;
+
+    #[test]
+    fn recall_only_selects_one_exact_foreground_directive() {
+        assert_eq!(
+            selection("/recall coffee-1\nWhat should I order?").ok(),
+            Some(Some("coffee-1"))
+        );
+        for ordinary in [
+            "tell me more",
+            "quoting /recall tea here",
+            "/recalling coffee",
+            " /recall coffee hi",
+        ] {
+            assert_eq!(selection(ordinary).ok(), Some(None));
+        }
+        for invalid in [
+            "/recall",
+            "/recall tea \n",
+            "/recall ../other secret",
+            "/recall A question",
+            "/recall /recall coffee hi",
+            "/recall a.b what",
+        ] {
+            assert!(selection(invalid).is_err());
+        }
+    }
+}

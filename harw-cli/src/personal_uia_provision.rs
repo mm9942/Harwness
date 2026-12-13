@@ -37,7 +37,9 @@ use crate::{
     output::Printer,
     session_listener::NODE_IDENTITY_NAMESPACE,
     session_serve::STATE_DIR_NAME,
-    session_serve_remote::personal_uia::{CONFIG_FILE, Config, load_config},
+    session_serve_remote::personal_uia::{
+        CONFIG_FILE, Config, FLEET_FILE, StoreSlot, load_profile,
+    },
 };
 
 pub(super) const STORE: &str = "personal-uia";
@@ -55,6 +57,7 @@ struct ProvisionPlan {
     member: VerifiedUserMembership,
     record: PersonalUiaRecord,
     display_name: String,
+    slot: StoreSlot,
 }
 
 struct Ids {
@@ -92,7 +95,7 @@ impl Ids {
     }
 }
 
-/// Preview a fresh first binding, or apply the single exact displayed plan.
+/// Preview a fresh binding, or apply the single exact displayed plan.
 pub(crate) fn run(
     global: &GlobalArgs,
     definition_id: &str,
@@ -205,6 +208,13 @@ async fn prepare(
         profile.join(store_dir)
     };
 
+    let instance = AssistantInstanceKey {
+        scope,
+        instance_id: ids.instance,
+    };
+    let slot = load_profile(&remote)
+        .and_then(|configured| configured.slot_for_provisioning(&instance))
+        .map_err(|error| error.to_string())?;
     Ok(ProvisionPlan {
         profile_name,
         remote_dir,
@@ -213,10 +223,7 @@ async fn prepare(
         member,
         display_name,
         record: PersonalUiaRecord {
-            instance: AssistantInstanceKey {
-                scope,
-                instance_id: ids.instance,
-            },
+            instance,
             coordinator_node: node,
             coordinator_key: fingerprint,
             canonical_session: ids.session,
@@ -224,6 +231,7 @@ async fn prepare(
             config_revision: NonZeroU64::MIN,
             model_route: None,
         },
+        slot,
     })
 }
 
@@ -258,7 +266,7 @@ pub(super) async fn local_coordinator(
 impl ProvisionPlan {
     fn confirmation(&self) -> Result<String, String> {
         let directory = self.remote.metadata().map_err(|_| STORAGE_ERROR)?;
-        let exact = serde_json::to_vec(&(
+        let mut exact = serde_json::to_vec(&(
             "harw.personal-uia.provision/v1",
             &self.profile_name,
             directory.dev(),
@@ -272,6 +280,9 @@ impl ProvisionPlan {
             &self.display_name,
         ))
         .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+        if self.slot == StoreSlot::Independent {
+            exact.extend_from_slice(b"\0harw.personal-uia.independent-store/v1");
+        }
         Ok(format!(
             "{}.{}.{}",
             self.record.instance.instance_id.as_str(),
@@ -281,11 +292,11 @@ impl ProvisionPlan {
     }
 
     fn check_preview(&self) -> Result<(), String> {
-        if load_config(&self.remote)
-            .map_err(|_| STORAGE_ERROR)?
-            .is_some()
+        let configured = load_profile(&self.remote).map_err(|_| STORAGE_ERROR)?;
+        if configured.slot(&self.record.instance).is_some()
+            || configured.slot_for_provisioning(&self.record.instance).ok() != Some(self.slot)
         {
-            return Err("Für dieses Profil ist bereits eine Personal UIA provisioniert.".into());
+            return Err(INVALID_CONFIRMATION.into());
         }
         self.require_fresh_session()
             .map_err(|error| error.to_string())
@@ -296,8 +307,9 @@ impl ProvisionPlan {
         let hosted = RecordStore::new(&self.remote_dir.join("host"));
         let private_transcript = TranscriptStore::new(&self.remote_dir.join("sessions"));
         let profile_transcript = TranscriptStore::new(&self.profile_sessions);
+        let instance_root = self.slot.relative_root(&self.record.instance)?;
         let personal_transcript =
-            TranscriptStore::new(&self.remote_dir.join(STORE).join("transcripts"));
+            TranscriptStore::new(&self.remote_dir.join(STORE).join(instance_root).join("transcripts"));
         // Inspect only the exact proposed session, including a partial record.
         // Never adopt an existing session into the new assistant.
         for path in [
@@ -342,31 +354,35 @@ impl ProvisionPlan {
                 "Personal-UIA-Provisionierung ist belegt.".into(),
             ));
         }
-        let config = Config {
-            version: 1,
-            owner: self.record.instance.scope.clone(),
-            instance: self.record.instance.instance_id.clone(),
-        };
-        let configured = load_config(&self.remote)?;
-        if configured.as_ref().is_some_and(|existing| {
-            existing.version != config.version
-                || existing.owner != config.owner
-                || existing.instance != config.instance
-        }) {
-            return Err(HostError::Busy(
-                "Für dieses Profil ist bereits eine andere Personal UIA provisioniert.".into(),
-            ));
+        let configured = load_profile(&self.remote)?;
+        if configured.slot_for_provisioning(&self.record.instance)? != self.slot {
+            return Err(HostError::Busy(INVALID_CONFIRMATION.into()));
         }
+        let already_published = configured.slot(&self.record.instance).is_some();
 
         let state = private_child(&self.remote, STORE)?;
         let catalog_dir = private_child(&state, "catalog")?;
         let catalog = PersonalUiaCatalog::from_directory(catalog_dir.try_clone()?)?;
-        let _grants = private_child(&state, "grants")?;
-        let _transcripts = private_child(&state, "transcripts")?;
+        let instance_state = match self.slot {
+            StoreSlot::Legacy => state.try_clone()?,
+            StoreSlot::Independent => {
+                let relative = self.slot.relative_root(&self.record.instance)?;
+                let name = relative
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .ok_or(HostError::Revoked)?;
+                let instances = private_child(&state, "instances")?;
+                let instance = private_child(&instances, name)?;
+                instances.sync_all()?;
+                instance
+            }
+        };
+        let _grants = private_child(&instance_state, "grants")?;
+        let _transcripts = private_child(&instance_state, "transcripts")?;
         match catalog.read(&self.record.instance)? {
             Some(existing) if existing == self.record => {}
             Some(_) => return Err(HostError::Revoked),
-            None if configured.is_some() => return Err(HostError::Revoked),
+            None if already_published => return Err(HostError::Revoked),
             None => {
                 self.require_fresh_session()?;
                 catalog.compare_and_set(None, &self.record)?;
@@ -375,17 +391,33 @@ impl ProvisionPlan {
         // A retry can observe a prior write whose directory sync failed.
         // Make its exact catalog and parent links durable before publication.
         catalog_dir.sync_all()?;
+        instance_state.sync_all()?;
         state.sync_all()?;
         self.remote.sync_all()?;
-        if configured.is_some() {
+        if already_published {
             return Ok(());
         }
-        // Publish the route selector only after the catalog record is durable.
-        let bytes = serde_json::to_vec(&config).map_err(|_| {
-            HostError::Storage("Personal-UIA-Konfiguration konnte nicht kodiert werden.".into())
-        })?;
+        let (file, bytes) = match self.slot {
+            StoreSlot::Legacy => {
+                let config = Config {
+                    version: 1,
+                    owner: self.record.instance.scope.clone(),
+                    instance: self.record.instance.instance_id.clone(),
+                };
+                let bytes = serde_json::to_vec(&config).map_err(|_| {
+                    HostError::Storage(
+                        "Personal-UIA-Konfiguration konnte nicht kodiert werden.".into(),
+                    )
+                })?;
+                (CONFIG_FILE, bytes)
+            }
+            StoreSlot::Independent => (
+                FLEET_FILE,
+                configured.encode_additional(&self.record.instance)?,
+            ),
+        };
         match write_atomic_at_with_outcome(
-            self.remote.as_fd(), OsStr::new(CONFIG_FILE), &bytes, AtomicWriteOptions::private(),
+            self.remote.as_fd(), OsStr::new(file), &bytes, AtomicWriteOptions::private(),
         )? {
             AtomicWriteOutcome::Committed => Ok(()),
             AtomicWriteOutcome::DurabilityUncertain(_) => Err(HostError::Storage(
@@ -546,6 +578,7 @@ mod tests {
                 model_route: None,
             },
             display_name: "Sage".into(),
+            slot: StoreSlot::Legacy,
         })
     }
 
@@ -582,6 +615,8 @@ mod tests {
         let first = plan(root.path())?;
         first.publish().map_err(ctx("publish fixture"))?;
         first.publish().map_err(ctx("retry exact fixture"))?;
+        let legacy_path = root.path().join(CONFIG_FILE);
+        let legacy = std::fs::read(&legacy_path).map_err(ctx("legacy selector before fleet"))?;
         let config = some_or(
             load_config(&first.remote).map_err(ctx("load selector"))?,
             "selector",
@@ -614,6 +649,47 @@ mod tests {
                 .as_ref()
                 == Some(&first.record),
         );
+        let mut second = different;
+        second.slot = StoreSlot::Independent;
+        second
+            .check_preview()
+            .map_err(ctx("second exact preview"))?;
+        second.publish().map_err(ctx("publish second fixture"))?;
+        second.publish().map_err(ctx("retry second fixture"))?;
+        assert_eq!(
+            std::fs::read(&legacy_path).map_err(ctx("legacy selector after fleet"))?,
+            legacy,
+        );
+        let profile = load_profile(&second.remote).map_err(ctx("load fleet"))?;
+        let owner = &first.record.instance.scope;
+        assert_eq!(profile.entries().count(), 2);
+        assert!(profile.select(owner, None).is_err());
+        let (selected, slot) = profile
+            .select(owner, Some(&second.record.instance.instance_id))
+            .map_err(ctx("select second fixture"))?;
+        assert!(selected == &second.record.instance && slot == StoreSlot::Independent);
+        let mut other_owner = owner.clone();
+        other_owner.user_id = "another-user".into();
+        assert!(
+            profile
+                .select(&other_owner, Some(&selected.instance_id))
+                .is_err()
+        );
+        assert!(
+            profile
+                .slot_for_provisioning(&AssistantInstanceKey {
+                    scope: other_owner,
+                    instance_id: selected.instance_id.clone(),
+                })
+                .is_err()
+        );
+        let relative = slot
+            .relative_root(selected)
+            .map_err(ctx("second instance path"))?;
+        let per_instance = root.path().join(STORE).join(relative);
+        assert!(per_instance.join("grants").is_dir());
+        assert!(per_instance.join("transcripts").is_dir());
+        assert!(root.path().join(STORE).join("transcripts").is_dir());
         Ok(())
     }
 }

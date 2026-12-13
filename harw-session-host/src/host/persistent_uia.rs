@@ -6,12 +6,16 @@ use std::{
 };
 
 mod writer;
+pub use writer::AssistantJobStatusProvider;
 pub use writer::{
     AssistantDeliveryGuard, AssistantDeliveryScope,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
     AssistantHistoryRole, AssistantSendGate, AssistantSubmitHorizon, AssistantTurnTarget,
     AssistantTurnWriter,
     AssistantSubmitStatus, MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
+};
+pub use writer::{
+    CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
 };
 
 use harw_protocol::{
@@ -88,8 +92,9 @@ pub trait AssistantGrantAuthority: Send + Sync {
     }
 
     /// Hold current membership and the exact device grant while admitting a
-    /// short outbound transport poll. History requires ReadConversation and
-    /// confirmation also requires SendMessage. No blocking lock acquisition.
+    /// short outbound transport poll. History requires ReadConversation.
+    /// Confirmation also requires SendMessage. Activity uses its independent
+    /// ObserveActivity grant. No blocking lock acquisition.
     fn with_current_delivery(
         &self,
         _instance: &AssistantInstanceRef,
@@ -121,7 +126,8 @@ pub(super) struct MountedAssistantAuthority {
     coordinator: CoordinatorRef,
     grants: Arc<dyn AssistantGrantAuthority>,
     presentation: OnceLock<Arc<dyn AssistantPresentationProvider>>,
-    writer: OnceLock<Arc<writer::WriterMount>>,
+    job_status: OnceLock<Arc<dyn AssistantJobStatusProvider>>,
+    writer: OnceLock<writer::WriterMounts>,
 }
 
 /// One checked request and connection. Future adapters must revalidate at
@@ -147,6 +153,17 @@ impl AssistantAdmission {
     pub const fn grant_revision(&self) -> NonZeroU64 {
         self.grant_revision
     }
+
+    /// Bound to this connection. The snapshot alone cannot authorize an effect.
+    #[must_use]
+    pub fn member(&self) -> &VerifiedUserMembership {
+        &self.member
+    }
+
+    #[must_use]
+    pub const fn expires_at(&self) -> Timestamp {
+        self.expires_at
+    }
 }
 
 fn unavailable() -> HostError {
@@ -156,7 +173,9 @@ fn unavailable() -> HostError {
 fn permits_client_capability(caps: ClientCaps, capability: AssistantCapability) -> bool {
     caps.observe
         && match capability {
-            AssistantCapability::Discover | AssistantCapability::ReadConversation => true,
+            AssistantCapability::Discover
+            | AssistantCapability::ReadConversation
+            | AssistantCapability::ObserveActivity => true,
             AssistantCapability::SendMessage => caps.steer,
             _ => false,
         }
@@ -190,6 +209,7 @@ impl SessionHost {
                 coordinator,
                 grants,
                 presentation: OnceLock::new(),
+                job_status: OnceLock::new(),
                 writer: OnceLock::new(),
             })
             .map_err(|_| unavailable())
@@ -365,6 +385,7 @@ impl HostConnection {
                 AssistantCapability::Discover,
                 AssistantCapability::ReadConversation,
                 AssistantCapability::SendMessage,
+                AssistantCapability::ObserveActivity,
             ]
             .into_iter()
             .filter(|&capability| {

@@ -1,13 +1,18 @@
 //! Explicit persistent UIA presentation and history for the Client Onion inlet.
 
+mod activity;
+mod profile;
 mod submission;
 
+pub(crate) use profile::{FLEET_FILE, StoreSlot, load_profile};
+
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Read},
     num::NonZeroU64,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -18,17 +23,24 @@ use harw_fsutil::{
 use harw_local_host::CatalogPersonalUiaPresentation;
 use harw_node_listener::PersonalUiaSubmitPort;
 use harw_node_transport::node_key_fingerprint;
-use harw_protocol::uia::{
-    AssistantAvailability, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
-    AssistantScope, CoordinatorRef,
+use harw_protocol::{
+    PortError, PortFuture,
+    uia::{
+        AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceRef,
+        AssistantScope, AssistantSubmitOutcome, AssistantSubmitRequest, CoordinatorRef,
+    },
 };
 use harw_registry_defaults::ConfigAgents;
 use harw_session_host::{
-    AssistantTrust, HostError, SessionHost, uia_catalog::PersonalUiaCatalog,
+    AssistantDeviceGrant, AssistantGrantAuthority, AssistantSubmitHorizon, AssistantTrust,
+    HostConnection, HostError, SessionHost,
+    membership::VerifiedUserMembership,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
     uia_grants::PersonalUiaGrantStore,
 };
 use harw_session_store::TranscriptStore;
 use harw_types::NodeId;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -47,6 +59,13 @@ pub(crate) struct Config {
     pub(crate) instance: AssistantInstanceId,
 }
 
+pub(super) struct MountedInstance {
+    pub(super) instance: AssistantInstanceRef,
+    pub(super) record: PersonalUiaRecord,
+    pub(super) directory: PathBuf,
+    instance_state: Arc<File>,
+}
+
 pub(super) fn mount_presentation(
     host: &SessionHost,
     remote_dir: &Path,
@@ -57,56 +76,14 @@ pub(super) fn mount_presentation(
 ) -> Result<Option<Arc<dyn PersonalUiaSubmitPort>>, HostError> {
     let remote = File::from(open_dir_nofollow(remote_dir)?);
     ensure_owned_directory(&remote)?;
-    let Some(config) = load_config(&remote)? else {
+    let configured = load_profile(&remote)?;
+    if configured.entries().next().is_none() {
         return Ok(None);
-    };
-    let _policy = lock_current_remote(remote_dir, &remote).map_err(HostError::Storage)?;
-    let config = match load_config(&remote)? {
-        Some(current)
-            if current.version == config.version
-                && current.instance == config.instance
-                && current.owner == config.owner =>
-        {
-            current
-        }
-        _ => return Err(unavailable()),
-    };
-    let coordinator_key = node_key_fingerprint(public_key).ok_or_else(unavailable)?;
-    // V0 binds the local roster's authority to this exact configured gateway.
-    // Other issuers require independent, explicitly verified federation proof.
-    if config.version != 1
-        || config.owner.issuer != *node
-        || config.owner.issuer_key_fingerprint != coordinator_key
-    {
+    }
+    let policy = lock_current_remote(remote_dir, &remote).map_err(HostError::Storage)?;
+    if load_profile(&remote)? != configured {
         return Err(unavailable());
     }
-    let instance = AssistantInstanceRef {
-        key: AssistantInstanceKey {
-            scope: config.owner,
-            instance_id: config.instance,
-        },
-        coordinator: CoordinatorRef {
-            node: node.clone(),
-            key_fingerprint: coordinator_key,
-            epoch: NonZeroU64::new(host.epoch()).ok_or_else(unavailable)?,
-        },
-    };
-    instance.validate().map_err(|_| unavailable())?;
-
-    let state = open_dir_at(remote.as_fd(), Path::new(STORE))?;
-    ensure_owned_directory(&state)?;
-    let catalog = Arc::new(PersonalUiaCatalog::from_directory(open_dir_at(
-        state.as_fd(),
-        Path::new("catalog"),
-    )?)?);
-    let record = catalog
-        .read_for_coordinator(&instance)?
-        .ok_or_else(unavailable)?;
-    let grants = Arc::new(PersonalUiaGrantStore::from_directory(
-        open_dir_at(state.as_fd(), Path::new("grants"))?,
-        instance.clone(),
-        membership,
-    )?);
     let profile_name = harw_home::active_profile_name(home);
     if super::remote_state_dir_for_profile(home, &profile_name).map_err(|_| unavailable())?
         != remote_dir
@@ -117,6 +94,62 @@ pub(super) fn mount_presentation(
     let config = harw_config::discover_config(&[home.to_path_buf(), profile.clone()])
         .map_err(|_| unavailable())?;
     let definitions = Arc::new(ConfigAgents::from_config(&config).map_err(|_| unavailable())?);
+    let coordinator_key = node_key_fingerprint(public_key).ok_or_else(unavailable)?;
+    let coordinator = CoordinatorRef {
+        node: node.clone(),
+        key_fingerprint: coordinator_key,
+        epoch: NonZeroU64::new(host.epoch()).ok_or_else(unavailable)?,
+    };
+
+    let state = open_dir_at(remote.as_fd(), Path::new(STORE))?;
+    ensure_owned_directory(&state)?;
+    if state.metadata()?.mode() & 0o077 != 0 {
+        return Err(unavailable());
+    }
+    let catalog = Arc::new(PersonalUiaCatalog::from_directory(open_dir_at(
+        state.as_fd(),
+        Path::new("catalog"),
+    )?)?);
+    let mut instances = Vec::new();
+    let mut grants = HashMap::new();
+    let mut transcripts = Vec::new();
+    let mut transcript_paths_ready = true;
+    for (key, slot) in configured.entries() {
+        // A profile's roster belongs to the exact local issuer. Federation
+        // requires a separate trust composition.
+        if key.scope.issuer != *node || key.scope.issuer_key_fingerprint != coordinator_key {
+            return Err(unavailable());
+        }
+        let instance = AssistantInstanceRef {
+            key: key.clone(),
+            coordinator: coordinator.clone(),
+        };
+        let record = catalog
+            .read_for_coordinator(&instance)?
+            .ok_or_else(unavailable)?;
+        let instance_state = slot.open_root(&state, key)?;
+        let directory = remote_dir.join(STORE).join(slot.relative_root(key)?);
+        let grant = PersonalUiaGrantStore::from_directory(
+            open_dir_at(instance_state.as_fd(), Path::new("grants"))?,
+            instance.clone(),
+            membership.clone(),
+        )?;
+        if grants.insert(instance.clone(), grant).is_some() {
+            return Err(unavailable());
+        }
+        if private_child(&instance_state, "transcripts").is_ok() {
+            let store = Arc::new(TranscriptStore::new(&directory.join("transcripts")));
+            transcripts.push((instance.clone(), store));
+        } else {
+            transcript_paths_ready = false;
+        }
+        instances.push(MountedInstance {
+            instance,
+            record,
+            directory,
+            instance_state: Arc::new(instance_state),
+        });
+    }
 
     host.install_persistent_uia_admission(
         AssistantTrust {
@@ -125,46 +158,54 @@ pub(super) fn mount_presentation(
             coordinator: node.clone(),
             coordinator_key_fingerprint: coordinator_key,
         },
-        grants,
+        Arc::new(FleetGrants(grants)),
     )?;
-    let history_available = private_child(&state, "transcripts")
-        .and_then(|_| {
-            let transcripts = TranscriptStore::new(&remote_dir.join(STORE).join("transcripts"));
-            host.install_persistent_uia_writer(Arc::clone(&catalog), Arc::new(transcripts))
-                .map_err(io::Error::other)
-        })
-        .is_ok();
+    let history_available = transcript_paths_ready
+        && host
+            .install_persistent_uia_writers(Arc::clone(&catalog), transcripts)
+            .is_ok();
     if !history_available {
         tracing::warn!("Personal UIA history could not be mounted");
     }
-    drop(_policy);
-    let submission: Option<Arc<dyn PersonalUiaSubmitPort>> = if history_available {
-        match submission::Submission::open(
-            home,
-            &profile,
-            &config,
-            Arc::clone(&catalog),
-            &instance,
-            &record,
-        ) {
-            Ok(Some(submission)) => Some(Arc::new(submission)),
-            Ok(None) => None,
-            Err(_) => {
-                tracing::warn!("Personal UIA approved model route could not be mounted");
-                None
+    drop(policy);
+    if history_available && activity::install(host, &instances, &profile).is_err() {
+        tracing::warn!("Personal UIA activity could not be mounted");
+    }
+
+    let mut submissions = HashMap::new();
+    if history_available {
+        for mounted in &instances {
+            match submission::Submission::open(
+                home,
+                &profile,
+                &config,
+                Arc::clone(&catalog),
+                &mounted.instance,
+                &mounted.record,
+                crate::personal_uia_memory::RecallDirectory::new(
+                    mounted.directory.clone(),
+                    Arc::clone(&mounted.instance_state),
+                ),
+            ) {
+                Ok(Some(submission)) => {
+                    submissions.insert(mounted.instance.clone(), submission);
+                }
+                Ok(None) => {}
+                Err(_) => tracing::warn!("Personal UIA approved model route could not be mounted"),
             }
         }
-    } else {
-        None
-    };
-    let send_available = submission.is_some();
-    let revision = record.config_revision;
+    }
+    let available: HashMap<_, _> = instances
+        .iter()
+        .filter(|mounted| submissions.contains_key(&mounted.instance))
+        .map(|mounted| (mounted.instance.clone(), mounted.record.config_revision))
+        .collect();
     let presentation = Arc::new(
         CatalogPersonalUiaPresentation::new(
             catalog,
             definitions,
             Arc::new(move |current, current_revision| {
-                if send_available && current == &instance && current_revision == revision {
+                if available.get(current) == Some(&current_revision) {
                     AssistantAvailability::Available
                 } else {
                     AssistantAvailability::Offline
@@ -174,7 +215,70 @@ pub(super) fn mount_presentation(
         .with_history(history_available),
     );
     host.install_persistent_uia_presentation(presentation)?;
-    Ok(submission)
+    Ok((!submissions.is_empty()).then(|| Arc::new(FleetSubmissions(submissions)) as _))
+}
+
+struct FleetGrants(HashMap<AssistantInstanceRef, PersonalUiaGrantStore>);
+
+impl AssistantGrantAuthority for FleetGrants {
+    fn current_grant(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+    ) -> Result<Option<AssistantDeviceGrant>, HostError> {
+        match self.0.get(instance) {
+            Some(store) => store.current_grant(instance, member),
+            None => Ok(None),
+        }
+    }
+
+    fn with_current_send(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        commit: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        self.0
+            .get(instance)
+            .ok_or(HostError::Revoked)?
+            .with_current_send(instance, member, revision, expires_at, commit)
+    }
+
+    fn with_current_delivery(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        capability: AssistantCapability,
+        deliver: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        self.0
+            .get(instance)
+            .ok_or(HostError::Revoked)?
+            .with_current_delivery(instance, member, revision, expires_at, capability, deliver)
+    }
+}
+
+struct FleetSubmissions(HashMap<AssistantInstanceRef, submission::Submission>);
+
+impl PersonalUiaSubmitPort for FleetSubmissions {
+    fn submit(
+        &self,
+        connection: Arc<HostConnection>,
+        horizon: AssistantSubmitHorizon,
+        request: AssistantSubmitRequest,
+    ) -> PortFuture<'_, AssistantSubmitOutcome> {
+        if horizon.instance().key.instance_id != request.instance_id {
+            return Box::pin(async { Err(PortError::Revoked) });
+        }
+        match self.0.get(horizon.instance()) {
+            Some(submission) => submission.submit(connection, horizon, request),
+            None => Box::pin(async { Err(PortError::Revoked) }),
+        }
+    }
 }
 
 pub(crate) fn load_config(remote: &File) -> Result<Option<Config>, HostError> {

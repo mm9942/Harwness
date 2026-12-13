@@ -905,7 +905,7 @@ fn test_command_parses_the_same_as_the_derived_parser() -> TestResult {
 fn test_legacy_commands_are_hidden_but_still_known() -> TestResult {
     let cmd = command();
     for name in [
-        "connect", "lens", "uia", "catalog", "run", "classify", "install",
+        "connect", "lens", "catalog", "run", "classify", "install",
     ] {
         let sub = cmd
             .find_subcommand(name)
@@ -920,6 +920,7 @@ fn test_legacy_commands_are_hidden_but_still_known() -> TestResult {
         "provider",
         "model",
         "agent",
+        "uia",
         "knowledge",
         "jobs",
         "cycle",
@@ -1908,8 +1909,8 @@ fn test_session_flags_used_lists_every_set_flag_in_order() -> TestResult {
         "/tmp/a",
         "--goal",
         "Ziel",
-        // Ein echter Agentenname: `uia` ist zugleich das versteckte
-        // Alt-Unterkommando und gewinnt wegen `subcommand_precedence_over_arg`.
+        // `uia` ist zugleich ein Unterkommando und gewinnt wegen
+        // `subcommand_precedence_over_arg`.
         "--agent",
         "explorer",
         "--model",
@@ -2972,6 +2973,16 @@ const TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
         "harw __local-work-driver",
         "interner Prozess für einen bereits angenommenen Auftrag",
     ),
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    (
+        "harw __local-intent-cycle",
+        "interner Prozess für einen angenommenen Intent Cycle",
+    ),
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    (
+        "harw uia work",
+        "interaktive Arbeitssitzung mit lokalen Freigaben",
+    ),
     ("harw web", "Dienst im Vordergrund"),
     #[cfg(all(unix, feature = "onion-terminal-client"))]
     ("harw terminal", "Terminalansicht und Statusausgabe als Text"),
@@ -2991,7 +3002,10 @@ const TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
         "harw lens",
         "ältere Schreibweise von `harw knowledge index`",
     ),
-    ("harw uia", "ältere Schreibweise von `harw agent uia-new`"),
+    (
+        "harw uia new",
+        "ältere Schreibweise von `harw agent uia-new`",
+    ),
     (
         "harw catalog",
         "ältere Schreibweise von `harw model catalog`",
@@ -3035,9 +3049,14 @@ const RUNTIME_TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
 /// und interne Einstiege, die nur Skripte wie `make install` aufrufen.
 const HIDDEN_COMMANDS: &[(&str, &str)] = &[
     ("harw __local-work-driver", "intern: abgekoppelter WorkDriver"),
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    (
+        "harw __local-intent-cycle",
+        "intern: abgekoppelter Intent Cycle",
+    ),
     ("harw connect", "harw channel connect"),
     ("harw lens", "harw knowledge index"),
-    ("harw uia", "harw agent uia-new"),
+    ("harw uia new", "harw agent uia-new"),
     ("harw catalog", "harw model catalog"),
     ("harw run", "harw debug echo"),
     ("harw classify", "harw debug classify"),
@@ -3146,6 +3165,21 @@ fn probe_argv(node: &CommandNode) -> Vec<String> {
         if command == "terminal" {
             argv.extend(["--host", "test-host"].map(str::to_owned));
         }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if command == "uia"
+            && let [group, ..] = subcommands
+            && matches!(group.as_str(), "memory" | "cycle-personal" | "team")
+        {
+            argv.extend([
+                group.to_owned(),
+                "--device".to_owned(),
+                "test-device".to_owned(),
+            ]);
+            argv.extend(subcommands.iter().skip(1).cloned());
+        } else {
+            argv.extend(subcommands.iter().cloned());
+        }
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
         argv.extend(subcommands.iter().cloned());
     }
     for arg in node.command.get_arguments() {

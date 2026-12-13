@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use harw_protocol::PortError;
 use harw_protocol::channel::{
-    ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_SUBMIT_STATUS_FEATURE, AssistantPresentationRequest,
     MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
@@ -92,6 +92,16 @@ impl AssistantPresentationConnection {
         validate_reply(expected, &snapshot)?;
         self.require_live()?;
         Ok(snapshot)
+    }
+
+    /// Obtain the locally held route/device binding after a live presentation.
+    pub fn receipt_recovery_scope(
+        &self,
+    ) -> Result<crate::AssistantReceiptRecoveryScope, PortError> {
+        self.require_live()?;
+        Ok(crate::AssistantReceiptRecoveryScope::new(
+            self.receipt_source.clone(),
+        ))
     }
 
     pub(crate) async fn call_assistant<Q, R>(
@@ -222,6 +232,7 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     let required = match offered.features.as_slice() {
         [feature]
             if feature == ASSISTANT_PRESENTATION_FEATURE
+                || feature == ASSISTANT_ACTIVITY_FEATURE
                 || feature == ASSISTANT_HISTORY_FEATURE
                 || feature == ASSISTANT_SUBMIT_STATUS_FEATURE =>
         {

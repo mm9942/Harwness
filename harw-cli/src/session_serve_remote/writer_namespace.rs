@@ -52,6 +52,9 @@ impl WriterNamespace {
         }
         let parent = File::from(open_dir_nofollow(remote)?);
         private(&parent)?;
+        // Local Personal UIA work holds the same directory's shared policy
+        // lock. Order publication of the private mode marker against it.
+        parent.try_lock().map_err(io::Error::other)?;
         let created = mkdir_at(parent.as_fd(), Path::new(ROOT), 0o700)?;
         let root = open_dir_at(parent.as_fd(), Path::new(ROOT))?;
         private(&root)?;
@@ -218,4 +221,26 @@ pub(super) fn readiness_socket_path(remote: &Path) -> io::Result<PathBuf> {
     let namespace = ACTIVE.get().filter(|store| store.remote == remote).ok_or_else(refused)?;
     namespace.confirm()?;
     Ok(namespace.remote.join(ROOT).join("readiness-v2.sock"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    use super::*;
+
+    #[test]
+    fn private_writer_cannot_publish_while_local_policy_is_held() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let remote = fixture.path().canonicalize()?.join("remote");
+        std::fs::DirBuilder::new().mode(0o700).create(&remote)?;
+        let local = File::from(open_dir_nofollow(&remote)?);
+        local.try_lock_shared().map_err(io::Error::other)?;
+        assert!(WriterNamespace::open(&remote).is_err());
+        assert!(!remote.join(ROOT).exists());
+        drop(local);
+        WriterNamespace::open(&remote)?;
+        assert!(remote.join(ROOT).is_dir());
+        Ok(())
+    }
 }

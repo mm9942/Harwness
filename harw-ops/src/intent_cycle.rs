@@ -469,6 +469,7 @@ async fn intent_cycle_start(
         learning_root: ctx
             .service::<Arc<harw_home::ResolvedHomeContext>>()
             .map(|home| home.project_home.memories_dir()),
+        personal_execution: None,
     };
     let record = admission_record(ctx, work_id, &input, args.token_budget)?;
     let job_id = record.job.id.clone();
@@ -1557,6 +1558,7 @@ mod tests {
             tenant: None,
             workspace_root: None,
             learning_root: Some(PathBuf::from("/project/.harw/memories")),
+            personal_execution: None,
         };
         let mut value = serde_json::to_value(&input).map_err(ctx("encode"))?;
         let object = value

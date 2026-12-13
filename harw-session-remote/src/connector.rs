@@ -51,9 +51,9 @@ use crate::{ConnectOptions, ConnectionProfile, NodeEndpoint, RemoteConnection};
 use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
 #[cfg(feature = "onion-files")]
 use crate::{
-    AssistantConversationConnection, AssistantHistoryConnection, AssistantPresentationConnection,
+    AssistantActivityConnection, AssistantConversationConnection, AssistantHistoryConnection, AssistantPresentationConnection,
     AssistantSubmitStatusConnection, assistant_conversation, assistant_history, assistant_presentation,
-    assistant_submit_receipt::{self, AssistantReceiptSource},
+    assistant_activity, assistant_submit_receipt::{self, AssistantReceiptSource},
 };
 
 /// Cancellation of an individual connect attempt. Clones cancel each other.
@@ -515,6 +515,17 @@ impl OnionConnector {
         self.connect_assistant(profile, assistant_submit_receipt::connect_options(), cancellation)
             .await
             .map(AssistantSubmitStatusConnection::new)
+    }
+
+    /// Connect to the exact pinned Client Onion for a read-only activity visit.
+    pub async fn connect_assistant_activity(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantActivityConnection, ConnectFailure> {
+        self.connect_assistant(profile, assistant_activity::connect_options(), cancellation)
+            .await
+            .map(AssistantActivityConnection::new)
     }
 
     async fn connect_assistant(
@@ -1182,6 +1193,31 @@ pub async fn connect_assistant_submit_status_over(
     )
     .await
     .map(AssistantSubmitStatusConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for an OBSERVE-only activity visit.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_activity_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantActivityConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        assistant_activity::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantActivityConnection::new)
 }
 
 #[cfg(feature = "onion-files")]

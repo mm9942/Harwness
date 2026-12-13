@@ -331,6 +331,10 @@ pub enum Command {
     /// Executes one previously admitted local WorkDriver job.
     #[command(name = "__local-work-driver", hide = true)]
     LocalWorkDriver { work_id: String },
+    /// Execute a single owner-authorized and ticketed Personal UIA cycle.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[command(name = "__local-intent-cycle", hide = true)]
+    LocalPersonalCycle { work_id: String },
     /// Startet die lokale Web-Oberfläche (Kontrollebene) auf einem Unix-Socket.
     ///
     /// Ohne Flag bindet sie `<home>/web.sock` (Entwicklungs-Rückfall). Mit
@@ -543,8 +547,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<LensAction>,
     },
-    /// Ältere Schreibweise von `harw agent uia-new`.
-    #[command(hide = true)]
+    /// Verwaltet installierte UIAs, persönliche Instanzen und Freigaben.
     Uia {
         /// Auszuführende Aktion.
         #[command(subcommand)]

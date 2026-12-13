@@ -23,7 +23,9 @@ use super::{RuntimeAssembly, context_budget_for_window, session_model_limits};
 use crate::{RuntimeError, RuntimeResult};
 
 pub mod recall;
-use recall::{PersonalRecallSendCheck, PreparedPersonalRecall};
+use recall::{
+    BoundPersonalRecall, PersonalRecallInput, PersonalRecallSendCheck, PreparedPersonalRecall,
+};
 
 /// Exact identity metadata from the trusted coordinator's personal catalog.
 /// The definition digest is the digest of the lowered executable snapshot.
@@ -161,16 +163,12 @@ impl RuntimeAssembly {
         let provider_id = selection.provider.clone();
         let model_id = selection.model.clone();
         let recall_route_id = if selection.exact_http_backend {
-            let configured = self.config.providers.get(provider).ok_or_else(unbound)?;
-            let endpoint = harw_provider_http::one_shot_effective_endpoint(configured)
-                .map_err(|_| unbound())?;
-            Some(recall::processor_route_id(
+            Some(recall::processor_route_for_config(
+                &self.config,
                 &provider_id,
                 &model_id,
-                binding.config_revision.get(),
-                &configured.api,
-                &endpoint,
-            ))
+                binding.config_revision,
+            )?)
         } else {
             None
         };
@@ -224,6 +222,40 @@ impl PersonalUiaComposer {
     #[must_use]
     pub fn recall_processor_route(&self) -> Option<&str> {
         self.recall_route_id.as_deref()
+    }
+
+    /// Prepare one owner-approved fact for this exact canonical message.
+    /// Source and processor identity are resolved from this live composer.
+    ///
+    /// # Errors
+    /// Rejects an unavailable or unapproved fact, processor or foreground turn.
+    pub async fn prepare_recall(
+        &mut self,
+        expected_head: Cursor,
+        purpose: PersonalTurnPurpose,
+        message: &PersonalTurnMessage,
+        input: PersonalRecallInput,
+    ) -> CoreResult<PreparedPersonalRecall> {
+        if expected_head.live != 0 || message.text.trim().is_empty() {
+            return Err(recall_unavailable());
+        }
+        let binding = BoundPersonalRecall {
+            binding: self.binding.clone(),
+            expected_head,
+            message_id: message.id.clone(),
+            message_digest: ContentDigest::of(message.text.as_bytes()),
+            provider: self.provider_id.clone(),
+            model: self.model_id.clone(),
+            purpose,
+            processor_route: self
+                .recall_processor_route()
+                .ok_or_else(recall_unavailable)?
+                .to_owned(),
+        };
+        tokio::task::spawn_blocking(move || binding.prepare(input))
+            .await
+            .map_err(|_| recall_unavailable())?
+            .map_err(|_| recall_unavailable())
     }
 
     /// Compose one authorized foreground reply in the canonical transcript.
@@ -410,10 +442,9 @@ impl ModelProvider for AdmittedModel<'_> {
             let recall_check = self.recall_provider_check.clone();
             let response = ExactRequestAdmission::with_scope(
                 move || check() && recall_check.as_ref().is_none_or(|check| check()),
-                async {
-                self.inner.respond(request).await
-                },
-            ).await;
+                async { self.inner.respond(request).await },
+            )
+            .await;
             let mut response = response.map_err(|error| {
                 if ExactRequestAdmission::is_denied(&error) {
                     model_revoked()
@@ -421,6 +452,13 @@ impl ModelProvider for AdmittedModel<'_> {
                     error
                 }
             })?;
+            if let Some(recheck) = self.recall_provider_check.clone()
+                && !tokio::task::spawn_blocking(move || recheck())
+                    .await
+                    .unwrap_or(false)
+            {
+                return Err(model_revoked());
+            }
             self.lease.revalidate().await.map_err(|_| model_revoked())?;
             response.reasoning = None;
             Ok(response)

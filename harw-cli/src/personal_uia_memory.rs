@@ -1,0 +1,612 @@
+//! Owner-only opt-in for one exact Personal UIA fact disclosure.
+
+mod storage;
+
+use std::{
+    fs::File,
+    io::{self, Read},
+    num::NonZeroU64,
+    path::Path,
+};
+
+use clap::{Args, Subcommand};
+use harw_memory::{FactStore, facts::redact};
+use harw_runtime::personal_recall::{fact_text_projection_digest, processor_route_for_config};
+use harw_session_host::{HostError, uia_catalog::PersonalUiaRecord};
+use harw_types::{ContentDigest, DeviceId, WorkId};
+use jiff::{SignedDuration, Timestamp};
+use serde::Serialize;
+use zeroize::Zeroizing;
+
+use crate::{
+    cli::GlobalArgs,
+    output::Printer,
+    personal_uia_grant::Target,
+    personal_uia_provision::{INVALID_CONFIRMATION, STORAGE_ERROR},
+};
+
+#[cfg(test)]
+pub(crate) use storage::open_fact_store;
+pub(crate) use storage::{MemoryRecord, RecallDirectory};
+
+const MAX_STDIN_BYTES: usize = 3 * 1024;
+const MAX_TTL: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
+const FACT_DESCRIPTION: &str = "Owner-approved Personal UIA fact";
+
+#[derive(Args, Debug)]
+pub struct MemoryArgs {
+    /// Bestehende Geräte-ID des Eigentümers.
+    #[arg(long)]
+    device: String,
+    /// Exakte Instanz-ID, falls das Profil mehrere Personal UIAs hat.
+    #[arg(long)]
+    instance: Option<String>,
+    #[command(subcommand)]
+    action: MemoryAction,
+}
+
+#[derive(Subcommand, Debug)]
+enum MemoryAction {
+    /// Einen benannten Fakt aus stdin zur ausdrücklichen Offenlegung freigeben.
+    Grant(GrantArgs),
+    /// Nur den verifizierten Ergebnisbericht eines exakten Auftrags freigeben. Liest kein stdin.
+    GrantResult {
+        /// Exakte Trigger-ID des zugelassenen Auftrags.
+        #[arg(long)]
+        trigger: String,
+        /// Exakte Work-ID mit abgeschlossenem, überprüfbarem Versuch.
+        #[arg(long)]
+        work: String,
+        #[command(flatten)]
+        grant: GrantArgs,
+    },
+    /// Freigabe künftiger Modellaufrufe für diesen exakten Fakt widerrufen.
+    Revoke {
+        #[arg(long)]
+        fact: String,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+}
+
+#[derive(Args, Debug)]
+struct GrantArgs {
+    #[arg(long)]
+    fact: String,
+    /// Absoluter RFC-3339-Ablauf, höchstens 24 Stunden.
+    #[arg(long)]
+    expires_at: String,
+    /// Der Fakt darf dem Modell mitgeteilt und in Antworten des kanonischen Gesprächs sichtbar werden.
+    #[arg(long)]
+    allow_canonical_readership: bool,
+    /// Bestätigungscode aus der Vorschau. Bei grant erneut identisches stdin liefern.
+    #[arg(long)]
+    confirm: Option<String>,
+}
+
+impl GrantArgs {
+    fn expiry(&self) -> Result<Timestamp, String> {
+        if !self.allow_canonical_readership {
+            return Err("Bestätige die Leserschaft des kanonischen Gesprächs mit --allow-canonical-readership.".into());
+        }
+        self.expires_at
+            .parse()
+            .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.".into())
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct ResultSource {
+    trigger: WorkId,
+    work: WorkId,
+}
+
+struct GrantInput {
+    body: Zeroizing<String>,
+    digest: ContentDigest,
+    expires_at: Timestamp,
+    result_source: Option<ResultSource>,
+}
+
+impl GrantInput {
+    fn new(
+        body: Zeroizing<String>,
+        expires_at: Timestamp,
+        result_source: Option<ResultSource>,
+    ) -> Result<Self, HostError> {
+        let digest = fact_text_projection_digest(FACT_DESCRIPTION, &body)
+            .map_err(|_| HostError::Protocol("Der Personal-UIA-Fakt ist zu groß.".into()))?;
+        Ok(Self {
+            body,
+            digest,
+            expires_at,
+            result_source,
+        })
+    }
+}
+
+struct GrantDetails {
+    fact_name: String,
+    fact_digest: ContentDigest,
+    processor_route: String,
+    expires_at: Timestamp,
+}
+
+pub(crate) fn valid_fact_name(name: &str) -> bool {
+    FactStore::is_valid_name(name)
+}
+
+#[cfg(test)]
+pub(crate) fn publish_fixture(
+    instance_dir: &Path,
+    catalog: &PersonalUiaRecord,
+    member: &harw_session_host::membership::VerifiedUserMembership,
+    send: &harw_session_host::uia_grants::PersonalUiaGrantState,
+    fact_name: &str,
+    body: &str,
+    processor_route: &str,
+) -> Result<MemoryRecord, HostError> {
+    let instance = crate::personal_uia_provision::open_private(instance_dir)?;
+    let body = read_fact_body(body.as_bytes()).map_err(HostError::Protocol)?;
+    let fact_digest = fact_text_projection_digest(FACT_DESCRIPTION, &body)
+        .map_err(|_| HostError::Protocol("invalid memory fixture".into()))?;
+    let record = MemoryRecord::grant(
+        catalog,
+        member,
+        send,
+        GrantDetails {
+            fact_name: fact_name.to_owned(),
+            fact_digest,
+            processor_route: processor_route.to_owned(),
+            expires_at: send.expires_at,
+        },
+        NonZeroU64::MIN,
+    )?;
+    storage::publish(&instance, instance_dir, None, &record, Some(body.as_str()))?;
+    Ok(record)
+}
+
+pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
+    let (fact_name, confirmation) = match &args.action {
+        MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. } => {
+            (grant.fact.as_str(), grant.confirm.as_deref())
+        }
+        MemoryAction::Revoke { fact, confirm } => (fact.as_str(), confirm.as_deref()),
+    };
+    if !valid_fact_name(fact_name) {
+        return Err("Gib einen Faktname aus Kleinbuchstaben, Zahlen und Bindestrichen an.".into());
+    }
+    if confirmation.is_some_and(|token| {
+        token.len() != 64
+            || !token
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(INVALID_CONFIRMATION.into());
+    }
+    let (stdin_grant, result_grant) = match &args.action {
+        MemoryAction::Grant(grant) => {
+            let expires_at = grant.expiry()?;
+            let body = read_fact_body(io::stdin().lock())?;
+            (
+                Some(GrantInput::new(body, expires_at, None).map_err(|err| err.to_string())?),
+                None,
+            )
+        }
+        MemoryAction::GrantResult {
+            trigger,
+            work,
+            grant,
+        } => {
+            let source = ResultSource {
+                trigger: WorkId::try_from_str(trigger.as_str())
+                    .map_err(|_| "Ungültige Trigger-ID.")?,
+                work: WorkId::try_from_str(work.as_str()).map_err(|_| "Ungültige Work-ID.")?,
+            };
+            (None, Some((source, grant.expiry()?)))
+        }
+        MemoryAction::Revoke { .. } => (None, None),
+    };
+    let home = crate::home::resolve_home(global.home.clone())?;
+    let device = DeviceId::try_from_str(args.device.as_str())
+        .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
+    let target = runtime.block_on(Target::open(&home, &device, args.instance.as_deref()))?;
+    let report = target
+        .with_current_work_directory(|directory, catalog| {
+            let result_input = result_grant
+                .map(|(source, expiry)| {
+                    let result = crate::personal_uia_result::fact_body(
+                        &home,
+                        &target,
+                        &source.trigger,
+                        &source.work,
+                    )?;
+                    GrantInput::new(checked_result_body(result)?, expiry, Some(source))
+                })
+                .transpose()?;
+            let grant = stdin_grant.as_ref().or(result_input.as_ref());
+            review(
+                &target,
+                directory,
+                catalog,
+                &home,
+                fact_name,
+                grant,
+                confirmation,
+            )
+        })
+        .map_err(|error| error.to_string())?;
+    let json = serde_json::to_value(&report).map_err(|_| STORAGE_ERROR)?;
+    Printer::new(global.output()).value(&report.text(), json)
+}
+
+fn review(
+    target: &Target,
+    directory: &File,
+    catalog: &PersonalUiaRecord,
+    home: &Path,
+    fact_name: &str,
+    grant: Option<&GrantInput>,
+    confirmation: Option<&str>,
+) -> Result<Report, HostError> {
+    let member = target.member();
+    let current = storage::load_at(directory, &member.device, fact_name)?;
+    let revision = match &current {
+        Some(previous) => previous
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into()))?,
+        None => NonZeroU64::MIN,
+    };
+    let next = if let Some(grant) = grant {
+        let route = catalog.model_route.as_ref().ok_or_else(|| {
+            HostError::Denied("Die Personal-UIA-Modellroute ist noch nicht bestätigt.".into())
+        })?;
+        let send = target.current_send_grant()?;
+        check_expiry(Timestamp::now(), grant.expires_at, send.expires_at)?;
+        let profile = harw_home::profile_dir(home, target.profile_name())
+            .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
+        let config = harw_config::discover_config(&[home.to_path_buf(), profile])
+            .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
+        let processor_route = processor_route_for_config(
+            &config,
+            &route.provider,
+            &route.model,
+            catalog.config_revision,
+        )
+        .map_err(|_| {
+            HostError::Denied("Die bestätigte Personal-UIA-Modellroute ist nicht verfügbar.".into())
+        })?;
+        MemoryRecord::grant(
+            catalog,
+            member,
+            &send,
+            GrantDetails {
+                fact_name: fact_name.to_owned(),
+                fact_digest: grant.digest,
+                processor_route,
+                expires_at: grant.expires_at,
+            },
+            revision,
+        )?
+    } else {
+        current
+            .as_ref()
+            .filter(|previous| !previous.revoked)
+            .ok_or(HostError::NotFound)?
+            .revoke(revision)
+    };
+    let result_source = grant.and_then(|request| request.result_source.as_ref());
+    let token = confirmation_token(target, catalog, current.as_ref(), &next, result_source)?;
+    let preview = match confirmation {
+        None => true,
+        Some(value) if value == token => {
+            storage::publish(
+                directory,
+                &target.instance_dir(),
+                current.as_ref(),
+                &next,
+                grant.map(|request| request.body.as_str()),
+            )?;
+            false
+        }
+        Some(_) => return Err(HostError::Denied(INVALID_CONFIRMATION.into())),
+    };
+    Ok(Report {
+        version: 1,
+        state: if preview { "preview" } else { "applied" },
+        action: if next.revoked {
+            "revoke"
+        } else if result_source.is_some() {
+            "grant-result"
+        } else {
+            "grant"
+        },
+        instance: catalog.instance.instance_id.as_str().to_owned(),
+        canonical_session: catalog.canonical_session.to_string(),
+        device: member.device.as_str().to_owned(),
+        fact: fact_name.to_owned(),
+        fact_digest: next.fact_digest,
+        revision,
+        expires_at: (!next.revoked).then_some(next.expires_at),
+        allow_canonical_readership: !next.revoked,
+        model_route: catalog.model_route.clone(),
+        result_source: result_source.cloned(),
+        result_preview: grant
+            .filter(|request| preview && request.result_source.is_some())
+            .map(|request| request.body.as_str().to_owned()),
+        confirmation: preview.then_some(token),
+    })
+}
+
+fn confirmation_token(
+    target: &Target,
+    catalog: &PersonalUiaRecord,
+    current: Option<&MemoryRecord>,
+    next: &MemoryRecord,
+    result_source: Option<&ResultSource>,
+) -> Result<String, HostError> {
+    let member = target.member();
+    let exact = (
+        "harw.personal-uia.memory-disclosure/v1",
+        target.profile_name(),
+        target.directory_identity()?,
+        &member.device,
+        &member.node,
+        member.key_fingerprint,
+        member.issued_revision,
+        catalog,
+        current,
+        next,
+    );
+    let payload = match result_source {
+        Some(source) => {
+            serde_json::to_vec(&("harw.personal-uia.memory-grant-result/v1", exact, source))
+        }
+        None => serde_json::to_vec(&exact),
+    }
+    .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
+    Ok(ContentDigest::of(&payload).to_string())
+}
+
+fn check_expiry(
+    now: Timestamp,
+    requested: Timestamp,
+    current_send: Timestamp,
+) -> Result<(), HostError> {
+    if requested <= now || requested > current_send || requested.duration_since(now) > MAX_TTL {
+        return Err(HostError::Denied(
+            "Die Faktfreigabe muss in der Zukunft, innerhalb von 24 Stunden und spätestens mit der Sendefreigabe ablaufen.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_fact_body(input: impl Read) -> Result<Zeroizing<String>, String> {
+    let mut buffer = Zeroizing::new(Vec::new());
+    input
+        .take((MAX_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut buffer)
+        .map_err(|_| "Der Personal-UIA-Fakt konnte nicht aus stdin gelesen werden.")?;
+    if buffer.len() > MAX_STDIN_BYTES {
+        return Err("Der Personal-UIA-Fakt ist zu groß.".into());
+    }
+    let provided =
+        std::str::from_utf8(&buffer).map_err(|_| "Der Personal-UIA-Fakt muss UTF-8-Text sein.")?;
+    let mut body = Zeroizing::new(provided.replace("\r\n", "\n"));
+    if !valid_fact_body(&body) {
+        return Err("Der Personal-UIA-Fakt muss lesbarer Text ohne Zugangsdaten sein.".into());
+    }
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    Ok(body)
+}
+
+fn checked_result_body(result: String) -> Result<Zeroizing<String>, HostError> {
+    let body = Zeroizing::new(result);
+    if body.len() > MAX_STDIN_BYTES
+        || !body.ends_with('\n')
+        || !valid_fact_body(&body)
+        || body.chars().any(|ch| {
+            matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+        })
+    {
+        return Err(HostError::Protocol(
+            "Der verifizierte Ergebnisbericht kann nicht angezeigt werden.".into(),
+        ));
+    }
+    Ok(body)
+}
+
+fn valid_fact_body(body: &str) -> bool {
+    !body.trim().is_empty()
+        && !body
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+        && redact(body) == body
+}
+
+#[derive(Serialize)]
+struct Report {
+    version: u8,
+    state: &'static str,
+    action: &'static str,
+    instance: String,
+    canonical_session: String,
+    device: String,
+    fact: String,
+    fact_digest: ContentDigest,
+    revision: NonZeroU64,
+    expires_at: Option<Timestamp>,
+    allow_canonical_readership: bool,
+    model_route: Option<harw_session_host::uia_catalog::PersonalUiaModelRoute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_source: Option<ResultSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmation: Option<String>,
+}
+
+impl Report {
+    fn text(&self) -> String {
+        let action = if self.allow_canonical_readership {
+            "Freigegebene Fakten können an das ausgewählte Modell gesendet und in Antworten für alle berechtigten Leser dieses kanonischen Gesprächs sichtbar werden."
+        } else {
+            "Der Widerruf stoppt künftige Verwendung. Bestehende Modellantworten können den Inhalt weiterhin enthalten."
+        };
+        let route = self.model_route.as_ref().map_or_else(
+            || "–".to_owned(),
+            |route| {
+                format!(
+                    "{} / {}",
+                    route.provider.as_str().escape_default(),
+                    route.model.as_str().escape_default()
+                )
+            },
+        );
+        let expiry = self
+            .expires_at
+            .map_or_else(String::new, |value| format!("\nAblauf: {value}"));
+        let result = self
+            .result_source
+            .as_ref()
+            .map_or_else(String::new, |source| {
+                let reference = format!(
+                    "\nErgebnis aus Trigger {} / Auftrag {}",
+                    source.trigger.as_str().escape_default(),
+                    source.work.as_str().escape_default(),
+                );
+                if let Some(preview) = &self.result_preview {
+                    format!("{reference}\n{preview}")
+                } else {
+                    reference
+                }
+            });
+        let confirmation = self.confirmation.as_ref().map_or_else(
+            || "Bestätigte Änderung gespeichert.".to_owned(),
+            |token| format!("Bestätigung für --confirm: {token}"),
+        );
+        format!(
+            "Personal UIA · Faktfreigabe\nInstanz: {}\nGespräch: {}\nGerät: {}\nFakt: {} ({})\nRevision: {}\nModellroute: {route}{expiry}{result}\n{action}\n{confirmation}",
+            self.instance.escape_default(),
+            self.canonical_session.escape_default(),
+            self.device.escape_default(),
+            self.fact,
+            self.fact_digest,
+            self.revision,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TestResult, ctx};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct MemoryCommand {
+        #[command(flatten)]
+        args: MemoryArgs,
+    }
+
+    #[test]
+    fn parses_explicit_owner_review_and_bounds_stdin() -> TestResult {
+        let grant = MemoryCommand::try_parse_from([
+            "memory",
+            "--device",
+            "device-a",
+            "--instance",
+            "alice",
+            "grant",
+            "--fact",
+            "named-fact",
+            "--expires-at",
+            "2026-12-13T23:59:00Z",
+            "--allow-canonical-readership",
+        ])
+        .map_err(ctx("parse provision command"))?;
+        assert!(matches!(
+            grant.args.action,
+            MemoryAction::Grant(GrantArgs {
+                allow_canonical_readership: true,
+                ..
+            })
+        ));
+        let from_stdin =
+            read_fact_body(b"first\r\nsecond".as_slice()).map_err(ctx("normalized stdin"))?;
+        assert_eq!(from_stdin.as_str(), "first\nsecond\n");
+        assert!(read_fact_body(&vec![b'a'; MAX_STDIN_BYTES + 1][..]).is_err());
+        assert!(read_fact_body(b"   ".as_slice()).is_err());
+        assert!(read_fact_body(b"invalid\0text".as_slice()).is_err());
+        assert!(!valid_fact_name("../unrelated"));
+        Ok(())
+    }
+
+    #[test]
+    fn result_grant_requires_exact_source_and_has_independent_help() -> TestResult {
+        let args = [
+            "memory",
+            "--device",
+            "device-a",
+            "grant-result",
+            "--trigger",
+            "trigger-a",
+            "--work",
+            "work-a",
+            "--fact",
+            "job-result",
+            "--expires-at",
+            "2026-12-13T23:59:00Z",
+            "--allow-canonical-readership",
+        ];
+        let parsed = MemoryCommand::try_parse_from(args).map_err(ctx("parse result grant"))?;
+        assert!(matches!(
+            parsed.args.action,
+            MemoryAction::GrantResult { trigger, work, grant }
+                if trigger == "trigger-a" && work == "work-a" && grant.fact == "job-result"
+        ));
+        let without_work = args
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, arg)| (!matches!(index, 6 | 7)).then_some(arg));
+        assert!(MemoryCommand::try_parse_from(without_work).is_err());
+        match MemoryCommand::try_parse_from([
+            "memory",
+            "--device",
+            "device-a",
+            "grant-result",
+            "--help",
+        ]) {
+            Err(error) => {
+                assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+                assert!(error.to_string().contains("Liest kein stdin."));
+            }
+            Ok(_) => {
+                return Err(crate::test_support::TestError::Unexpected(
+                    "expected help".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn result_preview_preserves_the_exact_safe_projection() -> TestResult {
+        let result = "Status: abgeschlossener Auftrag\nVersuche: 1\n";
+        let reviewed = checked_result_body(result.to_owned()).map_err(ctx("safe result"))?;
+        assert_eq!(reviewed.as_str(), result);
+        assert!(checked_result_body("fehlender Zeilenabschluss".into()).is_err());
+        assert!(checked_result_body("Unsicherer Richtungswechsel \u{202e}\n".into()).is_err());
+        assert!(checked_result_body("Unsichere Steuersequenz \u{001b}[2J\n".into()).is_err());
+        assert!(checked_result_body(format!("{}\n", "x".repeat(MAX_STDIN_BYTES))).is_err());
+        Ok(())
+    }
+}

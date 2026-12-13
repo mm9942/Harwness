@@ -51,6 +51,8 @@
 mod adapter;
 mod approval;
 #[cfg(feature = "onion")]
+mod assistant_activity;
+#[cfg(feature = "onion")]
 mod assistant_conversation;
 #[cfg(feature = "onion")]
 mod assistant_history;
@@ -118,6 +120,11 @@ pub use approval::{
     FnApproval, approval_fn,
 };
 #[cfg(feature = "onion")]
+pub use assistant_activity::{
+    AssistantActivityReference, AssistantActivityResult, AssistantActivityState,
+    AssistantActivityStatus, MAX_ASSISTANT_ACTIVITY_REFERENCE_BYTES,
+};
+#[cfg(feature = "onion")]
 pub use assistant_conversation::{
     AssistantConversation, AssistantConversationPage, AssistantSubmissionError, AssistantSubmitOutcome,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
@@ -133,8 +140,9 @@ pub use assistant_presentation::AssistantPresentationClient;
 pub use assistant_submit_receipt::{AssistantSubmitIntent, AssistantSubmitReceipt, AssistantSubmitStatus};
 pub use harw_protocol::uia::{
     AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,
-    AssistantInstanceRef, AssistantPresentationSnapshot, AssistantScope, CoordinatorRef,
-    DefinitionRef, UiaProtocolError,
+    AssistantInstanceRef, AssistantOwnerWorkReference, AssistantPresentationSnapshot,
+    AssistantScope, CoordinatorRef, DefinitionRef, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES,
+    UiaProtocolError,
 };
 pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
 #[cfg(feature = "cloud-files")]

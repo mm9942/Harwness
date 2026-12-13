@@ -11,9 +11,14 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::MediaRef;
 
+mod activity_wire;
 mod history_wire;
 mod receipt_wire;
 mod submit_wire;
+mod work_reference;
+pub use activity_wire::{
+    AssistantCycleResult, AssistantJobState, AssistantJobStatusReply, AssistantJobStatusRequest,
+};
 pub use history_wire::{
     AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
     AssistantHistoryToken, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
@@ -26,6 +31,7 @@ pub use submit_wire::{
     AssistantSubmitOutcome, AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
     MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
+pub use work_reference::{AssistantOwnerWorkReference, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES};
 
 const MAX_INSTANCE_ID_BYTES: usize = 96;
 const MAX_SCOPE_ID_BYTES: usize = 192;
@@ -385,6 +391,8 @@ pub enum UiaProtocolError {
     DiscoveryLimit,
     Page,
     Submit,
+    Activity,
+    OwnerWorkReference,
 }
 
 impl fmt::Display for UiaProtocolError {
@@ -399,6 +407,8 @@ impl fmt::Display for UiaProtocolError {
             Self::DiscoveryLimit => "invalid persistent UIA discovery limit",
             Self::Page => "invalid persistent UIA discovery page",
             Self::Submit => "invalid persistent UIA submit request or receipt",
+            Self::Activity => "invalid persistent UIA job status request or reply",
+            Self::OwnerWorkReference => "invalid persistent UIA owner work reference",
         })
     }
 }

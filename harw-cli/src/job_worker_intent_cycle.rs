@@ -264,10 +264,49 @@ pub(super) async fn execute_intent_cycle_claim(
     }
     let authority = sandbox.authority().clone();
 
-    let routes = match proposer_routes(context, runtime_root, &job_store, &provider, &claim) {
-        Ok(routes) => routes,
-        Err(failure) => return route_blocked(&failure),
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let personal = if harw_plan_bridge::cycle_job::needs_personal_launcher(&record) {
+        match crate::personal_uia_cycle::execution::Execution::open(
+            &runtime_root.home,
+            sandbox.workspace().canonical_root(),
+            Arc::clone(&job_store),
+            &claim,
+        )
+        .await
+        {
+            Ok(execution) => Some(Arc::new(execution)),
+            Err(_reason) => return personal_authority_unavailable(),
+        }
+    } else {
+        None
     };
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    if harw_plan_bridge::cycle_job::needs_personal_launcher(&record) {
+        return personal_authority_unavailable();
+    }
+
+    let exact_model: Option<ModelId> = {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        {
+            personal.as_ref().map(|execution| execution.model_id())
+        }
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
+        {
+            None
+        }
+    };
+    let routes = if let Some(model) = exact_model {
+        exact_cycle_route(model)
+    } else {
+        match proposer_routes(context, runtime_root, &job_store, &provider, &claim) {
+            Ok(routes) => routes,
+            Err(failure) => return route_blocked(&failure),
+        }
+    };
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let provider = personal
+        .as_ref()
+        .map_or(provider, |execution| execution.model());
 
     // Fenced to the live claim, not only to its epoch (see "Fenced to the
     // live claim"): the driver and the learning drain share this store.
@@ -362,9 +401,14 @@ pub(super) async fn execute_intent_cycle_claim(
     let run = async {
         let mut backoff = PROPOSER_RETRY_BACKOFF.iter();
         loop {
-            let result = driver
-                .run(&cycle_id, &claim.token, admission, &cancel)
-                .await;
+            let attempt = driver.run(&cycle_id, &claim.token, admission, &cancel);
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            let result = match &personal {
+                Some(execution) => execution.during(attempt).await,
+                None => attempt.await,
+            };
+            #[cfg(not(all(target_os = "linux", feature = "onion")))]
+            let result = attempt.await;
             match result {
                 Err(CycleRunError::ProposerUnavailable(reason)) => {
                     let Some(wait) = backoff.next() else {
@@ -409,7 +453,28 @@ pub(super) async fn execute_intent_cycle_claim(
         }
         (other, _) => other,
     };
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    if personal
+        .as_ref()
+        .is_some_and(|execution| execution.verify().is_err())
+    {
+        return personal_authority_unavailable();
+    }
     sanitize_outcome(outcome)
+}
+
+fn personal_authority_unavailable() -> JobOutcome {
+    JobOutcome::Blocked {
+        reason: "the exact Personal UIA work authority is unavailable".to_owned(),
+    }
+}
+
+fn exact_cycle_route(model: ModelId) -> RoutePolicy {
+    RoutePolicy::new(ProposerRoute {
+        model,
+        effort: None,
+        max_output_tokens: PROPOSAL_MAX_OUTPUT_TOKENS,
+    })
 }
 
 /// Lease guard of the cycle store: [`JobStore::hold_live_lease`] renews the
@@ -977,6 +1042,26 @@ mod tests {
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_model_catalog::lifecycle;
+
+    #[test]
+    fn personal_cycle_route_cannot_escalate_to_the_workers_default() -> TestResult {
+        let expected = ModelId::from("reviewed-model");
+        let policy = exact_cycle_route(expected.clone());
+        let slot = policy.select(u32::MAX, u32::MAX);
+        assert_eq!(
+            policy
+                .route(slot)
+                .ok_or(TestError::Missing("approved route"))?
+                .model,
+            expected
+        );
+        assert!(
+            policy
+                .route(harw_plan_bridge::RouteSlot::Escalation)
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn exhausted_wall_budget_is_never_refreshed() {

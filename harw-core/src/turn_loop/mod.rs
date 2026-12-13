@@ -498,6 +498,7 @@
 //!
 mod api;
 mod background_results;
+pub mod capabilities;
 mod completion;
 mod control;
 mod delegation;

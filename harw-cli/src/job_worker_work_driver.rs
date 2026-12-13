@@ -166,7 +166,8 @@ use jiff::{SignedDuration, Timestamp};
 
 use super::{
     BudgetedModelProvider, FileFingerprint, JobRuntimeRoot, JobWorkerContext, MISSING_RUNTIME_ROOT,
-    PauseDisposition, PlanNodeServices, PromptTokenLedger, TurnSetup, WorkerExecutionControl,
+    PauseDisposition, PlanNodeServices, PromptTokenLedger, TurnSetup, WorkDriverModelRoute,
+    WorkerExecutionControl,
     assemble_job_turn, assemble_job_turn_with, check_claim_fence, check_input_declared_scope,
     diff_snapshots, job_state_store, last_assistant_text, paused_turn_outcome, sanitize_failure,
     snapshot_workspace,
@@ -2552,6 +2553,7 @@ pub(super) async fn execute_work_driver_claim(
     plan_services: Option<Arc<PlanNodeServices>>,
     control: Arc<WorkerExecutionControl>,
     context: &JobWorkerContext,
+    driver_model_route: WorkDriverModelRoute,
 ) -> JobOutcome {
     let work_id = claim.job.id.clone();
     if let Err(reason) =
@@ -2644,7 +2646,7 @@ pub(super) async fn execute_work_driver_claim(
         })
         .unwrap_or(started);
 
-    let config = load_run_config(
+    let config = match load_run_config(
         context,
         runtime_root,
         &job_store,
@@ -2652,7 +2654,11 @@ pub(super) async fn execute_work_driver_claim(
         &submitter,
         &work_id,
         &worker_role_of(target.spec()),
-    );
+        driver_model_route,
+    ) {
+        Ok(config) => config,
+        Err(reason) => return needs_input(reason),
+    };
     let mut memory = RunMemory::new(target.spec(), config.provider_cap, record.submitted_at);
     let guard = match WorkspaceScopeGuard::new(runtime_root, context, &job_store) {
         Ok(guard) => guard,
@@ -2702,6 +2708,7 @@ pub(super) async fn execute_work_driver_claim(
         control: Arc::clone(&control),
         deadline,
         role_instructions: config.worker_instructions.clone(),
+        personal_worker: config.personal_worker,
         tool_meter: Arc::clone(&tool_meter),
         ledger: Arc::clone(&ledger),
         collection_ceiling,
@@ -2795,6 +2802,65 @@ struct RunConfig {
     /// Anweisungen der Worker-Rolle aus ihrer Definition; `None` ohne
     /// Definition bzw. ohne Anweisungen.
     worker_instructions: Option<String>,
+    personal_worker: Option<PersonalWorkerRole>,
+}
+
+struct PersonalWorkerRole {
+    name: String,
+    may_write: bool,
+}
+
+impl PersonalWorkerRole {
+    fn resolve(
+        roster: &harw_registry_defaults::AgentRoster,
+        name: &str,
+    ) -> Result<Self, &'static str> {
+        // The default is the WorkDriver's own bounded worker, without a
+        // separately registered definition.
+        if name == harw_plan_bridge::DEFAULT_WORKER_ROLE {
+            return Ok(Self {
+                name: name.to_owned(),
+                may_write: true,
+            });
+        }
+        let missing =
+            "Personal UIA WorkDriver requires its configured worker role to be available.";
+        let definition = roster
+            .definitions()
+            .get(name)
+            .filter(|definition| definition.role() == AgentRoleId::Worker)
+            .ok_or(missing)?;
+        let base = roster.base_role(name).ok_or(missing)?;
+        let profile = harw_registry_defaults::profile::profile_for_role(base).ok_or(missing)?;
+        let manifest = if base == name {
+            None
+        } else {
+            Some(roster.ir(name).ok_or(missing)?.permissions.tools.as_slice())
+        };
+        let rights = harw_registry_defaults::authority::granted_for_capabilities(
+            &profile.required_permissions(),
+            &definition.authority().capabilities,
+            manifest,
+        );
+        if !rights.contains(harw_authority::Permission::ReadWorkspace) {
+            return Err(
+                "The configured Personal UIA WorkDriver role does not allow workspace reads.",
+            );
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            may_write: rights.contains(harw_authority::Permission::WriteWorkspace),
+        })
+    }
+
+    fn writes(&self, request: &WorkerRequest) -> Result<bool, &'static str> {
+        if request.role != self.name {
+            return Err(
+                "The WorkDriver worker role no longer matches the approved Personal UIA role.",
+            );
+        }
+        Ok(self.may_write && !request.owned_paths.is_empty())
+    }
 }
 
 /// Liest Bewerter-Modell und Provider-Grenze aus einer werkzeuglosen
@@ -2811,7 +2877,8 @@ fn load_run_config(
     submitter: &str,
     work_id: &WorkId,
     worker_role: &str,
-) -> RunConfig {
+    driver_model_route: WorkDriverModelRoute,
+) -> Result<RunConfig, &'static str> {
     let assembly = job_assembly(JobAssemblyInputs {
         entry: JobEntry::Prompt,
         home: &runtime_root.home,
@@ -2823,23 +2890,31 @@ fn load_run_config(
         model: Arc::clone(provider),
         narrowing: None,
     });
-    let (config, worker_instructions) = match assembly {
-        Ok(assembly) => (
-            Arc::clone(assembly.config()),
-            assembly
-                .agent_roster()
-                .instructions(worker_role)
-                .map(str::to_owned),
-        ),
+    let assembly = match assembly {
+        Ok(assembly) => assembly,
         Err(error) => {
             tracing::warn!(error = %error, "work-driver could not read the configuration");
-            return RunConfig {
+            if driver_model_route == WorkDriverModelRoute::PersonalCatalog {
+                return Err(
+                    "Personal UIA WorkDriver could not verify its current model and worker configuration.",
+                );
+            }
+            return Ok(RunConfig {
                 judge: None,
                 provider_cap: None,
                 worker_instructions: None,
-            };
+                personal_worker: None,
+            });
         }
     };
+    let roster = assembly.agent_roster();
+    let personal_worker = if driver_model_route == WorkDriverModelRoute::PersonalCatalog {
+        Some(PersonalWorkerRole::resolve(roster, worker_role)?)
+    } else {
+        None
+    };
+    let worker_instructions = roster.instructions(worker_role).map(str::to_owned);
+    let config = assembly.config();
     let provider_id = provider
         .pinned_provider_id()
         .or_else(|| config.harness.default_provider.clone());
@@ -2858,18 +2933,49 @@ fn load_run_config(
             }
         });
     let resolved = harw_config::resolve_internal_model(
-        &config,
+        config,
         harw_config::InternalModelPoint::WorkDriverJudge,
     );
-    let judge = match (resolved.is_main_model(), resolved.model) {
-        (false, Some(model)) => Some((resolved.provider, model)),
-        _ => None,
-    };
-    RunConfig {
+    let judge = judge_model_selection(driver_model_route, provider.as_ref(), resolved)?;
+    Ok(RunConfig {
         judge,
         provider_cap,
         worker_instructions,
+        personal_worker,
+    })
+}
+
+fn judge_model_selection(
+    route: WorkDriverModelRoute,
+    provider: &dyn ModelProvider,
+    resolved: harw_config::ResolvedInternalModel,
+) -> Result<Option<(Option<String>, String)>, &'static str> {
+    if route == WorkDriverModelRoute::Configured {
+        return Ok(match (resolved.is_main_model(), resolved.model) {
+            (false, Some(model)) => Some((resolved.provider, model)),
+            _ => None,
+        });
     }
+
+    let (Some(approved_provider), Some(approved_model)) =
+        (provider.pinned_provider_id(), provider.pinned_model_id())
+    else {
+        return Err("Personal UIA WorkDriver has no exact approved provider and model.");
+    };
+    if matches!(resolved.source, harw_config::InternalModelSource::Explicit)
+        && (resolved.model.as_deref() != Some(approved_model.as_str())
+            || resolved
+                .provider
+                .as_ref()
+                .is_some_and(|provider| provider != &approved_provider))
+    {
+        return Err(
+            "The configured WorkDriver judge requires a separate model route that this Personal UIA work did not approve.",
+        );
+    }
+    // Both the default judge and an explicitly matching judge reuse the same
+    // checked backend. An automatic global judge route adds no authority.
+    Ok(None)
 }
 
 fn project_goals_directory(cwd: &Path) -> Result<PathBuf, String> {
@@ -3319,6 +3425,7 @@ struct JobTurnSpawner<'a> {
     /// Anweisungen der Worker-Rolle aus ihrer Definition
     /// (`AgentRoster::instructions`), falls vorhanden.
     role_instructions: Option<String>,
+    personal_worker: Option<PersonalWorkerRole>,
     /// Bucht jeden Werkzeugaufruf im Ledger des Laufs, bevor er läuft.
     tool_meter: Arc<dyn harw_core::ToolCallMeter>,
     ledger: Arc<PromptTokenLedger>,
@@ -3430,16 +3537,28 @@ impl JobTurnSpawner<'_> {
             writes = !request.owned_paths.is_empty(),
             "work-driver worker turn"
         );
+        let writes = match self.personal_worker.as_ref() {
+            Some(role) => match role.writes(&request) {
+                Ok(writes) => writes,
+                Err(reason) => {
+                    return WorkerRun {
+                        reply: WorkerReply::Failed(reason.into()),
+                        usage: WorkerUsage::default(),
+                    };
+                }
+            },
+            None => {
+                !request.owned_paths.is_empty()
+                    && !matches!(role_access(&request.role), RoleAccess::ReadOnly)
+            }
+        };
         let (metered, meter) = MeteredModelProvider::new(Arc::clone(&self.provider));
         // Eine Ablage je Turn: nur ein Bericht *dieses* Turns zählt.
         let slot = Arc::new(WorkerReportSlot::new());
-        let reply = if self.collection_ceiling.is_some()
-            && !request.owned_paths.is_empty()
-            && !matches!(role_access(&request.role), RoleAccess::ReadOnly)
-        {
+        let reply = if self.collection_ceiling.is_some() && writes {
             writer::run_candidate_turn(self, &request, Arc::new(metered)).await
         } else {
-            match self.prepare(&request, Arc::new(metered), &slot) {
+            match self.prepare(&request, Arc::new(metered), &slot, writes) {
                 Ok((setup, model)) => {
                     drive_worker_turn(
                         setup,
@@ -3489,9 +3608,8 @@ impl JobTurnSpawner<'_> {
         request: &WorkerRequest,
         model: Arc<dyn ModelProvider>,
         slot: &Arc<WorkerReportSlot>,
+        writes: bool,
     ) -> Result<(TurnSetup, Arc<dyn ModelProvider>), String> {
-        let writes = !request.owned_paths.is_empty()
-            && !matches!(role_access(&request.role), RoleAccess::ReadOnly);
         let (entry, profile) = if writes {
             (
                 JobEntry::PlanNode {
@@ -4065,6 +4183,87 @@ mod tests {
     use harw_session_store::{ClaimRequest, CompleteRequest};
     use harw_types::WorkspaceId;
     use std::collections::VecDeque;
+
+    #[test]
+    fn named_driver_refuses_a_different_explicit_judge_and_reuses_the_approved_backend() {
+        use harw_config::{InternalModelPoint, InternalModelSource, ResolvedInternalModel};
+
+        let unattested = harw_core::EchoModelProvider::new("unused");
+        let approved = harw_core::PinnedModelProvider::new(
+            Arc::new(harw_core::EchoModelProvider::new("unused")),
+            Some(ProviderId::from("approved-host")),
+            Some(ModelId::from("approved-model")),
+        );
+        let judge = |provider: &str, model: &str, source| ResolvedInternalModel {
+            point: InternalModelPoint::WorkDriverJudge,
+            provider: Some(provider.to_owned()),
+            model: Some(model.to_owned()),
+            source,
+        };
+        let exact = judge(
+            "approved-host",
+            "approved-model",
+            InternalModelSource::Explicit,
+        );
+        assert_eq!(
+            judge_model_selection(
+                WorkDriverModelRoute::PersonalCatalog,
+                &approved,
+                exact.clone()
+            ),
+            Ok(None)
+        );
+        assert!(
+            judge_model_selection(WorkDriverModelRoute::PersonalCatalog, &unattested, exact)
+                .is_err()
+        );
+        for (host, model) in [
+            ("different-host", "approved-model"),
+            ("approved-host", "different-model"),
+        ] {
+            let different = judge(host, model, InternalModelSource::Explicit);
+            assert!(
+                judge_model_selection(
+                    WorkDriverModelRoute::PersonalCatalog,
+                    &approved,
+                    different.clone(),
+                )
+                .is_err()
+            );
+            assert_eq!(
+                judge_model_selection(WorkDriverModelRoute::Configured, &approved, different),
+                Ok(Some((Some(host.to_owned()), model.to_owned())))
+            );
+        }
+        let automatic = judge(
+            "other-host",
+            "other-model",
+            InternalModelSource::OpenRouterDefault,
+        );
+        assert_eq!(
+            judge_model_selection(WorkDriverModelRoute::PersonalCatalog, &approved, automatic),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn named_worker_keeps_its_admitted_role_and_write_ceiling() {
+        let role = PersonalWorkerRole {
+            name: "researcher".into(),
+            may_write: false,
+        };
+        let mut request = WorkerRequest {
+            worker_id: "fixture".into(),
+            role: role.name.clone(),
+            owned_paths: vec!["src/lib.rs".into()],
+            text: "Review this source".into(),
+            continuation: true,
+            criteria_total: 1,
+        };
+        assert_eq!(role.writes(&request), Ok(false));
+        request.role = harw_plan_bridge::DEFAULT_WORKER_ROLE.to_owned();
+        assert!(role.writes(&request).is_err());
+    }
 
     // ── Fakes ─────────────────────────────────────────────────────────────
 

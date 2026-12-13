@@ -16,20 +16,20 @@ use harw_tui::WorkDriverLaunchPhase;
 use harw_types::{ApprovalActor, ContentDigest, IngressSurface, WorkId};
 
 use crate::job_worker::{
-    JobRuntimeRoot, JobWorkerContext, JobWorkerOptions, run_admitted_work_driver,
+    JobRuntimeRoot, JobWorkerContext, JobWorkerOptions, WorkDriverModelRoute,
+    run_admitted_work_driver,
 };
 
+const PERSONAL_ROUTES: &str = "work-driver-personal-routes";
 const LAUNCHES: &str = "work-driver-launches";
 const STARTUP_PROBE: Duration = Duration::from_millis(150);
 const OWNER_CHECK: Duration = Duration::from_millis(250);
 const WORKER_OWNER: &str = "durable-job-worker-owner-v1";
 
 pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::WorkDriverLauncher {
-    let home = home.to_path_buf();
-    let cwd = cwd.to_path_buf();
-    let recover_home = home.clone();
+    let recover_home = home.to_path_buf();
     let recover_profile = profile.clone();
-    let recover_cwd = cwd.clone();
+    let recover_cwd = cwd.to_path_buf();
     if let Err(error) = std::thread::Builder::new()
         .name("harw-workdriver-recovery".to_owned())
         .spawn(move || {
@@ -38,7 +38,14 @@ pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::Wo
                 .and_then(|root| {
                     let jobs = JobStore::new(&root);
                     recover_ready(&jobs, &recover_cwd, |id| {
-                        launch(&jobs, &recover_home, &recover_profile, &recover_cwd, id)
+                        launch(
+                            &jobs,
+                            &recover_home,
+                            &recover_profile,
+                            &recover_cwd,
+                            id,
+                            false,
+                        )
                     })
                 });
             if let Err(error) = result {
@@ -48,15 +55,92 @@ pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::Wo
     {
         tracing::warn!(%error, "could not start local WorkDriver recovery");
     }
+    scoped_launcher(home, profile, cwd, false)
+}
+
+/// Returns the approved launch adapter without starting unrelated recovery
+/// scans. This adapter can only prepare catalog-bound work.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn personal_launcher(
+    home: &Path,
+    profile: String,
+    cwd: &Path,
+) -> harw_tui::WorkDriverLauncher {
+    scoped_launcher(home, profile, cwd, true)
+}
+
+fn scoped_launcher(
+    home: &Path,
+    profile: String,
+    cwd: &Path,
+    personal: bool,
+) -> harw_tui::WorkDriverLauncher {
+    let home = home.to_path_buf();
+    let cwd = cwd.to_path_buf();
     Arc::new(move |work_id, phase| {
         validate_proposal_id(work_id.as_str())?;
         let root = harw_home::profile_dir(&home, &profile).map_err(|error| error.to_string())?;
         let jobs = JobStore::new(&root);
         match phase {
-            WorkDriverLaunchPhase::Prepare => prepare(&jobs, &cwd, work_id),
-            WorkDriverLaunchPhase::Launch => launch(&jobs, &home, &profile, &cwd, work_id),
+            WorkDriverLaunchPhase::Prepare => prepare(&jobs, &cwd, work_id, personal),
+            WorkDriverLaunchPhase::Launch => {
+                launch(&jobs, &home, &profile, &cwd, work_id, personal)
+            }
         }
     })
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn bind_personal_route(
+    home: &Path,
+    profile: &str,
+    job: &WorkId,
+    route: &crate::personal_uia_capabilities::DetachedOrigin,
+) -> Result<(), String> {
+    let root = harw_home::profile_dir(home, profile).map_err(|error| error.to_string())?;
+    bind_personal_route_in_profile(&root, job, route)
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn bind_personal_route_in_profile(
+    profile_root: &Path,
+    job: &WorkId,
+    route: &impl serde::Serialize,
+) -> Result<(), String> {
+    validate_proposal_id(job.as_str())?;
+    let jobs = JobStore::new(profile_root);
+    let store =
+        RecordStore::<StoredJob>::create_ambient(jobs.root()).map_err(|error| error.to_string())?;
+    let _lock = store
+        .lock(&launch_lock_id(job))
+        .map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec(route).map_err(|error| error.to_string())?;
+    let prior = store
+        .read_sidecar(PERSONAL_ROUTES, job.as_str())
+        .map_err(|error| error.to_string())?;
+    if let Some(prior) = prior {
+        if prior == bytes {
+            return Ok(());
+        }
+        return Err("WorkDriver personal origin cannot be rebound.".into());
+    }
+    if store
+        .read_sidecar(LAUNCHES, job.as_str())
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err("WorkDriver approval already belongs to a non-personal launch.".into());
+    }
+    match jobs.get(job) {
+        Err(SessionStoreError::JobNotFound { .. }) => {}
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => {
+            return Err("Existing WorkDriver job cannot receive a new personal origin.".into());
+        }
+    }
+    store
+        .write_sidecar_checked::<StoreError>(PERSONAL_ROUTES, job.as_str(), &bytes, || Ok(()))
+        .map_err(|error| error.to_string())
 }
 
 // Approval binds the workspace before admission. Only a Ready record with
@@ -64,6 +148,32 @@ pub(crate) fn launcher(home: &Path, profile: String, cwd: &Path) -> harw_tui::Wo
 fn recover_ready(
     jobs: &JobStore,
     cwd: &Path,
+    start: impl FnMut(&WorkId) -> Result<(), String>,
+) -> Result<(), String> {
+    recover_ready_matching(jobs, cwd, |_, personal| personal.is_none(), start)
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn recover_personal_ready(
+    home: &Path,
+    profile: &str,
+    cwd: &Path,
+    eligible: impl Fn(&WorkId, &[u8]) -> bool,
+) -> Result<(), String> {
+    let root = harw_home::profile_dir(home, profile).map_err(|error| error.to_string())?;
+    let jobs = JobStore::new(&root);
+    recover_ready_matching(
+        &jobs,
+        cwd,
+        |id, personal| personal.is_some_and(|bytes| eligible(id, bytes)),
+        |id| launch(&jobs, home, profile, cwd, id, true),
+    )
+}
+
+fn recover_ready_matching(
+    jobs: &JobStore,
+    cwd: &Path,
+    eligible: impl Fn(&WorkId, Option<&[u8]>) -> bool,
     mut start: impl FnMut(&WorkId) -> Result<(), String>,
 ) -> Result<(), String> {
     let Some(metadata) = RecordStore::<StoredJob>::open_existing_ambient(jobs.root())
@@ -80,8 +190,9 @@ fn recover_ready(
         .map_err(|error| error.to_string())?;
     for record in records {
         let id = &record.job.id;
-        if require_launch_binding(&metadata, cwd, id).is_ok()
-            && check_local_record(&record, cwd).is_ok()
+        if check_local_record(&record, cwd).is_ok()
+            && require_launch_binding(&metadata, cwd, id)
+                .is_ok_and(|bytes| eligible(id, bytes.as_deref()))
             && let Err(error) = start(id)
         {
             tracing::warn!(%id, %error, "could not recover a local WorkDriver launch");
@@ -90,18 +201,24 @@ fn recover_ready(
     Ok(())
 }
 
-fn prepare(jobs: &JobStore, cwd: &Path, work_id: &WorkId) -> Result<(), String> {
+fn prepare(jobs: &JobStore, cwd: &Path, work_id: &WorkId, personal: bool) -> Result<(), String> {
     let metadata =
         RecordStore::<StoredJob>::create_ambient(jobs.root()).map_err(|error| error.to_string())?;
     let _lock = metadata
         .lock(&launch_lock_id(work_id))
         .map_err(|error| error.to_string())?;
-    let binding = workspace_digest(cwd);
+    let route = metadata
+        .read_sidecar(PERSONAL_ROUTES, work_id.as_str())
+        .map_err(|error| error.to_string())?;
+    if route.is_some() != personal {
+        return Err("WorkDriver approval belongs to a different launch authority.".into());
+    }
+    let binding = launch_binding(cwd, route.as_deref());
     if let Some(existing) = metadata
         .read_sidecar(LAUNCHES, work_id.as_str())
         .map_err(|error| error.to_string())?
     {
-        return if existing.as_slice() == binding.as_bytes().as_slice() {
+        return if existing == binding {
             Ok(())
         } else {
             Err("the approved WorkDriver launch belongs to another workspace".to_owned())
@@ -115,7 +232,7 @@ fn prepare(jobs: &JobStore, cwd: &Path, work_id: &WorkId) -> Result<(), String> 
         }
     }
     metadata
-        .write_sidecar_checked::<StoreError>(LAUNCHES, work_id.as_str(), binding.as_bytes(), || {
+        .write_sidecar_checked::<StoreError>(LAUNCHES, work_id.as_str(), &binding, || {
             Ok(())
         })
         .map_err(|error| error.to_string())
@@ -127,9 +244,12 @@ fn launch(
     profile: &str,
     cwd: &Path,
     work_id: &WorkId,
+    personal: bool,
 ) -> Result<(), String> {
     let metadata = launch_store(jobs)?;
-    require_launch_binding(&metadata, cwd, work_id)?;
+    if require_launch_binding(&metadata, cwd, work_id)?.is_some() != personal {
+        return Err("WorkDriver approval belongs to a different launch authority.".into());
+    }
     let record = jobs.get(work_id).map_err(|error| error.to_string())?;
     check_local_record(&record, cwd)?;
     if record.job.state != JobState::Ready {
@@ -160,14 +280,16 @@ fn launch(
     }
     // Reap while the TUI is alive. Dropping the handle does not stop the child;
     // on TUI exit the detached process is reparented and continues normally.
-    std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("harw-workdriver-reaper".to_owned())
         .spawn(move || {
             if let Err(error) = child.wait() {
                 tracing::debug!(%error, "could not reap local WorkDriver process");
             }
         })
-        .map_err(|error| format!("could not register WorkDriver process reaper: {error}"))?;
+    {
+        tracing::warn!(%error, "WorkDriver started but its local reaper could not be registered");
+    }
     Ok(())
 }
 
@@ -190,7 +312,7 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         Err(StoreError::Contended { .. }) => return Ok(()),
         Err(error) => return Err(error.to_string()),
     };
-    require_launch_binding(&metadata, &cwd, &work_id)?;
+    let personal_route = require_launch_binding(&metadata, &cwd, &work_id)?;
     let (record, profile_owner) = loop {
         let record = jobs.get(&work_id).map_err(|error| error.to_string())?;
         check_local_record(&record, &cwd)?;
@@ -228,16 +350,35 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         return Err("the configured project root changed since the WorkDriver approval".to_owned());
     }
     let plans = crate::build_plan_worker_services(&plan_config, &project, &cwd)?;
-    let resolver = crate::runtime_entry::configured_secret_resolver(&home, &config)?;
-    let provider: Arc<dyn ModelProvider> = harw_provider_http::build_provider_with_home(
-        &config,
-        &home,
-        resolver
-            .as_deref()
-            .map(|resolver| resolver as &dyn harw_provider_http::SecretResolver),
-    )
-    .map_err(|error| format!("could not construct configured model provider: {error}"))?
-    .into();
+    let route = if personal_route.is_some() {
+        WorkDriverModelRoute::PersonalCatalog
+    } else {
+        WorkDriverModelRoute::Configured
+    };
+    let provider: Arc<dyn ModelProvider> = match personal_route {
+        None => {
+            let resolver = crate::runtime_entry::configured_secret_resolver(&home, &config)?;
+            harw_provider_http::build_provider_with_home(
+                &config,
+                &home,
+                resolver
+                    .as_deref()
+                    .map(|resolver| resolver as &dyn harw_runtime::SecretResolver),
+            )
+            .map_err(|error| format!("could not construct configured model provider: {error}"))?
+            .into()
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(bytes) => crate::personal_uia_capabilities::build_detached_provider(
+            &home,
+            &cwd,
+            &record.job.id,
+            &config,
+            &bytes,
+        )?,
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
+        Some(_) => return Err("This build cannot verify the WorkDriver personal origin.".into()),
+    };
     let transcript_root = jobs.root().join("transcripts");
     std::fs::create_dir_all(&transcript_root).map_err(|error| error.to_string())?;
     let verify_runner = crate::verify_sandbox::build(&home, &cwd);
@@ -261,6 +402,7 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         record,
         options,
         profile_owner,
+        route,
     ))
 }
 
@@ -299,6 +441,13 @@ pub(crate) fn serve_can_claim(jobs: &JobStore, cwd: Option<&Path>, work_id: &Wor
         return true;
     }
     let result = launch_store(jobs).and_then(|store| {
+        if store
+            .read_sidecar(PERSONAL_ROUTES, work_id.as_str())
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("catalog-bound work requires its exact detached personal launcher".into());
+        }
         store
             .read_sidecar(LAUNCHES, work_id.as_str())
             .map_err(|error| error.to_string())
@@ -321,14 +470,25 @@ fn require_launch_binding(
     metadata: &RecordStore<StoredJob>,
     cwd: &Path,
     work_id: &WorkId,
-) -> Result<(), String> {
+) -> Result<Option<Vec<u8>>, String> {
+    let route = metadata
+        .read_sidecar(PERSONAL_ROUTES, work_id.as_str())
+        .map_err(|error| error.to_string())?;
     let binding = metadata
         .read_sidecar(LAUNCHES, work_id.as_str())
         .map_err(|error| error.to_string())?;
-    if binding.as_deref() != Some(workspace_digest(cwd).as_bytes().as_slice()) {
+    if binding.as_deref() != Some(launch_binding(cwd, route.as_deref()).as_slice()) {
         return Err("no approved local launch in this workspace".to_owned());
     }
-    Ok(())
+    Ok(route)
+}
+
+fn launch_binding(cwd: &Path, route: Option<&[u8]>) -> Vec<u8> {
+    let mut binding = workspace_digest(cwd).as_bytes().to_vec();
+    if let Some(route) = route {
+        binding.extend_from_slice(ContentDigest::of(route).as_bytes());
+    }
+    binding
 }
 
 fn launch_lock_id(work_id: &WorkId) -> String {
@@ -387,6 +547,38 @@ mod tests {
     const TEST_NAME: &str =
         "chat_work_driver::tests::profile_worker_owner_is_exclusive_across_processes";
 
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn personal_origin_is_prepared_and_recovered_in_the_exact_job_store() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("fixture profile"))?;
+        let root = temp
+            .path()
+            .canonicalize()
+            .map_err(ctx("canonical profile"))?;
+        let jobs = JobStore::new(&root);
+        let id = WorkId::from_str(format!(
+            "work-driver-{}",
+            ContentDigest::of(b"personal approved job")
+        ));
+        let route = serde_json::json!({"origin": "exact Personal UIA fixture"});
+        bind_personal_route_in_profile(&root, &id, &route).map_err(TestError::Unexpected)?;
+        assert!(!root.join(PERSONAL_ROUTES).exists());
+        assert!(prepare(&jobs, &root, &id, false).is_err());
+        prepare(&jobs, &root, &id, true).map_err(TestError::Unexpected)?;
+        let metadata = launch_store(&jobs).map_err(TestError::Unexpected)?;
+        let encoded = serde_json::to_vec(&route).map_err(ctx("route encoding"))?;
+        assert_eq!(
+            require_launch_binding(&metadata, &root, &id).map_err(TestError::Unexpected)?,
+            Some(encoded),
+        );
+        assert!(!serve_can_claim(&jobs, Some(&root), &id));
+        assert!(
+            bind_personal_route_in_profile(&root, &id, &serde_json::json!({"origin": "changed"}))
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn recovers_only_ready_work_driver_jobs_prepared_in_this_workspace() -> TestResult {
         let temp = tempfile::tempdir().map_err(ctx("recovery profile"))?;
@@ -405,8 +597,20 @@ mod tests {
         let wrong_actor = id(b"other-actor");
         let not_ready = id(b"blocked");
         let other_kind = id(b"other-kind");
+        let personal_ready = id(b"personal-ready");
+        let personal_running = id(b"personal-running");
+        let other_personal = id(b"other-personal");
         for (work_id, bound_to, submitter, ready, kind) in [
             (&expected, Some(cwd.as_path()), actor.id(), true, true),
+            (&personal_ready, Some(cwd.as_path()), actor.id(), true, true),
+            (
+                &personal_running,
+                Some(cwd.as_path()),
+                actor.id(),
+                true,
+                true,
+            ),
+            (&other_personal, Some(cwd.as_path()), actor.id(), true, true),
             (&unprepared, None, actor.id(), true, true),
             (
                 &wrong_workspace,
@@ -426,7 +630,7 @@ mod tests {
             (&other_kind, Some(cwd.as_path()), actor.id(), true, false),
         ] {
             if let Some(root) = bound_to {
-                prepare(&jobs, root, work_id).map_err(TestError::Unexpected)?;
+                prepare(&jobs, root, work_id, false).map_err(TestError::Unexpected)?;
             }
             let mut job = Job::new(
                 work_id.clone(),
@@ -470,6 +674,34 @@ mod tests {
             .map_err(ctx("admitted recovery fixture"))?;
         }
 
+        let metadata = super::launch_store(&jobs).map_err(TestError::Unexpected)?;
+        for (id, tag) in [
+            (&personal_ready, b"matching".as_slice()),
+            (&personal_running, b"matching".as_slice()),
+            (&other_personal, b"other".as_slice()),
+        ] {
+            metadata
+                .write_sidecar(super::PERSONAL_ROUTES, id.as_str(), tag)
+                .map_err(ctx("store fixture personal origin"))?;
+            metadata
+                .write_sidecar(
+                    super::LAUNCHES,
+                    id.as_str(),
+                    &super::launch_binding(&cwd, Some(tag)),
+                )
+                .map_err(ctx("store fixture personal launch binding"))?;
+            assert!(!super::serve_can_claim(&jobs, Some(&cwd), id));
+            assert!(prepare(&jobs, &cwd, id, false).is_err());
+        }
+        let claim = harw_session_store::job_store::ClaimRequest {
+            worker_id: "fixture-worker".into(),
+            lease_ttl: SignedDuration::from_secs(60),
+            now,
+        };
+        jobs.claim(&personal_running, &claim)
+            .map_err(ctx("claim once before reopening"))?;
+        assert!(jobs.claim(&personal_running, &claim).is_err());
+
         let mut started = Vec::new();
         recover_ready(&jobs, &cwd, |work_id| {
             started.push(work_id.clone());
@@ -477,6 +709,42 @@ mod tests {
         })
         .map_err(TestError::Unexpected)?;
         assert_eq!(started, vec![expected]);
+        let mut personal_started = Vec::new();
+        super::recover_ready_matching(
+            &jobs,
+            &cwd,
+            |_, origin| origin == Some(b"matching".as_slice()),
+            |id| {
+                personal_started.push(id.clone());
+                Ok(())
+            },
+        )
+        .map_err(TestError::Unexpected)?;
+        assert_eq!(personal_started, vec![personal_ready]);
+
+        // A missing personal sidecar must not turn a named launch into a
+        // generic one. A replacement must match the bytes approved at Prepare.
+        let missing_route = WorkId::from_str(format!(
+            "work-driver-{}",
+            ContentDigest::of(b"missing route")
+        ));
+        metadata
+            .write_sidecar(
+                super::LAUNCHES,
+                missing_route.as_str(),
+                &super::launch_binding(&cwd, Some(b"expected route")),
+            )
+            .map_err(ctx("store missing-route fixture"))?;
+        assert!(super::require_launch_binding(&metadata, &cwd, &missing_route).is_err());
+        assert!(!super::serve_can_claim(&jobs, Some(&cwd), &missing_route));
+        metadata
+            .write_sidecar(
+                super::PERSONAL_ROUTES,
+                missing_route.as_str(),
+                b"replacement",
+            )
+            .map_err(ctx("store replaced-route fixture"))?;
+        assert!(super::require_launch_binding(&metadata, &cwd, &missing_route).is_err());
         Ok(())
     }
 

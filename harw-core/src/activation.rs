@@ -265,6 +265,12 @@ impl SessionActivation {
         !self.tools_disabled.contains(alias) && self.is_tool_enabled(&ToolName::new(original))
     }
 
+    /// Generated tools have their own default admission. A session's explicit
+    /// deny still applies to them.
+    pub(crate) fn explicitly_denies_tool(&self, name: &ToolName) -> bool {
+        self.tools_disabled.contains(name)
+    }
+
     /// Disables a specific tool for this session, overriding the profile.
     ///
     /// # Arguments

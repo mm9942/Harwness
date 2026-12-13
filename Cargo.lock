@@ -5073,6 +5073,7 @@ dependencies = [
  "harw-observe",
  "harw-operations",
  "harw-plan",
+ "harw-protocol",
  "harw-research",
  "harw-sandbox",
  "harw-session-store",

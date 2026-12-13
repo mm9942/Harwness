@@ -54,6 +54,7 @@ pub const ASSISTANT_PRESENTATION_FEATURE: &str = "assistant.presentation.v1";
 pub const ASSISTANT_HISTORY_FEATURE: &str = "assistant.history.v1";
 pub const ASSISTANT_SUBMIT_FEATURE: &str = "assistant.submit.v1";
 pub const ASSISTANT_SUBMIT_STATUS_FEATURE: &str = "assistant.submit-status.v1";
+pub const ASSISTANT_ACTIVITY_FEATURE: &str = "assistant.activity-status.v1";
 pub const MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES: usize = 8 * 1024;
 
 /// Presentation lookup selects one instance. Owner and tenant come from the
@@ -89,6 +90,7 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_HISTORY
                     | crate::methods::METHOD_ASSISTANT_SUBMIT
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
+                    | crate::methods::METHOD_ASSISTANT_JOB_STATUS
             ),
             Self::Files => method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method),
             Self::Dod => method == crate::methods::METHOD_SESSION_HELLO || is_dod_method(method),
@@ -99,6 +101,7 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_HISTORY
                     | crate::methods::METHOD_ASSISTANT_SUBMIT
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
+                    | crate::methods::METHOD_ASSISTANT_JOB_STATUS
             ),
             _ => false,
         }
@@ -170,6 +173,7 @@ mod tests {
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_HISTORY));
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT));
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT_STATUS));
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
         for method in [
             METHOD_SESSION_LIST,
             METHOD_TURN_SUBMIT,
@@ -185,6 +189,9 @@ mod tests {
         assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_HISTORY));
         assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_SUBMIT));
         assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_SUBMIT_STATUS));
+        assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
+        assert!(!ClientChannel::Dod.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
+        assert!(!ClientChannel::Files.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
         let instance = serde_json::json!({"instance_id": "assistant-1"});
         assert!(serde_json::from_value::<AssistantPresentationRequest>(instance).is_ok());
         let forged_owner = serde_json::json!({"instance_id": "assistant-1", "owner": "other"});

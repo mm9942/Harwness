@@ -7,6 +7,33 @@ use clap::Subcommand;
 pub enum UiaAction {
     /// Listet installierte lokale UIA-Definitionen für das aktive Profil.
     List,
+    /// Zeigt die für die gewählte UIA und den Zweck verfügbaren Werkzeuge.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Capabilities {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(long, value_enum, default_value_t)]
+        purpose: crate::personal_uia_capabilities::Purpose,
+    },
+    /// Öffnet eine separate interaktive Arbeitssitzung mit lokalen Freigaben.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Work {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Verwaltet explizite, zeitlich begrenzte Freigaben einzelner Erinnerungen.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Memory(crate::personal_uia_memory::MemoryArgs),
+    /// Prüft und startet einen bestätigten Auftrag oder liest dessen Beleg erneut.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    CyclePersonal(crate::personal_uia_cycle::UiaCycleArgs),
+    /// Verwaltet begrenzte Beiträge einzeln ausgewählter persönlicher UIAs.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Team(crate::personal_uia_team::UiaTeamArgs),
     /// Prüft oder hinterlegt die eigene persönliche UIA am ausgewählten Gateway.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     ProvisionPersonal {
@@ -25,6 +52,9 @@ pub enum UiaAction {
     GrantPersonal {
         #[arg(long)]
         device: String,
+        /// Exakte Personal-UIA-Instanz-ID bei mehreren Instanzen.
+        #[arg(long)]
+        instance: Option<String>,
         /// Ende der Freigabe als RFC-3339-Zeitstempel.
         #[arg(long)]
         expires_at: String,
@@ -34,6 +64,9 @@ pub enum UiaAction {
         /// Erlaubt Nachrichten über die bestätigte Modellroute.
         #[arg(long, requires = "read_conversation")]
         send_messages: bool,
+        /// Erlaubt einen begrenzten Statusabruf für bekannte Hintergrundaufgaben.
+        #[arg(long)]
+        observe_activity: bool,
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -43,6 +76,8 @@ pub enum UiaAction {
         #[arg(long)]
         device: String,
         #[arg(long)]
+        instance: Option<String>,
+        #[arg(long)]
         confirm: Option<String>,
     },
     /// Gibt die Referenzdatei für ein Gerät mit aktueller UIA-Ansichtsfreigabe aus.
@@ -50,12 +85,16 @@ pub enum UiaAction {
     ExportPersonalReference {
         #[arg(long)]
         device: String,
+        #[arg(long)]
+        instance: Option<String>,
     },
     /// Prüft oder speichert die Modellroute für die provisionierte Personal UIA.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     ConfigurePersonalModel {
         #[arg(long)]
         device: String,
+        #[arg(long)]
+        instance: Option<String>,
         #[arg(long)]
         provider_id: String,
         #[arg(long)]
@@ -67,6 +106,7 @@ pub enum UiaAction {
     /// Nutzerkontext), zeigt eine Vorschau, fragt Bestätigung ab und
     /// aktiviert die neue UIA anschließend als
     /// `active_uia_definition` im aktiven Profil.
+    #[command(hide = true)]
     New,
 }
 
@@ -76,6 +116,11 @@ impl UiaAction {
             Self::List => true,
             #[cfg(all(target_os = "linux", feature = "onion"))]
             Self::ProvisionPersonal { .. }
+            | Self::Capabilities { .. }
+            | Self::Work { .. }
+            | Self::Memory(_)
+            | Self::CyclePersonal(_)
+            | Self::Team(_)
             | Self::GrantPersonal { .. }
             | Self::RevokePersonal { .. }
             | Self::ExportPersonalReference { .. }
@@ -107,7 +152,11 @@ mod tests {
             "--send-messages",
         ];
         assert!(Cli::try_parse_from(args).is_err());
-        Cli::try_parse_from(args.into_iter().chain(["--read-conversation"]))
+        Cli::try_parse_from(args.into_iter().chain([
+            "--read-conversation",
+            "--instance",
+            "test-personal-uia",
+        ]))
             .map_err(ctx("explicit read and send grant"))?;
         Ok(())
     }

@@ -1,15 +1,16 @@
 //! Explicit, bounded recall from one verified personal-instance fact mount.
 
-use std::sync::Arc;
+use std::{num::NonZeroU64, sync::Arc};
 
 use harw_context::{Fragment, FragmentLabel, FragmentOrigin, SectionName, Stability, TrustClass};
 use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl};
 use harw_lens_types::CostEstimate;
-use harw_memory::routing::mounted_facts::{
-    CurrentFactAccess, FactProcessingRequest, MountedFactSource,
-};
-use harw_memory::routing::{
-    MemoryProcessingMode, MemorySpaceRef, MemoryStorageScope, ProcessorDestination,
+use harw_memory::routing::MemoryProcessingMode;
+pub use harw_memory::routing::mounted_facts::CurrentFactAccess;
+use harw_memory::routing::mounted_facts::{FactProcessingRequest, MountedFactSource};
+pub use harw_memory::routing::{
+    MemorySpaceRef, MemoryStorageScope, ProcessorDestination, RemoteProcessingAuthority,
+    RemoteProcessor,
 };
 use harw_memory::{FactScope, FactStore};
 use harw_protocol::{Cursor, uia::AssistantInstanceKey};
@@ -22,6 +23,74 @@ pub const PERSONAL_RECALL_SECTION: &str = TurnControl::PERSONAL_RECALL_SECTION;
 const MAX_FACT_BYTES: usize = TurnControl::MAX_PERSONAL_RECALL_BYTES;
 
 pub type PersonalRecallSendCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// One explicit fact selection from the coordinator's dedicated store.
+/// The authority is created by the authenticated submission handler.
+pub struct PersonalRecallInput {
+    pub fact_name: String,
+    pub store: Arc<FactStore>,
+    pub authority: Arc<dyn PersonalRecallAuthority>,
+}
+
+/// Owned exact turn and configured processor binding for blocking I/O at
+/// preparation and actual model dispatch.
+pub(super) struct BoundPersonalRecall {
+    pub binding: PersonalUiaBinding,
+    pub expected_head: Cursor,
+    pub message_id: ItemId,
+    pub message_digest: ContentDigest,
+    pub provider: ProviderId,
+    pub model: ModelId,
+    pub purpose: PersonalTurnPurpose,
+    pub processor_route: String,
+}
+
+impl BoundPersonalRecall {
+    pub(super) fn prepare(
+        self,
+        input: PersonalRecallInput,
+    ) -> RuntimeResult<PreparedPersonalRecall> {
+        let mut prepared = self.prepare_current(&input)?;
+        let digest = prepared.fragment.digest;
+        let check = Arc::clone(&prepared.provider_check);
+        prepared.provider_check = Arc::new(move || {
+            self.prepare_current(&input).is_ok_and(|current| {
+                current.fragment.digest == digest && (current.provider_check)() && check()
+            })
+        });
+        Ok(prepared)
+    }
+
+    fn prepare_current(
+        &self,
+        input: &PersonalRecallInput,
+    ) -> RuntimeResult<PreparedPersonalRecall> {
+        let namespace = PersonalFactNamespace::from_instance(&self.binding.instance.key);
+        let source = namespace.memory_space(&self.binding);
+        let processor = RemoteProcessor {
+            route: &self.processor_route,
+            provider: &self.provider,
+            model: &self.model,
+        };
+        let route = PersonalRecallRoute {
+            route: processor.route,
+            provider: processor.provider,
+            model: processor.model,
+            destination: ProcessorDestination::RemoteInference(processor),
+        };
+        let turn = PersonalTurnCheck {
+            binding: &self.binding,
+            expected_head: self.expected_head,
+            message_id: &self.message_id,
+            message_digest: self.message_digest,
+            provider: &self.provider,
+            model: &self.model,
+            purpose: self.purpose,
+        };
+        let mount = PersonalRecallMount::from_verified_mount(&self.binding, source, &input.store)?;
+        mount.prepare(&turn, route, &input.fact_name, input.authority.as_ref())
+    }
+}
 
 /// Stable mount names for this authenticated owner and personal instance.
 /// A coordinator epoch change leaves the owned memory namespace intact.
@@ -48,6 +117,15 @@ impl PersonalFactNamespace {
         let space = format!("personal-instance-{}", ContentDigest::of(&identity));
         Self { owner, space }
     }
+
+    fn memory_space<'a>(&'a self, binding: &'a PersonalUiaBinding) -> MemorySpaceRef<'a> {
+        MemorySpaceRef {
+            scope: MemoryStorageScope::LegacyFacts(FactScope::Project),
+            owner: &self.owner,
+            space: &self.space,
+            storage_node: binding.instance.coordinator.node.as_str(),
+        }
+    }
 }
 
 fn append_field(identity: &mut Vec<u8>, field: &[u8]) {
@@ -55,7 +133,32 @@ fn append_field(identity: &mut Vec<u8>, field: &[u8]) {
     identity.extend_from_slice(field);
 }
 
-pub(super) fn processor_route_id(
+/// Derive the exact opaque destination binding from current provider
+/// configuration and the independently approved instance revision.
+///
+/// # Errors
+/// Rejects an absent provider or unsupported endpoint configuration.
+pub fn processor_route_for_config(
+    config: &harw_config::ResolvedConfig,
+    provider: &ProviderId,
+    model: &ModelId,
+    config_revision: NonZeroU64,
+) -> RuntimeResult<String> {
+    let configured = config.providers.get(provider.as_str()).ok_or_else(denied)?;
+    let endpoint =
+        harw_provider_http::one_shot_effective_endpoint(configured).map_err(|_| denied())?;
+    Ok(processor_route_id(
+        provider,
+        model,
+        config_revision.get(),
+        &configured.api,
+        &endpoint,
+    ))
+}
+
+/// Hash the explicit processor route without incorporating a credential.
+#[must_use]
+pub fn processor_route_id(
     provider: &ProviderId,
     model: &ModelId,
     config_revision: u64,
@@ -68,6 +171,62 @@ pub(super) fn processor_route_id(
     }
     identity.extend_from_slice(&config_revision.to_be_bytes());
     ContentDigest::of(&identity).to_string()
+}
+
+/// Digest the exact bounded projection for an explicitly selected fact.
+///
+/// The trusted local owner operation must establish authority over the
+/// dedicated store before calling this function. Producing the digest is a
+/// local read and does not authorize inference or transcript disclosure.
+///
+/// # Errors
+/// Rejects an unrelated mount, unavailable fact or over-limit projection.
+pub fn fact_projection_digest(
+    binding: &PersonalUiaBinding,
+    store: &FactStore,
+    fact_name: &str,
+) -> RuntimeResult<ContentDigest> {
+    let namespace = PersonalFactNamespace::from_instance(&binding.instance.key);
+    let source = namespace.memory_space(binding);
+    let mount = PersonalRecallMount::from_verified_mount(binding, source, store)?;
+    let text = mount
+        .facts
+        .read_for_processing(
+            fact_name,
+            FactProcessingRequest {
+                execution_node: source.storage_node,
+                mode: MemoryProcessingMode::LocalOnly,
+                destination: ProcessorDestination::InProcess,
+                max_fact_bytes: MAX_FACT_BYTES,
+            },
+            |_, _| Some(CurrentFactAccess { processor: None }),
+        )
+        .map_err(|_| denied())?
+        .ok_or_else(denied)?;
+    fact_text_projection_digest(&text.description, &text.body)
+}
+
+/// Digest the exact description and body bytes intended for model disclosure.
+/// The stored projection must still match after persistence and revocation
+/// checks before the provider can receive it.
+///
+/// # Errors
+/// Rejects a projection larger than the Personal UIA recall limit.
+pub fn fact_text_projection_digest(description: &str, body: &str) -> RuntimeResult<ContentDigest> {
+    let projection = fact_projection(description, body)?;
+    Ok(ContentDigest::of(projection.as_bytes()))
+}
+
+fn fact_projection(description: &str, body: &str) -> RuntimeResult<String> {
+    if description
+        .len()
+        .saturating_add(1)
+        .saturating_add(body.len())
+        > MAX_FACT_BYTES
+    {
+        return Err(denied());
+    }
+    Ok(format!("{description}\n{body}"))
 }
 
 /// A concrete inference route from trusted provider configuration. The route
@@ -96,7 +255,9 @@ pub struct PersonalRecallCheck<'a> {
 }
 
 /// Independent authority for reading and disclosing a personal fact.
-/// A transcript grant alone cannot construct this proof.
+/// A transcript grant alone cannot construct this proof. The authority must
+/// also allow a derived reply in this canonical conversation and its reader
+/// audience. A processor-only or device-private grant is insufficient.
 pub trait PersonalRecallAuthority: Send + Sync {
     /// Returns current read and, where required, processor evidence.
     fn current_access<'a>(
@@ -277,10 +438,7 @@ impl<'store> PersonalRecallMount<'store> {
         let Some(text) = text else {
             return Ok(None);
         };
-        let body = format!("{}\n{}", text.description, text.body);
-        if body.len() > MAX_FACT_BYTES {
-            return Err(denied());
-        }
+        let body = fact_projection(&text.description, &text.body)?;
         Ok(Some(Fragment {
             label: FragmentLabel::try_new(PERSONAL_RECALL_SECTION).map_err(|_| denied())?,
             section: SectionName::try_new(PERSONAL_RECALL_SECTION).map_err(|_| denied())?,
@@ -392,7 +550,7 @@ mod tests {
         let namespace = PersonalFactNamespace::from_instance(&binding.instance.key);
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?.join(&namespace.space);
-        let store = FactStore::open(root, FactScope::Project)?;
+        let store = Arc::new(FactStore::open(root, FactScope::Project)?);
         let mut fact = Fact {
             name: "approved-fact".to_owned(),
             description: "Approved description".to_owned(),
@@ -474,6 +632,15 @@ mod tests {
         assert_eq!(fragment.section.as_str(), PERSONAL_RECALL_SECTION);
         assert!(fragment.body.contains("A durable personal fact"));
         assert!(!fragment.body.contains("local-only"));
+        assert_eq!(
+            fact_projection_digest(&binding, &store, "approved-fact")?,
+            fragment.digest,
+        );
+        assert_eq!(
+            fact_text_projection_digest("Approved description", "A durable personal fact\n")?,
+            fragment.digest,
+        );
+        assert!(fact_projection_digest(&binding, &store, "oversized-fact").is_err());
 
         let live = Arc::new(AtomicBool::new(true));
         let authority = FixtureAuthority { live: Arc::clone(&live), digest: fragment.digest };
@@ -483,10 +650,33 @@ mod tests {
         let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
         assert!(requested.for_turn(&turn, "other-route").is_err());
         let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
-        let (fact, dispatch) = requested.for_turn(&turn, "approved-route")?;
-        assert_eq!(fact.digest, fragment.digest);
+        let (projection, dispatch) = requested.for_turn(&turn, "approved-route")?;
+        assert_eq!(projection.digest, fragment.digest);
         assert!(dispatch());
         live.store(false, Ordering::Release);
+        assert!(!dispatch());
+
+        live.store(true, Ordering::Release);
+        let bound = BoundPersonalRecall {
+            binding: binding.clone(),
+            expected_head: turn.expected_head,
+            message_id: message.clone(),
+            message_digest: turn.message_digest,
+            provider: provider.clone(),
+            model: model.clone(),
+            purpose: turn.purpose,
+            processor_route: route.route.to_owned(),
+        };
+        let requested = bound.prepare(PersonalRecallInput {
+            fact_name: "approved-fact".to_owned(),
+            store: Arc::clone(&store),
+            authority: Arc::new(authority),
+        })?;
+        let (_, dispatch) = requested.for_turn(&turn, route.route)?;
+        assert!(dispatch());
+        fact.name = "approved-fact".to_owned();
+        fact.body = "Changed after preparation".to_owned();
+        store.write(&fact)?;
         assert!(!dispatch());
         Ok(())
     }

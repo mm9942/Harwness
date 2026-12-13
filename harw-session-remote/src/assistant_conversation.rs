@@ -11,7 +11,7 @@ use harw_protocol::session_wire::ClientCaps;
 use harw_protocol::uia::{
     AssistantInstanceRef, AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
 };
-use harw_types::SessionId;
+use harw_types::{ContentDigest, SessionId};
 use tokio::time::Instant;
 
 use crate::{
@@ -177,6 +177,7 @@ impl AssistantConversationConnection {
             expected.clone(),
             config_revision,
             request.request_id.clone(),
+            ContentDigest::of(request.text.as_bytes()),
         );
         Ok(AssistantSubmitIntent {
             instance: expected.clone(),
@@ -229,6 +230,17 @@ impl AssistantConversationConnection {
         if !intent.receipt.is_recoverable()
             || reply.request_id != intent.request.request_id
             || reply.validate().is_err()
+        {
+            return Ok(AssistantSubmitOutcome::RefreshRequired);
+        }
+        if let AssistantSubmitOutcome::Completed {
+            user_message,
+            assistant_message,
+        } = &reply.outcome
+            && intent
+                .receipt
+                .confirm_completion(user_message, assistant_message)
+                .is_err()
         {
             return Ok(AssistantSubmitOutcome::RefreshRequired);
         }
@@ -410,10 +422,25 @@ mod tests {
             Err(AssistantSubmissionError::InvalidMessage)
         ));
         assert!(conversation.can_submit());
+        let intent = conversation.prepare_submit(&expected, revision, "Hello")?;
+        let receipt = intent.receipt_handle();
+        let request_id = intent.request.request_id.clone();
+        assert!(!receipt.has_owner_work_reference());
+        assert!(receipt.export_owner_work_reference().is_err());
         assert!(matches!(
-            conversation.submit(&expected, revision, "Hello", &cancellation).await?,
+            conversation.submit_prepared(intent, &cancellation).await?,
             AssistantSubmitOutcome::Completed { .. }
         ));
+        let reference = receipt.export_owner_work_reference()?;
+        assert!(receipt.has_owner_work_reference());
+        assert!(reference.instance == expected);
+        assert_eq!(reference.config_revision, revision);
+        assert_eq!(reference.client_request_id.as_str(), request_id);
+        assert_eq!(reference.user_message.as_str(), "message-user");
+        assert_eq!(reference.assistant_message.as_str(), "message-assistant");
+        assert_eq!(reference.text_digest, ContentDigest::of(b"Hello"));
+        receipt.purge();
+        assert!(receipt.export_owner_work_reference().is_err());
         assert!(!conversation.can_submit());
         assert!(matches!(
             conversation.submit(&expected, revision, "Hello", &cancellation).await,
@@ -421,10 +448,13 @@ mod tests {
         ));
         let page = conversation.history(&expected, revision, None, NonZeroU16::MIN, &cancellation).await?;
         assert!(page.can_submit);
+        let intent = conversation.prepare_submit(&expected, revision, "Hello")?;
+        let receipt = intent.receipt_handle();
         assert!(matches!(
-            conversation.submit(&expected, revision, "Hello", &cancellation).await?,
+            conversation.submit_prepared(intent, &cancellation).await?,
             AssistantSubmitOutcome::RefreshRequired
         ));
+        assert!(!receipt.has_owner_work_reference());
         assert!(!conversation.can_submit());
         assert!(matches!(
             conversation.submit(&expected, revision, "Hello", &cancellation).await,
@@ -432,10 +462,13 @@ mod tests {
         ));
         let page = conversation.history(&expected, revision, None, NonZeroU16::MIN, &cancellation).await?;
         assert!(page.can_submit);
+        let intent = conversation.prepare_submit(&expected, revision, "Hello")?;
+        let receipt = intent.receipt_handle();
         assert!(matches!(
-            conversation.submit(&expected, revision, "Hello", &cancellation).await?,
+            conversation.submit_prepared(intent, &cancellation).await?,
             AssistantSubmitOutcome::RefreshRequired
         ));
+        assert!(receipt.export_owner_work_reference().is_err());
         assert!(!conversation.can_submit());
         assert!(conversation.history(&expected, revision, None, NonZeroU16::MIN, &cancellation).await.is_err());
         finish.send(()).map_err(|_| "server fixture ended")?;

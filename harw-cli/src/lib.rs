@@ -116,11 +116,23 @@ mod tool_cmd;
 mod uia_bootstrap;
 mod uia_cmd;
 #[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_capabilities;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_cycle;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_grant;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_memory;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_model;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_provision;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_recall;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_result;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_team;
 mod update_cmd;
 mod verify_sandbox;
 mod web;
@@ -764,6 +776,10 @@ fn starts_tui(cli: &Cli) -> bool {
     match &cli.command {
         None => cli.chat.prompt.is_none(),
         Some(Command::Chat(args)) => args.prompt.is_none(),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Uia {
+            action: cli::UiaAction::Work { .. },
+        }) => true,
         #[cfg(all(unix, feature = "onion-terminal-client"))]
         Some(Command::Terminal(args)) => args.action.is_interactive(),
         Some(Command::Session {
@@ -807,6 +823,8 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Gateway { .. } => "gateway",
             Command::Serve { .. } => "serve",
             Command::LocalWorkDriver { .. } => "__local-work-driver",
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            Command::LocalPersonalCycle { .. } => "__local-intent-cycle",
             Command::Web { .. } => "web",
             Command::Service { .. } => "service",
             Command::Mcp { .. } => "mcp",
@@ -916,6 +934,8 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
     }
     let printer = Printer::new(global.output());
     match command {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Uia { action: cli::UiaAction::Work { .. } }) => printer.require_text("harw uia work"),
         Some(Command::Uia { action }) if action.uses_own_configuration_flow() => Ok(()),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
@@ -1212,6 +1232,10 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::LocalWorkDriver { work_id }) => {
             chat_work_driver::run_detached(home_override, &work_id)
         }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::LocalPersonalCycle { work_id }) => {
+            personal_uia_cycle::launch::run_detached(home_override, &work_id)
+        }
         Some(Command::Mcp { action }) => mcp::run(home_override, action),
         Some(Command::Web {
             socket,
@@ -1345,41 +1369,63 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Uia { action }) => match action {
             cli::UiaAction::List => uia_cmd::list(&global),
             #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Capabilities {
+                device,
+                instance,
+                purpose,
+            } => personal_uia_capabilities::list(&global, &device, instance.as_deref(), purpose),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Work { device, instance } => {
+                personal_uia_capabilities::work(&global, &device, instance.as_deref())
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Memory(args) => personal_uia_memory::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::CyclePersonal(args) => personal_uia_cycle::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Team(args) => personal_uia_team::execute(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::ProvisionPersonal { definition_id, owner_device, confirm } => {
                 personal_uia_provision::run(&global, &definition_id, &owner_device, confirm.as_deref())
             }
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::GrantPersonal {
                 device,
+                instance,
                 expires_at,
                 read_conversation,
                 send_messages,
+                observe_activity,
                 confirm,
             } => personal_uia_grant::grant(
                 &global,
                 &device,
+                instance.as_deref(),
                 &expires_at,
                 read_conversation,
                 send_messages,
+                observe_activity,
                 confirm.as_deref(),
             ),
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            cli::UiaAction::RevokePersonal { device, confirm } => {
-                personal_uia_grant::revoke(&global, &device, confirm.as_deref())
+            cli::UiaAction::RevokePersonal { device, instance, confirm } => {
+                personal_uia_grant::revoke(&global, &device, instance.as_deref(), confirm.as_deref())
             }
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            cli::UiaAction::ExportPersonalReference { device } => {
-                personal_uia_grant::export_reference(&global, &device)
+            cli::UiaAction::ExportPersonalReference { device, instance } => {
+                personal_uia_grant::export_reference(&global, &device, instance.as_deref())
             }
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::ConfigurePersonalModel {
                 device,
+                instance,
                 provider_id,
                 model_id,
                 confirm,
             } => personal_uia_model::run(
                 &global,
                 &device,
+                instance.as_deref(),
                 &provider_id,
                 &model_id,
                 confirm.as_deref(),
@@ -1509,6 +1555,8 @@ fn run_startup_migrations(
                 }
             }
         }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::LocalPersonalCycle { .. }) => return Ok(()),
         Some(
             Command::Init
             | Command::Features

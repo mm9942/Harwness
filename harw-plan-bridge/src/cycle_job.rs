@@ -6,7 +6,7 @@ use std::{io, path::PathBuf};
 use harw_authority::WorkspaceBinding;
 use harw_job_core::{Budget, Job, JobKind, JobRuntimeError, JobScope, RetryPolicy, StoredJob};
 use harw_macros::HarwError;
-use harw_types::{ApprovalActor, TenantId, WorkId};
+use harw_types::{ApprovalActor, ContentDigest, TenantId, WorkId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,10 @@ pub struct IntentCycleJobInput {
     /// Resolved project memory directory when the admission allows learning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learning_root: Option<PathBuf>,
+    /// Immutable commitment to a separately verified Personal UIA execution
+    /// sidecar. Ordinary cycles omit this field and use the existing lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_execution: Option<ContentDigest>,
 }
 
 impl IntentCycleJobInput {
@@ -80,6 +84,17 @@ pub enum CycleJobAdmissionError {
     ZeroBudget,
 }
 
+/// Only a typed Intent Cycle carrying this field is reserved for the
+/// dedicated Personal UIA launcher. Even a malformed/null marker fails closed.
+#[must_use]
+pub fn needs_personal_launcher(record: &StoredJob) -> bool {
+    is_intent_cycle_job(record)
+        && record
+            .input
+            .as_object()
+            .is_some_and(|input| input.contains_key("personal_execution"))
+}
+
 /// Constructs the canonical record without authorizing or submitting it.
 /// A durable consumer must first enforce its own approval and scope checks.
 pub fn build_ready_cycle_job(
@@ -99,6 +114,8 @@ pub fn build_ready_cycle_job(
             .as_ref()
             .is_some_and(|tenant| tenant != binding.tenant())
         || input.workspace_root.as_deref() != Some(binding.canonical_root())
+        || (input.personal_execution.is_some()
+            && (input.learning_root.is_some() || input.tenant.as_ref() != Some(binding.tenant())))
     {
         return Err(CycleJobAdmissionError::Binding);
     }

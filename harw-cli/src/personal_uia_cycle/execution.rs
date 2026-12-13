@@ -1,0 +1,592 @@
+//! Immutable retained execution authority for Personal UIA trigger jobs.
+
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64,
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use harw_core::ModelProvider;
+use harw_job_runtime::JobClaim;
+use harw_job_store::{RecordStore, StoreError};
+use harw_provider_http::ExactRequestAdmission;
+use harw_session_host::{
+    HostError,
+    record::RecordStore as HostRecords,
+    uia_catalog::{PersonalUiaModelRoute, PersonalUiaRecord},
+};
+use harw_session_store::{JobStore, TriggerAdmissionStore, TriggerSchedule};
+use harw_types::{ContentDigest, DeviceId, ModelId, WorkId};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use super::{Target, as_host_error, digest, resolve_workspace, revalidate_workspace};
+
+const SIDECARS: &str = "personal-intent-cycles";
+const MAX_BINDING_BYTES: usize = 8192;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Binding {
+    receipt: ContentDigest,
+    catalog_record: ContentDigest,
+    home_directory: (u64, u64),
+    profile: String,
+    profile_directory: (u64, u64),
+    instance: harw_protocol::uia::AssistantInstanceRef,
+    config_revision: NonZeroU64,
+    device: DeviceId,
+    member_node: harw_types::NodeId,
+    member_pin: [u8; 32],
+    member_revision: u64,
+    grant_revision: NonZeroU64,
+    grant_expiry: Timestamp,
+    workspace_digest: String,
+    workspace_directory: (u64, u64),
+    route: PersonalUiaModelRoute,
+    destination: ContentDigest,
+}
+
+impl Binding {
+    pub(super) fn prepare(
+        home: &Path,
+        target: &Target,
+        record: &PersonalUiaRecord,
+        epoch: NonZeroU64,
+        receipt: ContentDigest,
+        workspace_digest: String,
+        workspace_directory: (u64, u64),
+    ) -> Result<Self, HostError> {
+        let route = record.model_route.clone().ok_or(HostError::Revoked)?;
+        let config = load_config(home, target.profile_name())?;
+        let destination = destination(&config, &route)?;
+        let member = target.member();
+        let grant = target.current_send_grant()?;
+        Ok(Self {
+            receipt,
+            catalog_record: digest(record)?,
+            home_directory: directory_identity(home)?,
+            profile: target.profile_name().to_owned(),
+            profile_directory: directory_identity(
+                &harw_home::profile_dir(home, target.profile_name()).map_err(as_host_error)?,
+            )?,
+            instance: super::instance(record, epoch),
+            config_revision: record.config_revision,
+            device: member.device.clone(),
+            member_node: member.node.clone(),
+            member_pin: member.key_fingerprint,
+            member_revision: member.issued_revision,
+            grant_revision: grant.revision,
+            grant_expiry: grant.expires_at,
+            workspace_digest,
+            workspace_directory,
+            route,
+            destination,
+        })
+    }
+
+    pub(super) fn source(&self) -> Result<ContentDigest, HostError> {
+        digest(&("harw.personal-uia.cycle-execution/v1", self))
+    }
+
+    pub(super) fn review_route(&self) -> &PersonalUiaModelRoute {
+        &self.route
+    }
+
+    pub(super) fn review_destination(&self) -> ContentDigest {
+        self.destination
+    }
+
+    pub(super) fn original_grant(&self) -> NonZeroU64 {
+        self.grant_revision
+    }
+
+    pub(super) fn original_grant_expiry(&self) -> Timestamp {
+        self.grant_expiry
+    }
+
+    pub(super) fn persist(
+        self,
+        jobs: &JobStore,
+        schedule: &TriggerSchedule,
+        work_id: &WorkId,
+    ) -> Result<(), HostError> {
+        let binding = Prepared {
+            schedule: schedule.clone(),
+            binding: self,
+        };
+        binding.validate(work_id)?;
+        let store = RecordStore::<()>::create_ambient(jobs.root()).map_err(as_host_error)?;
+        let _lock = store.lock(work_id.as_str()).map_err(as_host_error)?;
+        let wire = serde_json::to_vec(&binding).map_err(as_host_error)?;
+        if wire.len() > MAX_BINDING_BYTES {
+            return Err(HostError::Revoked);
+        }
+        if let Some(original) = store
+            .read_sidecar(SIDECARS, work_id.as_str())
+            .map_err(as_host_error)?
+        {
+            return if wire == original {
+                Ok(())
+            } else {
+                Err(HostError::Revoked)
+            };
+        }
+        store
+            .write_sidecar_checked(SIDECARS, work_id.as_str(), &wire, || {
+                Ok::<(), StoreError>(())
+            })
+            .map_err(as_host_error)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Prepared {
+    schedule: TriggerSchedule,
+    binding: Binding,
+}
+
+impl Prepared {
+    fn validate(&self, work_id: &WorkId) -> Result<(), HostError> {
+        let instance = &self.binding.instance;
+        if self.schedule.occurrence_id().as_ref() != Some(work_id)
+            || self.schedule.source != self.binding.source()?
+            || self.schedule.key.tenant != instance.key.scope.tenant
+            || self.schedule.key.instance.as_str() != instance.key.instance_id.as_str()
+            || self.schedule.source_revision != self.binding.config_revision.get()
+            || self.schedule.fence.owner_epoch != instance.coordinator.epoch.get()
+            || self.schedule.fence.grant_revision != self.binding.grant_revision.get()
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(jobs: &JobStore, work_id: &WorkId) -> Result<Self, HostError> {
+        let store = RecordStore::<()>::open_existing_ambient(jobs.root())
+            .map_err(as_host_error)?
+            .ok_or(HostError::Revoked)?;
+        let wire = store
+            .read_sidecar(SIDECARS, work_id.as_str())
+            .map_err(as_host_error)?
+            .filter(|wire| wire.len() <= MAX_BINDING_BYTES)
+            .ok_or(HostError::Revoked)?;
+        let prepared: Self = serde_json::from_slice(&wire).map_err(as_host_error)?;
+        prepared.validate(work_id)?;
+        Ok(prepared)
+    }
+
+    pub(super) fn source(&self) -> ContentDigest {
+        self.schedule.source
+    }
+
+    pub(super) fn is_for_trigger(&self, trigger: &WorkId) -> bool {
+        &self.schedule.key.trigger == trigger
+    }
+
+    pub(super) async fn target(&self, home: &Path) -> Result<Target, HostError> {
+        Target::open(
+            home,
+            &self.binding.device,
+            Some(self.binding.instance.key.instance_id.as_str()),
+        )
+        .await
+        .map_err(as_host_error)
+    }
+
+    pub(super) fn with_current<T>(
+        &self,
+        home: &Path,
+        cwd: &Path,
+        jobs: &JobStore,
+        target: &Target,
+        job: &harw_job_runtime::StoredJob,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let binding = &self.binding;
+        let profile = harw_home::profile_dir(home, target.profile_name()).map_err(as_host_error)?;
+        if profile.join("jobs") != jobs.root()
+            || job.scope.tenant() != &self.schedule.key.tenant
+            || target.profile_name() != binding.profile
+            || directory_identity(home)? != binding.home_directory
+            || directory_identity(&profile)? != binding.profile_directory
+        {
+            return Err(HostError::Revoked);
+        }
+        let records = HostRecords::new(&target.remote_dir().join("host"));
+        target.with_current_catalog(|catalog, record| {
+            let epoch = records.durable_epoch()?;
+            if !same_coordinator(binding, record, epoch)? {
+                return Err(HostError::Revoked);
+            }
+            let authorized = || {
+                records
+                    .with_stable_epoch(epoch.get(), || {
+                        catalog.with_exact_records(&[record], || {
+                            super::require_local_writer(target)?;
+                            let member = target.member();
+                            if member.device != binding.device
+                                || member.node != binding.member_node
+                                || member.key_fingerprint != binding.member_pin
+                                || member.issued_revision != binding.member_revision
+                                || destination(
+                                    &load_config(home, target.profile_name())?,
+                                    &binding.route,
+                                )? != binding.destination
+                            {
+                                return Err(HostError::Revoked);
+                            }
+                            let scope = resolve_workspace(home, &self.schedule.key.tenant, cwd)?;
+                            revalidate_workspace(
+                                home,
+                                &scope,
+                                &binding.workspace_digest,
+                                binding.workspace_directory,
+                            )?;
+                            let input =
+                                harw_plan_bridge::cycle_job::IntentCycleJobInput::from_job(job)?;
+                            if input.personal_execution != Some(self.schedule.source)
+                                || input.workspace_root.as_deref() != Some(scope.canonical_root())
+                                || input.learning_root.is_some()
+                                || TriggerAdmissionStore::new(&target.instance_dir())
+                                    .read_existing_job(
+                                        &self.schedule,
+                                        &job.scope,
+                                        &job.job.kind,
+                                        &job.job.id,
+                                        jobs,
+                                    )
+                                    .map_err(as_host_error)?
+                                    .is_none()
+                            {
+                                return Err(HostError::Revoked);
+                            }
+                            if Timestamp::now() >= binding.grant_expiry {
+                                return Err(HostError::Revoked);
+                            }
+                            effect()
+                        })
+                    })
+                    .ok_or(HostError::Revoked)?
+            };
+            target.with_current_work_grant(
+                epoch,
+                binding.grant_revision,
+                binding.grant_expiry,
+                authorized,
+            )
+        })
+    }
+}
+
+pub(crate) struct Execution {
+    prepared: Prepared,
+    target: Target,
+    home: PathBuf,
+    cwd: PathBuf,
+    jobs: Arc<JobStore>,
+    claim: JobClaim,
+    model: Arc<dyn ModelProvider>,
+}
+
+impl Execution {
+    pub(crate) async fn open(
+        home: &Path,
+        cwd: &Path,
+        jobs: Arc<JobStore>,
+        claim: &JobClaim,
+    ) -> Result<Self, HostError> {
+        let prepared = Prepared::read(&jobs, &claim.job.id)?;
+        let binding = &prepared.binding;
+        let target = prepared.target(home).await?;
+        let job = jobs.get(&claim.job.id)?;
+        if job.scope != claim.scope {
+            return Err(HostError::Revoked);
+        }
+        prepared.with_current(home, cwd, &jobs, &target, &job, || {
+            jobs.hold_live_lease(&claim.token)?.still_live()?;
+            Ok(())
+        })?;
+        let config = load_config(home, target.profile_name())?;
+        if binding.destination != destination(&config, &binding.route)? {
+            return Err(HostError::Revoked);
+        }
+        let secrets = crate::secret_store::open_personal_uia_secret_resolver(
+            home,
+            &config,
+            &binding.route.provider,
+        )
+        .map_err(as_host_error)?;
+        let resolver = secrets
+            .as_ref()
+            .map(|value| value as &dyn harw_runtime::SecretResolver);
+        let model = harw_runtime::model::build_persistent_uia_model(
+            home,
+            &config,
+            &binding.route.provider,
+            &binding.route.model,
+            resolver,
+        )
+        .map_err(as_host_error)?;
+        let execution = Self {
+            prepared,
+            target,
+            home: home.to_owned(),
+            cwd: cwd.to_owned(),
+            jobs,
+            claim: claim.clone(),
+            model,
+        };
+        execution.verify()?;
+        Ok(execution)
+    }
+
+    pub(crate) fn model(&self) -> Arc<dyn ModelProvider> {
+        Arc::clone(&self.model)
+    }
+
+    pub(crate) fn model_id(&self) -> ModelId {
+        self.prepared.binding.route.model.clone()
+    }
+
+    pub(crate) async fn during<F: std::future::Future>(
+        self: &Arc<Self>,
+        operation: F,
+    ) -> F::Output {
+        let execution = Arc::clone(self);
+        ExactRequestAdmission::with_scope(move || execution.verify().is_ok(), operation).await
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), HostError> {
+        let job = self.jobs.get(&self.claim.job.id)?;
+        if job.scope != self.claim.scope {
+            return Err(HostError::Revoked);
+        }
+        self.prepared.with_current(
+            &self.home,
+            &self.cwd,
+            &self.jobs,
+            &self.target,
+            &job,
+            || {
+                self.jobs.hold_live_lease(&self.claim.token)?.still_live()?;
+                Ok(())
+            },
+        )
+    }
+}
+
+fn directory_identity(path: &Path) -> Result<(u64, u64), HostError> {
+    let directory = std::fs::File::from(harw_fsutil::open_dir_nofollow(path)?);
+    harw_fsutil::ensure_owned_directory(&directory)?;
+    let metadata = directory.metadata()?;
+    if metadata.mode() & 0o022 != 0 {
+        return Err(HostError::Revoked);
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn same_coordinator(
+    binding: &Binding,
+    record: &PersonalUiaRecord,
+    epoch: NonZeroU64,
+) -> Result<bool, HostError> {
+    Ok(epoch >= binding.instance.coordinator.epoch
+        && record.instance == binding.instance.key
+        && record.coordinator_node == binding.instance.coordinator.node
+        && record.coordinator_key == binding.instance.coordinator.key_fingerprint
+        && digest(record)? == binding.catalog_record)
+}
+
+fn load_config(home: &Path, profile_name: &str) -> Result<harw_config::ResolvedConfig, HostError> {
+    let profile = harw_home::profile_dir(home, profile_name).map_err(as_host_error)?;
+    let layers = harw_home::config_layers_report_at_profile(home, profile_name, &profile)
+        .map_err(as_host_error)?;
+    harw_config::discover_config(&layers.layers).map_err(as_host_error)
+}
+
+fn destination(
+    config: &harw_config::ResolvedConfig,
+    route: &PersonalUiaModelRoute,
+) -> Result<ContentDigest, HostError> {
+    let selected = config
+        .providers
+        .get(route.provider.as_str())
+        .filter(|provider| provider.enabled)
+        .ok_or(HostError::Revoked)?;
+    if !config
+        .models
+        .get(route.model.as_str())
+        .is_some_and(|model| {
+            model.id == route.model.as_str() && model.provider == route.provider.as_str()
+        })
+    {
+        return Err(HostError::Revoked);
+    }
+    harw_runtime::live_model::check_explicit_selection(
+        config,
+        Some(route.provider.as_str()),
+        route.model.as_str(),
+    )
+    .map_err(as_host_error)?;
+    let endpoint =
+        harw_provider_http::one_shot_effective_endpoint(selected).map_err(as_host_error)?;
+    let headers: BTreeMap<_, _> = selected.headers.iter().collect();
+    // Record a commitment, not endpoint configuration or resolved credentials.
+    digest(&(
+        "harw.personal-uia.cycle-destination/v1",
+        route,
+        endpoint,
+        &selected.api,
+        &selected.auth,
+        &selected.auth_header,
+        &headers,
+        selected.gateway_identity_headers,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use harw_protocol::uia::{AssistantInstanceId, AssistantInstanceKey, AssistantScope, DefinitionRef};
+    use harw_session_store::{TriggerFence, TriggerKey};
+    use harw_types::{NodeId, ProviderId, SessionId, TenantId};
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn fixture() -> TestResult<(PersonalUiaRecord, Binding, TriggerSchedule)> {
+        let owner = NodeId::try_from_str("local-origin")?;
+        let record = PersonalUiaRecord {
+            instance: AssistantInstanceKey {
+                scope: AssistantScope {
+                    issuer: owner.clone(),
+                    issuer_key_fingerprint: [1; 32],
+                    tenant: TenantId::from_str("team"),
+                    user_id: "owner".to_owned(),
+                },
+                instance_id: AssistantInstanceId::parse("researcher")?,
+            },
+            coordinator_node: owner,
+            coordinator_key: [1; 32],
+            canonical_session: SessionId::from_str("canonical-chat"),
+            definition: DefinitionRef {
+                id: "researcher".to_owned(),
+                revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"definition"),
+            },
+            config_revision: NonZeroU64::MIN,
+            model_route: Some(PersonalUiaModelRoute {
+                provider: ProviderId::from("reviewed-provider"),
+                model: ModelId::from("reviewed-model"),
+            }),
+        };
+        let binding = Binding {
+            receipt: ContentDigest::of(b"receipt"),
+            catalog_record: digest(&record)?,
+            home_directory: (1, 2),
+            profile: "default".to_owned(),
+            profile_directory: (1, 3),
+            instance: super::super::instance(&record, NonZeroU64::new(3).ok_or("test epoch")?),
+            config_revision: record.config_revision,
+            device: DeviceId::try_from_str("device-a")?,
+            member_node: NodeId::try_from_str("device-node")?,
+            member_pin: [2; 32],
+            member_revision: 2,
+            grant_revision: NonZeroU64::new(4).ok_or("test grant")?,
+            grant_expiry: Timestamp::from_second(100)?,
+            workspace_digest: "trust-digest".to_owned(),
+            workspace_directory: (1, 2),
+            route: record.model_route.clone().ok_or("test route")?,
+            destination: ContentDigest::of(b"destination"),
+        };
+        let schedule = TriggerSchedule {
+            key: TriggerKey {
+                tenant: record.instance.scope.tenant.clone(),
+                instance: WorkId::from_str(record.instance.instance_id.as_str()),
+                trigger: WorkId::from_str("once"),
+            },
+            fence: TriggerFence {
+                owner_epoch: 3,
+                grant_revision: 4,
+                trigger_revision: 1,
+            },
+            source: binding.source()?,
+            source_revision: record.config_revision.get(),
+            approval: ContentDigest::of(b"approval"),
+            due_at: Some(Timestamp::UNIX_EPOCH),
+        };
+        Ok((record, binding, schedule))
+    }
+
+    #[test]
+    fn immutable_execution_binding_reopens_only_for_the_reviewed_schedule() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let jobs = JobStore::new(root.path());
+        let (_, binding, schedule) = fixture()?;
+        let work = schedule.occurrence_id().ok_or("test occurrence")?;
+        assert!(Prepared::read(&jobs, &work).is_err());
+        binding.clone().persist(&jobs, &schedule, &work)?;
+        binding.clone().persist(&jobs, &schedule, &work)?;
+        assert_eq!(
+            Prepared::read(&jobs, &work)?.binding.source()?,
+            schedule.source
+        );
+        let mut changed = binding.clone();
+        changed.destination = ContentDigest::of(b"other destination");
+        let mut different_review = schedule.clone();
+        different_review.source = changed.source()?;
+        assert!(changed.persist(&jobs, &different_review, &work).is_err());
+        let mut revoked_version = schedule.clone();
+        revoked_version.fence.grant_revision += 1;
+        assert!(binding.persist(&jobs, &revoked_version, &work).is_err());
+        assert_eq!(
+            Prepared::read(&jobs, &work)?.binding.source()?,
+            schedule.source
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restart_preserves_catalog_binding_but_transfer_and_catalog_edits_do_not() -> TestResult {
+        let (mut record, binding, _) = fixture()?;
+        assert!(!same_coordinator(&binding, &record, NonZeroU64::MIN)?);
+        let current = binding.instance.coordinator.epoch;
+        let restarted = current.checked_add(1).ok_or("test restart")?;
+        assert!(same_coordinator(&binding, &record, current)?);
+        assert!(same_coordinator(&binding, &record, restarted)?);
+        record.coordinator_key = [9; 32];
+        assert!(!same_coordinator(&binding, &record, restarted)?);
+        record.coordinator_key = binding.instance.coordinator.key_fingerprint;
+        record.config_revision = NonZeroU64::new(2).ok_or("test config revision")?;
+        assert!(!same_coordinator(&binding, &record, restarted)?);
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_endpoint_under_the_same_provider_name_changes_the_commitment() -> TestResult {
+        let (_, binding, _) = fixture()?;
+        let route = binding.route;
+        let mut config = harw_config::ResolvedConfig::default();
+        config.providers.insert(route.provider.as_str().to_owned(), serde_json::from_value(serde_json::json!({
+            "name": route.provider.as_str(), "api": "openai-chat", "base_url": "http://127.0.0.1:31123/v1",
+        }))?);
+        config.models.insert(
+            route.model.as_str().to_owned(),
+            serde_json::from_value(serde_json::json!({
+                "id": route.model.as_str(), "provider": route.provider.as_str(),
+            }))?,
+        );
+        let before = destination(&config, &route)?;
+        config
+            .providers
+            .get_mut(route.provider.as_str())
+            .ok_or("test provider")?
+            .base_url = "http://127.0.0.1:31124/v1".to_owned();
+        assert_ne!(before, destination(&config, &route)?);
+        Ok(())
+    }
+}

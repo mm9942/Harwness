@@ -308,6 +308,82 @@ pub fn build_persistent_uia_model(
     }))
 }
 
+/// Trusted, synchronous check of the exact approved work route. Called on a
+/// blocking worker at HTTP dispatch and again before exposing a model result.
+pub type PersonalWorkAdmission = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Build one exact configured backend for governed Personal UIA work.
+/// A retired approval suppresses deferred sends and late model results.
+/// # Errors
+/// Returns a provider error if the specified catalog route cannot be mounted.
+pub fn build_personal_work_model(
+    home: &Path,
+    config: &ResolvedConfig,
+    provider: &ProviderId,
+    model: &ModelId,
+    resolver: Option<&dyn SecretResolver>,
+    admission: PersonalWorkAdmission,
+) -> RuntimeResult<Arc<dyn ModelProvider>> {
+    let backend = build_persistent_uia_model(home, config, provider, model, resolver)?;
+    Ok(Arc::new(AdmittedPersonalWorkModel { backend, admission }))
+}
+
+/// These durable launch operations need a separate Personal UIA origin and
+/// approval. The TUI-owned WorkDriver launcher and local cycle command provide
+/// those bindings. Model tools must never fall back to the generic worker.
+#[must_use]
+pub fn personal_work_model_tool_allowed(name: &str) -> bool {
+    !matches!(name, "work_driver.enqueue" | "intent_cycle.start")
+}
+
+struct AdmittedPersonalWorkModel {
+    backend: Arc<dyn ModelProvider>,
+    admission: PersonalWorkAdmission,
+}
+
+impl ModelProvider for AdmittedPersonalWorkModel {
+    fn respond<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
+        // Keep results private until the same live authority accepts them.
+        request.stream = None;
+        request.tools.retain(|tool| personal_work_model_tool_allowed(tool.name()));
+        Box::pin(async move {
+            let before = Arc::clone(&self.admission);
+            let result = harw_provider_http::ExactRequestAdmission::with_scope(
+                move || before(),
+                self.backend.respond(request),
+            )
+            .await?;
+            let after = Arc::clone(&self.admission);
+            if !tokio::task::spawn_blocking(move || after())
+                .await
+                .unwrap_or(false)
+            {
+                return Err(ModelError::RequestFailed(
+                    "personal UIA work authorization changed".into(),
+                ));
+            }
+            if result.tool_calls.iter().any(|call| !personal_work_model_tool_allowed(call.name.as_str())) {
+                return Err(ModelError::RequestFailed(
+                    "personal UIA work requires a separately approved background launch".into(),
+                ));
+            }
+            Ok(result)
+        })
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        self.backend.pinned_model_id()
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        self.backend.pinned_provider_id()
+    }
+
+    fn pacing_wait(&self) -> Option<std::time::Duration> {
+        self.backend.pacing_wait()
+    }
+}
+
 /// Build the exact Personal UIA assembly model, including trusted overrides.
 pub(crate) fn build_personal_model(
     spec: &RuntimeSpec,
@@ -345,7 +421,7 @@ pub(crate) fn build_personal_model(
     Ok((backend, ProviderLoadRegistry::new(), None))
 }
 
-fn installed_personal_uia_provider<'a>(
+pub(crate) fn installed_personal_uia_provider<'a>(
     config: &'a ResolvedConfig,
     provider: &ProviderId,
     model: &ModelId,
@@ -1125,6 +1201,76 @@ mod tests {
         let mut config = two_provider_config();
         config.models.insert("personal-model".to_owned(), model_toml("personal-model", "local-b"));
         config
+    }
+
+    #[tokio::test]
+    async fn governed_work_model_drops_a_reply_after_authority_changes() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReplyAfterRevocation(Arc<AtomicBool>);
+
+        impl ModelProvider for ReplyAfterRevocation {
+            fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+                assert!(request.stream.is_none());
+                Box::pin(async {
+                    self.0.store(false, Ordering::Release);
+                    Ok(harw_core::ModelResponse::text("late reply"))
+                })
+            }
+        }
+
+        let live = Arc::new(AtomicBool::new(true));
+        let before = Arc::clone(&live);
+        let model = AdmittedPersonalWorkModel {
+            backend: Arc::new(ReplyAfterRevocation(before)),
+            admission: Arc::new(move || live.load(Ordering::Acquire)),
+        };
+        let request = empty_request().with_stream_sink(harw_core::StreamSink::new(|_| {}));
+        assert!(matches!(
+            model.respond(request).await,
+            Err(ModelError::RequestFailed(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn governed_work_model_cannot_offer_or_dispatch_generic_background_starts() -> TestResult {
+        struct ModelRequestsGenericStart(&'static str);
+
+        impl ModelProvider for ModelRequestsGenericStart {
+            fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+                assert_eq!(
+                    request.tools.iter().map(harw_tools::ToolSpec::name).collect::<Vec<_>>(),
+                    vec!["fs.read"],
+                );
+                Box::pin(async {
+                    let mut response = harw_core::ModelResponse::text("fixture tool request");
+                    response.tool_calls.push(harw_tools::ToolCall {
+                        id: harw_types::ToolCallId::new(),
+                        name: harw_tools::ToolName::new(self.0),
+                        arguments: serde_json::json!({}),
+                    });
+                    Ok(response)
+                })
+            }
+        }
+
+        for name in ["work_driver.enqueue", "intent_cycle.start", "fs.read"] {
+            let model = AdmittedPersonalWorkModel {
+                backend: Arc::new(ModelRequestsGenericStart(name)),
+                admission: Arc::new(|| true),
+            };
+            let mut request = empty_request();
+            request.tools = ["work_driver.enqueue", "intent_cycle.start", "fs.read"]
+                .into_iter().map(|name| harw_tools::ToolSpec::Function(harw_tools::FunctionToolSpec {
+                    name: harw_tools::ToolName::new(name),
+                    description: String::new(),
+                    parameters: Default::default(),
+                    strict: false,
+                })).collect();
+            assert_eq!(model.respond(request).await.is_ok(), name == "fs.read");
+        }
+        Ok(())
     }
 
     #[test]

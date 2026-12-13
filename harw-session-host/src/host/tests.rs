@@ -2098,6 +2098,7 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
 
     struct Grants {
         instance: AssistantInstanceId,
+        second: AssistantInstanceId,
         revision: AtomicU64,
         read_conversation: AtomicBool,
         send_conversation: AtomicBool,
@@ -2113,7 +2114,8 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
             instance: &AssistantInstanceRef,
             member: &VerifiedUserMembership,
         ) -> Result<Option<AssistantDeviceGrant>, HostError> {
-            if instance.key.instance_id != self.instance {
+            if instance.key.instance_id != self.instance && instance.key.instance_id != self.second
+            {
                 return Ok(None);
             }
             let Some(revision) = NonZeroU64::new(self.revision.load(Ordering::Acquire)) else {
@@ -2252,6 +2254,7 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     let read = AssistantCapability::ReadConversation;
     let grants = Arc::new(Grants {
         instance: instance.clone(),
+        second: AssistantInstanceId::parse("uia-fixture-second")?,
         revision: AtomicU64::new(1),
         read_conversation: AtomicBool::new(true),
         send_conversation: AtomicBool::new(false),
@@ -2352,11 +2355,13 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     let transcript_dir = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir()?;
+    let second_dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
     let catalog = Arc::new(PersonalUiaCatalog::open(catalog_dir.path())?);
     let transcripts = Arc::new(harw_session_store::TranscriptStore::new(transcript_dir.path()));
+    let second_transcripts = Arc::new(harw_session_store::TranscriptStore::new(second_dir.path()));
     assert!(!fx.host.persistent_uia_history_available());
-    fx.host.install_persistent_uia_writer(Arc::clone(&catalog), Arc::clone(&transcripts))?;
-    assert!(fx.host.persistent_uia_history_available());
     let route = PersonalUiaModelRoute {
         provider: ProviderId::try_from_str("approved-provider")?,
         model: ModelId::try_from_str("approved-model")?,
@@ -2371,6 +2376,38 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         model_route: Some(route.clone()),
     };
     catalog.compare_and_set(None, &record)?;
+    let mut second_ref = admitted.instance().clone();
+    second_ref.key.instance_id = grants.second.clone();
+    let second_route = PersonalUiaModelRoute {
+        provider: ProviderId::try_from_str("second-provider")?,
+        model: ModelId::try_from_str("second-model")?,
+    };
+    let second_record = PersonalUiaRecord {
+        instance: second_ref.key.clone(),
+        canonical_session: SessionId::new(),
+        model_route: Some(second_route.clone()),
+        ..record.clone()
+    };
+    catalog.compare_and_set(None, &second_record)?;
+    assert!(
+        fx.host
+            .install_persistent_uia_writers(
+                Arc::clone(&catalog),
+                vec![
+                    (admitted.instance().clone(), Arc::clone(&transcripts)),
+                    (second_ref.clone(), Arc::clone(&transcripts)),
+                ]
+            )
+            .is_err()
+    );
+    fx.host.install_persistent_uia_writers(
+        Arc::clone(&catalog),
+        vec![
+            (admitted.instance().clone(), Arc::clone(&transcripts)),
+            (second_ref.clone(), Arc::clone(&second_transcripts)),
+        ],
+    )?;
+    assert!(fx.host.persistent_uia_history_available());
     let target = |expected_head| AssistantTurnTarget {
         instance: admitted.instance().clone(),
         canonical_session: record.canonical_session.clone(),
@@ -2418,6 +2455,56 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         target(expected),
         &empty,
     )?;
+    let second_history = AssistantHistoryRequest {
+        instance_id: second_ref.key.instance_id.clone(),
+        ..history()
+    };
+    let second_horizon = client
+        .read_persistent_uia_history(second_history)
+        .await?
+        .submit_horizon();
+    let second_send = client
+        .admit_persistent_uia(second_ref.key.instance_id.clone(), send)
+        .await?;
+    let second_target = || AssistantTurnTarget {
+        instance: second_ref.clone(),
+        canonical_session: second_record.canonical_session.clone(),
+        definition: second_record.definition.clone(),
+        config_revision: second_record.config_revision,
+        model_route: second_route.clone(),
+        expected_head: Cursor::default(),
+    };
+    assert!(
+        client
+            .acquire_persistent_uia_writer_with_horizon(
+                second_send.clone(),
+                second_target(),
+                &empty,
+            )
+            .is_err()
+    );
+    let second_writer = client.acquire_persistent_uia_writer_with_horizon(
+        second_send,
+        second_target(),
+        &second_horizon,
+    )?;
+    let private_second = TurnItem::UserMessage(UserMessageItem {
+        id: ItemId::new(),
+        content: vec![ContentPart::Text {
+            text: "second private transcript".into(),
+        }],
+        files: Vec::new(),
+        file_context: String::new(),
+    });
+    second_writer.append_turn(&private_second)?;
+    assert!(
+        harw_session_store::head(&second_transcripts, &second_record.canonical_session)?.len > 0
+    );
+    assert_eq!(
+        harw_session_store::head(&transcripts, &second_record.canonical_session)?.len,
+        0
+    );
+    drop(second_writer);
     assert!(client.acquire_persistent_uia_writer(
         client.admit_persistent_uia(instance.clone(), send).await?,
         target(Cursor::default()),
@@ -2491,7 +2578,20 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         other.read_persistent_uia_submit_status(admitted.instance(), record.config_revision, &request_id).await?,
         AssistantSubmitStatus::UserCommitted { user_message: user_id.clone() },
     );
-    writer.complete_foreground_receipt(&user_id, &reply_id, harw_types::ContentDigest::of(b"hello"))?;
+    // A detached cycle holds these read fences during exact local execution
+    // admission. The genuine outgoing chat result can finish while both are
+    // held. A maintainer still cannot advance or exclusively fence the epoch.
+    let records = &fx.host.inner.records;
+    let epoch = fx.host.epoch();
+    records
+        .with_stable_epoch(epoch, || {
+            catalog.with_exact_records(&[&record], || {
+                assert_eq!(records.durable_epoch()?.get(), epoch);
+                assert_eq!(records.with_current_epoch(epoch, || ()), None);
+                writer.complete_foreground_receipt(&user_id, &reply_id, ContentDigest::of(b"hello"))
+            })
+        })
+        .ok_or("worker epoch fence unavailable")??;
     assert_eq!(
         other.read_persistent_uia_submit_status(admitted.instance(), record.config_revision, &request_id).await?,
         AssistantSubmitStatus::Completed { user_message: user_id, assistant_message: reply_id },

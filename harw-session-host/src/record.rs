@@ -671,7 +671,9 @@ impl RecordStore {
         use std::os::unix::fs::MetadataExt as _;
 
         let directory = self.epoch_directory()?;
-        let _lock = Self::lock_epoch(&directory, false, |file| file.try_lock().map_err(io::Error::other))?;
+        let _lock = Self::lock_epoch(&directory, false, |file| {
+            file.try_lock_shared().map_err(io::Error::other)
+        })?;
         let pinned = directory.metadata()?;
         let current = self.epoch_directory()?.metadata()?;
         if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
@@ -687,14 +689,47 @@ impl RecordStore {
             .is_ok_and(|epoch| epoch == Some(expected))
     }
 
-    pub(crate) fn with_current_epoch<T>(
+    /// Run one short local operation while the exact durable owner epoch is
+    /// held against a competing startup. Callers must separately authenticate
+    /// the owner and hold current operation-specific policy. This is not a
+    /// listener, membership, or device grant.
+    pub fn with_current_epoch<T>(&self, expected: u64, effect: impl FnOnce() -> T) -> Option<T> {
+        self.with_epoch_lock(
+            expected,
+            |file| file.try_lock().map_err(io::Error::other),
+            effect,
+        )
+    }
+
+    /// Keep the exact epoch stable while independently serialized operations
+    /// share it. The epoch advance and exclusive owner effects still exclude
+    /// this callback. It grants no caller or resource authority.
+    pub fn with_stable_epoch<T>(&self, expected: u64, effect: impl FnOnce() -> T) -> Option<T> {
+        self.with_epoch_lock(
+            expected,
+            |file| file.try_lock_shared().map_err(io::Error::other),
+            effect,
+        )
+    }
+
+    fn with_epoch_lock<T>(
         &self,
         expected: u64,
+        acquire: impl FnOnce(&File) -> io::Result<()>,
         effect: impl FnOnce() -> T,
     ) -> Option<T> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if expected == 0 {
+            return None;
+        }
         let dir = self.epoch_directory().ok()?;
-        let _lock = Self::lock_epoch(&dir, false, |file| file.try_lock().map_err(io::Error::other)).ok()?;
-        if Self::epoch_at(&dir).ok().flatten() != Some(expected) {
+        let _lock = Self::lock_epoch(&dir, false, acquire).ok()?;
+        let pinned = dir.metadata().ok()?;
+        let current = self.epoch_directory().ok()?.metadata().ok()?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino())
+            || Self::epoch_at(&dir).ok().flatten() != Some(expected)
+        {
             return None;
         }
         Some(effect())

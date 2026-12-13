@@ -20,6 +20,7 @@ use crate::{
 pub(crate) fn run(
     global: &GlobalArgs,
     device: &str,
+    instance: Option<&str>,
     provider: &str,
     model: &str,
     confirm: Option<&str>,
@@ -40,7 +41,7 @@ pub(crate) fn run(
         .enable_all()
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
-    let target = runtime.block_on(Target::open(&home, &device))?;
+    let target = runtime.block_on(Target::open(&home, &device, instance))?;
     let current = target.record();
     let next = next_record(current, &desired).map_err(|error| error.to_string())?;
     let token = confirmation(&target, &desired)?;

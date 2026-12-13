@@ -353,6 +353,42 @@ pub fn run_chat(
     }
 }
 
+/// Assembles a fresh scoped work lane through the standard interactive CLI
+/// factory. The caller has independently selected and authorized the binding.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn assemble_personal_uia_work(
+    spec: RuntimeSpec,
+    startup: ChatStartup,
+    root_id: SessionId,
+    definition: harw_protocol::uia::DefinitionRef,
+    route: harw_session_host::uia_catalog::PersonalUiaModelRoute,
+    admission: harw_runtime::model::PersonalWorkAdmission,
+) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
+    let (mut config, agents) = load_chat_config(&spec)?;
+    config.harness.active_agent_definition = None;
+    install_command_port(&spec.home, &config.harness.jobs);
+    let inputs = ChatRuntimeInputs::new_resolving(
+        spec,
+        &config,
+        &agents,
+        startup,
+        false,
+        |home, config| {
+            crate::secret_store::open_personal_uia_secret_resolver(home, config, &route.provider)
+                .map(|resolver| {
+                    resolver.map(|resolver| {
+                        Arc::new(resolver)
+                            as Arc<dyn harw_provider_http::SecretResolver + Send + Sync>
+                    })
+                })
+        },
+    )?;
+    let factory = ChatTuiFactory::new(inputs, configured_model_source, Vec::new());
+    factory.assemble_with(Some(root_id), |builder| {
+        builder.personal_work(definition, route.provider, route.model, admission)
+    })
+}
+
 // Lädt die Konfiguration mit Vertrauensbericht samt gesenkten
 // Agentendefinitionen; der Bericht selbst wird von der Montage erneut erzeugt
 // und dort ausgewertet.
@@ -434,11 +470,35 @@ impl ChatRuntimeInputs {
     // profilgebundenen Speicher genau einmal und hält `verbose` sowie die
     // Projekt-/Global-Fakten-Wurzeln für die Montage bereit.
     fn new(
+        spec: RuntimeSpec,
+        config: &ResolvedConfig,
+        agents: &ConfigAgents,
+        startup: ChatStartup,
+        verbose: bool,
+    ) -> Result<Self, String> {
+        Self::new_resolving(
+            spec,
+            config,
+            agents,
+            startup,
+            verbose,
+            configured_secret_resolver,
+        )
+    }
+
+    fn new_resolving(
         mut spec: RuntimeSpec,
         config: &ResolvedConfig,
         agents: &ConfigAgents,
         startup: ChatStartup,
         verbose: bool,
+        resolve: impl FnOnce(
+            &Path,
+            &ResolvedConfig,
+        ) -> Result<
+            Option<Arc<dyn harw_provider_http::SecretResolver + Send + Sync>>,
+            String,
+        >,
     ) -> Result<Self, String> {
         spec.mode_override = Some(startup.mode);
         spec.approval_override = startup.approval;
@@ -464,7 +524,7 @@ impl ChatRuntimeInputs {
         let state_store: Arc<dyn StateStore> = turn_guard.clone();
         let job_store = Arc::new(JobStore::new(&active_profile_job_store_root(&home)?));
         let memory = build_memory(&home, config, agents);
-        let secret_resolver = configured_secret_resolver(&home, config)?;
+        let secret_resolver = resolve(&home, config)?;
         let (project_facts, global_facts) = open_fact_stores(&home, &spec.cwd);
 
         Ok(Self {
@@ -624,19 +684,19 @@ impl ChatTuiFactory {
             add_dirs,
         }
     }
-}
 
-impl TuiAssemblyFactory for ChatTuiFactory {
-    fn assemble(
+
+    fn assemble_with(
         &self,
         root_session_id: Option<SessionId>,
+        configure: impl FnOnce(RuntimeAssemblyBuilder) -> RuntimeAssemblyBuilder,
     ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
         let wiring = TuiSessionWiring::new();
         #[cfg(all(unix, feature = "onion-agent-tools-client"))]
         let wiring = wiring.with_remote_workspace(crate::tool_cmd::remote::tui_runner(
             self.inputs.spec.home.clone(),
         ));
-        let mut builder = wiring.install(chat_builder(&self.inputs, (self.model)()));
+        let mut builder = configure(wiring.install(chat_builder(&self.inputs, (self.model)())));
         if let Some(id) = root_session_id {
             builder = builder.root_session_id(id);
         }
@@ -657,6 +717,15 @@ impl TuiAssemblyFactory for ChatTuiFactory {
             "chat.tui.assembled"
         );
         Ok((Arc::new(assembly), wiring))
+    }
+}
+
+impl TuiAssemblyFactory for ChatTuiFactory {
+    fn assemble(
+        &self,
+        root_session_id: Option<SessionId>,
+    ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
+        self.assemble_with(root_session_id, |builder| builder)
     }
 }
 

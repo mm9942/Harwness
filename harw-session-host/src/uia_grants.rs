@@ -87,11 +87,16 @@ impl GrantRow {
     ) -> bool {
         self.revision == revision
             && self.expires_at == expires_at
-            && self.capabilities.contains(&AssistantCapability::ReadConversation)
             && match capability {
-                AssistantCapability::ReadConversation => true,
                 AssistantCapability::SendMessage => {
-                    self.capabilities.contains(&AssistantCapability::SendMessage)
+                    self.capabilities
+                        .contains(&AssistantCapability::ReadConversation)
+                        && self
+                            .capabilities
+                            .contains(&AssistantCapability::SendMessage)
+                }
+                AssistantCapability::ReadConversation | AssistantCapability::ObserveActivity => {
+                    self.capabilities.contains(&capability)
                 }
                 _ => false,
             }
@@ -205,6 +210,32 @@ impl PersonalUiaGrantStore {
         expires_at: Timestamp,
         capabilities: &[AssistantCapability],
     ) -> Result<NonZeroU64, HostError> {
+        self.publish_grant(member, expected, expires_at, capabilities, true)
+    }
+
+    /// Publish under already-held exact coordinator and catalog authorization.
+    /// Refuse a busy grant slot without waiting in the opposite lock order.
+    pub fn try_publish_coordinator_grant(
+        &self,
+        member: &VerifiedUserMembership,
+        expected: Option<NonZeroU64>,
+        expires_at: Timestamp,
+        capabilities: &[AssistantCapability],
+    ) -> Result<NonZeroU64, HostError> {
+        if self.live_epoch.is_none() {
+            return Err(denied());
+        }
+        self.publish_grant(member, expected, expires_at, capabilities, false)
+    }
+
+    fn publish_grant(
+        &self,
+        member: &VerifiedUserMembership,
+        expected: Option<NonZeroU64>,
+        expires_at: Timestamp,
+        capabilities: &[AssistantCapability],
+        wait: bool,
+    ) -> Result<NonZeroU64, HostError> {
         if !self.valid_member(member)
             || !valid_capabilities(capabilities)
             || (self.live_epoch.is_none() && !matches!(capabilities, [AssistantCapability::Discover]))
@@ -212,7 +243,7 @@ impl PersonalUiaGrantStore {
             return Err(denied());
         }
         self.with_member(member, || {
-            let _lock = self.lock()?;
+            let _lock = self.mutation_lock(wait)?;
             if Timestamp::now() >= expires_at {
                 return Err(denied());
             }
@@ -376,6 +407,10 @@ impl PersonalUiaGrantStore {
     }
 
     fn lock(&self) -> Result<File, HostError> {
+        self.mutation_lock(true)
+    }
+
+    fn mutation_lock(&self, wait: bool) -> Result<File, HostError> {
         let directory = self.directory.as_fd();
         let name = Path::new(LOCK);
         let lock = open_beneath(
@@ -384,7 +419,12 @@ impl PersonalUiaGrantStore {
             OpenMode { create: true, ..OpenMode::read_write() },
         )?;
         ensure_private_regular(&lock)?;
-        lock.lock()?;
+        if wait {
+            lock.lock()?;
+        } else {
+            lock.try_lock()
+                .map_err(|_| HostError::Busy("personal UIA grant is busy".into()))?;
+        }
         if lock.metadata()?.nlink() != 1 || !same_file_at(directory, name, &lock)? {
             return Err(corrupt());
         }
@@ -470,13 +510,14 @@ fn next_revision(previous: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> 
 
 fn valid_capabilities(capabilities: &[AssistantCapability]) -> bool {
     !capabilities.is_empty()
-        && capabilities.len() <= 3
+        && capabilities.len() <= 4
         && capabilities.iter().enumerate().all(|(index, capability)| {
             matches!(
                 capability,
                 AssistantCapability::Discover
                     | AssistantCapability::ReadConversation
                     | AssistantCapability::SendMessage
+                    | AssistantCapability::ObserveActivity
             ) && !capabilities[..index].contains(capability)
         })
 }
@@ -557,6 +598,88 @@ mod tests {
         };
         let roster = Arc::new(Roster(Mutex::new(Some(member.clone()))));
         Ok((directory, instance, member, roster))
+    }
+
+    #[test]
+    fn activity_delivery_requires_its_own_current_exact_device_grant() -> TestResult {
+        use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let expiry = Timestamp::MAX;
+        let history = store.grant(
+            &member,
+            None,
+            expiry,
+            &[Discover, ReadConversation, SendMessage],
+        )?;
+        let activity = store.grant(&member, Some(history), expiry, &[Discover, ObserveActivity])?;
+        let mut delivered = 0;
+        let mut send = || {
+            delivered += 1;
+            Ok(())
+        };
+        assert!(matches!(
+            store.with_current_delivery(
+                &instance,
+                &member,
+                history,
+                expiry,
+                ObserveActivity,
+                &mut send,
+            ),
+            Err(HostError::Revoked)
+        ));
+        assert!(matches!(
+            store.with_current_delivery(
+                &instance,
+                &member,
+                activity,
+                expiry,
+                ReadConversation,
+                &mut send,
+            ),
+            Err(HostError::Revoked)
+        ));
+        assert!(matches!(
+            store.with_current_send(&instance, &member, activity, expiry, &mut send,),
+            Err(HostError::Revoked)
+        ));
+        let mut other_member = member.clone();
+        other_member.key_fingerprint = [9; 32];
+        assert!(matches!(
+            store.with_current_delivery(
+                &instance,
+                &other_member,
+                activity,
+                expiry,
+                ObserveActivity,
+                &mut send,
+            ),
+            Err(HostError::Revoked)
+        ));
+        store.with_current_delivery(
+            &instance,
+            &member,
+            activity,
+            expiry,
+            ObserveActivity,
+            &mut send,
+        )?;
+        store.revoke(&member.device, activity)?;
+        assert!(matches!(
+            store.with_current_delivery(
+                &instance,
+                &member,
+                activity,
+                expiry,
+                ObserveActivity,
+                &mut send,
+            ),
+            Err(HostError::Revoked)
+        ));
+        assert_eq!(delivered, 1);
+        Ok(())
     }
 
     #[test]

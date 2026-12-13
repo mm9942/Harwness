@@ -9,7 +9,8 @@ use harw_session_remote::{
 };
 
 use crate::{
-    AssistantConversation, AssistantHistoryReader, AssistantInstanceRef,
+    AssistantActivityReference, AssistantActivityStatus, AssistantConversation,
+    AssistantHistoryReader, AssistantInstanceRef,
     AssistantPresentationSnapshot, AssistantSubmitReceipt, AssistantSubmitStatus,
     ConnectionProfile, NodeContext,
     PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind, RemoteConnectError,
@@ -208,6 +209,69 @@ impl AssistantPresentationClient {
             receipt.remote(),
             &cancellation,
         ).await.map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
+    /// Read one explicitly selected background-work occurrence over a fresh
+    /// activity-only Client Onion carrier. The selected enrolled device must
+    /// have its own ObserveActivity grant. No presentation, history, Session
+    /// or Owner Status Hub method is used as an alternative.
+    ///
+    /// The request reads existing state once. It neither creates work nor
+    /// changes its execution or approval state. Authority refusals retire the
+    /// activity reference without withdrawing the other selection capabilities.
+    ///
+    /// # Errors
+    /// Refuses stale selections, changed coordinator epochs, unavailable
+    /// activity negotiation, unauthorized devices and inconsistent replies.
+    pub async fn read_activity(
+        &self,
+        selection: &PersonalUiaSelection,
+        reference: &AssistantActivityReference,
+    ) -> crate::Result<AssistantActivityStatus> {
+        let request = reference.request(selection)?;
+        let cancellation = ConnectCancellation::new();
+        let _stop = cancellation.clone().drop_guard();
+        let reply = async {
+            self.validate_target(&request.instance)?;
+            let channel = match &self.managed {
+                Some(owner) => {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+                    Box::pin(owner.connect_assistant_activity(deadline, &cancellation))
+                        .await
+                        .map_err(SdkError::from_rollover)?
+                }
+                None => {
+                    let connector = self.context.onion_connector().await?;
+                    Box::pin(connector.connect_assistant_activity(&self.profile.0, &cancellation))
+                        .await
+                        .map_err(RemoteConnectError::from_remote)?
+                }
+            };
+            if channel.coordinator_epoch() != request.instance.coordinator.epoch.get() {
+                return Err(SdkError::RemoteCall(
+                    RemoteCallErrorKind::AssistantCoordinatorChanged,
+                ));
+            }
+            channel
+                .job_status(request, &cancellation)
+                .await
+                .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+        }
+        .await;
+        match reply {
+            Ok(reply) => reference.observe(reply),
+            Err(error) => {
+                if loses_selection(&error)
+                    || matches!(
+                        &error,
+                        SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged)
+                    )
+                {
+                    reference.retire();
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Refresh the current selection and apply its existing revision rules.

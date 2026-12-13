@@ -1444,6 +1444,12 @@ fn root_identity(spec: &RuntimeSpec, narrowing: Option<&RuntimeNarrowing>) -> Id
 pub struct RuntimeAssemblyBuilder {
     spec: RuntimeSpec,
     personal_selection: Option<PersonalAssemblySelection>,
+    personal_work: Option<(
+        harw_protocol::uia::DefinitionRef,
+        ProviderId,
+        ModelId,
+        crate::model::PersonalWorkAdmission,
+    )>,
     deployment_profile: Option<crate::deployment::DeploymentProfile>,
     embedded_transport: Option<crate::deployment::TransportProfile>,
     model: Option<ModelSource>,
@@ -1541,6 +1547,21 @@ impl RuntimeAssemblyBuilder {
             model,
             exact_http_backend: false,
         });
+        self
+    }
+
+    /// Selects the catalog-approved definition and root route for a fresh local
+    /// interactive work session. The caller must separately authenticate the
+    /// catalog owner and persist the work origin; this selection grants no tools.
+    #[must_use]
+    pub fn personal_work(
+        mut self,
+        definition: harw_protocol::uia::DefinitionRef,
+        provider: ProviderId,
+        model: ModelId,
+        admission: crate::model::PersonalWorkAdmission,
+    ) -> Self {
+        self.personal_work = Some((definition, provider, model, admission));
         self
     }
 
@@ -1865,6 +1886,7 @@ impl RuntimeAssemblyBuilder {
         let Self {
             spec,
             mut personal_selection,
+            personal_work,
             deployment_profile,
             embedded_transport,
             model,
@@ -1906,6 +1928,22 @@ impl RuntimeAssemblyBuilder {
         {
             return Err(RuntimeError::Config {
                 detail: "personal composition requires an isolated named UIA root".to_owned(),
+            });
+        }
+        if personal_work.is_some()
+            && (personal_compose
+                || spec.entry != EntryKind::Tui
+                || spec.principal.kind() != harw_types::PrincipalKind::Human
+                || spec.principal.surface() != harw_types::IngressSurface::Tui
+                || spec.approval_override != Some(ApprovalMode::AlwaysAsk)
+                || spec.active_agent.is_some()
+                || spec.embedded.is_some()
+                || spec.child_backend.is_some()
+                || spec.model_override.is_some()
+                || !matches!(&model, Some(ModelSource::Configured)))
+        {
+            return Err(RuntimeError::Trust {
+                detail: "personal UIA work requires a local interactive human approval path".into(),
             });
         }
         let root_session_id = if let Some(selection) = personal_selection.as_ref() {
@@ -2021,7 +2059,7 @@ impl RuntimeAssemblyBuilder {
         //    Die gesenkten Agentendefinitionen der Konfiguration
         //    (`ConfigAgents`) entstehen dabei genau einmal: `harw-config`
         //    reicht sie ungeparst weiter.
-        let (config, config_agents, trust_report) = match spec.embedded.as_ref() {
+        let (mut config, config_agents, trust_report) = match spec.embedded.as_ref() {
             Some(_) => {
                 let (config, agents) = crate::config::load_config_embedded_with_agents(&spec)?;
                 (
@@ -2036,6 +2074,37 @@ impl RuntimeAssemblyBuilder {
             }
             None => load_config_with_agents(&spec)?,
         };
+        if let Some((definition, provider, model, _)) = &personal_work {
+            let exact = config_agents
+                .executable_agents
+                .get(&definition.id)
+                .is_some_and(|ir| {
+                    ir.role() == AgentRoleId::UserInterface
+                        && ir.snapshot_id().to_string().parse::<ContentDigest>().ok()
+                            == Some(definition.digest)
+                });
+            if definition.validate().is_err() || !exact {
+                return Err(RuntimeError::Trust {
+                    detail: "personal UIA work definition does not match the catalog snapshot"
+                        .into(),
+                });
+            }
+            crate::model::installed_personal_uia_provider(&config, provider, model)?;
+            if config
+                .models
+                .get(model.as_str())
+                .is_some_and(|entry| entry.capabilities.tool_calling == Some(false))
+            {
+                return Err(RuntimeError::Provider {
+                    detail:
+                        "the approved Personal UIA model does not support tools for the work lane"
+                            .into(),
+                });
+            }
+            config.harness.active_uia_definition = Some(definition.id.clone());
+            config.harness.uia_provider = Some(provider.as_str().to_owned());
+            config.harness.uia_model = Some(model.as_str().to_owned());
+        }
         // Explicit trusted opt-in changes only task topology. Reuse the same
         // durable root session, tool registry, approval chain and budgets.
         // No managed spawner also means no background-agent tools or durable
@@ -2981,6 +3050,11 @@ impl RuntimeAssemblyBuilder {
                     &selection.model,
                     resolver,
                 )?
+            } else if let Some((_, provider, model, admission)) = &personal_work {
+                let backend = crate::model::build_personal_work_model(
+                    &spec.home, &config, provider, model, resolver, Arc::clone(admission),
+                )?;
+                (backend, ProviderLoadRegistry::new(), None)
             } else {
                 crate::model::build_root_model_with_backends(
                     &spec, &config, model_source, resolver,
@@ -3007,7 +3081,7 @@ impl RuntimeAssemblyBuilder {
         // UIA-Client gebaut hat (leer, solange die UIA denselben
         // `default_tree_model` weiterverwendet — siehe
         // [`crate::model::build_uia_model_with_registry_and_resolver`]).
-        let (model, uia_worker_model, uia_load_registry) = if personal_compose {
+        let (model, uia_worker_model, uia_load_registry) = if personal_compose || personal_work.is_some() {
             (
                 Arc::clone(&default_tree_model),
                 Arc::clone(&default_tree_model),
@@ -3103,6 +3177,7 @@ impl RuntimeAssemblyBuilder {
         let (spawner, spawner_roles, agent_job_submitter_slot) = build_spawner(
             spawner_policy,
             SpawnerInputs {
+                exact_model_route: personal_work.is_some(),
                 config: &config,
                 project: &project,
                 chain: &chain,
@@ -3183,11 +3258,16 @@ impl RuntimeAssemblyBuilder {
         // fences the JobStore first, then may address a live execution only
         // through the exact prior LeaseToken returned by that transition.
         let mut agent_job_executions: Option<Arc<JobExecutionRegistry>> = None;
-        if let (Some(spawner), Some(job_store), Some(actor)) = (
-            spawner.as_ref(),
-            stores.job_store.as_ref(),
-            spawn_context.approval_actor.clone(),
-        ) {
+        // The generic agent job ledger cannot restore a named approval and
+        // model route after restart. The dedicated WorkDriver launcher owns
+        // that route instead. In-process delegation keeps the exact model.
+        if personal_work.is_none()
+            && let (Some(spawner), Some(job_store), Some(actor)) = (
+                spawner.as_ref(),
+                stores.job_store.as_ref(),
+                spawn_context.approval_actor.clone(),
+            )
+        {
             let runtime_submitter =
                 Arc::new(crate::agent_job_wiring::RuntimeAgentJobSubmitter::new(
                     Arc::clone(spawner),
@@ -6913,6 +6993,7 @@ impl OrchestrationObserver for StateStoreOrchestrationObserver {
 /// Listen wie `skill_roots`; `build_spawner` reicht sie an Spawner und
 /// Kind-Fabriken weiter.
 struct SpawnerInputs<'a> {
+    exact_model_route: bool,
     /// Die aufgelöste Konfiguration; gelesen werden nur das Vorgabemodell und
     /// die daraus abgeleiteten Kindlimits.
     config: &'a ResolvedConfig,
@@ -7044,6 +7125,7 @@ fn build_spawner(
     }
 
     let SpawnerInputs {
+        exact_model_route,
         config,
         project,
         chain,
@@ -7119,6 +7201,7 @@ fn build_spawner(
         // Plan R9, Teil B: Basisrolle, Profil und Instruktionen der
         // benutzerdefinierten Agenten.
         .with_custom_agents(roster.custom_wiring())
+        .with_exact_model_route(exact_model_route)
         .with_internal_models(crate::children::resolve_internal_models_for_children(
             config,
         ))
@@ -7194,6 +7277,7 @@ fn build_spawner(
         // Plan R9, Teil B: Basisrolle, Profil und Instruktionen der
         // benutzerdefinierten Agenten.
         .with_custom_agents(roster.custom_wiring())
+        .with_exact_model_route(exact_model_route)
         .with_profile_agents_dir(profile_agents_dir)
         .with_browser_config(config.browser.clone())
         .with_spawner_slot(Arc::clone(&spawner_slot))
@@ -7573,6 +7657,7 @@ impl RuntimeAssembly {
         RuntimeAssemblyBuilder {
             spec,
             personal_selection: None,
+            personal_work: None,
             deployment_profile: None,
             embedded_transport: None,
             model: None,

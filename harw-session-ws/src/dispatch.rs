@@ -71,15 +71,16 @@ use harw_protocol::{
     SessionPort, ToolPort,
 };
 use harw_protocol::channel::{
-    ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_SUBMIT_STATUS_FEATURE, AssistantPresentationRequest,
 };
 use harw_protocol::methods::{
-    METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
+    METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_JOB_STATUS, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
     METHOD_ASSISTANT_SUBMIT_STATUS,
 };
 use harw_protocol::uia::{
     AssistantCapability, AssistantHistoryPage, AssistantHistoryRequest, AssistantInstanceId,
+    AssistantJobStatusReply, AssistantJobStatusRequest,
     AssistantPresentationSnapshot, AssistantSubmitOutcome, AssistantSubmitReply, AssistantSubmitRequest,
     AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
 };
@@ -158,6 +159,17 @@ pub trait AssistantPresentationPort: Send + Sync {
         false
     }
 
+    fn job_status_available(&self) -> bool {
+        false
+    }
+
+    fn job_status(
+        &self,
+        _request: AssistantJobStatusRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantJobStatusReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
     fn submit_status(
         &self,
         _request: AssistantSubmitStatusRequest,
@@ -199,6 +211,7 @@ struct AssistantFeatures {
     presentation: bool,
     history: bool,
     submit_status: bool,
+    job_status: bool,
     submit: bool,
 }
 
@@ -446,9 +459,12 @@ async fn dispatch_assistant(
                     history: requested(ASSISTANT_HISTORY_FEATURE) && carrier.reader.history_available(),
                     submit_status: requested(ASSISTANT_SUBMIT_STATUS_FEATURE)
                         && carrier.bind_gate.is_some() && carrier.reader.submit_status_available(),
+                    job_status: requested(ASSISTANT_ACTIVITY_FEATURE)
+                        && carrier.bind_gate.is_some()
+                        && carrier.reader.job_status_available(),
                     submit: false,
                 };
-                if (!features.presentation && !features.history && !features.submit_status)
+                if (!features.presentation && !features.history && !features.submit_status && !features.job_status)
                     || params.requested_caps.is_some_and(|caps| !caps.observe) {
                     return Err(PortError::Denied("Assistant feature unavailable".into()));
                 }
@@ -469,6 +485,7 @@ async fn dispatch_assistant(
                     (features.presentation, ASSISTANT_PRESENTATION_FEATURE),
                     (features.history, ASSISTANT_HISTORY_FEATURE),
                     (features.submit_status, ASSISTANT_SUBMIT_STATUS_FEATURE),
+                    (features.job_status, ASSISTANT_ACTIVITY_FEATURE),
                     (features.submit, ASSISTANT_SUBMIT_FEATURE),
                 ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
                 Ok(ack)
@@ -534,6 +551,45 @@ async fn dispatch_assistant(
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
+        METHOD_ASSISTANT_JOB_STATUS
+            if granted.observe
+                && negotiated.job_status
+                && carrier.reader.job_status_available() =>
+        {
+            let Ok(request) = serde_json::from_value::<AssistantJobStatusRequest>(params) else {
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant activity request",
+                );
+            };
+            if request.validate().is_err() {
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant activity request",
+                );
+            }
+            let expected = request.clone();
+            let response = carrier
+                .reader
+                .job_status(request)
+                .await
+                .and_then(|private| {
+                    private
+                        .value
+                        .validate_for(&expected)
+                        .map_err(|_| PortError::NotFound)?;
+                    Ok(private)
+                });
+            match response {
+                Ok(PrivateResponse { value, guard }) => Dispatched::GuardedResponse {
+                    response: encode(id, Ok(value)),
+                    guard,
+                },
+                Err(error) => Dispatched::Response(port_error(id, &error)),
+            }
+        }
         METHOD_ASSISTANT_SUBMIT_STATUS if granted.observe && negotiated.submit_status
             && carrier.reader.submit_status_available() => {
             let Ok(request) = serde_json::from_value::<AssistantSubmitStatusRequest>(params) else {
@@ -590,7 +646,7 @@ async fn dispatch_assistant(
             }
         }
         METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY | METHOD_ASSISTANT_SUBMIT
-        | METHOD_ASSISTANT_SUBMIT_STATUS => {
+        | METHOD_ASSISTANT_SUBMIT_STATUS | METHOD_ASSISTANT_JOB_STATUS => {
             rejected(id, error_codes::DENIED, "Assistant method unavailable")
         }
         _ => rejected(id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel"),
@@ -1788,7 +1844,7 @@ mod tests {
             AssistantAvailability, AssistantInstanceKey, AssistantInstanceRef, AssistantScope,
             CoordinatorRef, DefinitionRef,
         };
-        use harw_types::{ContentDigest, NodeId, TenantId};
+        use harw_types::{ContentDigest, NodeId, TenantId, WorkId};
 
         struct Reader {
             snapshot: AssistantPresentationSnapshot,
@@ -1811,6 +1867,31 @@ mod tests {
 
             fn submit_status_available(&self) -> bool {
                 true
+            }
+
+            fn job_status_available(&self) -> bool {
+                true
+            }
+
+            fn job_status(
+                &self,
+                request: AssistantJobStatusRequest,
+            ) -> PortFuture<'_, PrivateResponse<AssistantJobStatusReply>> {
+                Box::pin(async move {
+                    Ok(PrivateResponse {
+                        value: AssistantJobStatusReply {
+                            instance: self.snapshot.instance.clone(),
+                            config_revision: self.snapshot.config_revision,
+                            trigger_id: request.trigger_id,
+                            work_id: request.work_id,
+                            job_revision: 2,
+                            state: harw_protocol::uia::AssistantJobState::Running,
+                            updated_at: jiff::Timestamp::UNIX_EPOCH,
+                            result: None,
+                        },
+                        guard: PrivateResponseGuard::new(|transmit| transmit()),
+                    })
+                })
             }
 
             fn submit_status(
@@ -1995,6 +2076,75 @@ mod tests {
         )?;
         assert_eq!(reply.request_id, status_request.request_id);
         assert!(matches!(reply.status, harw_protocol::uia::AssistantSubmitStatus::Unknown));
+
+        let activity_request = AssistantJobStatusRequest {
+            instance: reader.snapshot.instance.clone(),
+            config_revision: NonZeroU64::MIN,
+            trigger_id: ctx(WorkId::try_from_str("trigger-one"), "trigger ID")?,
+            work_id: ctx(WorkId::try_from_str("occurrence-one"), "work ID")?,
+        };
+        let activity_query = |request: &AssistantJobStatusRequest| -> TestResult<RequestEnvelope> {
+            let value = ctx(serde_json::to_value(request), "encode activity query")?;
+            Ok(call(METHOD_ASSISTANT_JOB_STATUS, value))
+        };
+        let reply = plain(
+            dispatch_ports(
+                &regular,
+                ClientCaps::OBSERVE,
+                activity_query(&activity_request)?,
+            )
+            .await,
+        )?;
+        assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
+        let reply = plain(
+            dispatch_ports(
+                &receipt_carrier,
+                ack.granted,
+                activity_query(&activity_request)?,
+            )
+            .await,
+        )?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+
+        let activity_carrier =
+            Ports::assistant_with_carrier_gate(Arc::new(FakePort::new(false)?), reader, |_| {});
+        let hello = call(
+            METHOD_SESSION_HELLO,
+            json!({
+                "client_label": "fixture", "wire_minor": 1, "features": [ASSISTANT_ACTIVITY_FEATURE],
+            }),
+        );
+        let reply = plain(dispatch_ports(&activity_carrier, ClientCaps::NONE, hello).await)?;
+        let ack: HelloAck = ctx(
+            serde_json::from_value(reply.result.ok_or("missing hello")?),
+            "hello",
+        )?;
+        assert_eq!(ack.features, vec![ASSISTANT_ACTIVITY_FEATURE]);
+        assert_eq!(ack.granted, ClientCaps::OBSERVE);
+        let mut wrong = activity_request.clone();
+        wrong.config_revision = NonZeroU64::MIN
+            .checked_add(1)
+            .ok_or("missing next revision")?;
+        let reply =
+            plain(dispatch_ports(&activity_carrier, ack.granted, activity_query(&wrong)?).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::NOT_FOUND));
+        let dispatched = dispatch_ports(
+            &activity_carrier,
+            ack.granted,
+            activity_query(&activity_request)?,
+        )
+        .await;
+        let Dispatched::GuardedResponse { response, .. } = dispatched else {
+            return Err("activity reply must remain private".into());
+        };
+        let reply: AssistantJobStatusReply = ctx(
+            serde_json::from_value(response.result.ok_or("missing activity reply")?),
+            "decode activity reply",
+        )?;
+        ctx(
+            reply.validate_for(&activity_request),
+            "validate exact activity reply",
+        )?;
         Ok(())
     }
 

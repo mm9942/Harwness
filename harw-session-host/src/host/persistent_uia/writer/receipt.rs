@@ -7,7 +7,9 @@ use harw_protocol::{
     uia::{AssistantCapability, AssistantInstanceKey, AssistantInstanceRef},
 };
 use harw_session_store::{RecordKind, SessionStoreError, TranscriptRecord};
-use harw_types::{ContentDigest, ItemId, MessagePhase, SessionId, ThreadRef};
+use harw_types::{
+    ContentDigest, DeviceId, ItemId, MessagePhase, NodeId, SessionId, TenantId, ThreadRef,
+};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +19,11 @@ use super::{
     valid_item,
 };
 use crate::{ClientIdentity, HostError, uia_catalog::PersonalUiaRecord};
+
+mod local;
+pub use local::{
+    CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
+};
 
 const MARKER: &str = "personal_uia_submit_complete";
 const VERSION: u32 = 1;
@@ -78,16 +85,38 @@ pub fn canonical_persistent_uia_user_message_id(
     identity: &ClientIdentity,
     client_id: &ItemId,
 ) -> Result<ItemId, HostError> {
-    let reject = || HostError::Protocol("invalid personal UIA message identity".into());
-    if !valid_id(client_id, 96) || identity.tenant.as_ref() != Some(&instance.scope.tenant) {
-        return Err(reject());
+    canonical_device_message_id(
+        instance,
+        identity
+            .tenant
+            .as_ref()
+            .ok_or_else(invalid_message_identity)?,
+        identity
+            .device
+            .as_ref()
+            .ok_or_else(invalid_message_identity)?,
+        identity
+            .authenticated_node
+            .as_ref()
+            .ok_or_else(invalid_message_identity)?,
+        identity
+            .authenticated_key_fingerprint
+            .ok_or_else(invalid_message_identity)?,
+        client_id,
+    )
+}
+
+fn canonical_device_message_id(
+    instance: &AssistantInstanceKey,
+    tenant: &TenantId,
+    device: &DeviceId,
+    node: &NodeId,
+    key: [u8; 32],
+    client_id: &ItemId,
+) -> Result<ItemId, HostError> {
+    if !valid_id(client_id, 96) || tenant != &instance.scope.tenant || key == [0; 32] {
+        return Err(invalid_message_identity());
     }
-    let device = identity.device.as_ref().ok_or_else(reject)?;
-    let node = identity.authenticated_node.as_ref().ok_or_else(reject)?;
-    let key = identity
-        .authenticated_key_fingerprint
-        .filter(|value| *value != [0; 32])
-        .ok_or_else(reject)?;
     let scope = &instance.scope;
     let mut scoped = b"harw.personal-uia.user-message.v1\0".to_vec();
     for field in [
@@ -104,7 +133,12 @@ pub fn canonical_persistent_uia_user_message_id(
         scoped.extend_from_slice(&(field.len() as u64).to_be_bytes());
         scoped.extend_from_slice(field);
     }
-    ItemId::try_from_str(format!("personal-{}", ContentDigest::of(&scoped))).map_err(|_| reject())
+    ItemId::try_from_str(format!("personal-{}", ContentDigest::of(&scoped)))
+        .map_err(|_| invalid_message_identity())
+}
+
+fn invalid_message_identity() -> HostError {
+    HostError::Protocol("invalid personal UIA message identity".into())
 }
 
 impl AssistantTurnWriter {
@@ -237,8 +271,7 @@ impl HostConnection {
             canonical_persistent_uia_user_message_id(&expected.key, self.identity(), client_id)?;
         let reader = self
             .persistent_uia_authority(capability)?
-            .writer
-            .get()
+            .writer_for(expected)
             .cloned()
             .ok_or(HostError::Revoked)?;
         let instance = expected.clone();
@@ -540,6 +573,150 @@ mod tests {
         );
         let replay = record(&session, 2, RecordKind::Item, user_item(&user))?;
         assert!(scan(&session, &user, &[user_row, reply_row, replay]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_receipt_fences_exact_owner_request_text_and_current_catalog()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+
+        use harw_protocol::uia::{AssistantInstanceId, AssistantScope, DefinitionRef};
+        use harw_session_store::TranscriptStore;
+
+        use crate::{membership::VerifiedUserMembership, uia_catalog::PersonalUiaCatalog};
+
+        let private_temp = || {
+            tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir()
+        };
+        let catalog_root = private_temp()?;
+        let transcript_root = private_temp()?;
+        let catalog = PersonalUiaCatalog::open(catalog_root.path())?;
+        let transcripts = TranscriptStore::new(transcript_root.path());
+        let owner = VerifiedUserMembership {
+            user_id: "owner-user".into(),
+            tenant: TenantId::try_from_str("example-tenant")?,
+            device: DeviceId::try_from_str("owner-device")?,
+            node: NodeId::try_from_str("owner-client")?,
+            key_fingerprint: [5; 32],
+            issued_revision: 3,
+        };
+        let coordinator = NodeId::try_from_str("private-coordinator")?;
+        let instance = AssistantInstanceKey {
+            scope: AssistantScope {
+                issuer: coordinator.clone(),
+                issuer_key_fingerprint: [8; 32],
+                tenant: owner.tenant.clone(),
+                user_id: owner.user_id.clone(),
+            },
+            instance_id: AssistantInstanceId::parse("fixture-assistant")?,
+        };
+        let first = NonZeroU64::MIN;
+        let session = SessionId::new();
+        let binding = PersonalUiaRecord {
+            instance,
+            coordinator_node: coordinator,
+            coordinator_key: [8; 32],
+            canonical_session: session.clone(),
+            definition: DefinitionRef {
+                id: "fixture".into(),
+                revision: first,
+                digest: ContentDigest::of(b"fixture definition"),
+            },
+            config_revision: first,
+            model_route: None,
+        };
+        catalog.compare_and_set(None, &binding)?;
+
+        let client_id = item_id("request-42")?;
+        let user = canonical_device_message_id(
+            &binding.instance,
+            &owner.tenant,
+            &owner.device,
+            &owner.node,
+            owner.key_fingerprint,
+            &client_id,
+        )?;
+        let reply = item_id("assistant-42")?;
+        let text_digest = ContentDigest::of(b"hello");
+        let request = PersonalUiaReceiptRequest {
+            client_request_id: &client_id,
+            user_message: &user,
+            assistant_message: &reply,
+            text_digest,
+        };
+        let read = |binding, owner, request| {
+            read_persistent_uia_completed_receipt(&catalog, binding, &transcripts, owner, request)
+        };
+        transcripts.append(&record(&session, 0, RecordKind::Item, user_item(&user))?)?;
+        transcripts.append(&record(
+            &session,
+            1,
+            RecordKind::Item,
+            assistant_item(&reply),
+        )?)?;
+        assert!(matches!(
+            read(&binding, &owner, request),
+            Err(HostError::NotFound)
+        ));
+        transcripts.append(&record(&session, 2, RecordKind::Lifecycle, json!({
+            "marker": MARKER, "version": VERSION, "config_revision": first,
+            "user_sequence": 0, "user_message": user, "assistant_message": reply, "text_digest": text_digest,
+        }))?)?;
+
+        let witness = read(&binding, &owner, request)?.witness_digest();
+        assert_eq!(read(&binding, &owner, request)?.witness_digest(), witness);
+        let foreign_device = VerifiedUserMembership {
+            key_fingerprint: [6; 32],
+            ..owner.clone()
+        };
+        let wrong_id = item_id("request-foreign")?;
+        let wrong_assistant = item_id("assistant-foreign")?;
+        for (member, received) in [
+            (&foreign_device, request),
+            (
+                &owner,
+                PersonalUiaReceiptRequest {
+                    client_request_id: &wrong_id,
+                    ..request
+                },
+            ),
+            (
+                &owner,
+                PersonalUiaReceiptRequest {
+                    assistant_message: &wrong_assistant,
+                    ..request
+                },
+            ),
+            (
+                &owner,
+                PersonalUiaReceiptRequest {
+                    text_digest: ContentDigest::of(b"changed"),
+                    ..request
+                },
+            ),
+        ] {
+            assert!(matches!(
+                read(&binding, member, received),
+                Err(HostError::Revoked)
+            ));
+        }
+
+        let revised = PersonalUiaRecord {
+            config_revision: first.checked_add(1).ok_or("revision overflow")?,
+            ..binding.clone()
+        };
+        catalog.compare_and_set(Some(first), &revised)?;
+        assert!(matches!(
+            read(&binding, &owner, request),
+            Err(HostError::Revoked)
+        ));
+        assert!(matches!(
+            read(&revised, &owner, request),
+            Err(HostError::Revoked)
+        ));
         Ok(())
     }
 }

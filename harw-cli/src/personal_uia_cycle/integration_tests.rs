@@ -1,0 +1,889 @@
+//! The local command reads the real durable formats with a private test AuthHub socket.
+
+use std::{
+    fs::{self, DirBuilder, OpenOptions},
+    io::Write as _,
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+    sync::Arc,
+};
+
+use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
+use clap::Parser as _;
+use harw_node_listener::{DeviceRecord, DeviceRegistry};
+use harw_node_transport::node_key_fingerprint;
+use harw_protocol::{
+    ClientCaps,
+    items::{AssistantMessageItem, ContentPart, TurnItem, UserMessageItem},
+    uia::{
+        AssistantCapability, AssistantInstanceId, AssistantInstanceKey, AssistantScope,
+        DefinitionRef,
+    },
+};
+use harw_session_host::{
+    AssistantGrantAuthority, canonical_persistent_uia_user_message_id,
+    identity::{ClientIdentity, ConnectionId},
+    membership::VerifiedUserMembership,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute},
+    uia_grants::PersonalUiaGrantStore,
+};
+use harw_session_store::{ClaimRequest, JobListQuery, RecordKind, TranscriptRecord};
+use harw_types::{
+    AuthStrength, MessagePhase, ModelId, NodeId, ProviderId, SessionId, ThreadRef, TrustZone,
+};
+use http_body_util::Full;
+use hyper::{StatusCode, body::Bytes, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use jiff::SignedDuration;
+
+use super::*;
+use crate::{
+    admin::membership::Registry,
+    cli::{Cli, Command, UiaAction},
+    personal_uia_provision::STORE,
+    session_listener::PEERS_FILE,
+    session_serve::STATE_DIR_NAME,
+    session_serve_remote::personal_uia::{CONFIG_FILE, Config, FLEET_FILE, StoreSlot},
+    test_support::TestResult,
+};
+
+const OWNER: &str = "u_10000000000000000000000000000000";
+pub(super) const ORIGIN: &str = "cycle-fixture-origin";
+const OTHER_DEVICE: &str = "cycle-fixture-second";
+pub(super) const COORDINATOR: &str = "cycle-fixture-coordinator";
+pub(super) const OBJECTIVE: &str = "Check whether the fixture README has a Usage heading.";
+const INSTANCE: &str = "cycle-fixture-uia";
+const TRIGGER: &str = "fixture-readme";
+const PENDING_TRIGGER: &str = "pending-fixture-work";
+pub(super) const PERSONAL_PROVIDER: &str = "cycle-fixture-pinned-provider";
+pub(super) const PERSONAL_MODEL: &str = "cycle-fixture-pinned-model";
+const DEFAULT_PROVIDER: &str = "cycle-fixture-default-provider";
+const DEFAULT_MODEL: &str = "cycle-fixture-default-model";
+const PINNED_ENDPOINT: &str = "http://127.0.0.1:39101/v1";
+const REPLACEMENT_ENDPOINT: &str = "http://127.0.0.1:39102/v1";
+
+#[test]
+fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let profile = harw_home::profile_dir(&home, &harw_home::active_profile_name(&home))?;
+    let remote = profile.join(STATE_DIR_NAME).join("remote");
+    let state = remote.join(STORE);
+    for path in [
+        state.join("catalog"),
+        state.join("transcripts"),
+        state.join("grants"),
+        remote.join("host"),
+    ] {
+        DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    }
+    let socket = root.path().join("public-key.sock");
+    let public_key = synthetic_key(30)?;
+    let authhub = serve_public_key(&socket, public_key.clone())?;
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "[session_listener]\nenabled = true\nonion = true\nonion_only = true\nnode_id = {COORDINATOR:?}\n\n[infrastructure]\nauth_socket = {:?}\n",
+            socket.to_str().ok_or("test socket must use UTF-8")?,
+        ),
+    )?;
+    let personal_provider_file = configure_routes(&profile)?;
+    let tenant = TenantId::try_from_str("cycle-fixture-tenant")?;
+    let registry = enroll_fixture(&remote, &tenant)?;
+    let origin = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
+    let second = registry.owner_provisioning_membership(&DeviceId::try_from_str(OTHER_DEVICE)?)?;
+    let record = publish_catalog(&remote, &tenant, &public_key)?;
+    let records = RecordStore::new(&remote.join("host"));
+    let offline_target = authhub
+        .block_on(Target::open(&home, &origin.device, Some(INSTANCE)))
+        .map_err(as_host_error)?;
+    let offline_expiry = Timestamp::now().checked_add(SignedDuration::from_secs(3600))?;
+    assert!(
+        offline_target
+            .apply_fixture_grant(
+                offline_expiry,
+                &[
+                    AssistantCapability::Discover,
+                    AssistantCapability::ObserveActivity,
+                ]
+            )
+            .is_err()
+    );
+    let epoch =
+        NonZeroU64::new(records.next_epoch()?).ok_or("first fixture epoch must be nonzero")?;
+    let instance_ref = instance(&record, epoch);
+    let now = Timestamp::now();
+    let grants = PersonalUiaGrantStore::from_directory(
+        open_private(&state.join("grants"))?,
+        instance_ref.clone(),
+        registry,
+    )?;
+    let expiry = now.checked_add(SignedDuration::from_secs(3600))?;
+    for member in [&origin, &second] {
+        let target = authhub
+            .block_on(Target::open(&home, &member.device, Some(INSTANCE)))
+            .map_err(as_host_error)?;
+        target.apply_fixture_grant(
+            expiry,
+            &[
+                AssistantCapability::Discover,
+                AssistantCapability::ReadConversation,
+                AssistantCapability::SendMessage,
+                AssistantCapability::ObserveActivity,
+            ],
+        )?;
+        let grant = grants
+            .current_grant(&instance_ref, member)?
+            .ok_or("fixture grant was not installed")?;
+        assert!(
+            grant
+                .capabilities
+                .contains(&AssistantCapability::ObserveActivity)
+        );
+    }
+    let original_grant = grants
+        .current_grant(&instance_ref, &origin)?
+        .ok_or("missing original fixture grant")?
+        .revision;
+    let origin_target = authhub
+        .block_on(Target::open(&home, &origin.device, Some(INSTANCE)))
+        .map_err(as_host_error)?;
+    origin_target.with_current_catalog(|_, _| {
+        origin_target.with_current_work_grant(epoch, original_grant, expiry, || {
+            let contention = open_private(&state.join("grants"))?;
+            let lock = harw_fsutil::open_beneath(
+                std::os::fd::AsFd::as_fd(&contention),
+                Path::new(".uia-grants.lock"),
+                OpenMode::read_write(),
+            )?;
+            assert!(lock.try_lock().is_err());
+            Ok(())
+        })
+    })?;
+    let mut source = write_completed_turn(&state, &record, instance_ref, &origin)?;
+    let document = root.path().join("exported-chat-turn.json");
+    let historical_source = source.encode_document()?;
+    fs::write(&document, &historical_source)?;
+    let document = document.to_str().ok_or("source path is not UTF-8")?;
+    let workspace = root.path().join("project");
+    fs::create_dir(&workspace)?;
+    fs::write(workspace.join("README.md"), "# Fixture\n\n## Usage\n")?;
+    harw_home::trust::trust_project(&home, &workspace)?;
+    let spec_path = root.path().join("owner-cycle.json");
+    let spec_file = spec_path.to_str().ok_or("spec path is not UTF-8")?;
+    let mut spec = json!({
+        "trigger_id": TRIGGER,
+        "workspace": workspace,
+        "due_at": now.checked_sub(SignedDuration::from_secs(60))?,
+        "expires_at": expiry,
+        "token_budget": 2048,
+        "cycle": {
+            "schema_version": 1,
+            "objective": OBJECTIVE,
+            "read_targets": {"readme": "README.md"},
+            "acceptance": {"heading": {"target": "readme", "must_contain": ["## Usage"]}},
+            "limits": {
+                "max_transitions": 8,
+                "max_chain_depth": 0,
+                "max_spawn_depth": 0,
+                "max_parallel_segments": 1,
+                "max_stall_transitions": 2,
+            },
+        },
+    });
+    fs::write(&spec_path, serde_json::to_vec(&spec)?)?;
+    let submit = ["submit", "--source", document, "--spec", spec_file];
+    let jobs = Arc::new(JobStore::new(&profile));
+    let triggers = TriggerAdmissionStore::new(&state);
+    let key = trigger_key(&record, WorkId::try_from_str(TRIGGER)?)?;
+    let preview = invoke(&home, ORIGIN, &submit)?;
+    assert_eq!(preview["state"], "preview");
+    assert_eq!(preview["model_route"]["provider"], PERSONAL_PROVIDER);
+    assert_eq!(preview["model_route"]["model"], PERSONAL_MODEL);
+    assert!(!preview.to_string().contains(PINNED_ENDPOINT));
+    assert!(triggers.get(&key)?.is_none());
+    assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+    let confirmation = preview["confirmation"]
+        .as_str()
+        .ok_or("missing preview confirmation")?;
+    let work = preview["work_id"]
+        .as_str()
+        .ok_or("missing preview WorkId")?;
+    let confirm = [
+        "submit",
+        "--source",
+        document,
+        "--spec",
+        spec_file,
+        "--confirm",
+        confirmation,
+    ];
+
+    // Both devices have current grants for this exact instance. The other
+    // device cannot use the original device's completed chat receipt.
+    assert!(invoke(&home, OTHER_DEVICE, &confirm).is_err());
+    let original = spec.clone();
+    spec["cycle"]["acceptance"]["heading"]["must_contain"] = json!(["## Other scope"]);
+    fs::write(&spec_path, serde_json::to_vec(&spec)?)?;
+    assert!(
+        invoke(&home, ORIGIN, &confirm)
+            .unwrap_err()
+            .contains(INVALID_CONFIRMATION)
+    );
+    assert!(triggers.get(&key)?.is_none());
+    assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+
+    // A replacement endpoint under the same model/provider ID requires fresh approval.
+    fs::write(&spec_path, serde_json::to_vec(&original)?)?;
+    write_provider(
+        &personal_provider_file,
+        PERSONAL_PROVIDER,
+        REPLACEMENT_ENDPOINT,
+    )?;
+    let changed_route = invoke(&home, ORIGIN, &submit)?;
+    assert_ne!(
+        changed_route["destination_commitment"],
+        preview["destination_commitment"]
+    );
+    assert!(
+        invoke(&home, ORIGIN, &confirm)
+            .unwrap_err()
+            .contains(INVALID_CONFIRMATION)
+    );
+    assert!(triggers.get(&key)?.is_none());
+    assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+    write_provider(&personal_provider_file, PERSONAL_PROVIDER, PINNED_ENDPOINT)?;
+
+    spec = original.clone();
+    spec["trigger_id"] = json!("expired-fixture-occurrence");
+    spec["due_at"] = json!(now.checked_sub(SignedDuration::from_secs(120))?);
+    spec["expires_at"] = json!(now.checked_sub(SignedDuration::from_secs(1))?);
+    fs::write(&spec_path, serde_json::to_vec(&spec)?)?;
+    let expired = invoke(&home, ORIGIN, &submit)?;
+    let expired_token = expired["confirmation"]
+        .as_str()
+        .ok_or("missing expired preview confirmation")?;
+    assert!(
+        invoke(
+            &home,
+            ORIGIN,
+            &[
+                "submit",
+                "--source",
+                document,
+                "--spec",
+                spec_file,
+                "--confirm",
+                expired_token,
+            ]
+        )
+        .unwrap_err()
+        .contains("nicht mehr gültig")
+    );
+    let expired_key = trigger_key(&record, WorkId::try_from_str("expired-fixture-occurrence")?)?;
+    assert!(triggers.get(&expired_key)?.is_none());
+    assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+
+    fs::write(&spec_path, serde_json::to_vec(&original)?)?;
+    let first = invoke(&home, ORIGIN, &confirm)?;
+    assert_eq!(first["state"], "admitted");
+    assert_eq!(first["activity"]["work_id"], work);
+    let work_id = WorkId::try_from_str(work)?;
+    let stored = jobs.get(&work_id)?;
+    assert_eq!(stored.scope.tenant(), &tenant);
+    let repeated = invoke(&home, ORIGIN, &confirm)?;
+    assert_eq!(first, repeated);
+    assert_eq!(
+        jobs.list(&JobListQuery::default())?.jobs,
+        vec![stored.clone()]
+    );
+
+    let mut pending_spec = original.clone();
+    pending_spec["trigger_id"] = json!(PENDING_TRIGGER);
+    fs::write(&spec_path, serde_json::to_vec(&pending_spec)?)?;
+    let pending_preview = invoke(&home, ORIGIN, &submit)?;
+    let original_approval = pending_preview["review"]["request"]["approval"]["request"]
+        .as_str()
+        .ok_or("missing original approval reference")?;
+    let pending_work = pending_preview["work_id"]
+        .as_str()
+        .ok_or("missing pending WorkId")?;
+    let pending_id = WorkId::try_from_str(pending_work)?;
+    let pending_args = [
+        "recover-pending",
+        "--trigger",
+        PENDING_TRIGGER,
+        "--work",
+        pending_work,
+        "--approval",
+        original_approval,
+        "--source",
+        document,
+    ];
+    let target = authhub.block_on(Target::open(&home, &origin.device, Some(INSTANCE)))?;
+    commit_outbox_before_job(
+        &home,
+        &target,
+        &jobs,
+        &source,
+        pending_preview["review"].clone(),
+    )?;
+    assert!(matches!(
+        jobs.get(&pending_id),
+        Err(SessionStoreError::JobNotFound { .. })
+    ));
+    fs::write(&spec_path, serde_json::to_vec(&original)?)?;
+
+    // Simulate reopening the coordinator on its durable epoch record. Each
+    // CLI call already opens fresh membership, catalog and JobStore handles.
+    let new_epoch = NonZeroU64::new(RecordStore::new(&remote.join("host")).next_epoch()?)
+        .ok_or("restarted fixture epoch must be nonzero")?;
+    assert!(new_epoch > epoch);
+    assert!(invoke(&home, ORIGIN, &confirm).is_err());
+    let pending = invoke(&home, ORIGIN, &pending_args)?;
+    assert_eq!(pending["state"], "pending_admission");
+    assert_eq!(pending["pending"]["work_id"], pending_work);
+    assert_eq!(
+        pending["pending"]["original_fence"]["owner_epoch"],
+        epoch.get()
+    );
+    assert!(!pending.to_string().contains(OBJECTIVE));
+    assert_eq!(invoke(&home, ORIGIN, &pending_args)?, pending);
+    assert!(invoke(&home, OTHER_DEVICE, &pending_args).is_err());
+    assert!(matches!(
+        jobs.get(&pending_id),
+        Err(SessionStoreError::JobNotFound { .. })
+    ));
+    let payload_path = ApprovalStore::new(&state)
+        .root()
+        .join(record.canonical_session.as_str())
+        .join(original_approval)
+        .with_extension("payload.json");
+    let exact_payload = fs::read(&payload_path)?;
+    let mut changed_payload: Value = serde_json::from_slice(&exact_payload)?;
+    changed_payload["request"]["spec"]["objective"] = json!("changed work");
+    fs::write(&payload_path, serde_json::to_vec(&changed_payload)?)?;
+    assert!(invoke(&home, ORIGIN, &pending_args).is_err());
+    fs::write(&payload_path, exact_payload)?;
+    assert_eq!(invoke(&home, ORIGIN, &pending_args)?, pending);
+    let other_instance = add_instance_with_grant(&remote, &record, &origin, new_epoch, expiry)?;
+    assert!(invoke_for_instance(&home, ORIGIN, other_instance.as_str(), &pending_args).is_err());
+    assert_eq!(invoke(&home, ORIGIN, &pending_args)?, pending);
+    source.instance.coordinator.epoch = new_epoch;
+    source.assistant_message = ItemId::try_from_str("different-message")?;
+    fs::write(document, source.encode_document()?)?;
+    assert!(invoke(&home, ORIGIN, &submit).is_err());
+    let recovered = invoke(
+        &home,
+        ORIGIN,
+        &["recover", "--trigger", TRIGGER, "--work", work],
+    )?;
+    assert_eq!(recovered["status"]["state"], "ready");
+    assert!(recovered["result"].is_null());
+    assert!(!recovered.to_string().contains(OBJECTIVE));
+    let exported = invoke(
+        &home,
+        ORIGIN,
+        &["export", "--trigger", TRIGGER, "--work", work],
+    )?;
+    assert_eq!(exported, recovered["activity"]);
+    let reattach: AssistantJobStatusRequest = serde_json::from_value(exported)?;
+    reattach.validate()?;
+    assert!(reattach.instance == instance(&record, new_epoch));
+    assert_eq!(reattach.work_id.as_str(), work);
+    assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![stored]);
+
+    // Exercise the actual worker's exact execution admission without running
+    // a worker process or sending any request to either configured model.
+    let claim = jobs.claim(
+        &work_id,
+        &ClaimRequest {
+            worker_id: "cycle-fixture-worker".into(),
+            lease_ttl: SignedDuration::from_secs(300),
+            now: Timestamp::now(),
+        },
+    )?;
+    let execution = authhub.block_on(execution::Execution::open(
+        &home,
+        &workspace,
+        Arc::clone(&jobs),
+        &claim,
+    ))?;
+    assert_eq!(execution.model_id().as_str(), PERSONAL_MODEL);
+    execution.verify()?;
+    let mut foreign_claim = claim.clone();
+    foreign_claim.scope = harw_job_runtime::JobScope::new(
+        TenantId::try_from_str("cycle-fixture-other-tenant")?,
+        claim.scope.workspace().clone(),
+        claim.scope.submitter().clone(),
+    );
+    assert!(matches!(
+        authhub.block_on(execution::Execution::open(
+            &home,
+            &workspace,
+            Arc::clone(&jobs),
+            &foreign_claim
+        )),
+        Err(HostError::Revoked)
+    ));
+
+    let running = jobs.get(&work_id)?;
+    write_provider(
+        &personal_provider_file,
+        PERSONAL_PROVIDER,
+        REPLACEMENT_ENDPOINT,
+    )?;
+    assert!(matches!(execution.verify(), Err(HostError::Revoked)));
+    assert!(matches!(
+        authhub.block_on(execution::Execution::open(
+            &home,
+            &workspace,
+            Arc::clone(&jobs),
+            &claim
+        )),
+        Err(HostError::Revoked)
+    ));
+    write_provider(&personal_provider_file, PERSONAL_PROVIDER, PINNED_ENDPOINT)?;
+    execution.verify()?;
+    grants.revoke(&origin.device, original_grant)?;
+    fs::write(document, historical_source)?;
+    assert!(invoke(&home, ORIGIN, &pending_args).is_err());
+    assert!(matches!(
+        jobs.get(&pending_id),
+        Err(SessionStoreError::JobNotFound { .. })
+    ));
+    assert!(matches!(execution.verify(), Err(HostError::Revoked)));
+    assert!(
+        authhub
+            .block_on(execution::Execution::open(
+                &home,
+                &workspace,
+                Arc::clone(&jobs),
+                &claim
+            ))
+            .is_err()
+    );
+    assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![running]);
+    Ok(())
+}
+
+fn commit_outbox_before_job(
+    home: &Path,
+    target: &Target,
+    jobs: &JobStore,
+    source: &AssistantOwnerWorkReference,
+    payload: Value,
+) -> TestResult {
+    let request: TriggerCycleRequest = serde_json::from_value(payload["request"].clone())?;
+    let workspace_path = payload["canonical_root"]
+        .as_str()
+        .ok_or("missing approved workspace")?;
+    let owner = local_owner();
+    target.with_current_catalog(|catalog, record| {
+        let directory = target.instance_dir();
+        let receipt = read_persistent_uia_completed_receipt(
+            catalog,
+            record,
+            &TranscriptStore::new(&directory.join("transcripts")),
+            target.member(),
+            PersonalUiaReceiptRequest {
+                client_request_id: &source.client_request_id,
+                user_message: &source.user_message,
+                assistant_message: &source.assistant_message,
+                text_digest: source.text_digest,
+            },
+        )?;
+        let workspace = resolve_workspace(home, &request.key.tenant, Path::new(workspace_path))?;
+        let trust =
+            harw_home::trust::project_digest(workspace.canonical_root()).map_err(as_host_error)?;
+        let metadata = workspace.canonical_root().metadata()?;
+        let binding = execution::Binding::prepare(
+            home,
+            target,
+            record,
+            source.instance.coordinator.epoch,
+            receipt.witness_digest(),
+            trust,
+            (metadata.dev(), metadata.ino()),
+        )?;
+        assert_eq!(binding.source()?, request.source);
+        let review =
+            TriggerCycleReview::prepare(request, &workspace, &owner).map_err(as_host_error)?;
+        assert_eq!(review.approval_payload(), &payload);
+        let schedule = review.schedule();
+        let work = schedule.occurrence_id().ok_or(HostError::NotFound)?;
+        let now = Timestamp::now();
+        let input = IntentCycleJobInput {
+            schema_version: harw_plan_bridge::cycle_job::INTENT_CYCLE_INPUT_SCHEMA_VERSION,
+            cycle_id: work.to_string(),
+            intent_id: format!("intent-{work}"),
+            spec: review.request().spec.clone(),
+            requested_by: owner.id().to_owned(),
+            tenant: Some(schedule.key.tenant.clone()),
+            workspace_root: Some(workspace.canonical_root().to_path_buf()),
+            learning_root: None,
+            personal_execution: Some(schedule.source),
+        };
+        let job = harw_plan_bridge::cycle_job::build_ready_cycle_job(
+            &workspace,
+            work.clone(),
+            &input,
+            Some(review.request().token_budget.get()),
+            now,
+            review.request().due_at,
+        )
+        .map_err(as_host_error)?;
+        approve_once(&ApprovalStore::new(&directory), &review, now)?;
+        binding.persist(jobs, schedule, &work)?;
+        let triggers = TriggerAdmissionStore::new(&directory);
+        triggers.create_or_verify(schedule).map_err(as_host_error)?;
+        triggers
+            .commit_due(schedule, &job, now)
+            .map_err(as_host_error)?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn add_instance_with_grant(
+    remote: &Path,
+    original: &PersonalUiaRecord,
+    member: &VerifiedUserMembership,
+    epoch: NonZeroU64,
+    expiry: Timestamp,
+) -> TestResult<AssistantInstanceId> {
+    let state = remote.join(STORE);
+    let mut other = original.clone();
+    other.instance.instance_id = AssistantInstanceId::parse("other-fixture-uia")?;
+    other.canonical_session = SessionId::new();
+    let directory = state.join(StoreSlot::Independent.relative_root(&other.instance)?);
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory.join("grants"))?;
+    PersonalUiaCatalog::open(&state.join("catalog"))?.compare_and_set(None, &other)?;
+    private_file(
+        &remote.join(FLEET_FILE),
+        &serde_json::to_vec(&json!({
+            "version": 1, "legacy": original.instance, "additional": [other.instance],
+        }))?,
+    )?;
+    let grants = PersonalUiaGrantStore::from_directory(
+        open_private(&directory.join("grants"))?,
+        instance(&other, epoch),
+        Arc::new(Registry::open(remote.to_path_buf())?),
+    )?;
+    grants.grant(
+        member,
+        None,
+        expiry,
+        &[
+            AssistantCapability::Discover,
+            AssistantCapability::ReadConversation,
+            AssistantCapability::SendMessage,
+        ],
+    )?;
+    Ok(other.instance.instance_id)
+}
+
+fn configure_routes(profile: &Path) -> TestResult<PathBuf> {
+    let providers = profile.join("providers");
+    let models = profile.join("models");
+    fs::create_dir(&providers)?;
+    fs::create_dir(&models)?;
+    fs::write(
+        profile.join("config.toml"),
+        format!("default_provider = {DEFAULT_PROVIDER:?}\ndefault_model = {DEFAULT_MODEL:?}\n"),
+    )?;
+    for (model, provider) in [
+        (PERSONAL_MODEL, PERSONAL_PROVIDER),
+        (DEFAULT_MODEL, DEFAULT_PROVIDER),
+    ] {
+        fs::write(
+            models.join(format!("{model}.toml")),
+            format!("id = {model:?}\nprovider = {provider:?}\ncontext_window = 32768\n"),
+        )?;
+    }
+    let personal = providers.join(format!("{PERSONAL_PROVIDER}.toml"));
+    write_provider(&personal, PERSONAL_PROVIDER, PINNED_ENDPOINT)?;
+    write_provider(
+        &providers.join(format!("{DEFAULT_PROVIDER}.toml")),
+        DEFAULT_PROVIDER,
+        "http://127.0.0.1:39103/v1",
+    )?;
+    Ok(personal)
+}
+
+pub(super) fn write_provider(path: &Path, provider: &str, endpoint: &str) -> std::io::Result<()> {
+    fs::write(
+        path,
+        format!(
+            "name = {provider:?}\napi = \"openai-chat\"\nbase_url = {endpoint:?}\nauth_header = \"none\"\nenabled = true\n"
+        ),
+    )
+}
+
+fn invoke(home: &Path, device: &str, action: &[&str]) -> Result<Value, String> {
+    invoke_for_instance(home, device, INSTANCE, action)
+}
+
+fn invoke_for_instance(
+    home: &Path,
+    device: &str,
+    instance: &str,
+    action: &[&str],
+) -> Result<Value, String> {
+    let mut arguments = vec![
+        "harw",
+        "--home",
+        home.to_str().ok_or("fixture home is not UTF-8")?,
+        "uia",
+        "cycle-personal",
+        "--device",
+        device,
+        "--instance",
+        instance,
+    ];
+    arguments.extend_from_slice(action);
+    let cli = Cli::try_parse_from(arguments).map_err(|error| error.to_string())?;
+    let Some(Command::Uia {
+        action: UiaAction::CyclePersonal(args),
+    }) = cli.command
+    else {
+        return Err("fixture command did not resolve to the Personal UIA cycle".into());
+    };
+    run_json(&cli.global, args)
+}
+
+pub(super) fn synthetic_key(seed: u8) -> TestResult<Vec<u8>> {
+    let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[seed; 32])
+        .map_err(|_| "could not generate synthetic public key")?;
+    Ok(pair.public_key().as_ref().to_vec())
+}
+
+pub(super) fn serve_public_key(socket: &Path, key: Vec<u8>) -> TestResult<tokio::runtime::Runtime> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let listener = {
+        let _entered = runtime.enter();
+        tokio::net::UnixListener::bind(socket)?
+    };
+    let path = format!("/v1/keys/harw.node-identity/{COORDINATOR}/public");
+    let key = Bytes::from(key);
+    runtime.spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let key = key.clone();
+            let path = path.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |request: http::Request<hyper::body::Incoming>| {
+                    let body =
+                        if request.method() == http::Method::GET && request.uri().path() == path {
+                            Some(key.clone())
+                        } else {
+                            None
+                        };
+                    async move {
+                        let status = if body.is_some() {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::NOT_FOUND
+                        };
+                        http::Response::builder()
+                            .status(status)
+                            .header("content-type", "application/octet-stream")
+                            .body(Full::new(body.unwrap_or_default()))
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    Ok(runtime)
+}
+
+fn private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(contents)
+}
+
+pub(super) fn enroll_fixture(
+    remote: &Path,
+    tenant: &TenantId,
+) -> TestResult<std::sync::Arc<Registry>> {
+    let mut pins = String::new();
+    let mut members = Vec::new();
+    for (name, seed, revision) in [(ORIGIN, 31, 1), (OTHER_DEVICE, 32, 2)] {
+        let node = NodeId::try_from_str(name)?;
+        let device = DeviceId::try_from_str(name)?;
+        let public = synthetic_key(seed)?;
+        let fingerprint = node_key_fingerprint(&public).ok_or("fixture device pin unavailable")?;
+        let hex = public
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        pins.push_str(&format!("{node}|{hex}\n"));
+        DeviceRegistry::new(remote).enroll(&DeviceRecord {
+            node_id: node.clone(),
+            device: device.clone(),
+            tenant: tenant.clone(),
+            tier: PermissionTier::Owner,
+            revoked: false,
+            approve_optin: false,
+            label: name.to_owned(),
+        })?;
+        members.push(json!({
+            "user": OWNER,
+            "device": {"device": device, "node": node, "tenant": tenant, "fingerprint": fingerprint},
+            "issued_revision": revision,
+            "revoked_revision": null,
+        }));
+    }
+    private_file(&remote.join(PEERS_FILE), pins.as_bytes())?;
+    private_file(&remote.join("user-device-membership-v1.lock"), b"")?;
+    private_file(
+        &remote.join("user-device-membership-v1.json"),
+        &serde_json::to_vec(&json!({
+            "version": 1, "revision": members.len(), "bindings": members,
+        }))?,
+    )?;
+    Ok(std::sync::Arc::new(Registry::open(remote.to_path_buf())?))
+}
+
+pub(super) fn publish_catalog(
+    remote: &Path,
+    tenant: &TenantId,
+    key: &[u8],
+) -> TestResult<PersonalUiaRecord> {
+    let node = NodeId::try_from_str(COORDINATOR)?;
+    let fingerprint = node_key_fingerprint(key).ok_or("fixture coordinator pin unavailable")?;
+    let record = PersonalUiaRecord {
+        instance: AssistantInstanceKey {
+            scope: AssistantScope {
+                issuer: node.clone(),
+                issuer_key_fingerprint: fingerprint,
+                tenant: tenant.clone(),
+                user_id: OWNER.to_owned(),
+            },
+            instance_id: AssistantInstanceId::parse(INSTANCE)?,
+        },
+        coordinator_node: node,
+        coordinator_key: fingerprint,
+        canonical_session: SessionId::new(),
+        definition: DefinitionRef {
+            id: "harwness.agent.fixture-uia@1".into(),
+            revision: NonZeroU64::MIN,
+            digest: ContentDigest::of(b"installed fixture definition"),
+        },
+        config_revision: NonZeroU64::MIN,
+        model_route: Some(PersonalUiaModelRoute {
+            provider: ProviderId::try_from_str(PERSONAL_PROVIDER)?,
+            model: ModelId::try_from_str(PERSONAL_MODEL)?,
+        }),
+    };
+    PersonalUiaCatalog::open(&remote.join(STORE).join("catalog"))?
+        .compare_and_set(None, &record)?;
+    private_file(
+        &remote.join(CONFIG_FILE),
+        &serde_json::to_vec(&Config {
+            version: 1,
+            owner: record.instance.scope.clone(),
+            instance: record.instance.instance_id.clone(),
+        })?,
+    )?;
+    Ok(record)
+}
+
+pub(super) fn write_completed_turn(
+    state: &Path,
+    record: &PersonalUiaRecord,
+    instance: AssistantInstanceRef,
+    member: &VerifiedUserMembership,
+) -> TestResult<AssistantOwnerWorkReference> {
+    let request = ItemId::try_from_str("fixture-client-request")?;
+    let caller = ClientIdentity {
+        principal: Principal::trusted_ingress(
+            PrincipalKind::Human,
+            format!("device:{}", member.device),
+            IngressSurface::Gateway,
+            PermissionTier::Owner,
+        ),
+        tenant: Some(member.tenant.clone()),
+        caps: ClientCaps::NONE,
+        device: Some(member.device.clone()),
+        authenticated_node: Some(member.node.clone()),
+        authenticated_key_fingerprint: Some(member.key_fingerprint),
+        actor: ApprovalActor::Operator {
+            id: member.user_id.clone(),
+        },
+        label: "fixture origin".into(),
+        zone: TrustZone::Remote,
+        strength: AuthStrength::MutualTls,
+        connection: ConnectionId(1),
+        agent: None,
+    };
+    let user = canonical_persistent_uia_user_message_id(&record.instance, &caller, &request)?;
+    let assistant = ItemId::try_from_str("fixture-final-reply")?;
+    let text_digest = ContentDigest::of(OBJECTIVE.as_bytes());
+    let user_item = TurnItem::UserMessage(UserMessageItem {
+        id: user.clone(),
+        content: vec![ContentPart::Text {
+            text: OBJECTIVE.into(),
+        }],
+        files: Vec::new(),
+        file_context: String::new(),
+    });
+    let reply_item = TurnItem::AssistantMessage(AssistantMessageItem {
+        id: assistant.clone(),
+        content: vec![ContentPart::Text {
+            text: "I can review that file.".into(),
+        }],
+        phase: Some(MessagePhase::FinalAnswer),
+    });
+    // Seed a completed persisted turn from the v1 transcript format so this
+    // test can exercise the production verifier without a Tor connection.
+    let rows = [
+        (RecordKind::Item, serde_json::to_value(user_item)?),
+        (RecordKind::Item, serde_json::to_value(reply_item)?),
+        (
+            RecordKind::Lifecycle,
+            json!({
+                "marker": "personal_uia_submit_complete", "version": 1,
+                "config_revision": record.config_revision, "user_sequence": 0,
+                "user_message": user, "assistant_message": assistant, "text_digest": text_digest,
+            }),
+        ),
+    ];
+    let store = TranscriptStore::new(&state.join("transcripts"));
+    for (sequence, (kind, payload)) in rows.into_iter().enumerate() {
+        let snapshot = (sequence != 0)
+            .then(|| store.snapshot_reader(&record.canonical_session, 32 * 1024))
+            .transpose()?;
+        store.append_after_snapshot(
+            &TranscriptRecord {
+                session_id: record.canonical_session.clone(),
+                thread: ThreadRef::try_from_str(record.canonical_session.as_str())?,
+                sequence: sequence as u64,
+                recorded_at: Timestamp::now(),
+                kind,
+                payload,
+            },
+            snapshot.as_ref(),
+        )?;
+    }
+    Ok(AssistantOwnerWorkReference {
+        version: AssistantOwnerWorkReference::VERSION,
+        instance,
+        config_revision: record.config_revision,
+        client_request_id: request,
+        user_message: user,
+        assistant_message: assistant,
+        text_digest,
+    })
+}

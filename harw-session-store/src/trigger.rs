@@ -18,7 +18,7 @@ use crate::durability::sync_parent_directory;
 use crate::{JobStore, SessionStoreError};
 
 mod status;
-pub use status::TriggerJobStatus;
+pub use status::{TriggerJobStatus, TriggerPendingAdmission};
 
 const OUTBOX: &str = "admission";
 
@@ -175,14 +175,37 @@ impl TriggerAdmissionStore {
 
     /// Creates the first revision without overwriting an existing trigger.
     pub fn create(&self, schedule: &TriggerSchedule) -> TriggerStoreResult<()> {
-        if !schedule.valid() || schedule.fence.trigger_revision != 1 {
+        self.create_schedule(schedule, false)
+    }
+
+    /// Create an initial schedule or verify the exact current schedule under
+    /// the same lock. This never updates or resurrects an existing revision.
+    pub fn create_or_verify(&self, schedule: &TriggerSchedule) -> TriggerStoreResult<()> {
+        self.create_schedule(schedule, true)
+    }
+
+    fn create_schedule(
+        &self,
+        schedule: &TriggerSchedule,
+        verify_existing: bool,
+    ) -> TriggerStoreResult<()> {
+        if !schedule.valid() || (!verify_existing && schedule.fence.trigger_revision != 1) {
             return Err(TriggerStoreError::InvalidSchedule);
         }
         let store = RecordStore::create_ambient(&self.root)?;
         let id = schedule.key.storage_key();
         let _lock = store.lock(&id)?;
-        if load(&store, &schedule.key, &id)?.is_some() {
-            return Err(TriggerStoreError::AlreadyExists);
+        if let Some(record) = load(&store, &schedule.key, &id)? {
+            return if !verify_existing {
+                Err(TriggerStoreError::AlreadyExists)
+            } else if &record.schedule == schedule {
+                Ok(())
+            } else {
+                Err(TriggerStoreError::Stale)
+            };
+        }
+        if schedule.fence.trigger_revision != 1 {
+            return Err(TriggerStoreError::InvalidSchedule);
         }
         sync_directory_entry(&self.root)?;
         save(

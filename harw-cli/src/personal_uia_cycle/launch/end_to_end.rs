@@ -1,0 +1,662 @@
+//! Exercise the durable worker and optionally the real detached CLI process.
+
+use std::{
+    cell::{Cell, RefCell},
+    fs::{self, DirBuilder},
+    net::SocketAddr,
+    num::NonZeroU64,
+    os::unix::fs::DirBuilderExt as _,
+    process::{Command, Stdio},
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    time::{Duration, Instant},
+};
+
+use clap::Parser as _;
+use harw_job_runtime::JobOutcome;
+use harw_protocol::uia::AssistantCapability;
+use harw_session_host::{record::RecordStore as HostRecords, uia_grants::PersonalUiaGrantStore};
+use harw_session_store::JobListQuery;
+use harw_types::{DeviceId, TenantId};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::{
+    body::{Bytes, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::{
+    cli::{Cli, Command as CliCommand, UiaAction},
+    personal_uia_cycle::{
+        instance,
+        integration_tests::{
+            COORDINATOR, OBJECTIVE, ORIGIN, PERSONAL_MODEL, PERSONAL_PROVIDER, enroll_fixture,
+            publish_catalog, serve_public_key, synthetic_key, write_completed_turn, write_provider,
+        },
+        run_json_with_launcher,
+    },
+    personal_uia_provision::{STORE, open_private},
+    session_serve::STATE_DIR_NAME,
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const PROCESS_PROFILE: &str = "detached-fixture-profile";
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
+const TRIGGER: &str = "detached-fixture";
+const README: &str = "# Fixture\n\n## Usage\n\nfixture-file-excerpt-4711\n";
+
+#[test]
+fn detached_personal_cycle_consumes_one_ticket_and_persists_verified_completion() -> TestResult {
+    run_fixture(None)
+}
+
+#[test]
+#[ignore = "requires an explicit path to the separately built Linux harw CLI with onion"]
+fn real_detached_cli_survives_submit_process_exit() -> TestResult {
+    let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
+        .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
+    run_fixture(Some(&PathBuf::from(binary).canonicalize()?))
+}
+
+fn run_fixture(binary: Option<&Path>) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let profile_name = if binary.is_some() {
+        PROCESS_PROFILE.to_owned()
+    } else {
+        harw_home::active_profile_name(&home)
+    };
+    let profile = harw_home::profile_dir(&home, &profile_name)?;
+    let remote = profile.join(STATE_DIR_NAME).join("remote");
+    let state = remote.join(STORE);
+    for path in [
+        state.join("catalog"),
+        state.join("transcripts"),
+        state.join("grants"),
+        remote.join("host"),
+        profile.join("providers"),
+        profile.join("models"),
+    ] {
+        DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    }
+    let socket = root.path().join("public-key.sock");
+    let public_key = synthetic_key(30)?;
+    let authhub = serve_public_key(&socket, public_key.clone())?;
+    let running_work = Arc::new(OnceLock::new());
+    let host_root = remote.join("host");
+    let (release_first_reply, first_reply_gate) =
+        binary.map(|_| tokio::sync::oneshot::channel()).unzip();
+    let (address, requests) = serve_script(
+        &authhub,
+        Arc::clone(&running_work),
+        host_root.clone(),
+        profile.clone(),
+        first_reply_gate,
+    )?;
+
+    // Only the reviewed catalog route is configured to answer the cycle.
+    fs::write(
+        home.join("config.toml"),
+        format!(
+            "[session_listener]\nenabled = true\nonion = true\nonion_only = true\nnode_id = {COORDINATOR:?}\n\n[infrastructure]\nauth_socket = {:?}\n",
+            socket.to_str().ok_or("test socket must use UTF-8")?,
+        ),
+    )?;
+    write_provider(
+        &profile
+            .join("providers")
+            .join(format!("{PERSONAL_PROVIDER}.toml")),
+        PERSONAL_PROVIDER,
+        &format!("http://{address}/v1"),
+    )?;
+    fs::write(
+        profile
+            .join("models")
+            .join(format!("{PERSONAL_MODEL}.toml")),
+        format!(
+            "id = {PERSONAL_MODEL:?}\nprovider = {PERSONAL_PROVIDER:?}\ncontext_window = 32768\n"
+        ),
+    )?;
+
+    let tenant = TenantId::try_from_str("detached-fixture-tenant")?;
+    let registry = enroll_fixture(&remote, &tenant)?;
+    let origin = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
+    let record = publish_catalog(&remote, &tenant, &public_key)?;
+    let records = HostRecords::new(&host_root);
+    let epoch = NonZeroU64::new(records.next_epoch()?).ok_or("fixture epoch must be nonzero")?;
+    let instance = instance(&record, epoch);
+    let grants = PersonalUiaGrantStore::from_directory(
+        open_private(&state.join("grants"))?,
+        instance.clone(),
+        registry,
+    )?;
+    let now = Timestamp::now();
+    let expiry = now.checked_add(SignedDuration::from_secs(3600))?;
+    grants.grant(
+        &origin,
+        None,
+        expiry,
+        &[
+            AssistantCapability::Discover,
+            AssistantCapability::ReadConversation,
+            AssistantCapability::SendMessage,
+            AssistantCapability::ObserveActivity,
+        ],
+    )?;
+
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace)?;
+    let workspace = workspace.canonicalize()?;
+    let readme = workspace.join("README.md");
+    fs::write(&readme, README)?;
+    let mut permissions = fs::metadata(&readme)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&readme, permissions)?;
+    harw_home::trust::trust_project(&home, &workspace)?;
+    let document = root.path().join("completed-turn.json");
+    fs::write(
+        &document,
+        write_completed_turn(&state, &record, instance, &origin)?.encode_document()?,
+    )?;
+    let spec = root.path().join("read-only-cycle.json");
+    fs::write(
+        &spec,
+        serde_json::to_vec(&json!({
+            "trigger_id": TRIGGER,
+            "workspace": workspace,
+            "due_at": now.checked_sub(SignedDuration::from_secs(60))?,
+            "expires_at": expiry,
+            "token_budget": 2048,
+            "cycle": {
+                "schema_version": 1,
+                "objective": OBJECTIVE,
+                "read_targets": {"readme": "README.md"},
+                "acceptance": {"heading": {"target": "readme", "must_contain": ["## Usage"]}},
+                "limits": {
+                    "max_transitions": 8, "max_chain_depth": 0, "max_spawn_depth": 0,
+                    "max_parallel_segments": 1, "max_stall_transitions": 2,
+                },
+            },
+        }))?,
+    )?;
+    let document = document.to_str().ok_or("test document must use UTF-8")?;
+    let spec = spec.to_str().ok_or("test spec must use UTF-8")?;
+    let submit = ["submit", "--source", document, "--spec", spec];
+    let ticket = RefCell::new(None);
+    let launch = |home: &Path,
+                  target: &Target,
+                  jobs: &JobStore,
+                  trigger: &WorkId,
+                  work: &WorkId,
+                  explicit: bool| {
+        start_with_spawner(
+            home,
+            target,
+            jobs,
+            trigger,
+            work,
+            explicit,
+            |_home, actual_profile, cwd, actual_work, nonce| {
+                assert_eq!(actual_profile, profile_name);
+                assert_eq!(cwd, workspace);
+                assert_eq!(actual_work, work);
+                assert!(ticket.replace(Some(nonce)).is_none());
+                Ok(())
+            },
+        )
+    };
+    let cli = |action: &[&str]| {
+        if let Some(binary) = binary {
+            invoke_process(binary, &home, action)
+        } else {
+            invoke(&home, action, launch).map_err(Into::into)
+        }
+    };
+    let preview = cli(&submit)?;
+    assert_eq!(preview["state"], "preview");
+    assert!(ticket.borrow().is_none());
+    let work = WorkId::try_from_str(
+        preview["work_id"]
+            .as_str()
+            .ok_or("missing preview work ID")?,
+    )?;
+    running_work
+        .set(work.clone())
+        .map_err(|_| "fixture work ID already set")?;
+    let confirmation = preview["confirmation"]
+        .as_str()
+        .ok_or("missing preview confirmation")?;
+    let confirmed = [
+        "submit",
+        "--source",
+        document,
+        "--spec",
+        spec,
+        "--confirm",
+        confirmation,
+    ];
+    let jobs = JobStore::new(&profile);
+    let mut worker_proc = None;
+    let mut seen = Vec::new();
+    if let Some(release) = release_first_reply {
+        let binary = binary.ok_or("missing process fixture binary")?;
+        assert!(!attempt_worker_without_ticket(binary, &home, &workspace, &work)?.success());
+        assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+        // output() has reaped the submit CLI before returning its receipt.
+        assert_eq!(cli(&confirmed)?["launch"], "requested");
+        seen.push(requests.recv_timeout(PROCESS_TIMEOUT)?);
+        worker_proc = Some(detached_worker(&home, &work)?);
+        let running = jobs.get(&work)?;
+        assert_eq!(running.job.state, JobState::Running);
+        assert!(running.lease.is_some());
+        release
+            .send(())
+            .map_err(|_| "worker's loopback request was dropped")?;
+        wait_for_completion(&jobs, &work)?;
+    } else {
+        assert_eq!(cli(&confirmed)?["launch"], "requested");
+        let original_ticket = ticket.take().ok_or("no worker launch was requested")?;
+
+        let home = home.canonicalize()?;
+        let launch_records = launch_store(&jobs)?;
+        let ready = jobs.get(&work)?;
+        assert_eq!(ready.job.state, JobState::Ready);
+        assert_eq!(ready.lease_epoch, 0);
+        let armed = read_state(&launch_records, &work)?.ok_or("missing launch record")?;
+        assert_eq!(
+            armed.phase,
+            Phase::Armed {
+                ticket: ticket_digest(&original_ticket)
+            }
+        );
+        assert!(
+            run_detached_in_scope(
+                home.clone(),
+                workspace.clone(),
+                work.clone(),
+                ContentDigest::of(b"wrong ticket"),
+            )
+            .is_err()
+        );
+        assert!(
+            run_detached_in_scope(home.clone(), home.clone(), work.clone(), original_ticket)
+                .is_err()
+        );
+        assert_eq!(jobs.get(&work)?, ready);
+        assert_eq!(read_state(&launch_records, &work)?.as_ref(), Some(&armed));
+        assert!(requests.try_recv().is_err());
+
+        // Observe the lost launch acknowledgement without modifying the original
+        // ticket. A separate explicit launch can fence the delayed child.
+        let lookup = invoke(
+            &home,
+            &["recover", "--trigger", TRIGGER, "--work", work.as_str()],
+            launch,
+        )?;
+        assert_eq!(lookup["activity"]["work_id"], work.as_str());
+        assert!(ticket.borrow().is_none());
+        assert_eq!(read_state(&launch_records, &work)?.as_ref(), Some(&armed));
+        assert_eq!(
+            invoke(
+                &home,
+                &["launch", "--trigger", TRIGGER, "--work", work.as_str()],
+                launch,
+            )?["launch"],
+            "requested"
+        );
+        let replacement = ticket.take().ok_or("no replacement was launched")?;
+        assert_ne!(replacement, original_ticket);
+        assert!(
+            run_detached_in_scope(
+                home.clone(),
+                workspace.clone(),
+                work.clone(),
+                original_ticket
+            )
+            .is_err()
+        );
+        assert_eq!(jobs.get(&work)?, ready);
+        assert!(requests.try_recv().is_err());
+
+        run_detached_in_scope(home.clone(), workspace.clone(), work.clone(), replacement)?;
+        assert!(run_detached_in_scope(home, workspace.clone(), work.clone(), replacement).is_err());
+    }
+    assert_eq!(records.durable_epoch()?.get(), epoch.get() + 1);
+    let completed = jobs.get(&work)?;
+    assert_eq!(completed.job.attempts, 1);
+    assert!(completed.lease.is_none());
+    assert_eq!(completed.lease_epoch, 1);
+    let completion = completed
+        .completion
+        .as_ref()
+        .ok_or("missing durable cycle completion")?;
+    let JobOutcome::Succeeded { result } = &completion.outcome else {
+        return Err(format!(
+            "durable completion: {:?}; model requests: {:?}",
+            completion.outcome,
+            requests.try_iter().collect::<Vec<_>>()
+        )
+        .into());
+    };
+    assert_eq!(completed.job.state, JobState::Completed);
+    assert_eq!(result["terminal"], "completion_proposed");
+    assert_eq!(result["requires_owner_acceptance"], true);
+    assert_eq!(
+        read_state(&launch_store(&jobs)?, &work)?
+            .ok_or("launch record disappeared")?
+            .phase,
+        Phase::Consumed
+    );
+
+    let recover = ["recover", "--trigger", TRIGGER, "--work", work.as_str()];
+    let observed = if let Some(binary) = binary {
+        let worker_proc = worker_proc.ok_or("detached worker was not observed")?;
+        wait_for_worker_exit(&worker_proc)?;
+        assert!(!attempt_worker_without_ticket(binary, &home, &workspace, &work)?.success());
+        invoke_process(binary, &home, &recover)?
+    } else {
+        let recover_called_launcher = Cell::new(false);
+        let observed = invoke(&home, &recover, |_, _, _, _, _, _| {
+            recover_called_launcher.set(true);
+            Ok(LaunchOutcome::NotRequested)
+        })?;
+        assert!(!recover_called_launcher.get());
+        observed
+    };
+    assert_eq!(observed["result"]["attempt_epoch"], completed.lease_epoch);
+    assert_eq!(observed["result"]["verified_criteria"], 1);
+    assert_eq!(observed["result"]["requires_owner_acceptance"], true);
+    assert_eq!(jobs.get(&work)?, completed);
+    assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
+    assert_eq!(fs::read_to_string(readme)?, README);
+
+    seen.extend(requests.try_iter());
+    assert_eq!(seen.len(), 3);
+    assert!(
+        seen.iter()
+            .all(|request| request["model"] == PERSONAL_MODEL)
+    );
+    assert!(!seen[0].to_string().contains("fixture-file-excerpt-4711"));
+    assert!(seen[1].to_string().contains("fixture-file-excerpt-4711"));
+    Ok(())
+}
+
+fn invoke(
+    home: &Path,
+    action: &[&str],
+    launch: impl Fn(
+        &Path,
+        &Target,
+        &JobStore,
+        &WorkId,
+        &WorkId,
+        bool,
+    ) -> Result<LaunchOutcome, HostError>,
+) -> Result<Value, String> {
+    let mut arguments = vec![
+        "harw",
+        "--home",
+        home.to_str().ok_or("fixture home must use UTF-8")?,
+        "uia",
+        "cycle-personal",
+        "--device",
+        ORIGIN,
+    ];
+    arguments.extend_from_slice(action);
+    let cli = Cli::try_parse_from(arguments).map_err(|error| error.to_string())?;
+    let Some(CliCommand::Uia {
+        action: UiaAction::CyclePersonal(args),
+    }) = cli.command
+    else {
+        return Err("fixture command did not resolve to the Personal UIA cycle".into());
+    };
+    run_json_with_launcher(&cli.global, args, launch)
+}
+
+fn serve_script(
+    runtime: &tokio::runtime::Runtime,
+    running_work: Arc<OnceLock<WorkId>>,
+    host_root: PathBuf,
+    profile: PathBuf,
+    first_reply_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> TestResult<(SocketAddr, Receiver<Value>)> {
+    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let address = listener.local_addr()?;
+    let (sender, receiver) = mpsc::sync_channel(8);
+    runtime.spawn(async move {
+        let request_count = AtomicUsize::new(0);
+        let first_reply_gate = tokio::sync::Mutex::new(first_reply_gate);
+        while let Ok((stream, _)) = listener.accept().await {
+            let service = service_fn(|request| {
+                script_reply(
+                    request,
+                    &sender,
+                    &request_count,
+                    &first_reply_gate,
+                    &running_work,
+                    &host_root,
+                    &profile,
+                )
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        }
+    });
+    Ok((address, receiver))
+}
+
+async fn script_reply(
+    request: Request<Incoming>,
+    sender: &SyncSender<Value>,
+    request_count: &AtomicUsize,
+    first_reply_gate: &tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    running_work: &OnceLock<WorkId>,
+    host_root: &Path,
+    profile: &Path,
+) -> Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    if request.method() != Method::POST
+        || request.uri().path() != "/v1/chat/completions"
+        || request.headers().contains_key(http::header::AUTHORIZATION)
+    {
+        return Ok(Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Full::new(Bytes::new()))?);
+    }
+    let body = Limited::new(request.into_body(), 512 * 1024)
+        .collect()
+        .await?
+        .to_bytes();
+    let value: Value = serde_json::from_slice(&body)?;
+    if value["model"] != PERSONAL_MODEL || value["stream"] == true {
+        return Ok(Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Full::new(Bytes::new()))?);
+    }
+    sender.try_send(value)?;
+    let proposal = match request_count.fetch_add(1, Ordering::Relaxed) {
+        0 => {
+            if let Some(gate) = first_reply_gate.lock().await.take() {
+                tokio::time::timeout(PROCESS_TIMEOUT, gate).await??;
+            }
+            let work = running_work.get().ok_or("fixture Work ID missing")?.clone();
+            let profile = profile.to_owned();
+            let host_root = host_root.to_owned();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    let job = JobStore::new(&profile)
+                        .get(&work)
+                        .map_err(|error| error.to_string())?;
+                    if job.lease.is_none() || job.lease_epoch != 1 || job.job.attempts != 1 {
+                        return Err("fixture request had no original live claim".into());
+                    }
+                    HostRecords::new(&host_root)
+                        .next_epoch()
+                        .map_err(|error| error.to_string())?;
+                    Ok(())
+                }),
+            )
+            .await???;
+            json!({"kind": "advance", "segments": [{"kind": "read", "target": "readme"}]})
+        }
+        1 => {
+            let work = running_work.get().ok_or("fixture Work ID missing")?;
+            json!({"kind": "verify", "evidence_id": format!("{work}-0:readme")})
+        }
+        2 => json!({"kind": "complete"}),
+        _ => {
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::new()))?);
+        }
+    };
+    let body = json!({
+        "id": "cycle-script", "object": "chat.completion", "created": 1, "model": PERSONAL_MODEL,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": proposal.to_string()}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 12, "total_tokens": 24},
+    });
+    Ok(Response::builder()
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::CONNECTION, "close")
+        .body(Full::new(Bytes::from(body.to_string())))?)
+}
+
+fn isolated_process(binary: &Path, home: &Path) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("HARW_HOME", home.join("unselected"))
+        .env("HARW_PROFILE", "unselected")
+        .current_dir(home)
+        .arg("--home")
+        .arg(home)
+        .args(["--profile", PROCESS_PROFILE])
+        .stdin(Stdio::null());
+    command
+}
+
+fn invoke_process(binary: &Path, home: &Path, action: &[&str]) -> TestResult<Value> {
+    let output = isolated_process(binary, home)
+        .env(LOCAL_CYCLE_TICKET, "inherited-invalid-placeholder")
+        .args(["--json", "uia", "cycle-personal", "--device", ORIGIN])
+        .args(action)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "CLI {:?} failed: {}",
+            action.first(),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn attempt_worker_without_ticket(
+    binary: &Path,
+    home: &Path,
+    cwd: &Path,
+    work: &WorkId,
+) -> TestResult<std::process::ExitStatus> {
+    Ok(isolated_process(binary, home)
+        .current_dir(cwd)
+        .args(["__local-intent-cycle", work.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?)
+}
+
+fn detached_worker(home: &Path, work: &WorkId) -> TestResult<PathBuf> {
+    let home = home.canonicalize()?;
+    let expected = [
+        b"--home".as_slice(),
+        home.as_os_str().as_encoded_bytes(),
+        b"--profile",
+        PROCESS_PROFILE.as_bytes(),
+        b"__local-intent-cycle",
+        work.as_str().as_bytes(),
+        b"",
+    ];
+    let mut found = None;
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let dir = entry.path();
+        let Ok(cmdline) = fs::read(dir.join("cmdline")) else {
+            continue;
+        };
+        if !cmdline.split(|byte| *byte == 0).skip(1).eq(expected) {
+            continue;
+        }
+        let status = fs::read_to_string(dir.join("status"))?;
+        let group = proc_field(&status, "NSpgid:")
+            .and_then(|value| value.split_ascii_whitespace().last())
+            .ok_or("kernel did not report process group")?
+            .parse::<u32>()?;
+        assert_eq!(
+            group, pid,
+            "detached worker must lead its own process group"
+        );
+        assert!(
+            found.replace(dir).is_none(),
+            "multiple exact workers are running"
+        );
+    }
+    found.ok_or_else(|| "no exact detached worker was found in /proc".into())
+}
+
+fn proc_field<'a>(status: &'a str, label: &str) -> Option<&'a str> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(label))
+        .map(str::trim)
+}
+
+fn wait_for_completion(jobs: &JobStore, work: &WorkId) -> TestResult {
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    loop {
+        let record = jobs.get(work)?;
+        if record.completion.is_some() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                format!("detached job did not finish, state: {:?}", record.job.state).into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_worker_exit(worker: &Path) -> TestResult {
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    loop {
+        match fs::read_to_string(worker.join("status")) {
+            Ok(status)
+                if proc_field(&status, "State:").is_some_and(|state| state.starts_with('Z')) =>
+            {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        if Instant::now() >= deadline {
+            return Err("detached worker did not exit after durable completion".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}

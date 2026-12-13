@@ -22,6 +22,12 @@ pub struct AssistantSubmitHorizon {
 }
 
 impl AssistantSubmitHorizon {
+    /// Exact authenticated instance whose private history was checked.
+    #[must_use]
+    pub fn instance(&self) -> &harw_protocol::uia::AssistantInstanceRef {
+        self.admission.instance()
+    }
+
     fn cursor(&self) -> Cursor {
         Cursor { generation: 0, durable: self.horizon.head, live: 0 }
     }
@@ -65,7 +71,7 @@ impl HostConnection {
     ) -> Result<Cursor, HostError> {
         self.revalidate_persistent_uia(&horizon.admission).await?;
         let mount = self.persistent_uia_authority(AssistantCapability::ReadConversation)?
-            .writer.get().cloned().ok_or_else(unavailable)?;
+            .writer_for(horizon.instance()).cloned().ok_or_else(unavailable)?;
         let proof = horizon.clone();
         let permit = reader_permit()?;
         tokio::task::spawn_blocking(move || {
@@ -89,7 +95,7 @@ impl HostConnection {
             return Err(HostError::Revoked);
         }
         let mount = self.persistent_uia_authority(AssistantCapability::SendMessage)?
-            .writer.get().cloned().ok_or_else(unavailable)?;
+            .writer_for(admission.instance()).cloned().ok_or_else(unavailable)?;
         let _permit = reader_permit()?;
         let snapshot = horizon.check(&mount)?;
         self.acquire_personal_writer(admission, target, WriterHorizon::VerifiedSnapshot(snapshot))

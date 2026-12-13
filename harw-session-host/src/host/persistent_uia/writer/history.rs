@@ -132,8 +132,7 @@ impl HostConnection {
         }
         let mount = self
             .persistent_uia_authority(capability)?
-            .writer
-            .get()
+            .writer_for(admission.instance())
             .cloned()
             .ok_or_else(unavailable)?;
         let instance = admission.instance.clone();
@@ -186,8 +185,7 @@ impl HostConnection {
         self.revalidate_persistent_uia(admission).await?;
         let mount = self
             .persistent_uia_authority(AssistantCapability::ReadConversation)?
-            .writer
-            .get()
+            .writer_for(admission.instance())
             .cloned()
             .ok_or_else(unavailable)?;
         let instance = admission.instance.clone();

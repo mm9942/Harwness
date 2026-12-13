@@ -1,0 +1,90 @@
+//! Redacted read-only status for one explicitly identified trigger occurrence.
+
+use std::num::{NonZeroU32, NonZeroU64};
+
+use harw_types::WorkId;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use super::{AssistantInstanceRef, UiaProtocolError, scope_id};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantJobStatusRequest {
+    pub instance: AssistantInstanceRef,
+    pub config_revision: NonZeroU64,
+    pub trigger_id: WorkId,
+    pub work_id: WorkId,
+}
+
+impl AssistantJobStatusRequest {
+    pub fn validate(&self) -> Result<(), UiaProtocolError> {
+        self.instance.validate()?;
+        if !scope_id(self.trigger_id.as_str()) || !scope_id(self.work_id.as_str()) {
+            return Err(UiaProtocolError::Activity);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantJobState {
+    Pending,
+    Ready,
+    Running,
+    Blocked,
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+/// Redacted evidence of the final attempt of a read-only cycle. A completed
+/// cycle proposes completion. It cannot itself mark the owner's goal achieved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantCycleResult {
+    pub attempt_epoch: NonZeroU64,
+    pub sequence: NonZeroU64,
+    pub verified_criteria: NonZeroU32,
+    pub requires_owner_acceptance: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantJobStatusReply {
+    pub instance: AssistantInstanceRef,
+    pub config_revision: NonZeroU64,
+    pub trigger_id: WorkId,
+    pub work_id: WorkId,
+    pub job_revision: u64,
+    pub state: AssistantJobState,
+    pub updated_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<AssistantCycleResult>,
+}
+
+impl AssistantJobStatusReply {
+    /// Validate that the response describes the exact request on this visit.
+    pub fn validate_for(
+        &self,
+        request: &AssistantJobStatusRequest,
+    ) -> Result<(), UiaProtocolError> {
+        request.validate()?;
+        if self.instance != request.instance
+            || self.config_revision != request.config_revision
+            || self.trigger_id != request.trigger_id
+            || self.work_id != request.work_id
+            || self.result.is_some_and(|result| {
+                self.state != AssistantJobState::Completed
+                    || !result.requires_owner_acceptance
+                    || result.verified_criteria.get() > 32
+                    || self.job_revision == 0
+            })
+        {
+            return Err(UiaProtocolError::Activity);
+        }
+        Ok(())
+    }
+}

@@ -638,6 +638,22 @@ impl MountedRollover {
             .map(crate::AssistantSubmitStatusConnection::new)
     }
 
+    /// Read one activity status on the current publication of this exact
+    /// signed Client enrollment, using a distinct OBSERVE-only visit.
+    pub async fn connect_assistant_activity(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantActivityConnection> {
+        self.connect_assistant(
+            crate::assistant_activity::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantActivityConnection::new)
+    }
+
     async fn connect_assistant(
         self: &Arc<Self>,
         options: ConnectOptions,

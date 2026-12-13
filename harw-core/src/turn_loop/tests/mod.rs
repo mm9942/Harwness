@@ -809,6 +809,74 @@ fn make_session(
     AgentSession::new(AgentRole::Assistant, None, registry, tx).with_activation(activation)
 }
 
+#[test]
+fn live_tool_capabilities_follow_alias_denials_and_source_retirement() -> TestResult {
+    use super::capabilities::tool_capabilities;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ScopedSource {
+        tools: Arc<StubToolProvider>,
+        live: AtomicBool,
+    }
+
+    impl ToolProvider for ScopedSource {
+        fn tools(&self) -> Vec<ToolSpec> {
+            self.tools.tools()
+        }
+
+        fn executor(&self, name: &ToolName) -> Option<Arc<dyn ToolExecutor>> {
+            (name.as_str() != "metadata_only")
+                .then(|| self.tools.executor(name))
+                .flatten()
+        }
+
+        fn activation_name(&self, name: &ToolName) -> Option<&str> {
+            (name.as_str() == "scoped_read").then_some("fs.read")
+        }
+
+        fn tool_source_is_current(&self) -> bool {
+            self.live.load(Ordering::Acquire)
+        }
+    }
+
+    let provider = Arc::new(ScopedSource {
+        tools: StubToolProvider::with_names(&["scoped_read", "metadata_only"]),
+        live: AtomicBool::new(true),
+    });
+    let alias = ToolName::new("scoped_read");
+    let original = ToolName::new("fs.read");
+    let mut session = make_session(provider.clone(), SessionActivation::new(ToolProfile::Full))
+        .with_spawn_context(test_spawn_context()?);
+    let allowed = tool_capabilities(&session).map_err(ctx("current tool capabilities"))?;
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(allowed[0].name, alias);
+    assert_eq!(allowed[0].canonical_name, original.as_str());
+    assert!(find_executor(&session, &alias).is_some());
+
+    session.activation_mut().disable_tool(original.clone());
+    assert!(
+        tool_capabilities(&session)
+            .map_err(ctx("canonical denial"))?
+            .is_empty()
+    );
+    assert!(find_executor(&session, &alias).is_none());
+    session.activation_mut().reset_tool(&original);
+    session.activation_mut().disable_tool(alias.clone());
+    assert!(
+        tool_capabilities(&session)
+            .map_err(ctx("alias denial"))?
+            .is_empty()
+    );
+    session.activation_mut().reset_tool(&alias);
+    provider.live.store(false, Ordering::Release);
+    assert!(
+        tool_capabilities(&session)
+            .map_err(ctx("retired provider"))?
+            .is_empty()
+    );
+    Ok(())
+}
+
 // ------------------------------------------------------------------
 // collect_tools filter tests
 // ------------------------------------------------------------------
@@ -7074,6 +7142,15 @@ fn registry_tool_wins_over_generated_handoff_definition() -> TestResult {
         .filter(|spec| spec.name() == "transfer_to_worker")
         .count();
     assert_eq!(handoffs, 1, "kein Duplikat neben dem Registry-Werkzeug");
+    let call = ToolCall {
+        id: Default::default(),
+        name: ToolName::new("transfer_to_worker"),
+        arguments: serde_json::json!({}),
+    };
+    let (handoff, result) = delegation_step(&session, &call);
+    assert!(handoff.is_none());
+    assert!(result.is_none());
+    assert!(find_executor(&session, &call.name).is_some());
     Ok(())
 }
 
@@ -7207,6 +7284,62 @@ impl AgentSpawner for CatalogSpawner {
 
 fn catalog_session(spawner: Arc<CatalogSpawner>) -> TestResult<AgentSession> {
     catalog_session_with_approval(spawner, None)
+}
+
+#[test]
+fn delegated_tool_capabilities_follow_the_current_planning_role_and_activation() -> TestResult {
+    use super::capabilities::tool_capabilities;
+    use crate::mode::InteractionMode;
+
+    let mut session = catalog_session(CatalogSpawner::new(analysis_catalog()))?;
+    let work = tool_capabilities(&session).map_err(ctx("delegation work catalog"))?;
+    assert!(work.iter().any(|entry| {
+        entry
+            .delegation_targets
+            .iter()
+            .any(|target| target.name == "executor")
+    }));
+    session.set_mode(InteractionMode::Plan);
+    let plan = tool_capabilities(&session).map_err(ctx("delegation planning catalog"))?;
+    assert!(plan.iter().all(|entry| {
+        !entry
+            .delegation_targets
+            .iter()
+            .any(|target| target.name == "executor")
+    }));
+    assert!(plan.iter().any(|entry| {
+        entry
+            .delegation_targets
+            .iter()
+            .any(|target| target.name == "explorer")
+    }));
+    session
+        .activation_mut()
+        .disable_tool(ToolName::new("transfer_to_explorer"));
+    let narrowed = tool_capabilities(&session).map_err(ctx("narrowed delegation catalog"))?;
+    assert!(narrowed.iter().all(|entry| {
+        !entry
+            .delegation_targets
+            .iter()
+            .any(|target| target.name == "explorer")
+    }));
+    for (name, arguments) in [
+        ("transfer_to_explorer", serde_json::json!({"task": "read"})),
+        (
+            AGENTS_DELEGATE_TOOL,
+            serde_json::json!({"agent": "explorer", "task": "read"}),
+        ),
+    ] {
+        let call = ToolCall {
+            id: Default::default(),
+            name: ToolName::new(name),
+            arguments,
+        };
+        let (handoff, result) = delegation_step(&session, &call);
+        assert!(handoff.is_none());
+        assert!(result.is_some_and(|result| !result.is_success()));
+    }
+    Ok(())
 }
 
 fn catalog_session_with_approval(

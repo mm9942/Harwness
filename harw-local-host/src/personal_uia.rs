@@ -26,6 +26,8 @@ use harw_session_host::{
 use harw_session_store::SessionStoreError;
 use harw_types::{ContentDigest, ItemId};
 
+pub use harw_runtime::personal_recall::PersonalRecallInput as PersonalForegroundRecall;
+
 /// A foreground message and the caller's last verified durable cursor.
 pub struct PersonalForegroundMessage {
     pub expected_head: Cursor,
@@ -63,11 +65,14 @@ pub async fn compose_personal_message(
 ) -> CoreResult<TurnOutcome> {
     compose_message(
         composer,
-        connection,
+        HostTurnAuthority {
+            connection,
+            horizon: None,
+            messages: None,
+            max_history_bytes,
+        },
         message,
         None,
-        None,
-        max_history_bytes,
         cancel,
     )
     .await
@@ -83,15 +88,44 @@ pub async fn compose_personal_message_with_horizon(
     max_history_bytes: NonZeroU64,
     cancel: CancelToken,
 ) -> CoreResult<Option<PersonalForegroundReceipt>> {
+    compose_personal_message_with_horizon_and_recall(
+        composer,
+        connection,
+        horizon,
+        message,
+        max_history_bytes,
+        cancel,
+        None,
+    )
+    .await
+}
+
+/// Compose one foreground turn with an optional, independently authorized fact
+/// selection. A requested fact that cannot be disclosed fails the turn.
+///
+/// # Errors
+/// Rejects stale transcript, turn, source or processor authority.
+pub async fn compose_personal_message_with_horizon_and_recall(
+    composer: &mut PersonalUiaComposer,
+    connection: Arc<HostConnection>,
+    horizon: AssistantSubmitHorizon,
+    message: PersonalForegroundMessage,
+    max_history_bytes: NonZeroU64,
+    cancel: CancelToken,
+    recall: Option<PersonalForegroundRecall>,
+) -> CoreResult<Option<PersonalForegroundReceipt>> {
     let messages = Arc::new(Mutex::new(DurableMessages::default()));
     let text_digest = ContentDigest::of(message.text.as_bytes());
     let outcome = compose_message(
         composer,
-        connection,
+        HostTurnAuthority {
+            connection,
+            horizon: Some(horizon),
+            messages: Some(Arc::clone(&messages)),
+            max_history_bytes,
+        },
         message,
-        Some(horizon),
-        Some(Arc::clone(&messages)),
-        max_history_bytes,
+        recall,
         cancel,
     )
     .await?;
@@ -128,36 +162,42 @@ pub async fn compose_personal_message_with_horizon(
 
 async fn compose_message(
     composer: &mut PersonalUiaComposer,
-    connection: Arc<HostConnection>,
+    authority: HostTurnAuthority,
     message: PersonalForegroundMessage,
-    horizon: Option<AssistantSubmitHorizon>,
-    messages: Option<Arc<Mutex<DurableMessages>>>,
-    max_history_bytes: NonZeroU64,
+    recall: Option<PersonalForegroundRecall>,
     cancel: CancelToken,
 ) -> CoreResult<TurnOutcome> {
     let id = canonical_persistent_uia_user_message_id(
         &composer.binding().instance.key,
-        connection.identity(),
+        authority.connection.identity(),
         &message.client_message_id,
     )
     .map_err(|_| harw_core::CoreError::TurnRejected("invalid personal message identity".into()))?;
-    composer
-        .compose(
-            &HostTurnAuthority {
-                connection,
-                horizon,
-                messages,
-                max_history_bytes,
-            },
-            message.expected_head,
-            message.purpose,
-            PersonalTurnMessage {
-                id,
-                text: message.text,
-            },
-            cancel,
-        )
-        .await
+    let expected_head = message.expected_head;
+    let purpose = message.purpose;
+    let message = PersonalTurnMessage {
+        id,
+        text: message.text,
+    };
+    if let Some(recall) = recall {
+        let prepared = composer
+            .prepare_recall(expected_head, purpose, &message, recall)
+            .await?;
+        composer
+            .compose_with_recall(
+                &authority,
+                expected_head,
+                purpose,
+                message,
+                cancel,
+                prepared,
+            )
+            .await
+    } else {
+        composer
+            .compose(&authority, expected_head, purpose, message, cancel)
+            .await
+    }
 }
 
 struct HostTurnAuthority {

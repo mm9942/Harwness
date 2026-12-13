@@ -53,6 +53,7 @@ pub mod session_title;
 pub mod spec;
 pub mod task_context;
 pub mod trace;
+pub mod uia_capabilities;
 // Runde 5, Teil G: eigene Modellwahl je UIA-Worker-Rolle zur Laufzeit.
 pub mod uia_worker_routing;
 
@@ -60,6 +61,7 @@ pub mod uia_worker_routing;
 mod test_support;
 
 pub use approval::ApprovalChain;
+pub use assembly::personal_recall;
 pub use assembly::{
     PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
     PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder,

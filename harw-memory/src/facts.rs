@@ -1107,6 +1107,42 @@ impl FactStore {
         })
     }
 
+    /// Open an existing store without creating or changing any directory.
+    /// The caller still owns authorization and control of the storage ancestry.
+    ///
+    /// # Errors
+    /// Fails if the root or its facts directory is missing or is not a directory.
+    pub fn open_existing(root: impl AsRef<Path>, scope: FactScope) -> MemoryResult<Self> {
+        let root = root.as_ref().to_path_buf();
+        let facts_dir = root.join("facts");
+        for path in [&root, &facts_dir] {
+            let metadata = fs::symlink_metadata(path).map_err(|source| MemoryError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            if !metadata.is_dir() {
+                return Err(MemoryError::Io {
+                    path: path.clone(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "fact store directory required",
+                    ),
+                });
+            }
+        }
+        Ok(Self {
+            root,
+            scope,
+            limits: FactLimits::default(),
+        })
+    }
+
+    /// Whether this name can select a single fact in a store.
+    #[must_use]
+    pub fn is_valid_name(name: &str) -> bool {
+        validate_name(name).is_ok()
+    }
+
     pub(crate) const fn scope(&self) -> FactScope {
         self.scope
     }

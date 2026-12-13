@@ -3802,6 +3802,7 @@ dependencies = [
  "harw-observe",
  "harw-operations",
  "harw-plan",
+ "harw-protocol",
  "harw-research",
  "harw-session-store",
  "harw-tool-fsread",

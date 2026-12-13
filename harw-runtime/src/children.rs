@@ -418,6 +418,7 @@ pub struct RuntimeChildRegistryFactory {
     /// Controller-Auswahl und Rollenwahl für **neu** gestartete Kinder. Nur
     /// bei der Fabrik des Wurzel-Baums gesetzt; `None` → Stand des Starts.
     live_models: Option<Arc<crate::live_model::LiveModelRouting>>,
+    exact_model_route: bool,
     /// Plan R9, Teil B: benutzerdefinierte Agenten aus dem Roster
     /// ([`harw_registry_defaults::AgentRoster::custom_wiring`]), nach
     /// Spawn-Name. Ihre geklemmte IR liegt in [`Self::builtin_definitions`];
@@ -608,6 +609,7 @@ impl RuntimeChildRegistryFactory {
             diary: None,
             uia_worker_routing: None,
             live_models: None,
+            exact_model_route: false,
             custom_agents: HashMap::new(),
             pending_run_identities: Mutex::new(HashMap::new()),
             announced_child_sessions: Mutex::new(HashMap::new()),
@@ -627,6 +629,11 @@ impl RuntimeChildRegistryFactory {
     #[must_use]
     pub fn with_live_models(mut self, live: Arc<crate::live_model::LiveModelRouting>) -> Self {
         self.live_models = Some(live);
+        self
+    }
+
+    pub(crate) fn with_exact_model_route(mut self, exact: bool) -> Self {
+        self.exact_model_route = exact;
         self
     }
 
@@ -814,6 +821,9 @@ impl RuntimeChildRegistryFactory {
 
     /// Aktuelle Auflösung einer internen Modellstelle (live, sonst Start).
     fn resolved_point(&self, point: InternalModelPoint) -> Option<ResolvedInternalModel> {
+        if self.exact_model_route {
+            return None;
+        }
         match &self.live_models {
             Some(live) => live.resolved_internal_model(point),
             None => self.internal_models.get(&point).cloned(),
@@ -823,6 +833,9 @@ impl RuntimeChildRegistryFactory {
     /// Der Modellanbieter eines Kindes auf dem Hauptmodell: mit Live-Wahl
     /// ein Pin auf deren Provider/Modell, sonst das Eltern-Modell.
     fn main_model(&self) -> Arc<dyn ModelProvider> {
+        if self.exact_model_route {
+            return Arc::clone(&self.model);
+        }
         match &self.live_models {
             Some(live) => live.main_model_provider(&self.model),
             None => Arc::clone(&self.model),
@@ -835,6 +848,12 @@ impl RuntimeChildRegistryFactory {
         &self,
         config: &harw_config::ResolvedConfig,
     ) -> (Option<String>, Option<String>) {
+        if self.exact_model_route {
+            return (
+                self.model.pinned_provider_id(),
+                self.model.pinned_model_id(),
+            );
+        }
         if let Some((provider, model)) = self.live_models.as_ref().and_then(|live| live.live_main())
         {
             return (provider, Some(model));
@@ -2737,6 +2756,9 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
     /// Nie: jede Auflösung fällt bei Unklarheit auf das Eltern-Modell
     /// zurück, statt zu scheitern.
     fn model_for(&self, role: &str) -> Result<Arc<dyn ModelProvider>, AgentSpawnError> {
+        if self.exact_model_route {
+            return Ok(Arc::clone(&self.model));
+        }
         // Runde 5, Teil G: UIA-Worker-Fabrik → eigene Wahl je Rolle.
         if let Some(routing) = &self.uia_worker_routing {
             return Ok(routing.model_for_role(role));
@@ -2771,6 +2793,9 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
         role: &str,
         complexity: Option<harw_core::TaskComplexity>,
     ) -> Result<Arc<dyn ModelProvider>, AgentSpawnError> {
+        if self.exact_model_route {
+            return Ok(Arc::clone(&self.model));
+        }
         // Runde 5, Teil G: UIA-Worker-Fabrik → eigene Wahl je Rolle.
         if let Some(routing) = &self.uia_worker_routing {
             return Ok(routing.model_for_role(role));
@@ -2794,6 +2819,9 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
         role: &str,
         complexity: Option<harw_core::TaskComplexity>,
     ) -> Option<String> {
+        if self.exact_model_route {
+            return self.model.pinned_model_id();
+        }
         let pinned_point = self
             .internal_point_for_task(role, complexity)
             .and_then(|point| self.resolved_point(point))
@@ -2829,6 +2857,9 @@ impl ChildRegistryFactory for RuntimeChildRegistryFactory {
         role: &str,
         complexity: Option<harw_core::TaskComplexity>,
     ) -> Option<String> {
+        if self.exact_model_route {
+            return self.model.pinned_provider_id();
+        }
         let pinned_point = self
             .internal_point_for_task(role, complexity)
             .and_then(|point| self.resolved_point(point))

@@ -3,7 +3,7 @@ use std::{num::NonZeroU64, path::Path, sync::Arc};
 use harw_core::{cancel::CancelToken, turn_loop::PersonalTurnPurpose};
 use harw_local_host::{
     build_personal_uia_composer,
-    personal_uia::{PersonalForegroundMessage, compose_personal_message_with_horizon},
+    personal_uia::{PersonalForegroundMessage, compose_personal_message_with_horizon_and_recall},
 };
 use harw_node_listener::PersonalUiaSubmitPort;
 use harw_protocol::{
@@ -20,12 +20,15 @@ use harw_session_host::{
 use harw_types::{IngressSurface, ItemId, PermissionTier, Principal, PrincipalKind};
 use tokio::sync::Mutex;
 
+use crate::personal_uia_memory::RecallDirectory;
+
 const HISTORY_BYTES: NonZeroU64 = NonZeroU64::new(16 * 1024 * 1024).unwrap();
 
 pub(super) struct Submission {
     composer: Mutex<PersonalUiaComposer>,
     catalog: Arc<PersonalUiaCatalog>,
     record: PersonalUiaRecord,
+    recall_directory: RecallDirectory,
 }
 
 impl Submission {
@@ -36,6 +39,7 @@ impl Submission {
         catalog: Arc<PersonalUiaCatalog>,
         instance: &AssistantInstanceRef,
         record: &PersonalUiaRecord,
+        recall_directory: RecallDirectory,
     ) -> Result<Option<Self>, String> {
         let Some(route) = &record.model_route else {
             return Ok(None);
@@ -60,6 +64,7 @@ impl Submission {
             composer: Mutex::new(composer),
             catalog,
             record: record.clone(),
+            recall_directory,
         }))
     }
 }
@@ -95,13 +100,31 @@ impl PersonalUiaSubmitPort for Submission {
                     .map_err(|_| PortError::Protocol("invalid personal UIA message ID".into()))?,
                 text: request.text,
             };
-            let result = compose_personal_message_with_horizon(
+            let recall = crate::personal_uia_recall::for_message(
+                &self.recall_directory,
+                &self.record,
+                &composer,
+                &connection,
+                &admission,
+                &message,
+            )?;
+            // End all borrows of the non-Sync composer before blocking I/O.
+            let recall = match recall {
+                Some(input) => Some(
+                    tokio::task::spawn_blocking(move || input.open())
+                        .await
+                        .map_err(|_| PortError::Denied("personal recall unavailable".into()))??,
+                ),
+                None => None,
+            };
+            let result = compose_personal_message_with_horizon_and_recall(
                 &mut composer,
                 Arc::clone(&connection),
                 horizon,
                 message,
                 HISTORY_BYTES,
                 CancelToken::new(),
+                recall,
             )
             .await;
             let catalog = Arc::clone(&self.catalog);

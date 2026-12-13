@@ -38,6 +38,17 @@ pub fn observe_admitted_job(
     triggers: &TriggerAdmissionStore,
     jobs: &JobStore,
 ) -> TriggerCycleResult<Option<TriggerJobStatus>> {
+    with_observed_job(authority, key, work_id, |schedule, scope, kind| {
+        Ok(triggers.read_admitted_job(schedule, scope, kind, work_id, jobs)?)
+    })
+}
+
+pub(super) fn with_observed_job<T>(
+    authority: &impl TriggerJobObservationAuthority,
+    key: &TriggerKey,
+    work_id: &WorkId,
+    operation: impl FnOnce(&TriggerSchedule, &JobScope, &JobKind) -> TriggerCycleResult<T>,
+) -> TriggerCycleResult<T> {
     authority.with_current_job_observation(key, work_id, |schedule, workspace, operator| {
         require_operator(operator)?;
         if &schedule.key != key || workspace.tenant() != &key.tenant {
@@ -49,6 +60,6 @@ pub fn observe_admitted_job(
             ApprovalActor::Operator { id: operator.id().to_owned() },
         );
         let kind = JobKind::Custom(crate::INTENT_CYCLE_JOB_KIND.to_owned());
-        Ok(triggers.read_admitted_job(schedule, &scope, &kind, work_id, jobs)?)
+        operation(schedule, &scope, &kind)
     })
 }

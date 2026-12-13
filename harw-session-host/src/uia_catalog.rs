@@ -158,6 +158,35 @@ impl PersonalUiaCatalog {
         expected: &PersonalUiaRecord,
         action: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
+        let _lock = self.try_read_lock()?;
+        if self.read_for_coordinator(instance)?.as_ref() != Some(expected) {
+            return Err(HostError::Revoked);
+        }
+        action()
+    }
+
+    /// Keep a bounded set of exact records stable for a short coordinator
+    /// operation. The callback must not mutate this catalog or do remote IO.
+    pub fn with_exact_records<T>(
+        &self,
+        expected: &[&PersonalUiaRecord],
+        action: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        if expected.is_empty()
+            || expected.len() > usize::from(harw_protocol::uia::MAX_DISCOVERY_LIMIT)
+        {
+            return Err(HostError::Revoked);
+        }
+        let _lock = self.try_read_lock()?;
+        for &record in expected {
+            if self.read(&record.instance)?.as_ref() != Some(record) {
+                return Err(HostError::Revoked);
+            }
+        }
+        action()
+    }
+
+    fn try_read_lock(&self) -> Result<File, HostError> {
         let fd = self.directory.as_fd();
         let name = Path::new(LOCK_NAME);
         let lock = open_beneath(fd, name, OpenMode::read_only())?;
@@ -165,11 +194,10 @@ impl PersonalUiaCatalog {
         lock.try_lock_shared().map_err(|_| HostError::Revoked)?;
         if lock.metadata()?.nlink() != 1
             || !same_file_at(fd, name, &lock)?
-            || self.read_for_coordinator(instance)?.as_ref() != Some(expected)
         {
             return Err(HostError::Revoked);
         }
-        action()
+        Ok(lock)
     }
 
     /// Keep the exact coordinator and configuration binding stable for one
@@ -184,7 +212,7 @@ impl PersonalUiaCatalog {
         model_route: &PersonalUiaModelRoute,
         operation: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
-        let _lock = self.lock()?;
+        let _lock = self.try_read_lock()?;
         let current = self.read_for_coordinator(instance)?.ok_or(HostError::NotFound)?;
         if current.config_revision != expected
             || &current.canonical_session != session

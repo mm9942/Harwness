@@ -598,6 +598,32 @@ fn append_transaction(
 }
 
 impl FilePlanStore {
+    /// Run one bounded operation while the exact durable plan revision is
+    /// held against mutation by this or another store instance. The operation
+    /// must neither call back into this store nor wait on provider or network I/O.
+    pub fn with_exact_revision<T>(
+        &self,
+        id: &PlanId,
+        expected: RevisionId,
+        operation: impl FnOnce(&Plan) -> T,
+    ) -> PlanResult<T> {
+        let inner = self.read_inner()?;
+        let position = inner.position_of(id)?;
+        let plan = &inner
+            .plans
+            .get(position)
+            .ok_or_else(|| PlanError::PlanUnknown { id: id.clone() })?
+            .plan;
+        if plan.revision != expected {
+            return Err(PlanError::RevisionConflict {
+                plan: id.clone(),
+                expected,
+                actual: plan.revision,
+            });
+        }
+        Ok(operation(plan))
+    }
+
     /// Erstellt einen neuen `FilePlanStore` mit dem angegebenen Wurzelverzeichnis.
     ///
     /// # Arguments
@@ -3046,6 +3072,30 @@ mod tests {
         );
         drop(lock);
         create(&store, "released", "works")?;
+        Ok(())
+    }
+
+    #[test]
+    fn exact_revision_holds_the_authoritative_plan_against_another_store() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create(&store, "held", "exact plan scope")?;
+        let second = FilePlanStore::new(dir.path())?;
+        let id = PlanId::parse("held")?;
+        let revision = store.plan_by_id(&id)?.revision;
+        let held = store.with_exact_revision(&id, revision, |plan| {
+            assert!(matches!(
+                second.plan_by_id(&id),
+                Err(PlanError::StoreContended)
+            ));
+            plan.revision
+        })?;
+        assert_eq!(held, revision);
+        assert_eq!(second.plan_by_id(&id)?.revision, revision);
+        assert!(matches!(
+            store.with_exact_revision(&id, revision.next(), |_| unreachable!()),
+            Err(PlanError::RevisionConflict { .. })
+        ));
         Ok(())
     }
 

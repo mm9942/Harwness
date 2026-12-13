@@ -15,6 +15,7 @@ use crate::{HostError, uia_catalog::PersonalUiaRecord};
 pub enum AssistantDeliveryScope {
     History,
     TurnConfirmation,
+    Activity,
 }
 
 impl AssistantDeliveryScope {
@@ -22,6 +23,7 @@ impl AssistantDeliveryScope {
         match self {
             Self::History => AssistantCapability::ReadConversation,
             Self::TurnConfirmation => AssistantCapability::SendMessage,
+            Self::Activity => AssistantCapability::ObserveActivity,
         }
     }
 }
@@ -79,14 +81,20 @@ impl HostConnection {
         self.delivery_guard(admission, binding, AssistantDeliveryScope::History)
     }
 
-    fn delivery_guard(
+    pub(super) fn delivery_guard(
         self: &Arc<Self>,
         admission: AssistantAdmission,
         binding: PersonalUiaRecord,
         scope: AssistantDeliveryScope,
     ) -> Result<AssistantDeliveryGuard, HostError> {
+        let admission_capability = match scope {
+            AssistantDeliveryScope::Activity => AssistantCapability::ObserveActivity,
+            AssistantDeliveryScope::History | AssistantDeliveryScope::TurnConfirmation => {
+                AssistantCapability::ReadConversation
+            }
+        };
         if admission.connection != self.identity.connection
-            || admission.capability != AssistantCapability::ReadConversation
+            || admission.capability != admission_capability
             || binding.instance != admission.instance.key
             || binding.coordinator_node != admission.instance.coordinator.node
             || binding.coordinator_key != admission.instance.coordinator.key_fingerprint
@@ -112,11 +120,20 @@ impl AssistantDeliveryGuard {
         &self,
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError> {
+        self.with_bound_authority(|| Ok(transmit()))?
+    }
+
+    pub(super) fn with_bound_authority<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
         let connection = &self.connection;
         let admission = &self.admission;
         let capability = self.scope.capability();
         let authority = connection.persistent_uia_authority(capability)?;
-        let mount = authority.writer.get().ok_or(HostError::Revoked)?;
+        let mount = authority
+            .writer_for(admission.instance())
+            .ok_or(HostError::Revoked)?;
         let carrier = connection
             .persistent_uia_delivery
             .as_ref()
@@ -127,10 +144,10 @@ impl AssistantDeliveryGuard {
             .try_lock()
             .map_err(|_| HostError::Revoked)?;
         if !connection.identity_is_current() || host.is_draining() {
-            return Err(PortError::Revoked);
+            return Err(HostError::Revoked);
         }
 
-        let mut transmit = Some(transmit);
+        let mut action = Some(action);
         let mut outcome = None;
         carrier(&mut || {
             // Same lock order as a personal write: host human policy, carrier
@@ -147,7 +164,7 @@ impl AssistantDeliveryGuard {
                         .try_lock()
                         .map_err(|_| HostError::Revoked)?;
                     host.records
-                        .with_current_epoch(admission.instance.coordinator.epoch.get(), || {
+                        .with_stable_epoch(admission.instance.coordinator.epoch.get(), || {
                             mount.catalog.with_current_delivery(
                                 &admission.instance,
                                 &self.binding,
@@ -155,8 +172,8 @@ impl AssistantDeliveryGuard {
                                     if Timestamp::now() >= admission.expires_at {
                                         return Err(HostError::Revoked);
                                     }
-                                    let transmit = transmit.take().ok_or(HostError::Revoked)?;
-                                    outcome = Some(transmit());
+                                    let action = action.take().ok_or(HostError::Revoked)?;
+                                    outcome = Some(action());
                                     Ok(())
                                 },
                             )
@@ -165,6 +182,6 @@ impl AssistantDeliveryGuard {
                 },
             )
         })?;
-        outcome.ok_or(PortError::Revoked)?
+        outcome.ok_or(HostError::Revoked)?
     }
 }

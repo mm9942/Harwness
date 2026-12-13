@@ -1674,6 +1674,9 @@ fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    mod recall_tests;
+
     use super::*;
     use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
     use harw_node_listener::{DeviceRecord, DeviceRegistry};

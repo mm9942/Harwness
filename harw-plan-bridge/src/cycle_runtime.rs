@@ -97,7 +97,7 @@ use harw_core::ExecutionControl;
 use harw_core::cancel::{CancelReason, CancelToken};
 use harw_job_core::{JobClaim, JobOutcome, LeaseToken};
 use harw_job_store::{RecordStore, StoreError, StoreRecord, validate_id};
-use harw_types::WorkId;
+use harw_types::{ContentDigest, WorkId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -1581,17 +1581,29 @@ pub fn job_outcome(cycle_id: &str, outcome: Result<CycleRunOutcome, CycleRunErro
         }) => {
             let reason = decision_reason(&checkpoint);
             match terminal {
-                CycleTerminal::CompletionProposed => JobOutcome::Succeeded {
-                    result: serde_json::json!({
-                        "cycle_id": cycle_id,
-                        "terminal": "completion_proposed",
-                        "intent_id": checkpoint.intent_id,
-                        "intent_revision": checkpoint.intent_revision,
-                        "sequence": checkpoint.fence.sequence,
-                        "criteria_met": checkpoint.criteria_met,
-                        "requires_owner_acceptance": true,
-                    }),
-                },
+                CycleTerminal::CompletionProposed => {
+                    let checkpoint_digest = match serde_json::to_vec(&checkpoint) {
+                        Ok(bytes) => ContentDigest::of(&bytes),
+                        Err(_) => {
+                            return JobOutcome::Failed {
+                                reason: "intent cycle completion could not bind its checkpoint"
+                                    .into(),
+                            };
+                        }
+                    };
+                    JobOutcome::Succeeded {
+                        result: serde_json::json!({
+                            "cycle_id": cycle_id,
+                            "terminal": "completion_proposed",
+                            "intent_id": checkpoint.intent_id,
+                            "intent_revision": checkpoint.intent_revision,
+                            "sequence": checkpoint.fence.sequence,
+                            "criteria_met": checkpoint.criteria_met,
+                            "checkpoint_digest": checkpoint_digest,
+                            "requires_owner_acceptance": true,
+                        }),
+                    }
+                }
                 CycleTerminal::Escalated => JobOutcome::Blocked {
                     reason: format!("intent cycle escalated: {reason}"),
                 },

@@ -502,10 +502,34 @@ impl JobStore {
 
     /// Atomically acquires a new fenced lease for a Ready, eligible job.
     pub fn claim(&self, work_id: &WorkId, request: &ClaimRequest) -> SessionStoreResult<JobClaim> {
+        self.claim_select(work_id, request, None)
+    }
+
+    /// Acquire a lease only if the caller's authorized durable record still
+    /// matches under the same lock that establishes the lease.
+    pub fn claim_exact(
+        &self,
+        expected: &StoredJob,
+        request: &ClaimRequest,
+    ) -> SessionStoreResult<JobClaim> {
+        self.claim_select(&expected.job.id, request, Some(expected))
+    }
+
+    fn claim_select(
+        &self,
+        work_id: &WorkId,
+        request: &ClaimRequest,
+        expected: Option<&StoredJob>,
+    ) -> SessionStoreResult<JobClaim> {
         if request.lease_ttl <= SignedDuration::ZERO {
             return Err(SessionStoreError::InvalidJobLeaseTtl);
         }
         let (claim, revision) = self.with_locked(work_id, |record| {
+            if expected.is_some_and(|expected| expected != &*record) {
+                return Err(SessionStoreError::JobClaimChanged {
+                    work_id: work_id.clone(),
+                });
+            }
             let nonce = WorkId::new().as_str().to_owned();
             let claim = mechanics::claim(
                 record,
@@ -1450,6 +1474,34 @@ mod tests {
             revision: 0,
             trace: None,
         })
+    }
+
+    #[test]
+    fn exact_claim_refuses_changed_ready_input_without_acquiring_a_lease() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = JobStore::new(temp.path());
+        let reviewed = record("targeted-claim")?;
+        let mut current = reviewed.clone();
+        current.input = serde_json::json!({"task": "different"});
+        store.admit(&current)?;
+        let request = ClaimRequest {
+            worker_id: "targeted-worker".into(),
+            lease_ttl: SignedDuration::from_secs(60),
+            now: Timestamp::now(),
+        };
+        assert!(matches!(
+            store.claim_exact(&reviewed, &request),
+            Err(SessionStoreError::JobClaimChanged { .. })
+        ));
+        assert_eq!(store.get(&reviewed.job.id)?, current);
+        let acquired = store.claim_exact(&current, &request)?;
+        assert_eq!(acquired.job.id, current.job.id);
+        assert_eq!(acquired.token.epoch, 1);
+        assert!(matches!(
+            store.claim_exact(&current, &request),
+            Err(SessionStoreError::JobClaimChanged { .. })
+        ));
+        Ok(())
     }
 
     fn sample_trace() -> TraceContext {

@@ -11,14 +11,14 @@ use std::{
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
 use harw_protocol::uia::{
-    AssistantCapability, AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef,
+    AssistantCapability, AssistantInstanceId, AssistantInstanceRef, AssistantScope, CoordinatorRef,
 };
-use harw_session_host::HostError;
 use harw_session_host::membership::{UserMembershipResolver as _, VerifiedUserMembership};
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
 use harw_session_host::uia_grants::{
     AssistantMembershipGate, PersonalUiaGrantState, PersonalUiaGrantStore,
 };
+use harw_session_host::{AssistantGrantAuthority as _, HostError};
 use harw_types::{ContentDigest, DeviceId};
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
@@ -32,7 +32,7 @@ use crate::{
         open_private,
     },
     session_serve::STATE_DIR_NAME,
-    session_serve_remote::personal_uia::load_config,
+    session_serve_remote::personal_uia::{StoreSlot, load_profile},
 };
 
 const MAX_GRANT_TTL: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
@@ -83,25 +83,43 @@ impl Action {
 pub(crate) fn grant(
     global: &GlobalArgs,
     device: &str,
+    instance: Option<&str>,
     expires_at: &str,
     read_conversation: bool,
     send_messages: bool,
+    observe_activity: bool,
     confirm: Option<&str>,
 ) -> Result<(), String> {
     let expires_at = expires_at
         .parse::<Timestamp>()
         .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?;
-    let capabilities = match (read_conversation, send_messages) {
-        (true, true) => SEND_MESSAGES,
-        (true, false) => READ_CONVERSATION,
-        (false, false) => DISCOVER,
-        (false, true) => {
+    let capabilities = match (read_conversation, send_messages, observe_activity) {
+        (true, true, false) => SEND_MESSAGES,
+        (true, false, false) => READ_CONVERSATION,
+        (false, false, false) => DISCOVER,
+        (true, true, true) => &[
+            AssistantCapability::Discover,
+            AssistantCapability::ReadConversation,
+            AssistantCapability::SendMessage,
+            AssistantCapability::ObserveActivity,
+        ],
+        (true, false, true) => &[
+            AssistantCapability::Discover,
+            AssistantCapability::ReadConversation,
+            AssistantCapability::ObserveActivity,
+        ],
+        (false, false, true) => &[
+            AssistantCapability::Discover,
+            AssistantCapability::ObserveActivity,
+        ],
+        (false, true, _) => {
             return Err("Für Senden muss auch der Gesprächsverlauf freigegeben sein.".into());
         }
     };
     run(
         global,
         device,
+        instance,
         Action::Grant {
             expires_at,
             capabilities,
@@ -114,14 +132,19 @@ pub(crate) fn grant(
 pub(crate) fn revoke(
     global: &GlobalArgs,
     device: &str,
+    instance: Option<&str>,
     confirm: Option<&str>,
 ) -> Result<(), String> {
-    run(global, device, Action::Revoke, confirm)
+    run(global, device, instance, Action::Revoke, confirm)
 }
 
 /// Export the current durable reference for one already granted device. The
 /// device must still authenticate the coordinator and prove its grant online.
-pub(crate) fn export_reference(global: &GlobalArgs, device: &str) -> Result<(), String> {
+pub(crate) fn export_reference(
+    global: &GlobalArgs,
+    device: &str,
+    instance: Option<&str>,
+) -> Result<(), String> {
     let home = crate::home::resolve_home(global.home.clone())?;
     let device = DeviceId::try_from_str(device)
         .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
@@ -129,7 +152,7 @@ pub(crate) fn export_reference(global: &GlobalArgs, device: &str) -> Result<(), 
         .enable_all()
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
-    let target = runtime.block_on(Target::open(&home, &device))?;
+    let target = runtime.block_on(Target::open(&home, &device, instance))?;
     let state = target
         .store
         .administrative_state(&device)
@@ -181,6 +204,7 @@ pub(crate) fn export_reference(global: &GlobalArgs, device: &str) -> Result<(), 
 fn run(
     global: &GlobalArgs,
     device: &str,
+    instance: Option<&str>,
     action: Action,
     confirm: Option<&str>,
 ) -> Result<(), String> {
@@ -202,7 +226,7 @@ fn run(
         .enable_all()
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
-    let target = runtime.block_on(Target::open(&home, &device))?;
+    let target = runtime.block_on(Target::open(&home, &device, instance))?;
     let current = target
         .store
         .administrative_state(&device)
@@ -246,11 +270,15 @@ fn run(
     Printer::new(global.output()).value(&report.text(), json)
 }
 
-pub(super) struct Target {
+pub(crate) struct Target {
     profile_name: String,
     remote_dir: PathBuf,
     remote: File,
     state: File,
+    instance_state: File,
+    instance_dir: PathBuf,
+    slot: StoreSlot,
+    explicit_instance: bool,
     grants: File,
     record: PersonalUiaRecord,
     registry: Arc<Registry>,
@@ -259,7 +287,11 @@ pub(super) struct Target {
 }
 
 impl Target {
-    pub(super) async fn open(home: &Path, device: &DeviceId) -> Result<Self, String> {
+    pub(crate) async fn open(
+        home: &Path,
+        device: &DeviceId,
+        requested: Option<&str>,
+    ) -> Result<Self, String> {
         let profile_name = harw_home::active_profile_name(home);
         let profile = harw_home::profile_dir(home, &profile_name)
             .map_err(|_| "Aktives Profil nicht verfügbar.")?;
@@ -270,31 +302,36 @@ impl Target {
         let host_config = harw_config::discover_config(&[home.to_path_buf(), profile])
             .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
         let (node, fingerprint) = local_coordinator(&host_config).await?;
-        let config = load_config(&remote)
-            .map_err(|_| STORAGE_ERROR)?
-            .ok_or("Dieses Profil hat keine provisionierte Personal UIA.")?;
-        if config.version != 1
-            || config.owner.issuer != node
-            || config.owner.issuer_key_fingerprint != fingerprint
-            || config.owner.tenant != member.tenant
-            || config.owner.user_id != member.user_id
-        {
-            return Err(
-                "Die Mitgliedschaft oder der lokale Coordinator passt nicht zur Personal UIA."
-                    .into(),
-            );
-        }
-        let key = AssistantInstanceKey {
-            scope: config.owner,
-            instance_id: config.instance,
+        let owner = AssistantScope {
+            issuer: node.clone(),
+            issuer_key_fingerprint: fingerprint,
+            tenant: member.tenant.clone(),
+            user_id: member.user_id.clone(),
         };
+        let instance = requested
+            .map(AssistantInstanceId::parse)
+            .transpose()
+            .map_err(|_| "Ungültige Personal-UIA-Instanz-ID.")?;
+        let index = load_profile(&remote).map_err(|_| STORAGE_ERROR)?;
+        let (key, slot) = index
+            .select(&owner, instance.as_ref())
+            .map_err(|error| match error {
+                HostError::NotFound => {
+                    "Keine passende Personal UIA für die exakte Mitgliedschaft.".to_owned()
+                }
+                other => other.to_string(),
+            })?;
         let state = open_child(&remote, STORE).map_err(|_| STORAGE_ERROR)?;
+        let instance_state = slot.open_root(&state, key).map_err(|_| STORAGE_ERROR)?;
+        let instance_dir = remote_dir
+            .join(STORE)
+            .join(slot.relative_root(key).map_err(|_| STORAGE_ERROR)?);
         let catalog = PersonalUiaCatalog::from_directory(
             open_child(&state, "catalog").map_err(|_| STORAGE_ERROR)?,
         )
         .map_err(|_| STORAGE_ERROR)?;
         let record = catalog
-            .read(&key)
+            .read(key)
             .map_err(|_| STORAGE_ERROR)?
             .ok_or("Personal-UIA-Katalogeintrag fehlt.")?;
         if record.coordinator_node != node || record.coordinator_key != fingerprint {
@@ -302,10 +339,10 @@ impl Target {
                 "Der lokale Coordinator stimmt mit dem Personal-UIA-Katalog nicht überein.".into(),
             );
         }
-        let grants = open_child(&state, "grants").map_err(|_| STORAGE_ERROR)?;
+        let grants = open_child(&instance_state, "grants").map_err(|_| STORAGE_ERROR)?;
         let store = PersonalUiaGrantStore::from_maintenance_directory(
             grants.try_clone().map_err(|_| STORAGE_ERROR)?,
-            key,
+            key.clone(),
             node,
             fingerprint,
             registry.clone(),
@@ -316,6 +353,10 @@ impl Target {
             remote_dir,
             remote,
             state,
+            instance_state,
+            instance_dir,
+            slot,
+            explicit_instance: instance.is_some(),
             grants,
             record,
             registry,
@@ -326,25 +367,33 @@ impl Target {
         Ok(target)
     }
 
-    pub(super) fn profile_name(&self) -> &str {
+    pub(crate) fn profile_name(&self) -> &str {
         &self.profile_name
     }
 
-    pub(super) fn member(&self) -> &VerifiedUserMembership {
+    pub(crate) fn remote_dir(&self) -> &Path {
+        &self.remote_dir
+    }
+
+    pub(crate) fn instance_dir(&self) -> PathBuf {
+        self.instance_dir.clone()
+    }
+
+    pub(crate) fn member(&self) -> &VerifiedUserMembership {
         &self.member
     }
 
-    pub(super) fn record(&self) -> &PersonalUiaRecord {
+    pub(crate) fn record(&self) -> &PersonalUiaRecord {
         &self.record
     }
 
-    pub(super) fn directory_identity(&self) -> io::Result<(u64, u64)> {
+    pub(crate) fn directory_identity(&self) -> io::Result<(u64, u64)> {
         directory_identity(&self.remote)
     }
 
     /// Execute against the exact published owner, definition and config revision
     /// while the roster and its device/pin policy are held stable.
-    pub(super) fn with_current_catalog<T>(
+    pub(crate) fn with_current_catalog<T>(
         &self,
         operation: impl FnOnce(&PersonalUiaCatalog, &PersonalUiaRecord) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
@@ -365,6 +414,121 @@ impl Target {
             Ok(())
         })?;
         result.ok_or(HostError::Revoked)
+    }
+
+    pub(crate) fn with_current_work_directory<T>(
+        &self,
+        operation: impl FnOnce(&File, &PersonalUiaRecord) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.with_current_catalog(|catalog, record| {
+            catalog.with_exact_records(&[record], || operation(&self.instance_state, record))
+        })
+    }
+
+    pub(crate) fn with_current_team_pair<T>(
+        &self,
+        recipient: &Self,
+        operation: impl FnOnce(
+            &PersonalUiaCatalog,
+            &PersonalUiaRecord,
+            &PersonalUiaRecord,
+        ) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        if self.remote_dir != recipient.remote_dir
+            || self.directory_identity()? != recipient.directory_identity()?
+            || self.member != recipient.member
+            || self.record.instance.scope != recipient.record.instance.scope
+            || self.record.instance == recipient.record.instance
+        {
+            return Err(HostError::Revoked);
+        }
+        self.with_current_catalog(|catalog, origin| {
+            recipient.verify_layout()?;
+            let target = &recipient.record;
+            operation(catalog, origin, target)
+        })
+    }
+
+    /// Sample the exact device's current send grant while the caller holds
+    /// the enrollment and membership policy from an ordered Target callback.
+    pub(crate) fn current_send_grant(&self) -> Result<PersonalUiaGrantState, HostError> {
+        self.store
+            .administrative_state(&self.member.device)?
+            .filter(|grant| {
+                !grant.revoked
+                    && Timestamp::now() < grant.expires_at
+                    && grant.node == self.member.node
+                    && grant.key_fingerprint == self.member.key_fingerprint
+                    && grant.membership_revision == self.member.issued_revision
+                    && grant
+                        .capabilities
+                        .contains(&AssistantCapability::ReadConversation)
+                    && grant
+                        .capabilities
+                        .contains(&AssistantCapability::SendMessage)
+            })
+            .ok_or(HostError::Revoked)
+    }
+
+    fn store_at_epoch(
+        &self,
+        epoch: NonZeroU64,
+    ) -> Result<(AssistantInstanceRef, PersonalUiaGrantStore), HostError> {
+        let instance = AssistantInstanceRef {
+            key: self.record.instance.clone(),
+            coordinator: CoordinatorRef {
+                node: self.record.coordinator_node.clone(),
+                key_fingerprint: self.record.coordinator_key,
+                epoch,
+            },
+        };
+        let store = PersonalUiaGrantStore::from_directory(
+            self.grants.try_clone()?,
+            instance.clone(),
+            self.registry.clone(),
+        )?;
+        Ok((instance, store))
+    }
+
+    /// Hold the exact read/send grant while admitting one short local work effect.
+    /// The caller retains independent owner, epoch and catalog authority.
+    pub(crate) fn with_current_work_grant<T>(
+        &self,
+        epoch: NonZeroU64,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let (instance, store) = self.store_at_epoch(epoch)?;
+        let mut effect = Some(effect);
+        let mut output = None;
+        store.with_current_delivery(
+            &instance,
+            &self.member,
+            revision,
+            expires_at,
+            AssistantCapability::SendMessage,
+            &mut || {
+                output = Some(effect.take().ok_or(HostError::Revoked)?()?);
+                Ok(())
+            },
+        )?;
+        output.ok_or(HostError::Revoked)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_fixture_grant(
+        &self,
+        expires_at: Timestamp,
+        capabilities: &'static [AssistantCapability],
+    ) -> Result<NonZeroU64, HostError> {
+        self.apply(
+            Action::Grant {
+                expires_at,
+                capabilities,
+            },
+            None,
+        )
     }
 
     fn confirmation(
@@ -397,13 +561,19 @@ impl Target {
     }
 
     fn verify_layout(&self) -> Result<PersonalUiaCatalog, HostError> {
-        let config = load_config(&self.remote)?.ok_or(HostError::Revoked)?;
+        let key = &self.record.instance;
+        let configured = load_profile(&self.remote)?;
+        let requested = self.explicit_instance.then_some(&key.instance_id);
+        let (current_key, current_slot) = configured.select(&key.scope, requested)?;
+        if current_key != key || current_slot != self.slot {
+            return Err(HostError::Revoked);
+        }
         let current_state = open_child(&self.remote, STORE)?;
-        let current_grants = open_child(&current_state, "grants")?;
-        if config.version != 1
-            || config.owner != self.record.instance.scope
-            || config.instance != self.record.instance.instance_id
-            || directory_identity(&current_state)? != directory_identity(&self.state)?
+        let current_instance_state = self.slot.open_root(&current_state, key)?;
+        let current_grants = open_child(&current_instance_state, "grants")?;
+        if directory_identity(&current_state)? != directory_identity(&self.state)?
+            || directory_identity(&current_instance_state)?
+                != directory_identity(&self.instance_state)?
             || directory_identity(&current_grants)? != directory_identity(&self.grants)?
         {
             return Err(HostError::Revoked);
@@ -424,12 +594,35 @@ impl Target {
     fn apply(&self, action: Action, expected: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> {
         let _policy =
             lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
-        self.verify_layout()?;
+        let catalog = self.verify_layout()?;
         match action {
-            Action::Grant { expires_at, .. } => {
+            Action::Grant {
+                expires_at,
+                capabilities,
+            } => {
                 check_expiry(Timestamp::now(), expires_at)?;
-                self.store
-                    .grant(&self.member, expected, expires_at, action.capabilities())
+                if capabilities == DISCOVER {
+                    return self
+                        .store
+                        .grant(&self.member, expected, expires_at, capabilities);
+                }
+                crate::personal_uia_cycle::require_local_writer(self)?;
+                let records =
+                    harw_session_host::record::RecordStore::new(&self.remote_dir.join("host"));
+                let epoch = records.durable_epoch()?;
+                let (_, store) = self.store_at_epoch(epoch)?;
+                records
+                    .with_stable_epoch(epoch.get(), || {
+                        catalog.with_exact_records(&[&self.record], || {
+                            store.try_publish_coordinator_grant(
+                                &self.member,
+                                expected,
+                                expires_at,
+                                capabilities,
+                            )
+                        })
+                    })
+                    .ok_or(HostError::Revoked)?
             }
             Action::Revoke => {
                 let expected = expected.ok_or(HostError::NotFound)?;

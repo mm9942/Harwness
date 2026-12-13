@@ -1,10 +1,15 @@
 //! An exclusive personal transcript writer with ordered per-append authority.
 
+mod activity;
 mod delivery;
 mod history;
 mod receipt;
 pub use receipt::{AssistantSubmitStatus, canonical_persistent_uia_user_message_id};
+pub use receipt::{
+    CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
+};
 pub use delivery::{AssistantDeliveryGuard, AssistantDeliveryScope};
+pub use activity::AssistantJobStatusProvider;
 mod submit_horizon;
 pub use submit_horizon::AssistantSubmitHorizon;
 pub use history::{
@@ -13,7 +18,7 @@ pub use history::{
 };
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     num::NonZeroU64,
     os::unix::fs::MetadataExt as _,
@@ -33,7 +38,7 @@ use harw_session_store::{
 use harw_types::{SessionId, ThreadRef};
 use jiff::Timestamp;
 
-use super::{AssistantAdmission, HostConnection, SessionHost, unavailable};
+use super::{AssistantAdmission, HostConnection, MountedAssistantAuthority, SessionHost, unavailable};
 use crate::{
     HostError,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute},
@@ -67,6 +72,39 @@ pub(super) struct WriterMount {
     claimed: Mutex<HashMap<SessionId, Weak<()>>>,
 }
 
+pub(super) enum WriterMounts {
+    Legacy(Arc<WriterMount>),
+    Exact(HashMap<AssistantInstanceRef, Arc<WriterMount>>),
+}
+
+impl MountedAssistantAuthority {
+    pub(super) fn writer_for(&self, instance: &AssistantInstanceRef) -> Option<&Arc<WriterMount>> {
+        match self.writer.get()? {
+            WriterMounts::Legacy(mount) => Some(mount),
+            WriterMounts::Exact(mounts) => mounts.get(instance),
+        }
+    }
+}
+
+impl WriterMount {
+    fn new(
+        catalog: Arc<PersonalUiaCatalog>,
+        transcripts: Arc<TranscriptStore>,
+    ) -> Result<Self, HostError> {
+        let directory = File::from(open_dir_nofollow(transcripts.root())?);
+        ensure_owned_directory(&directory)?;
+        if directory.metadata()?.mode() & 0o077 != 0 {
+            return Err(unavailable());
+        }
+        Ok(Self {
+            catalog,
+            transcripts,
+            directory,
+            claimed: Mutex::new(HashMap::new()),
+        })
+    }
+}
+
 /// Exclusive writer for one admitted turn. Call blocking operations on the
 /// composition's blocking executor. Never hold an authority gate around
 /// model calls. Losing this handle releases the writer, including on error.
@@ -91,20 +129,51 @@ impl SessionHost {
         if self.inner.profile.is_some() || self.is_draining() {
             return Err(unavailable());
         }
-        let directory = File::from(open_dir_nofollow(transcripts.root())?);
-        ensure_owned_directory(&directory)?;
-        if directory.metadata()?.mode() & 0o077 != 0 {
+        let authority = self.inner.persistent_uia.get().ok_or_else(unavailable)?;
+        let mount = WriterMount::new(catalog, transcripts)?;
+        authority
+            .writer
+            .set(WriterMounts::Legacy(Arc::new(mount)))
+            .map_err(|_| unavailable())
+    }
+
+    /// Mount isolated transcripts for exact already-catalogued instances.
+    /// Refuses duplicate instances, coordinator bindings, or storage aliases
+    /// before making any writer visible to requests.
+    pub fn install_persistent_uia_writers(
+        &self,
+        catalog: Arc<PersonalUiaCatalog>,
+        instances: Vec<(AssistantInstanceRef, Arc<TranscriptStore>)>,
+    ) -> Result<(), HostError> {
+        if self.inner.profile.is_some()
+            || self.is_draining()
+            || instances.is_empty()
+            || instances.len() > usize::from(harw_protocol::uia::MAX_DISCOVERY_LIMIT)
+        {
             return Err(unavailable());
         }
         let authority = self.inner.persistent_uia.get().ok_or_else(unavailable)?;
+        let mut mounts = HashMap::with_capacity(instances.len());
+        let mut directories = HashSet::with_capacity(instances.len());
+        for (instance, transcripts) in instances {
+            if instance.coordinator != authority.coordinator
+                || instance.key.scope.issuer != authority.issuer
+                || instance.key.scope.issuer_key_fingerprint != authority.issuer_key_fingerprint
+                || catalog.read_for_coordinator(&instance)?.is_none()
+                || mounts.contains_key(&instance)
+            {
+                return Err(unavailable());
+            }
+            let mount = WriterMount::new(Arc::clone(&catalog), transcripts)?;
+            let identity = mount.directory.metadata()?;
+            if !directories.insert((identity.dev(), identity.ino())) {
+                return Err(unavailable());
+            }
+            mounts.insert(instance, Arc::new(mount));
+        }
         authority
             .writer
-            .set(Arc::new(WriterMount {
-                catalog,
-                transcripts,
-                directory,
-                claimed: Mutex::new(HashMap::new()),
-            }))
+            .set(WriterMounts::Exact(mounts))
             .map_err(|_| unavailable())
     }
 }
@@ -152,8 +221,7 @@ impl HostConnection {
         }
         let mount = self
             .persistent_uia_authority(AssistantCapability::SendMessage)?
-            .writer
-            .get()
+            .writer_for(admission.instance())
             .cloned()
             .ok_or_else(unavailable)?;
         let session = &target.canonical_session;
@@ -195,6 +263,24 @@ impl HostConnection {
             _session_lock: session_lock,
             _claim: claim,
         })
+    }
+
+    /// Recheck the original sender, grant revision and model selection before
+    /// reading additional scoped context, without claiming a second writer.
+    /// The transcript writer independently enforces the current head.
+    ///
+    /// # Errors
+    /// Denies replaced membership, carriers, grants, mounts and catalog targets.
+    pub fn revalidate_persistent_uia_send_target(
+        &self,
+        admission: &AssistantAdmission,
+        target: &AssistantTurnTarget,
+    ) -> Result<(), HostError> {
+        let mount = self
+            .persistent_uia_authority(AssistantCapability::SendMessage)?
+            .writer_for(admission.instance())
+            .ok_or_else(unavailable)?;
+        self.with_personal_send(admission, target, mount, || Ok(()))
     }
 
     fn with_personal_send<T>(
@@ -244,7 +330,7 @@ impl HostConnection {
                             let result = self
                                 .host
                                 .records
-                                .with_current_epoch(target.instance.coordinator.epoch.get(), || {
+                                .with_stable_epoch(target.instance.coordinator.epoch.get(), || {
                                     mount.catalog.with_current_turn(
                                         &target.instance,
                                         target.config_revision,

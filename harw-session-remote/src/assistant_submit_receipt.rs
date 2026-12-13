@@ -11,9 +11,11 @@ use harw_protocol::channel::{
 };
 use harw_protocol::methods::METHOD_ASSISTANT_SUBMIT_STATUS;
 use harw_protocol::uia::{
-    AssistantInstanceRef, AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
+    AssistantInstanceRef, AssistantOwnerWorkReference, AssistantSubmitStatusReply,
+    AssistantSubmitStatusRequest,
 };
-use harw_types::ContentDigest;
+use harw_types::{ContentDigest, ItemId};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     AssistantPresentationConnection, ConnectCancellation, ConnectOptions, assistant_presentation,
@@ -63,12 +65,103 @@ impl AssistantReceiptSource {
             route: ReceiptRoute::Pinned(ContentDigest::of(b"route fixture")),
         }
     }
+
+    fn recovery_digest(&self) -> ContentDigest {
+        let (kind, route) = match &self.route {
+            ReceiptRoute::Pinned(route) => (b"pinned".as_slice(), route),
+            #[cfg(feature = "onion")]
+            ReceiptRoute::Managed(route) => (b"managed".as_slice(), route),
+        };
+        let mut bytes = b"harw.assistant.receipt-recovery-source/v1\0".to_vec();
+        for field in [
+            self.device_node.as_bytes(),
+            self.device_key.as_bytes(),
+            kind,
+            route.as_bytes(),
+        ] {
+            bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(field);
+        }
+        ContentDigest::of(&bytes)
+    }
+}
+
+/// Exact locally held device and reviewed route from an authenticated visit.
+/// A recovered receipt still requires an independent live status visit.
+#[derive(Clone)]
+pub struct AssistantReceiptRecoveryScope(AssistantReceiptSource);
+
+const RECOVERY_VERSION: u8 = 1;
+const MAX_RECOVERY_BYTES: usize = 2048;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryCheckpoint {
+    version: u8,
+    source: ContentDigest,
+    request: AssistantSubmitStatusRequest,
+    text_digest: ContentDigest,
+}
+
+impl AssistantReceiptRecoveryScope {
+    pub const MAX_CHECKPOINT_BYTES: usize = MAX_RECOVERY_BYTES;
+
+    pub(crate) fn new(source: AssistantReceiptSource) -> Self {
+        Self(source)
+    }
+
+    /// Opaque identifier of the exact device and route. Contains no key bytes.
+    #[must_use]
+    pub fn binding_digest(&self) -> ContentDigest {
+        self.0.recovery_digest()
+    }
+
+    /// Restore a status-only handle from a trusted platform-local checkpoint.
+    /// The caller must have freshly verified this selection. The new handle
+    /// cannot authorize initiating a turn or exporting a work reference.
+    pub fn restore(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        bytes: &[u8],
+    ) -> Result<AssistantSubmitReceiptHandle, PortError> {
+        if bytes.is_empty() || bytes.len() > MAX_RECOVERY_BYTES {
+            return Err(invalid_receipt());
+        }
+        let checkpoint: RecoveryCheckpoint =
+            serde_json::from_slice(bytes).map_err(|_| invalid_receipt())?;
+        checkpoint
+            .request
+            .validate()
+            .map_err(|_| invalid_receipt())?;
+        if checkpoint.version != RECOVERY_VERSION
+            || checkpoint.source != self.binding_digest()
+            || &checkpoint.request.instance != expected
+            || checkpoint.request.config_revision != config_revision
+        {
+            return Err(receipt_unavailable());
+        }
+        Ok(AssistantSubmitReceiptHandle(Arc::new(ReceiptState {
+            binding: Mutex::new(Some(ReceiptBinding {
+                source: self.0.clone(),
+                request: checkpoint.request,
+                text_digest: checkpoint.text_digest,
+                attempted: true,
+                lookup_only: true,
+                completion: None,
+            })),
+            retired: ConnectCancellation::new(),
+        })))
+    }
 }
 
 struct ReceiptBinding {
     source: AssistantReceiptSource,
     request: AssistantSubmitStatusRequest,
+    text_digest: ContentDigest,
     attempted: bool,
+    lookup_only: bool,
+    completion: Option<(ItemId, ItemId)>,
 }
 
 struct ReceiptState {
@@ -87,12 +180,16 @@ impl AssistantSubmitReceiptHandle {
         instance: AssistantInstanceRef,
         config_revision: NonZeroU64,
         request_id: String,
+        text_digest: ContentDigest,
     ) -> Self {
         Self(Arc::new(ReceiptState {
             binding: Mutex::new(Some(ReceiptBinding {
                 source,
                 request: AssistantSubmitStatusRequest { instance, config_revision, request_id },
+                text_digest,
                 attempted: false,
+                lookup_only: false,
+                completion: None,
             })),
             retired: ConnectCancellation::new(),
         }))
@@ -116,6 +213,100 @@ impl AssistantSubmitReceiptHandle {
             })
     }
 
+    /// Encode the exact prepared or attempted identity before platform
+    /// dispatch. A crash before any send can leave an inconclusive lookup.
+    /// The caller must protect these bytes with platform-local encryption.
+    pub fn encode_recovery_checkpoint(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        source: ContentDigest,
+    ) -> Result<Vec<u8>, PortError> {
+        let guard = self.0.binding.lock().map_err(|_| receipt_unavailable())?;
+        let binding = guard.as_ref().ok_or_else(receipt_unavailable)?;
+        if self.0.retired.is_cancelled()
+            || binding.source.recovery_digest() != source
+            || &binding.request.instance != expected
+            || binding.request.config_revision != config_revision
+        {
+            return Err(receipt_unavailable());
+        }
+        binding.request.validate().map_err(|_| invalid_receipt())?;
+        let bytes = serde_json::to_vec(&RecoveryCheckpoint {
+            version: RECOVERY_VERSION,
+            source,
+            request: binding.request.clone(),
+            text_digest: binding.text_digest,
+        })
+        .map_err(|_| invalid_receipt())?;
+        if bytes.len() > MAX_RECOVERY_BYTES {
+            return Err(invalid_receipt());
+        }
+        Ok(bytes)
+    }
+
+    /// Whether this live handle has a correlated, completed receipt available
+    /// for an explicit export. This does not read or encode its metadata.
+    #[must_use]
+    pub fn has_owner_work_reference(&self) -> bool {
+        self.0.binding.lock().is_ok_and(|binding| {
+            !self.0.retired.is_cancelled()
+                && binding
+                    .as_ref()
+                    .is_some_and(|binding| !binding.lookup_only && binding.completion.is_some())
+        })
+    }
+
+    /// Retrieve the reference for an explicit owner-reviewed export. The
+    /// destination must independently verify it against the durable receipt.
+    /// # Errors
+    /// Refuses unconfirmed, unsent, purged, or malformed receipts.
+    pub fn export_owner_work_reference(&self) -> Result<AssistantOwnerWorkReference, PortError> {
+        let guard = self.0.binding.lock().map_err(|_| receipt_unavailable())?;
+        let binding = guard.as_ref().ok_or_else(receipt_unavailable)?;
+        let (user_message, assistant_message) = binding
+            .completion
+            .as_ref()
+            .ok_or_else(receipt_unavailable)?;
+        if self.0.retired.is_cancelled() || binding.lookup_only {
+            return Err(receipt_unavailable());
+        }
+        let reference = AssistantOwnerWorkReference {
+            version: AssistantOwnerWorkReference::VERSION,
+            instance: binding.request.instance.clone(),
+            config_revision: binding.request.config_revision,
+            client_request_id: ItemId::try_from_str(&binding.request.request_id)
+                .map_err(|_| invalid_receipt())?,
+            user_message: user_message.clone(),
+            assistant_message: assistant_message.clone(),
+            text_digest: binding.text_digest,
+        };
+        reference.validate().map_err(|_| invalid_receipt())?;
+        Ok(reference)
+    }
+
+    pub(crate) fn confirm_completion(
+        &self,
+        user_message: &ItemId,
+        assistant_message: &ItemId,
+    ) -> Result<(), PortError> {
+        let mut guard = self.0.binding.lock().map_err(|_| receipt_unavailable())?;
+        let binding = guard.as_mut().ok_or_else(receipt_unavailable)?;
+        if !binding.attempted || self.0.retired.is_cancelled() {
+            return Err(receipt_unavailable());
+        }
+        if let Some((user, assistant)) = binding.completion.as_ref() {
+            if user != user_message || assistant != assistant_message {
+                *guard = None;
+                self.0.retired.cancel();
+                return Err(invalid_receipt());
+            }
+        } else {
+            binding.completion = Some((user_message.clone(), assistant_message.clone()));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn retired(&self) {
         self.0.retired.cancelled().await;
     }
@@ -125,7 +316,7 @@ impl AssistantSubmitReceiptHandle {
             return false;
         };
         let Some(binding) = guard.as_mut() else { return false };
-        if self.0.retired.is_cancelled() || binding.attempted {
+        if self.0.retired.is_cancelled() || binding.attempted || binding.lookup_only {
             return false;
         }
         binding.attempted = true;
@@ -198,9 +389,16 @@ impl AssistantSubmitStatusConnection {
             return Err(receipt_unavailable());
         }
         if reply.request_id != request.request_id || reply.validate().is_err() {
-            return Err(PortError::Protocol("invalid Assistant submit receipt".into()));
+            return Err(invalid_receipt());
         }
         receipt.query(self.0.receipt_source(), expected, config_revision)?;
+        if let AssistantSubmitStatus::Completed {
+            user_message,
+            assistant_message,
+        } = &reply.status
+        {
+            receipt.confirm_completion(user_message, assistant_message)?;
+        }
         Ok(reply.status)
     }
 }
@@ -219,10 +417,223 @@ fn receipt_unavailable() -> PortError {
     PortError::Denied("Assistant submit receipt is unavailable on this selection".into())
 }
 
+fn invalid_receipt() -> PortError {
+    PortError::Protocol("invalid Assistant submit receipt".into())
+}
+
 pub(crate) fn connect_options() -> ConnectOptions {
     assistant_presentation::read_connect_options(
         "Harwness Assistant submit status",
         ASSISTANT_SUBMIT_STATUS_FEATURE,
         MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::{SinkExt, StreamExt};
+    use harw_protocol::{
+        methods::METHOD_SESSION_HELLO,
+        session_wire::{ClientCaps, HelloAck, SESSION_WIRE_MINOR},
+        uia::{AssistantInstanceId, AssistantInstanceKey, AssistantScope, CoordinatorRef},
+    };
+    use harw_session_ws::{
+        Role, WebSocketStream, WsLimits,
+        codec::{Inbound, decode, encode_response, ok_response},
+    };
+    use harw_types::{NodeId, TenantId};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn lookup_only_exports_correlated_durable_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let host = NodeId::try_from_str("fixture-host")?;
+        let expected = AssistantInstanceRef {
+            key: AssistantInstanceKey {
+                scope: AssistantScope {
+                    issuer: host.clone(),
+                    issuer_key_fingerprint: [2; 32],
+                    tenant: TenantId::try_from_str("fixture-tenant")?,
+                    user_id: "fixture-owner".into(),
+                },
+                instance_id: AssistantInstanceId::parse("fixture-assistant")?,
+            },
+            coordinator: CoordinatorRef {
+                node: host.clone(),
+                key_fingerprint: [2; 32],
+                epoch: NonZeroU64::MIN,
+            },
+        };
+        let revision = NonZeroU64::MIN;
+        let request_id = "fixture-request".to_owned();
+        let digest = ContentDigest::of(b"exact original bytes");
+        let source = AssistantReceiptSource::fixture();
+        let receipt = AssistantSubmitReceiptHandle::new(
+            source.clone(),
+            expected.clone(),
+            revision,
+            request_id.clone(),
+            digest,
+        );
+        let recovery = AssistantReceiptRecoveryScope::new(source.clone());
+        assert!(!receipt.is_recoverable());
+        let checkpoint =
+            receipt.encode_recovery_checkpoint(&expected, revision, recovery.binding_digest())?;
+        assert!(!String::from_utf8_lossy(&checkpoint).contains("exact original bytes"));
+        let restored = recovery.restore(&expected, revision, &checkpoint)?;
+        assert!(restored.is_recoverable());
+        assert!(!restored.begin_attempt());
+        assert_eq!(
+            restored.query(&source, &expected, revision)?.request_id,
+            request_id
+        );
+        restored.confirm_completion(
+            &ItemId::try_from_str("restored-user")?,
+            &ItemId::try_from_str("restored-assistant")?,
+        )?;
+        assert!(!restored.has_owner_work_reference());
+        assert!(restored.export_owner_work_reference().is_err());
+        assert!(
+            recovery
+                .restore(&expected, revision, &vec![b' '; MAX_RECOVERY_BYTES + 1])
+                .is_err()
+        );
+        let mut wrong_source = source.clone();
+        wrong_source.device_key = ContentDigest::of(b"another device");
+        assert!(
+            AssistantReceiptRecoveryScope::new(wrong_source)
+                .restore(&expected, revision, &checkpoint)
+                .is_err()
+        );
+        let mut wrong_epoch = expected.clone();
+        wrong_epoch.coordinator.epoch = revision.checked_add(1).ok_or("missing next epoch")?;
+        assert!(
+            recovery
+                .restore(&wrong_epoch, revision, &checkpoint)
+                .is_err()
+        );
+        restored.purge();
+        assert!(
+            restored
+                .encode_recovery_checkpoint(&expected, revision, recovery.binding_digest())
+                .is_err()
+        );
+        assert!(receipt.begin_attempt());
+        let selected = expected.clone();
+        let original_id = request_id.clone();
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (finish, held) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut socket = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+            let limits = WsLimits::default();
+            let raw = socket
+                .next()
+                .await
+                .ok_or("missing hello")?
+                .map_err(|_| "read hello")?;
+            let Inbound::Request(hello) = decode(raw, &limits).map_err(|_| "decode hello")? else {
+                return Err("expected hello");
+            };
+            assert_eq!(hello.method, METHOD_SESSION_HELLO);
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: vec![ASSISTANT_SUBMIT_STATUS_FEATURE.into()],
+                host_epoch: 1,
+                granted: ClientCaps::OBSERVE,
+            };
+            let reply = ok_response(
+                hello.id,
+                serde_json::to_value(ack).map_err(|_| "encode hello ack")?,
+            );
+            socket
+                .send(encode_response(&reply).map_err(|_| "encode response")?)
+                .await
+                .map_err(|_| "send hello ack")?;
+
+            for attempt in 0..4 {
+                let raw = socket
+                    .next()
+                    .await
+                    .ok_or("missing lookup")?
+                    .map_err(|_| "read lookup")?;
+                let Inbound::Request(lookup) = decode(raw, &limits).map_err(|_| "decode lookup")?
+                else {
+                    return Err("expected lookup");
+                };
+                assert_eq!(lookup.method, METHOD_ASSISTANT_SUBMIT_STATUS);
+                let query: AssistantSubmitStatusRequest =
+                    serde_json::from_value(lookup.params).map_err(|_| "lookup parameters")?;
+                assert!(query.instance == selected);
+                assert_eq!(query.config_revision, revision);
+                assert_eq!(query.request_id, original_id);
+                let assistant_id = if attempt == 3 {
+                    "different-assistant"
+                } else {
+                    "fixture-answer"
+                };
+                let status = if attempt == 0 {
+                    AssistantSubmitStatus::Unknown
+                } else {
+                    AssistantSubmitStatus::Completed {
+                        user_message: ItemId::from_str("fixture-task"),
+                        assistant_message: ItemId::from_str(assistant_id),
+                    }
+                };
+                let reply = AssistantSubmitStatusReply {
+                    instance: selected.clone(),
+                    config_revision: revision,
+                    request_id: if attempt == 1 {
+                        "wrong-request".into()
+                    } else {
+                        original_id.clone()
+                    },
+                    status,
+                };
+                let reply = ok_response(
+                    lookup.id,
+                    serde_json::to_value(reply).map_err(|_| "encode status")?,
+                );
+                socket
+                    .send(encode_response(&reply).map_err(|_| "encode response")?)
+                    .await
+                    .map_err(|_| "send reply")?;
+            }
+            held.await.map_err(|_| "client fixture ended")?;
+            Ok::<_, &'static str>(())
+        });
+
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let remote = crate::conn::start(ws, &connect_options(), Some(host.clone()), false).await?;
+        let connection = AssistantSubmitStatusConnection::new(
+            AssistantPresentationConnection::new(remote, host, [2; 32], source),
+        );
+        let cancellation = ConnectCancellation::new();
+        let lookup = || connection.lookup_receipt(&expected, revision, &receipt, &cancellation);
+
+        let process_recovered = recovery.restore(&expected, revision, &checkpoint)?;
+        assert!(matches!(
+            connection
+                .lookup_receipt(&expected, revision, &process_recovered, &cancellation)
+                .await?,
+            AssistantSubmitStatus::Unknown,
+        ));
+        assert!(!process_recovered.has_owner_work_reference());
+        assert!(!receipt.has_owner_work_reference());
+        assert!(lookup().await.is_err());
+        assert!(!receipt.has_owner_work_reference());
+        assert!(matches!(
+            lookup().await?,
+            AssistantSubmitStatus::Completed { .. }
+        ));
+        let reference = receipt.export_owner_work_reference()?;
+        assert_eq!(reference.client_request_id.as_str(), request_id);
+        assert_eq!(reference.assistant_message.as_str(), "fixture-answer");
+        assert_eq!(reference.text_digest, digest);
+        assert!(lookup().await.is_err());
+        assert!(receipt.export_owner_work_reference().is_err());
+        finish.send(()).map_err(|_| "server fixture ended")?;
+        peer.await??;
+        Ok(())
+    }
 }

@@ -1,0 +1,579 @@
+//! Product-path recall test. Only synthetic facts and a loopback model are used.
+
+mod local;
+
+use std::{
+    fs,
+    num::{NonZeroU16, NonZeroU64},
+    path::Path,
+};
+
+use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
+use harw_protocol::uia::{
+    AssistantCapability, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
+    AssistantScope, AssistantSubmitOutcome, CoordinatorRef, DefinitionRef,
+};
+use harw_runtime::{EntryKind, personal_recall::processor_route_for_config};
+use harw_session_host::{
+    record::RecordStore,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute, PersonalUiaRecord},
+    uia_grants::{PersonalUiaGrantState, PersonalUiaGrantStore},
+};
+use harw_session_remote::{
+    AssistantConversationConnection, ConnectCancellation, ConnectionProfile, OnionConnectBudgets,
+    OnionConnector,
+};
+use harw_types::{ContentDigest, IngressSurface, ModelId, Principal, PrincipalKind, ProviderId};
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::{
+    Request, Response,
+    body::{Bytes, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use super::*;
+use crate::{
+    admin::membership::Registry,
+    personal_uia_memory::{open_fact_store, publish_fixture},
+    personal_uia_provision::{STORE, open_private},
+    session_serve_remote::personal_uia::{CONFIG_FILE, Config},
+};
+
+const OWNER: &str = "u_10000000000000000000000000000000";
+const OTHER_OWNER: &str = "u_20000000000000000000000000000000";
+const DEFINITION: &str = "harwness.agent.fixture-uia@1";
+const PROVIDER: &str = "fixture-recall-provider";
+const MODEL: &str = "fixture-recall-model";
+const FACT: &str = "recall-fixture";
+const APPROVED_BODY: &str = "synthetic blue lighthouse";
+const CHANGED_BODY: &str = "synthetic orange lighthouse";
+const RECALL: &str = "/recall recall-fixture What was approved?";
+const TOR_BOOTSTRAP: Duration = Duration::from_secs(240);
+const TOR_STEP: Duration = Duration::from_secs(60);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires live Tor for production Client Onion admission"]
+async fn live_onion_personal_submit_only_discloses_the_exact_approved_recall() -> TestResult {
+    tokio::time::timeout(Duration::from_secs(720), run_fixture()).await?
+}
+
+async fn run_fixture() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let profile_name = harw_home::active_profile_name(&home);
+    if profile_name != "default" {
+        return Err("recall fixture needs the default profile and no HARW_PROFILE override".into());
+    }
+    let profile_dir = harw_home::profile_dir(&home, &profile_name)?;
+    let mock = LoopbackModel::start().await?;
+    write_model_profile(&home, &profile_dir, mock.address)?;
+
+    let gateway = wrapped_node("recall-gateway", 40)?;
+    let phone = wrapped_node("recall-phone", 41)?;
+    let second_phone = wrapped_node("recall-second-phone", 42)?;
+    let other_owner = wrapped_node("recall-other-owner", 43)?;
+    let tenant = TenantId::try_from_str("recall-fixture-tenant")?;
+    let mut serve = RemoteServeConfig::new(
+        &profile_dir.join(crate::session_serve::STATE_DIR_NAME),
+        &home,
+        &profile_dir,
+    );
+    let remote = serve.remote_dir();
+    private_dir(&remote)?;
+    let devices = [
+        (&phone, DeviceId::try_from_str("recall-phone")?, OWNER, 1),
+        (
+            &second_phone,
+            DeviceId::try_from_str("recall-second-phone")?,
+            OWNER,
+            2,
+        ),
+        (
+            &other_owner,
+            DeviceId::try_from_str("recall-other-owner")?,
+            OTHER_OWNER,
+            3,
+        ),
+    ];
+    let (pins, pin_text) = enroll_devices(&remote, &tenant, &devices)?;
+    serve.peer_pins_digest = Some(*blake3::hash(pin_text.as_bytes()).as_bytes());
+
+    let state = remote.join(STORE);
+    for path in [
+        &state,
+        &state.join("catalog"),
+        &state.join("grants"),
+        &state.join("transcripts"),
+    ] {
+        private_dir(path)?;
+    }
+    let (config, record) = publish_catalog(&home, &profile_dir, &state, &gateway, &tenant)?;
+    fixture_key(
+        &remote.join(CONFIG_FILE),
+        &serde_json::to_vec(&Config {
+            version: 1,
+            owner: record.instance.scope.clone(),
+            instance: record.instance.instance_id.clone(),
+        })?,
+    )?;
+
+    let ingress = start_remote_composed(
+        &serve,
+        None,
+        Arc::new(NoopDriver),
+        None,
+        gateway.local.clone(),
+        Arc::new(TranscriptWrappedVerifier::new(pins)),
+        None,
+    )
+    .await?;
+    let result = async {
+        let epoch = RecordStore::new(&remote.join("host")).durable_epoch()?;
+        let instance = AssistantInstanceRef {
+            key: record.instance.clone(),
+            coordinator: CoordinatorRef {
+                node: gateway.id.clone(),
+                key_fingerprint: record.coordinator_key,
+                epoch,
+            },
+        };
+        let registry = Arc::new(Registry::open(remote.clone())?);
+        let grants = PersonalUiaGrantStore::from_directory(
+            open_private(&state.join("grants"))?,
+            instance.clone(),
+            registry.clone(),
+        )?;
+        let member = registry.owner_provisioning_membership(&devices[0].1)?;
+        let second_member = registry.owner_provisioning_membership(&devices[1].1)?;
+        let expires_at = Timestamp::now().checked_add(SignedDuration::from_secs(3600))?;
+        let capabilities = [
+            AssistantCapability::Discover,
+            AssistantCapability::ReadConversation,
+            AssistantCapability::SendMessage,
+        ];
+        let revision = grants.grant(&member, None, expires_at, &capabilities)?;
+        grants.grant(&second_member, None, expires_at, &capabilities)?;
+        let send = PersonalUiaGrantState {
+            node: member.node.clone(),
+            key_fingerprint: member.key_fingerprint,
+            membership_revision: member.issued_revision,
+            revision,
+            expires_at,
+            capabilities: capabilities.to_vec(),
+            revoked: false,
+        };
+        let route = record
+            .model_route
+            .as_ref()
+            .ok_or("missing fixture model route")?;
+        let processor = processor_route_for_config(
+            &config,
+            &route.provider,
+            &route.model,
+            record.config_revision,
+        )?;
+        let grant = publish_fixture(
+            &state,
+            &record,
+            &member,
+            &send,
+            FACT,
+            APPROVED_BODY,
+            &processor,
+        )?;
+        exercise_ingress(
+            root.path(),
+            &ingress,
+            &gateway,
+            &phone,
+            &second_phone,
+            &other_owner,
+            &instance,
+            &record,
+            mock.requests,
+            || {
+                let store = open_fact_store(&state, &grant)?;
+                let mut changed = store.read(FACT)?.ok_or("fixture approved fact missing")?;
+                changed.body = format!("{CHANGED_BODY}\n");
+                store.write(&changed)?;
+                Ok(())
+            },
+        )
+        .await
+    }
+    .await;
+    ingress.shutdown().await;
+    result
+}
+
+fn write_model_profile(home: &Path, profile: &Path, endpoint: SocketAddr) -> TestResult {
+    write_fixture_uia(home)?;
+    fs::create_dir(profile.join("providers"))?;
+    fs::create_dir(profile.join("models"))?;
+    fs::write(profile.join("Cargo.toml"), "[workspace]\n")?;
+    fs::write(
+        profile.join("config.toml"),
+        format!(
+            "active_uia_definition = \"{DEFINITION}\"\ndefault_provider = \"{PROVIDER}\"\ndefault_model = \"{MODEL}\"\n",
+        ),
+    )?;
+    fs::write(
+        profile.join("providers").join(format!("{PROVIDER}.toml")),
+        format!(
+            "name = \"{PROVIDER}\"\napi = \"openai-chat\"\nbase_url = \"http://{endpoint}/v1\"\nauth_header = \"none\"\n",
+        ),
+    )?;
+    fs::write(
+        profile.join("models").join(format!("{MODEL}.toml")),
+        format!("id = \"{MODEL}\"\nprovider = \"{PROVIDER}\"\ncontext_window = 32768\n",),
+    )?;
+    Ok(())
+}
+
+fn enroll_devices(
+    remote: &Path,
+    tenant: &TenantId,
+    devices: &[(&TestNode, DeviceId, &str, u64)],
+) -> TestResult<(PinnedPeers, String)> {
+    let mut pins = PinnedPeers::new();
+    let mut pin_text = String::new();
+    let mut bindings = Vec::new();
+    for (device_node, device, user, revision) in devices {
+        DeviceRegistry::new(remote).enroll(&DeviceRecord {
+            node_id: device_node.id.clone(),
+            device: device.clone(),
+            tenant: tenant.clone(),
+            tier: PermissionTier::Owner,
+            revoked: false,
+            approve_optin: false,
+            label: device.as_str().to_owned(),
+        })?;
+        pins.pin_identity(&device_node.identity)?;
+        let key = device_node
+            .identity
+            .public_key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        pin_text.push_str(&format!("{}|{key}\n", device_node.id));
+        let fingerprint =
+            harw_node_transport::node_key_fingerprint(&device_node.identity.public_key)
+                .ok_or("fixture device pin unavailable")?;
+        bindings.push(json!({
+            "user": user, "device": {
+                "device": device, "node": device_node.id, "tenant": tenant, "fingerprint": fingerprint,
+            },
+            "issued_revision": revision, "revoked_revision": null,
+        }));
+    }
+    fixture_key(
+        &remote.join(crate::session_listener::PEERS_FILE),
+        pin_text.as_bytes(),
+    )?;
+    fixture_key(&remote.join("user-device-membership-v1.lock"), b"")?;
+    fixture_key(
+        &remote.join("user-device-membership-v1.json"),
+        &serde_json::to_vec(&json!({
+            "version": 1, "revision": bindings.len(), "bindings": bindings,
+        }))?,
+    )?;
+    Ok((pins, pin_text))
+}
+
+fn publish_catalog(
+    home: &Path,
+    profile: &Path,
+    state: &Path,
+    gateway: &TestNode,
+    tenant: &TenantId,
+) -> TestResult<(harw_config::ResolvedConfig, PersonalUiaRecord)> {
+    let mut spec = crate::runtime_entry::runtime_spec(
+        EntryKind::OneShot,
+        home,
+        profile,
+        Principal::trusted_ingress(
+            PrincipalKind::Operation,
+            "recall-fixture-coordinator",
+            IngressSurface::Gateway,
+            PermissionTier::Observer,
+        ),
+    );
+    spec.embedded = None;
+    let (config, definitions, _) = harw_runtime::load_config_with_agents(&spec)?;
+    let digest = definitions
+        .executable_agents
+        .get(DEFINITION)
+        .ok_or("fixture definition missing")?
+        .snapshot_id()
+        .to_string()
+        .parse::<ContentDigest>()?;
+    let fingerprint = harw_node_transport::node_key_fingerprint(&gateway.identity.public_key)
+        .ok_or("fixture coordinator pin unavailable")?;
+    let record = PersonalUiaRecord {
+        instance: AssistantInstanceKey {
+            scope: AssistantScope {
+                issuer: gateway.id.clone(),
+                issuer_key_fingerprint: fingerprint,
+                tenant: tenant.clone(),
+                user_id: OWNER.to_owned(),
+            },
+            instance_id: AssistantInstanceId::parse("recall-fixture-uia")?,
+        },
+        coordinator_node: gateway.id.clone(),
+        coordinator_key: fingerprint,
+        canonical_session: SessionId::new(),
+        definition: DefinitionRef {
+            id: DEFINITION.to_owned(),
+            revision: NonZeroU64::MIN,
+            digest,
+        },
+        config_revision: NonZeroU64::MIN,
+        model_route: Some(PersonalUiaModelRoute {
+            provider: ProviderId::try_from_str(PROVIDER)?,
+            model: ModelId::try_from_str(MODEL)?,
+        }),
+    };
+    PersonalUiaCatalog::open(&state.join("catalog"))?.compare_and_set(None, &record)?;
+    Ok((config, record))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exercise_ingress(
+    root: &Path,
+    ingress: &RemoteIngress,
+    gateway: &TestNode,
+    phone: &TestNode,
+    second_phone: &TestNode,
+    other_owner: &TestNode,
+    instance: &AssistantInstanceRef,
+    record: &PersonalUiaRecord,
+    mut requests: mpsc::Receiver<Value>,
+    change_fact: impl FnOnce() -> TestResult,
+) -> TestResult {
+    let intake = ingress.intake();
+    let onion = OnionServer::launch_verified(
+        OnionServerConfig::new(root.join("server-state"), root.join("server-cache")),
+        |_| {},
+        move |stream| {
+            let intake = intake.clone();
+            async move {
+                let _ = intake.serve_onion(stream, TOR_STEP).await;
+            }
+        },
+    )
+    .await?;
+    let result = async {
+        if !onion.wait_reachable(TOR_BOOTSTRAP).await {
+            return Err("fixture Client Onion never became reachable".into());
+        }
+        let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
+            root.join("client-state"),
+            root.join("client-cache"),
+        ))?);
+        let public_key_hex = gateway
+            .identity
+            .public_key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let profile = ConnectionProfile::from_json(
+            &json!({
+                "version": 1, "label": "Personal recall fixture",
+                "server_node_id": gateway.id, "server_public_key_hex": public_key_hex,
+                "onion": onion.locator().to_string(),
+            })
+            .to_string(),
+        )?;
+        let connector = |device: &TestNode| -> TestResult<OnionConnector> {
+            let verifier = Arc::new(TranscriptWrappedVerifier::new(pinned(&gateway.identity)?));
+            Ok(
+                OnionConnector::with_client(device.local.clone(), verifier, client.clone())
+                    .with_budgets(OnionConnectBudgets {
+                        bootstrap: TOR_BOOTSTRAP,
+                        dial: TOR_STEP,
+                        node_handshake: TOR_STEP,
+                    }),
+            )
+        };
+        let cancel = ConnectCancellation::new();
+        let revision = record.config_revision;
+
+        let mut authorized = connector(phone)?
+            .connect_assistant_conversation(&profile, &cancel)
+            .await?;
+        assert_eq!(
+            authorized.coordinator_epoch(),
+            instance.coordinator.epoch.get()
+        );
+        assert!(matches!(
+            submit(
+                &mut authorized,
+                instance,
+                revision,
+                "Hello without recall.",
+                &cancel
+            )
+            .await?,
+            AssistantSubmitOutcome::Completed { .. },
+        ));
+        let ordinary = next_request(&mut requests).await?;
+        assert!(!ordinary.to_string().contains(APPROVED_BODY));
+
+        // This device has an independent, live send grant for the same owner.
+        // It has no grant to disclose the other device's selected fact.
+        let mut different_device = connector(second_phone)?
+            .connect_assistant_conversation(&profile, &cancel)
+            .await?;
+        assert!(matches!(
+            submit(&mut different_device, instance, revision, RECALL, &cancel).await?,
+            AssistantSubmitOutcome::RefreshRequired,
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let mut different_owner = connector(other_owner)?
+            .connect_assistant_conversation(&profile, &cancel)
+            .await?;
+        assert!(
+            different_owner
+                .history(instance, revision, None, NonZeroU16::MIN, &cancel)
+                .await
+                .is_err()
+        );
+        assert!(!different_owner.can_submit());
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        assert!(matches!(
+            submit(&mut authorized, instance, revision, RECALL, &cancel).await?,
+            AssistantSubmitOutcome::Completed { .. },
+        ));
+        let recalled = next_request(&mut requests).await?;
+        assert_eq!(recalled["model"], MODEL);
+        assert!(recalled["messages"].to_string().contains(APPROVED_BODY));
+        assert!(!recalled.to_string().contains(CHANGED_BODY));
+
+        change_fact()?;
+        assert!(matches!(
+            submit(&mut authorized, instance, revision, RECALL, &cancel).await?,
+            AssistantSubmitOutcome::RefreshRequired,
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        Ok(())
+    }
+    .await;
+    onion.stop_and_join().await;
+    result
+}
+
+async fn submit(
+    connection: &mut AssistantConversationConnection,
+    instance: &AssistantInstanceRef,
+    revision: NonZeroU64,
+    text: &str,
+    cancel: &ConnectCancellation,
+) -> TestResult<AssistantSubmitOutcome> {
+    let page = connection
+        .history(instance, revision, None, NonZeroU16::MIN, cancel)
+        .await?;
+    assert!(page.can_submit);
+    Ok(connection.submit(instance, revision, text, cancel).await?)
+}
+
+async fn next_request(requests: &mut mpsc::Receiver<Value>) -> TestResult<Value> {
+    tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await?
+        .ok_or_else(|| "loopback model received no request".into())
+}
+
+struct LoopbackModel {
+    address: SocketAddr,
+    requests: mpsc::Receiver<Value>,
+    _task: AbortModelOnDrop,
+}
+
+struct AbortModelOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortModelOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl LoopbackModel {
+    async fn start() -> TestResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (send, requests) = mpsc::channel(8);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let send = send.clone();
+                let service = service_fn(move |request| model_response(request, send.clone()));
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            }
+        });
+        Ok(Self {
+            address,
+            requests,
+            _task: AbortModelOnDrop(task),
+        })
+    }
+}
+
+async fn model_response(
+    request: Request<Incoming>,
+    sink: mpsc::Sender<Value>,
+) -> Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    if request.method() != http::Method::POST || request.uri().path() != "/v1/chat/completions" {
+        return Ok(Response::builder()
+            .status(http::StatusCode::NOT_FOUND)
+            .body(Full::new(Bytes::new()))?);
+    }
+    let body = Limited::new(request.into_body(), 512 * 1024)
+        .collect()
+        .await?
+        .to_bytes();
+    let value: Value = serde_json::from_slice(&body)?;
+    let stream = value["stream"] == true;
+    sink.try_send(value)?;
+    let (content_type, body) = if stream {
+        (
+            "text/event-stream",
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "recall-fixture-reply", "object": "chat.completion.chunk", "created": 1, "model": MODEL,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "synthetic reply"}, "finish_reason": null}],
+                }),
+                json!({
+                    "id": "recall-fixture-reply", "object": "chat.completion.chunk", "created": 1, "model": MODEL,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }),
+            ),
+        )
+    } else {
+        ("application/json", json!({
+            "id": "recall-fixture-reply", "object": "chat.completion", "created": 1, "model": MODEL,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "synthetic reply"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+        }).to_string())
+    };
+    Ok(Response::builder()
+        .header(http::header::CONTENT_TYPE, content_type)
+        .header(http::header::CONNECTION, "close")
+        .body(Full::new(Bytes::from(body)))?)
+}

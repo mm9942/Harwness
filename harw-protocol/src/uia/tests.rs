@@ -68,6 +68,63 @@ fn discovery_request_rejects_oversized_values_and_caller_identity() -> TestResul
 }
 
 #[test]
+fn owner_work_reference_is_bounded_completed_metadata() -> TestResult {
+    use harw_types::ItemId;
+    use serde_json::json;
+
+    let selected = presentation()?;
+    let reference = AssistantOwnerWorkReference {
+        version: AssistantOwnerWorkReference::VERSION,
+        instance: selected.instance,
+        config_revision: selected.config_revision,
+        client_request_id: ItemId::from_str("request-42"),
+        user_message: ItemId::from_str("user-42"),
+        assistant_message: ItemId::from_str("assistant-42"),
+        text_digest: ContentDigest::of(b"private original text"),
+    };
+    let encoded = reference
+        .encode_document()
+        .map_err(ctx("encode owner work reference"))?;
+    let decoded = AssistantOwnerWorkReference::decode_document(&encoded)
+        .map_err(ctx("decode owner work reference"))?;
+    assert!(decoded == reference);
+    let document: serde_json::Value =
+        serde_json::from_slice(&encoded).map_err(ctx("document fields"))?;
+    let expected_fields = [
+        "version",
+        "instance",
+        "config_revision",
+        "client_request_id",
+        "user_message",
+        "assistant_message",
+        "text_digest",
+    ];
+    assert!(document.as_object().is_some_and(|fields| {
+        fields.len() == expected_fields.len()
+            && expected_fields
+                .iter()
+                .all(|field| fields.contains_key(*field))
+    }));
+    for (field, invalid) in [
+        ("version", json!(2)),
+        ("client_request_id", json!("bad/request")),
+        ("assistant_message", json!("user-42")),
+        ("task", json!("Do work")),
+        ("text", json!("private original text")),
+        ("proof", json!("token")),
+    ] {
+        let mut modified = document.clone();
+        modified[field] = invalid;
+        let bytes = serde_json::to_vec(&modified).map_err(ctx("encode invalid fixture"))?;
+        assert!(AssistantOwnerWorkReference::decode_document(&bytes).is_err());
+    }
+    let mut oversized = encoded;
+    oversized.resize(MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES + 1, b' ');
+    assert!(AssistantOwnerWorkReference::decode_document(&oversized).is_err());
+    Ok(())
+}
+
+#[test]
 fn presentation_uses_stable_identity_and_bounds_visible_fields() -> TestResult {
     let original = presentation()?;
     assert_eq!(original.validate(), Ok(()));

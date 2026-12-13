@@ -231,7 +231,7 @@ mod tool_call_tests;
 mod child_info_sender;
 
 const WORKER_ID: &str = "harw-serve-job-worker";
-const LEASE_TTL_SECONDS: i64 = 120;
+pub(crate) const LEASE_TTL_SECONDS: i64 = 120;
 const MAX_REASON_BYTES: usize = 160;
 
 /// The [`JobKind::Custom`] discriminator carried by every job that was created
@@ -476,6 +476,15 @@ struct ClaimTask {
     control: Arc<WorkerExecutionControl>,
     context: Arc<JobWorkerContext>,
     kanban: Option<kanban_card::KanbanGate>,
+    driver_model_route: WorkDriverModelRoute,
+}
+
+/// Model authority comes from the launcher, never from a job payload or
+/// from the provider's metadata alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkDriverModelRoute {
+    Configured,
+    PersonalCatalog,
 }
 
 /// The outcome future of one claimed job.
@@ -495,6 +504,7 @@ struct WorkerServices {
     plan_services: Option<Arc<PlanNodeServices>>,
     context: Arc<JobWorkerContext>,
     executor: ClaimExecutor,
+    driver_model_route: WorkDriverModelRoute,
 }
 
 impl WorkerServices {
@@ -512,6 +522,7 @@ impl WorkerServices {
             plan_services,
             context,
             executor: Arc::new(|task: ClaimTask| -> ClaimFuture { Box::pin(execute_claim(task)) }),
+            driver_model_route: WorkDriverModelRoute::Configured,
         }
     }
 
@@ -545,6 +556,7 @@ impl WorkerServices {
                         control: Arc::clone(&control),
                         context: services.context,
                         kanban,
+                        driver_model_route: services.driver_model_route,
                     };
                     (
                         control as Arc<dyn ExecutionControl>,
@@ -806,7 +818,10 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
     lane.ready_cursor = page.next_cursor;
 
     for record in page.jobs {
-        if record.not_before > Timestamp::now() || !is_supported_kind(&record.job.kind) {
+        if record.not_before > Timestamp::now()
+            || !is_supported_kind(&record.job.kind)
+            || harw_plan_bridge::cycle_job::needs_personal_launcher(&record)
+        {
             continue;
         }
         if work_driver_job::is_work_driver_kind(&record.job.kind)
@@ -878,6 +893,57 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
     completed + lane.reap()
 }
 
+/// Drive the exact Personal UIA lease already claimed by the local launcher.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) async fn run_admitted_personal_cycle(
+    store: Arc<JobStore>,
+    context: Arc<JobWorkerContext>,
+    record: harw_job_runtime::StoredJob,
+    token: harw_job_runtime::LeaseToken,
+    ttl: SignedDuration,
+) -> Result<(), String> {
+    if record.job.id != token.work_id
+        || !harw_plan_bridge::cycle_job::needs_personal_launcher(&record)
+    {
+        return Err("The lease is not for the admitted Personal UIA cycle.".to_owned());
+    }
+    let runner = DurableJobRunner::new(Arc::clone(&store), Arc::new(JobExecutionRegistry::new()));
+    runner
+        .run_existing_claim(token, ttl, move |claim, _| {
+            let control = WorkerExecutionControl::new();
+            let task = ClaimTask {
+                claim,
+                input: record.input,
+                provider: Arc::new(NoGenericCycleModel),
+                job_store: store,
+                plan_services: None,
+                control: Arc::clone(&control),
+                context,
+                kanban: None,
+                driver_model_route: WorkDriverModelRoute::Configured,
+            };
+            (control as Arc<dyn ExecutionControl>, execute_claim(task))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+// A detached Personal UIA job builds its own reviewed provider after claim.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+struct NoGenericCycleModel;
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+impl ModelProvider for NoGenericCycleModel {
+    fn respond<'a>(&'a self, _: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+        Box::pin(async {
+            Err(harw_core::ModelError::RequestFailed(
+                "The detached Personal UIA cycle cannot use a generic model.".to_owned(),
+            ))
+        })
+    }
+}
+
 /// Executes exactly the local WorkDriver record selected by the detached
 /// launcher. The regular durable runner owns the claim, budget and fencing.
 pub(crate) async fn run_admitted_work_driver(
@@ -888,18 +954,20 @@ pub(crate) async fn run_admitted_work_driver(
     record: harw_job_runtime::StoredJob,
     options: JobWorkerOptions,
     _owner: harw_job_store::RecordLock,
+    driver_model_route: WorkDriverModelRoute,
 ) -> Result<(), String> {
     if !work_driver_job::is_work_driver_kind(&record.job.kind) || record.job.state != JobState::Ready {
         return Err("only an admitted Ready WorkDriver job can be launched".to_owned());
     }
     let work_id = record.job.id;
-    let services = WorkerServices::new(
+    let mut services = WorkerServices::new(
         Arc::clone(&store),
         Arc::new(JobExecutionRegistry::new()),
         provider,
         plan_services,
         context,
     );
+    services.driver_model_route = driver_model_route;
     let root = store.root().to_path_buf();
     let prepare_root = root.clone();
     let (lanes, permit) = tokio::task::spawn_blocking(move || {
@@ -1082,6 +1150,7 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
         control,
         context,
         kanban,
+        driver_model_route,
     } = task;
     let outcome = if let Some(gate) = kanban {
         kanban_card::execute_kanban_claim(
@@ -1127,6 +1196,7 @@ async fn execute_claim(task: ClaimTask) -> JobOutcome {
             plan_services,
             Arc::clone(&control),
             &context,
+            driver_model_route,
         )
         .await
     } else if is_plan_node_kind(&claim.job.kind) {
@@ -6538,6 +6608,7 @@ mod tests {
                     std::fs::canonicalize(workspace_root).map_err(ctx("canonical root"))?,
                 ),
                 learning_root,
+                personal_execution: None,
             };
             ready_record_of_kind(
                 id,
@@ -6845,6 +6916,7 @@ mod tests {
                 plan_services: None,
                 context,
                 executor,
+                driver_model_route: WorkDriverModelRoute::Configured,
             };
             (
                 services,
