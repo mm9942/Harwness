@@ -2,19 +2,22 @@
 //! Onion channel. This handle cannot attach to or send messages to a session.
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use harw_protocol::PortError;
 use harw_protocol::channel::{
-    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
-    ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
-    AssistantPresentationRequest,
-    MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE, ASSISTANT_HISTORICAL_RECEIPT_FEATURE,
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+    ASSISTANT_SUBMIT_STATUS_FEATURE, ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
+    AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
-use harw_protocol::methods::METHOD_ASSISTANT_PRESENTATION;
+use harw_protocol::methods::{METHOD_ASSISTANT_DISCOVERY, METHOD_ASSISTANT_PRESENTATION};
 use harw_protocol::session_wire::{ClientCaps, HelloAck};
-use harw_protocol::uia::{AssistantCapability, AssistantInstanceRef, AssistantPresentationSnapshot};
+use harw_protocol::uia::{
+    AssistantCapability, AssistantInstanceRef, AssistantPresentationSnapshot, AssistantScope,
+    DiscoveryPage, DiscoveryRequest,
+};
 use harw_types::NodeId;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -29,6 +32,7 @@ pub struct AssistantPresentationConnection {
     node: NodeId,
     key_fingerprint: [u8; 32],
     receipt_source: AssistantReceiptSource,
+    discovery_scope: OnceLock<AssistantScope>,
     #[cfg(feature = "onion")]
     _managed: Option<ManagedVisit>,
 }
@@ -51,6 +55,7 @@ impl AssistantPresentationConnection {
             node,
             key_fingerprint,
             receipt_source,
+            discovery_scope: OnceLock::new(),
             #[cfg(feature = "onion")]
             _managed: None,
         }
@@ -70,8 +75,46 @@ impl AssistantPresentationConnection {
             node,
             key_fingerprint,
             receipt_source,
+            discovery_scope: OnceLock::new(),
             _managed: Some(ManagedVisit { _lease: lease, _owner: owner }),
         }
+    }
+
+    /// Read one bounded page of the authenticated viewer's local assistants.
+    /// No selected instance or claimed owner is sent. A presentation-only peer
+    /// cannot serve this request. A page never authorizes chat or selects a row.
+    pub async fn discover(
+        &self,
+        request: &DiscoveryRequest,
+        cancellation: &ConnectCancellation,
+    ) -> Result<DiscoveryPage, PortError> {
+        self.require_live()?;
+        let ack = self.connection.hello_ack();
+        if ack.granted != ClientCaps::OBSERVE
+            || ack.host_epoch == 0
+            || ack.features.as_slice()
+                != [ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_DISCOVERY_FEATURE]
+        {
+            return Err(PortError::Denied("Assistant discovery unavailable".into()));
+        }
+        let page: DiscoveryPage = self
+            .call_channel(
+                METHOD_ASSISTANT_DISCOVERY,
+                request,
+                READ_TIMEOUT,
+                cancellation,
+            )
+            .await?;
+        validate_discovery(
+            request,
+            &page,
+            &self.node,
+            self.key_fingerprint,
+            ack.host_epoch,
+            &self.discovery_scope,
+        )?;
+        self.require_live()?;
+        Ok(page)
     }
 
     /// Fetch one owner-selected presentation. Only the opaque instance ID is
@@ -132,6 +175,17 @@ impl AssistantPresentationConnection {
         R: DeserializeOwned,
     {
         self.require_target(expected)?;
+        self.call_channel(method, query, timeout, cancellation)
+            .await
+    }
+
+    async fn call_channel<Q: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        query: &Q,
+        timeout: Duration,
+        cancellation: &ConnectCancellation,
+    ) -> Result<R, PortError> {
         let call = self.connection.call(method, query, Effect::None);
         let response = tokio::select! {
             biased;
@@ -221,11 +275,13 @@ impl Drop for AssistantPresentationConnection {
 }
 
 pub(crate) fn connect_options() -> ConnectOptions {
-    read_connect_options(
+    let mut options = read_connect_options(
         "Harwness Assistant presentation",
         ASSISTANT_PRESENTATION_FEATURE,
         MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
-    )
+    );
+    options.features.push(ASSISTANT_DISCOVERY_FEATURE.into());
+    options
 }
 
 pub(crate) fn read_connect_options(
@@ -244,7 +300,7 @@ pub(crate) fn read_connect_options(
 }
 
 pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
-    let mut status_extension = false;
+    let mut legacy_feature = None;
     let required = match offered.features.as_slice() {
         [feature]
             if feature == ASSISTANT_PRESENTATION_FEATURE
@@ -255,11 +311,13 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
         {
             ClientCaps::OBSERVE
         }
-        [status, historical]
-            if status == ASSISTANT_SUBMIT_STATUS_FEATURE
-                && historical == ASSISTANT_HISTORICAL_RECEIPT_FEATURE =>
+        [base, extension]
+            if (base == ASSISTANT_SUBMIT_STATUS_FEATURE
+                && extension == ASSISTANT_HISTORICAL_RECEIPT_FEATURE)
+                || (base == ASSISTANT_PRESENTATION_FEATURE
+                    && extension == ASSISTANT_DISCOVERY_FEATURE) =>
         {
-            status_extension = true;
+            legacy_feature = Some(base);
             ClientCaps::OBSERVE
         }
         [history, submit] if history == ASSISTANT_HISTORY_FEATURE && submit == ASSISTANT_SUBMIT_FEATURE => {
@@ -271,8 +329,7 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
         && offered.requested_caps == Some(required)
         && ack.granted == required
         && (ack.features == offered.features
-            || (status_extension
-                && matches!(ack.features.as_slice(), [name] if name == ASSISTANT_SUBMIT_STATUS_FEATURE)))
+            || matches!(ack.features.as_slice(), [name] if Some(name) == legacy_feature))
 }
 
 fn require_target(
@@ -293,16 +350,51 @@ fn require_target(
     Ok(())
 }
 
+fn discover_only(row: &AssistantPresentationSnapshot) -> bool {
+    row.capabilities.as_slice() == [AssistantCapability::Discover]
+        && row.unread_count.is_none()
+        && row.avatar.is_none()
+}
+
+fn validate_discovery(
+    request: &DiscoveryRequest,
+    page: &DiscoveryPage,
+    node: &NodeId,
+    key_fingerprint: [u8; 32],
+    epoch: u64,
+    owner: &OnceLock<AssistantScope>,
+) -> Result<(), PortError> {
+    let invalid = || PortError::Protocol("invalid Assistant discovery page".into());
+    page.validate_for(request).map_err(|_| invalid())?;
+    let Some(first) = page.entries.first() else {
+        return Ok(());
+    };
+    let scope = &first.instance.key.scope;
+    if &scope.issuer != node || scope.issuer_key_fingerprint != key_fingerprint {
+        return Err(invalid());
+    }
+    for row in &page.entries {
+        require_target(&row.instance, node, key_fingerprint, epoch)?;
+        if &row.instance.key.scope != scope || !discover_only(row) || row.description.is_some() {
+            return Err(invalid());
+        }
+    }
+    // validate_for excludes duplicate keys. One scope also excludes a second
+    // owner reusing a visible ID, including on later pages of this connection.
+    // Bind only after the entire first non-empty page has passed validation.
+    if owner.get_or_init(|| scope.clone()) != scope {
+        return Err(PortError::Denied(
+            "Assistant discovery owner changed".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_reply(
     expected: &AssistantInstanceRef,
     result: &AssistantPresentationSnapshot,
 ) -> Result<(), PortError> {
-    if &result.instance != expected
-        || result.capabilities.as_slice() != [AssistantCapability::Discover]
-        || result.unread_count.is_some()
-        || result.avatar.is_some()
-        || result.validate().is_err()
-    {
+    if &result.instance != expected || !discover_only(result) || result.validate().is_err() {
         return Err(PortError::Protocol("invalid Assistant presentation".into()));
     }
     Ok(())
@@ -310,11 +402,13 @@ fn validate_reply(
 
 #[cfg(test)]
 mod tests {
+    mod discovery;
+
     use futures_util::{SinkExt, StreamExt};
     use harw_protocol::session_wire::{HelloParams, SESSION_WIRE_MINOR};
     use harw_protocol::uia::{
-        AssistantAvailability, AssistantInstanceId, AssistantInstanceKey, AssistantScope,
-        CoordinatorRef, DefinitionRef,
+        AssistantAvailability, AssistantInstanceId, AssistantInstanceKey, CoordinatorRef,
+        DefinitionRef,
     };
     use harw_session_ws::codec::{Inbound, decode, encode_response, ok_response};
     use harw_session_ws::{Role, WebSocketStream, WsLimits};
@@ -373,7 +467,10 @@ mod tests {
             };
             let params: HelloParams = serde_json::from_value(hello.params).map_err(|_| "hello params")?;
             assert_eq!(hello.method, harw_protocol::methods::METHOD_SESSION_HELLO);
-            assert_eq!(params.features.as_slice(), [ASSISTANT_PRESENTATION_FEATURE]);
+            assert_eq!(
+                params.features.as_slice(),
+                [ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_DISCOVERY_FEATURE]
+            );
             assert_eq!(params.requested_caps, Some(ClientCaps::OBSERVE));
             let ack = HelloAck {
                 wire_minor: SESSION_WIRE_MINOR,
@@ -414,6 +511,14 @@ mod tests {
             connection, node, [2; 32], AssistantReceiptSource::fixture(),
         );
         let cancel = ConnectCancellation::new();
+        // The server accepted only presentation. Discovery must fail locally,
+        // leaving the first wire request for the explicit presentation below.
+        assert!(matches!(
+            channel
+                .discover(&DiscoveryRequest::default(), &cancel)
+                .await,
+            Err(PortError::Denied(_))
+        ));
         let mut wrong_epoch = expected.clone();
         wrong_epoch.coordinator.epoch = NonZeroU64::new(3).ok_or("test epoch")?;
         assert!(matches!(

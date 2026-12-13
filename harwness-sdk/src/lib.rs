@@ -142,8 +142,8 @@ pub use assistant_submit_receipt::{AssistantSubmitIntent, AssistantSubmitReceipt
 pub use harw_protocol::uia::{
     AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,
     AssistantInstanceRef, AssistantOwnerWorkReference, AssistantPresentationSnapshot,
-    AssistantScope, CoordinatorRef, DefinitionRef, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES,
-    UiaProtocolError,
+    AssistantScope, CoordinatorRef, DefinitionRef, DiscoveryCursor, DiscoveryLimit, DiscoveryPage,
+    DiscoveryRequest, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES, UiaProtocolError,
 };
 pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
 #[cfg(feature = "cloud-files")]

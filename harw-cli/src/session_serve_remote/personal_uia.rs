@@ -236,6 +236,14 @@ pub(super) fn mount_presentation(
 struct FleetGrants(HashMap<AssistantInstanceRef, PersonalUiaGrantStore>);
 
 impl AssistantGrantAuthority for FleetGrants {
+    fn mounted_instances(&self) -> Option<Vec<AssistantInstanceRef>> {
+        // Only the already opened profile slots. Never scan the store or
+        // accept a client-supplied path, owner scope or coordinator.
+        (1..=8)
+            .contains(&self.0.len())
+            .then(|| self.0.keys().cloned().collect())
+    }
+
     fn current_grant(
         &self,
         instance: &AssistantInstanceRef,

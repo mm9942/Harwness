@@ -14,8 +14,9 @@ use harw_protocol::{
     PortError,
     uia::{
         AssistantCapability, AssistantHistoryRole, AssistantInstanceId, AssistantInstanceKey,
-        AssistantInstanceRef, AssistantScope, AssistantSubmitOutcome, AssistantSubmitStatus,
-        CoordinatorRef, DefinitionRef,
+        AssistantInstanceRef, AssistantPresentationSnapshot, AssistantScope,
+        AssistantSubmitOutcome, AssistantSubmitStatus, CoordinatorRef, DefinitionRef,
+        DiscoveryRequest,
     },
 };
 use harw_runtime::{EntryKind, personal_recall::processor_route_for_config};
@@ -26,8 +27,8 @@ use harw_session_host::{
 };
 use harw_session_store::TranscriptStore;
 use harw_session_remote::{
-    AssistantConversationConnection, ConnectCancellation, ConnectionProfile, OnionConnectBudgets,
-    OnionConnector,
+    AssistantConversationConnection, AssistantPresentationConnection, ConnectCancellation,
+    ConnectionProfile, OnionConnectBudgets, OnionConnector,
 };
 use harw_types::{ContentDigest, IngressSurface, ModelId, Principal, PrincipalKind, ProviderId};
 use http_body_util::{BodyExt as _, Full, Limited};
@@ -373,6 +374,43 @@ fn publish_catalog(
     Ok((config, record))
 }
 
+/// Discover without supplying an owner or instance ID. Use the fixture's
+/// catalog only to check the returned scope and the independent exact lookup.
+async fn discover_and_open(
+    connection: &AssistantPresentationConnection,
+    expected: &AssistantInstanceRef,
+    record: &PersonalUiaRecord,
+    cancel: &ConnectCancellation,
+) -> TestResult<AssistantPresentationSnapshot> {
+    let page = connection
+        .discover(&DiscoveryRequest::default(), cancel)
+        .await?;
+    assert!(page.next.is_none());
+    let [entry] = page.entries.as_slice() else {
+        return Err("expected exactly one authorized Personal UIA".into());
+    };
+    assert!(&entry.instance == expected);
+    assert_eq!(
+        entry.instance.coordinator.epoch.get(),
+        connection.coordinator_epoch()
+    );
+    assert!(entry.definition == record.definition);
+    assert_eq!(entry.config_revision, record.config_revision);
+    assert_eq!(
+        entry.capabilities.as_slice(),
+        [AssistantCapability::Discover]
+    );
+    assert!(entry.description.is_none() && entry.avatar.is_none() && entry.unread_count.is_none());
+
+    let selected = connection.presentation(&entry.instance, cancel).await?;
+    assert!(selected.instance == entry.instance);
+    assert!(selected.definition == entry.definition);
+    assert_eq!(selected.config_revision, entry.config_revision);
+    assert_eq!(selected.display_name, entry.display_name);
+    assert_eq!(selected.availability, entry.availability);
+    Ok(selected)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn exercise_ingress(
     root: &Path,
@@ -441,7 +479,38 @@ async fn exercise_ingress(
             )
         };
         let cancel = ConnectCancellation::new();
-        let revision = record.config_revision;
+        // Keep the original Android selection and its receipt binding from
+        // the same visit. Release the presentation slot before opening Chat.
+        let original_presentation = connector(phone)?
+            .connect_assistant_presentation(&profile, &cancel)
+            .await?;
+        let original_selection = Box::pin(discover_and_open(
+            &original_presentation,
+            instance,
+            record,
+            &cancel,
+        ))
+        .await?;
+        assert_eq!(original_selection.display_name, persona::PERSONA_NAME);
+        let original_scope = original_presentation.receipt_recovery_scope()?;
+        drop(original_presentation);
+        let instance = &original_selection.instance;
+        let revision = original_selection.config_revision;
+
+        // A registered member of this tenant without a Discover grant sees
+        // no row or continuation, even when given the other owner's exact ID.
+        let ungranted = connector(other_owner)?
+            .connect_assistant_presentation(&profile, &cancel)
+            .await?;
+        let hidden = ungranted
+            .discover(&DiscoveryRequest::default(), &cancel)
+            .await?;
+        assert!(hidden.entries.is_empty() && hidden.next.is_none());
+        assert!(matches!(
+            ungranted.presentation(instance, &cancel).await,
+            Err(PortError::NotFound)
+        ));
+        drop(ungranted);
 
         let mut authorized = connector(phone)?
             .connect_assistant_conversation(&profile, &cancel)
@@ -519,11 +588,17 @@ async fn exercise_ingress(
         )
         .await?;
 
-        let visible = connector(second_phone)?
+        let second_presentation = connector(second_phone)?
             .connect_assistant_presentation(&profile, &cancel)
-            .await?
-            .presentation(instance, &cancel)
             .await?;
+        let visible = Box::pin(discover_and_open(
+            &second_presentation,
+            instance,
+            record,
+            &cancel,
+        ))
+        .await?;
+        drop(second_presentation);
         assert_eq!(visible.display_name, persona::REVISION_ONE_NAME);
         assert!(visible.description.is_none());
         assert!(visible.definition == record.definition);
@@ -549,14 +624,6 @@ async fn exercise_ingress(
             .history(instance, revision, None, NonZeroU16::MIN, &cancel)
             .await?;
         assert!(page.can_submit);
-        let original_presentation = connector(phone)?
-            .connect_assistant_presentation(&profile, &cancel)
-            .await?;
-        let original_selection = original_presentation
-            .presentation(instance, &cancel)
-            .await?;
-        let original_scope = original_presentation.receipt_recovery_scope()?;
-        drop(original_presentation);
         let intent = authorized.prepare_submit(instance, revision, RECALL)?;
         let receipt = intent.receipt_handle();
         // Keep only what Android seals before dispatch. The fixture observes
@@ -669,18 +736,35 @@ async fn exercise_ingress(
         let epoch = NonZeroU64::new(restarted.host.epoch()).ok_or("invalid restarted epoch")?;
         assert!(epoch > instance.coordinator.epoch);
         *intake.lock().map_err(|_| "fixture routing lock poisoned")? = Some(restarted.intake());
-        let mut current = instance.clone();
-        current.coordinator.epoch = epoch;
+        let mut expected = instance.clone();
+        expected.coordinator.epoch = epoch;
 
         let (a_presentation, b_presentation) = tokio::try_join!(
             origin.connect_assistant_presentation(&profile, &cancel),
             peer.connect_assistant_presentation(&profile, &cancel),
         )?;
+        // Each device discovers the new epoch independently. The epoch
+        // read directly from the host only checks the discovered references.
         let (a_selected, b_selected) = tokio::try_join!(
-            a_presentation.presentation(&current, &cancel),
-            b_presentation.presentation(&current, &cancel),
+            Box::pin(discover_and_open(
+                &a_presentation,
+                &expected,
+                record,
+                &cancel
+            )),
+            Box::pin(discover_and_open(
+                &b_presentation,
+                &expected,
+                record,
+                &cancel
+            )),
         )?;
-        assert!(a_selected.instance == current && b_selected.instance == current);
+        assert!(a_selected.instance == expected && b_selected.instance == expected);
+        assert!(matches!(
+            a_presentation.presentation(instance, &cancel).await,
+            Err(PortError::Denied(_))
+        ));
+        let current = a_selected.instance;
         assert!(a_selected.definition == original_selection.definition);
         assert_eq!(a_selected.config_revision, revision);
         assert_eq!(b_selected.config_revision, revision);
@@ -689,6 +773,8 @@ async fn exercise_ingress(
         assert!(a_selected.description.is_none() && b_selected.description.is_none());
         let a_scope = a_presentation.receipt_recovery_scope()?;
         let b_scope = b_presentation.receipt_recovery_scope()?;
+        assert!(a_scope.binding_digest() == original_scope.binding_digest());
+        assert!(a_scope.binding_digest() != b_scope.binding_digest());
         // A dropped Onion visit can still occupy a listener slot until
         // the close arrives. Release B's presentation before its chat so
         // the server can retire it during the independent history read.
@@ -699,7 +785,13 @@ async fn exercise_ingress(
             .connect_assistant_conversation(&profile, &cancel)
             .await?;
         let b_page = b_conversation
-            .history(&current, revision, None, limit, &cancel)
+            .history(
+                &b_selected.instance,
+                b_selected.config_revision,
+                None,
+                limit,
+                &cancel,
+            )
             .await?;
         assert!(!b_page.can_submit);
         assert!(b_page.history.messages == peer_page.messages);
@@ -772,11 +864,17 @@ async fn exercise_ingress(
         let confirmed = [restore.as_slice(), &["--confirm", confirmation]].concat();
         let restored = persona::owner_cli(&owner_home, &phone.id, &confirmed).await?;
         assert_eq!(restored["persona_revision"], 2);
-        let visible = peer
+        let restored_presentation = peer
             .connect_assistant_presentation(&profile, &cancel)
-            .await?
-            .presentation(&current, &cancel)
             .await?;
+        let visible = Box::pin(discover_and_open(
+            &restored_presentation,
+            &current,
+            record,
+            &cancel,
+        ))
+        .await?;
+        drop(restored_presentation);
         assert_eq!(visible.display_name, persona::PERSONA_NAME);
         assert!(visible.description.is_none());
         assert!(visible.definition == original_selection.definition);

@@ -8,7 +8,8 @@
 
 use bytes::Bytes;
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
-use harw_protocol::methods::NOTIF_EVENT_FRAME;
+use harw_protocol::channel::MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+use harw_protocol::methods::{METHOD_ASSISTANT_DISCOVERY, NOTIF_EVENT_FRAME};
 use harw_protocol::{
     FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope, WireError,
     SessionEvent, SessionFrame, WireMessage,
@@ -211,7 +212,8 @@ impl std::error::Error for CodecError {}
 ///
 /// # Errors
 /// [`CodecError::Binary`] for binary messages, [`CodecError::TooBig`] for
-/// text above [`WsLimits::max_message_bytes`], [`CodecError::Malformed`] for
+/// text above [`WsLimits::max_message_bytes`] or the discovery request limit,
+/// [`CodecError::Malformed`] for
 /// anything that is not exactly one [`WireMessage`] and for raw frames.
 pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError> {
     match message {
@@ -222,6 +224,14 @@ pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError
             let wire = serde_json::from_str::<WireMessage>(text.as_str())
                 .map_err(|error| CodecError::Malformed(error.to_string()))?;
             Ok(match wire {
+                // A submission-capable listener can have a larger generic limit.
+                // Count the original request, including JSON whitespace.
+                WireMessage::Request(request)
+                    if request.method == METHOD_ASSISTANT_DISCOVERY
+                        && text.len() > MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES =>
+                {
+                    return Err(CodecError::TooBig);
+                }
                 WireMessage::Request(request) => Inbound::Request(request),
                 WireMessage::Response(response) => Inbound::Response(response),
                 WireMessage::Notification(notification) => Inbound::Notification(notification),

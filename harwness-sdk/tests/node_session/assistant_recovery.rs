@@ -23,15 +23,15 @@ use harw_extension_api::LoadedInstructions;
 use harw_node_transport::{UpgradedIo, node_key_fingerprint, owner_process_channel_binding_of};
 use harw_protocol::{
     channel::{
-        ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_HISTORY_FEATURE,
+        ASSISTANT_DISCOVERY_FEATURE, ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_HISTORY_FEATURE,
         ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
         AssistantPresentationRequest, CLIENT_ASSISTANT_PATH, CLIENT_ASSISTANT_SUBPROTOCOL,
         CLIENT_ONION_SERVICE, ONION_LOCATOR_GENERATION_HEADER, ONION_PUBLICATION_GENERATION_HEADER,
         ONION_SERVICE_HEADER,
     },
     methods::{
-        METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
-        METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_SESSION_HELLO,
+        METHOD_ASSISTANT_DISCOVERY, METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_PRESENTATION,
+        METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_SESSION_HELLO,
     },
     session_wire::{ClientCaps, HelloAck, HelloParams, SESSION_WIRE_MINOR},
     uia::{
@@ -47,8 +47,8 @@ use harw_session_ws::{
 };
 use harw_types::ContentDigest;
 use harwness_sdk::{
-    AssistantSubmitOutcome, AssistantSubmitStatus, PersonalUiaSelection, RemoteCallErrorKind,
-    SdkError,
+    AssistantSubmitOutcome, AssistantSubmitStatus, DiscoveryLimit, DiscoveryPage, DiscoveryRequest,
+    PersonalUiaSelection, RemoteCallErrorKind, SdkError,
 };
 use http_body_util::Full;
 use hyper::{
@@ -142,7 +142,8 @@ impl Owner {
         let features = &params.features;
         let chat = features.as_slice() == [ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_FEATURE];
         let reader = features.as_slice() == [ASSISTANT_HISTORY_FEATURE];
-        let discovery = features.as_slice() == [ASSISTANT_PRESENTATION_FEATURE];
+        let discovery =
+            features.as_slice() == [ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_DISCOVERY_FEATURE];
         let status = features.as_slice()
             == [
                 ASSISTANT_SUBMIT_STATUS_FEATURE,
@@ -173,6 +174,13 @@ impl Owner {
                 continue;
             };
             let result = match call.method.as_str() {
+                METHOD_ASSISTANT_DISCOVERY if discovery => {
+                    assert_eq!(call.params, json!({"limit": 1}));
+                    serde_json::to_value(DiscoveryPage {
+                        entries: vec![view.clone()],
+                        next: None,
+                    })?
+                }
                 METHOD_ASSISTANT_PRESENTATION if discovery => {
                     let query: AssistantPresentationRequest = serde_json::from_value(call.params)?;
                     assert!(query.instance_id == view.instance.key.instance_id);
@@ -351,9 +359,13 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
 
     // Only discovery can retry while the publisher introduces the service.
     let mut selection = PersonalUiaSelection::default();
-    let snapshot = tokio::time::timeout(Duration::from_secs(420), async {
+    let request = DiscoveryRequest {
+        cursor: None,
+        limit: DiscoveryLimit::try_from(1)?,
+    };
+    let page = tokio::time::timeout(Duration::from_secs(420), async {
         loop {
-            match client.presentation(&owner.initial.instance).await {
+            match client.discover(&request).await {
                 Err(SdkError::RemoteConnect(error)) if error.is_retryable() => {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
@@ -362,6 +374,13 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
         }
     })
     .await??;
+    assert!(page.next.is_none());
+    let [row] = page.entries.as_slice() else {
+        return Err("expected one discoverable assistant".into());
+    };
+    assert!(row == &owner.initial);
+    assert!(selection.selected_ref().is_none());
+    let snapshot = client.presentation(&row.instance).await?;
     selection.select(snapshot)?;
     let limit = NonZeroU16::new(4).ok_or("page limit")?;
     let mut chat = client.open_conversation(&selection).await?;

@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+mod discovery;
 mod writer;
 pub use writer::{AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider};
 pub use writer::{
@@ -69,6 +70,13 @@ impl AssistantDeviceGrant {
 /// issuer. Implementations resolve a live owner/device grant from their
 /// authoritative store. A missing, revoked or ambiguous row returns no grant.
 pub trait AssistantGrantAuthority: Send + Sync {
+    /// Opt in to discovery with the fixed in-memory directory mounted at
+    /// startup. This must not perform I/O. Entries are candidates only.
+    /// The host checks scope and an exact live device grant for each one.
+    fn mounted_instances(&self) -> Option<Vec<AssistantInstanceRef>> {
+        None
+    }
+
     fn current_grant(
         &self,
         instance: &AssistantInstanceRef,
@@ -129,6 +137,22 @@ pub(super) struct MountedAssistantAuthority {
     job_status: OnceLock<Arc<dyn AssistantJobStatusProvider>>,
     work_driver_status: OnceLock<Arc<dyn AssistantWorkDriverStatusProvider>>,
     writer: OnceLock<writer::WriterMounts>,
+}
+
+impl MountedAssistantAuthority {
+    fn scope_for(&self, member: &VerifiedUserMembership) -> AssistantScope {
+        AssistantScope {
+            issuer: self.issuer.clone(),
+            issuer_key_fingerprint: self.issuer_key_fingerprint,
+            tenant: member.tenant.clone(),
+            user_id: member.user_id.clone(),
+        }
+    }
+}
+
+enum PresentationView {
+    Exact,
+    Directory,
 }
 
 /// One checked request and connection. Future adapters must revalidate at
@@ -349,12 +373,7 @@ impl HostConnection {
             .ok_or(HostError::NotFound)?;
         let instance = AssistantInstanceRef {
             key: AssistantInstanceKey {
-                scope: AssistantScope {
-                    issuer: authority.issuer.clone(),
-                    issuer_key_fingerprint: authority.issuer_key_fingerprint,
-                    tenant: member.tenant.clone(),
-                    user_id: member.user_id.clone(),
-                },
+                scope: authority.scope_for(&member),
                 instance_id,
             },
             coordinator: authority.coordinator.clone(),
@@ -406,19 +425,33 @@ impl HostConnection {
         &self,
         instance_id: AssistantInstanceId,
     ) -> Result<AssistantPresentationSnapshot, HostError> {
-        let discovery = AssistantCapability::Discover;
-        let admission = self.admit_persistent_uia(instance_id, discovery).await?;
+        let admission = self
+            .admit_persistent_uia(instance_id, AssistantCapability::Discover)
+            .await?;
+        self.read_admitted_presentation(&admission, PresentationView::Exact)
+            .await
+    }
+
+    async fn read_admitted_presentation(
+        &self,
+        admission: &AssistantAdmission,
+        view: PresentationView,
+    ) -> Result<AssistantPresentationSnapshot, HostError> {
+        if admission.capability != AssistantCapability::Discover {
+            return Err(HostError::Revoked);
+        }
         let provider = self
-            .persistent_uia_authority(discovery)?
+            .persistent_uia_authority(AssistantCapability::Discover)?
             .presentation
             .get()
             .cloned()
             .ok_or_else(unavailable)?;
         let instance = admission.instance.clone();
         let viewer = admission.member.clone();
-        let include_unread = admission
-            .effective_capabilities
-            .contains(&AssistantCapability::ReadConversation);
+        let include_unread = matches!(view, PresentationView::Exact)
+            && admission
+                .effective_capabilities
+                .contains(&AssistantCapability::ReadConversation);
         static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let permit = READERS
             .try_acquire()
@@ -436,6 +469,12 @@ impl HostConnection {
         snapshot
             .capabilities
             .retain(|capability| admission.effective_capabilities.contains(capability));
+        if matches!(view, PresentationView::Directory) {
+            snapshot.description = None;
+            snapshot
+                .capabilities
+                .retain(|cap| *cap == AssistantCapability::Discover);
+        }
         if !snapshot
             .capabilities
             .contains(&AssistantCapability::ReadConversation)
@@ -447,7 +486,7 @@ impl HostConnection {
         snapshot
             .validate()
             .map_err(|_| HostError::Protocol("invalid persistent UIA presentation".into()))?;
-        self.revalidate_persistent_uia(&admission).await?;
+        self.revalidate_persistent_uia(admission).await?;
         Ok(snapshot)
     }
 

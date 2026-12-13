@@ -6,6 +6,7 @@ pub const METHOD_APPROVAL_RESP: &str = "approval.respond";
 pub const METHOD_SESSION_CLOSE: &str = "session.close";
 pub const METHOD_SESSION_HELLO: &str = "session.hello";
 pub const METHOD_ASSISTANT_PRESENTATION: &str = "assistant.presentation.get";
+pub const METHOD_ASSISTANT_DISCOVERY: &str = "assistant.discovery.list";
 pub const METHOD_ASSISTANT_HISTORY: &str = "assistant.history.get";
 pub const METHOD_ASSISTANT_SUBMIT: &str = "assistant.turn.submit";
 pub const METHOD_ASSISTANT_SUBMIT_STATUS: &str = "assistant.turn.status";

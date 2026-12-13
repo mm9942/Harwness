@@ -51,6 +51,8 @@ pub const CLIENT_DOD_SUBPROTOCOL: &str = "harw.dod.v1";
 pub const CLIENT_ASSISTANT_PATH: &str = "/harw/assistant/v1";
 pub const CLIENT_ASSISTANT_SUBPROTOCOL: &str = "harw.assistant.v1";
 pub const ASSISTANT_PRESENTATION_FEATURE: &str = "assistant.presentation.v1";
+/// Optional picker on a presentation-only Assistant connection.
+pub const ASSISTANT_DISCOVERY_FEATURE: &str = "assistant.discovery.v1";
 pub const ASSISTANT_HISTORY_FEATURE: &str = "assistant.history.v1";
 pub const ASSISTANT_SUBMIT_FEATURE: &str = "assistant.submit.v1";
 pub const ASSISTANT_SUBMIT_STATUS_FEATURE: &str = "assistant.submit-status.v1";
@@ -90,6 +92,7 @@ impl ClientChannel {
             Self::Session => !matches!(
                 method,
                 crate::methods::METHOD_ASSISTANT_PRESENTATION
+                    | crate::methods::METHOD_ASSISTANT_DISCOVERY
                     | crate::methods::METHOD_ASSISTANT_HISTORY
                     | crate::methods::METHOD_ASSISTANT_SUBMIT
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
@@ -102,6 +105,7 @@ impl ClientChannel {
                 method,
                 crate::methods::METHOD_SESSION_HELLO
                     | crate::methods::METHOD_ASSISTANT_PRESENTATION
+                    | crate::methods::METHOD_ASSISTANT_DISCOVERY
                     | crate::methods::METHOD_ASSISTANT_HISTORY
                     | crate::methods::METHOD_ASSISTANT_SUBMIT
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
@@ -175,6 +179,14 @@ mod tests {
         );
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_SESSION_HELLO));
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_PRESENTATION));
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_DISCOVERY));
+        for other in [
+            ClientChannel::Session,
+            ClientChannel::Files,
+            ClientChannel::Dod,
+        ] {
+            assert!(!other.session_method_allowed(METHOD_ASSISTANT_DISCOVERY));
+        }
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_HISTORY));
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT));
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT_STATUS));

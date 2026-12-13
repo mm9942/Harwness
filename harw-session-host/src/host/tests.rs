@@ -1,6 +1,7 @@
 //! Host integration tests against the W00 test matrix (§9): identity,
 //! tenancy, approvals, arbitration, replay, restart and revocation.
 
+mod personal_uia_discovery;
 mod personal_uia_restart;
 
 use std::sync::Arc;
@@ -2590,6 +2591,7 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         revoked_during_read: AtomicBool::new(false),
     });
     fx.host.install_persistent_uia_presentation(presentation.clone())?;
+    assert!(!fx.host.persistent_uia_discovery_available());
 
     let mut identity = scoped(832, PermissionTier::Owner, &tenant);
     identity.principal = Principal::trusted_ingress(
@@ -2614,6 +2616,12 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     let current = Arc::clone(&live);
     client.persistent_uia_client = Some(Arc::new(move || current.load(Ordering::Acquire)));
     client.bind_transport_admission(Arc::new(|| true));
+    assert!(
+        client
+            .discover_persistent_uias(Default::default())
+            .await
+            .is_err()
+    );
     let admitted = client.admit_persistent_uia(instance.clone(), read).await?;
     assert_eq!(admitted.grant_revision(), NonZeroU64::MIN);
     assert_eq!(admitted.instance().key.scope.tenant, tenant);

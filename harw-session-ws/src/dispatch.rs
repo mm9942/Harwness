@@ -73,19 +73,19 @@ use harw_protocol::{
 use harw_protocol::channel::{
     ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
-    ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
-    AssistantPresentationRequest,
+    ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE,
+    AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
 use harw_protocol::methods::{
     METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_JOB_STATUS, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
-    METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS,
+    METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS, METHOD_ASSISTANT_DISCOVERY,
 };
 use harw_protocol::uia::{
     AssistantCapability, AssistantHistoryPage, AssistantHistoryRequest, AssistantInstanceId,
     AssistantJobStatusReply, AssistantJobStatusRequest,
     AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
     AssistantPresentationSnapshot, AssistantSubmitOutcome, AssistantSubmitReply, AssistantSubmitRequest,
-    AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
+    AssistantSubmitStatusReply, AssistantSubmitStatusRequest, DiscoveryPage, DiscoveryRequest,
 };
 use harw_types::{ItemId, SessionId};
 use serde::Serialize;
@@ -145,6 +145,14 @@ pub trait AssistantPresentationPort: Send + Sync {
         &self,
         instance: AssistantInstanceId,
     ) -> harw_protocol::PortFuture<'_, AssistantPresentationSnapshot>;
+
+    fn discovery_available(&self) -> bool {
+        false
+    }
+
+    fn discover(&self, _request: DiscoveryRequest) -> harw_protocol::PortFuture<'_, DiscoveryPage> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
 
     fn history_available(&self) -> bool {
         false
@@ -227,6 +235,7 @@ pub struct AssistantCarrier {
 #[derive(Clone, Copy, Default)]
 struct AssistantFeatures {
     presentation: bool,
+    discovery: bool,
     history: bool,
     submit_status: bool,
     historical_receipt: bool,
@@ -474,6 +483,16 @@ async fn dispatch_assistant(
         METHOD_SESSION_HELLO => {
             Dispatched::Response(decoded_call(id, params, |mut params: HelloParams| async move {
                 let requested = |feature| params.features.iter().any(|offered| offered == feature);
+                let discovery = requested(ASSISTANT_DISCOVERY_FEATURE);
+                if discovery
+                    && (params.features.len() != 2
+                        || !requested(ASSISTANT_PRESENTATION_FEATURE)
+                        || params
+                            .requested_caps
+                            .is_some_and(|caps| caps != ClientCaps::OBSERVE))
+                {
+                    return Err(PortError::Denied("Assistant feature unavailable".into()));
+                }
                 let work_driver_status = requested(ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE);
                 if work_driver_status
                     && (params.features.len() != 1
@@ -487,6 +506,7 @@ async fn dispatch_assistant(
                 }
                 let mut features = AssistantFeatures {
                     presentation: requested(ASSISTANT_PRESENTATION_FEATURE),
+                    discovery: discovery && carrier.reader.discovery_available(),
                     history: requested(ASSISTANT_HISTORY_FEATURE) && carrier.reader.history_available(),
                     submit_status: requested(ASSISTANT_SUBMIT_STATUS_FEATURE)
                         && carrier.bind_gate.is_some() && carrier.reader.submit_status_available(),
@@ -520,6 +540,7 @@ async fn dispatch_assistant(
                 })?;
                 ack.features = [
                     (features.presentation, ASSISTANT_PRESENTATION_FEATURE),
+                    (features.discovery, ASSISTANT_DISCOVERY_FEATURE),
                     (features.history, ASSISTANT_HISTORY_FEATURE),
                     (features.submit_status, ASSISTANT_SUBMIT_STATUS_FEATURE),
                     (
@@ -535,6 +556,13 @@ async fn dispatch_assistant(
                 ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
                 Ok(ack)
             }).await)
+        }
+        METHOD_ASSISTANT_DISCOVERY
+            if granted == ClientCaps::OBSERVE
+                && negotiated.discovery
+                && carrier.reader.discovery_available() =>
+        {
+            Dispatched::Response(discover_assistants(carrier.reader.as_ref(), id, params).await)
         }
         METHOD_ASSISTANT_PRESENTATION if granted.observe && negotiated.presentation => {
             let Ok(params) = serde_json::from_value::<AssistantPresentationRequest>(params) else {
@@ -724,11 +752,55 @@ async fn dispatch_assistant(
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
-        METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY | METHOD_ASSISTANT_SUBMIT
+        METHOD_ASSISTANT_DISCOVERY | METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY | METHOD_ASSISTANT_SUBMIT
         | METHOD_ASSISTANT_SUBMIT_STATUS | METHOD_ASSISTANT_JOB_STATUS | METHOD_ASSISTANT_WORK_DRIVER_STATUS => {
             rejected(id, error_codes::DENIED, "Assistant method unavailable")
         }
         _ => rejected(id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel"),
+    }
+}
+
+async fn discover_assistants(
+    reader: &dyn AssistantPresentationPort,
+    id: String,
+    params: Value,
+) -> ResponseEnvelope {
+    let Ok(request) = serde_json::from_value::<DiscoveryRequest>(params) else {
+        return error_response(
+            id,
+            error_codes::INVALID_PARAMS,
+            "invalid Assistant discovery request",
+        );
+    };
+    let result = reader.discover(request.clone()).await.and_then(|mut page| {
+        if !reader.discovery_available() {
+            return Err(PortError::Revoked);
+        }
+        page.validate_for(&request)
+            .map_err(|_| PortError::Protocol("invalid Assistant discovery page".into()))?;
+        for entry in &mut page.entries {
+            entry
+                .capabilities
+                .retain(|cap| *cap == AssistantCapability::Discover);
+            entry.unread_count = None;
+            entry.avatar = None;
+            entry.description = None;
+        }
+        Ok(page)
+    });
+    let response = encode(id, result);
+    // Include the correlation ID and JSON envelope. Never truncate a page or
+    // manufacture a continuation cursor at the transport boundary.
+    if crate::codec::encode_response(&response)
+        .is_ok_and(|message| message.len() <= MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES)
+    {
+        response
+    } else {
+        error_response(
+            response.id,
+            error_codes::INTERNAL,
+            "Assistant discovery page too large",
+        )
     }
 }
 

@@ -1,11 +1,11 @@
-//! Present and read one exact personal UIA through an authenticated carrier.
+//! Discover authorized personal UIAs and read an exact selection through an authenticated carrier.
 
 use std::{collections::VecDeque, sync::{Arc, Mutex, OnceLock}};
 
 use harw_protocol::{
     PortError, PortFuture,
     uia::{
-        AssistantCapability,
+        AssistantCapability, DiscoveryPage, DiscoveryRequest,
         AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
         AssistantHistoryToken, AssistantInstanceId, AssistantPresentationSnapshot,
         AssistantJobStatusReply, AssistantJobStatusRequest,
@@ -137,6 +137,19 @@ impl AssistantPresentationPort for Reader {
     ) -> PortFuture<'_, AssistantPresentationSnapshot> {
         Box::pin(async move {
             self.connection.read_persistent_uia_presentation(instance).await.map_err(read_error)
+        })
+    }
+
+    fn discovery_available(&self) -> bool {
+        self.host.persistent_uia_discovery_available()
+    }
+
+    fn discover(&self, request: DiscoveryRequest) -> PortFuture<'_, DiscoveryPage> {
+        Box::pin(async move {
+            self.connection
+                .discover_persistent_uias(request)
+                .await
+                .map_err(read_error)
         })
     }
 

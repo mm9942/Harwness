@@ -12,7 +12,7 @@ use crate::{
     AssistantActivityReference, AssistantActivityStatus, AssistantConversation, AssistantWorkDriverReference, AssistantWorkDriverStatus,
     AssistantHistoryReader, AssistantInstanceRef,
     AssistantPresentationSnapshot, AssistantSubmitReceipt, AssistantSubmitStatus,
-    ConnectionProfile, NodeContext,
+    ConnectionProfile, DiscoveryPage, DiscoveryRequest, NodeContext,
     PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind, RemoteConnectError,
     RemoteConnectErrorKind, SdkError,
 };
@@ -42,6 +42,19 @@ impl AssistantPresentationClient {
         Ok(self)
     }
 
+    /// Fetch one independently authorized page from the reviewed Client Onion
+    /// profile. The caller chooses a row explicitly. This never updates a
+    /// selection or falls back to another channel on older coordinators.
+    pub async fn discover(&self, request: &DiscoveryRequest) -> crate::Result<DiscoveryPage> {
+        let cancellation = ConnectCancellation::new();
+        let _stop = cancellation.clone().drop_guard();
+        let channel = self.connect_profile(&cancellation).await?;
+        channel
+            .discover(request, &cancellation)
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
     /// Fetch one exact owner-authorized selection from its pinned coordinator.
     /// The input must come from authorized discovery or exact owner enrollment.
     pub async fn presentation(
@@ -64,6 +77,13 @@ impl AssistantPresentationClient {
         cancellation: &ConnectCancellation,
     ) -> crate::Result<AssistantPresentationConnection> {
         self.validate_target(expected)?;
+        self.connect_profile(cancellation).await
+    }
+
+    async fn connect_profile(
+        &self,
+        cancellation: &ConnectCancellation,
+    ) -> crate::Result<AssistantPresentationConnection> {
         match &self.managed {
             Some(owner) => {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
