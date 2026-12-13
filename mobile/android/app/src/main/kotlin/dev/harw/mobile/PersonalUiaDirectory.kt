@@ -88,7 +88,7 @@ internal fun PersonalUiaDirectory(
 
     // Each section has its own lifecycle, refresh and failure state. No Onion
     // connect or assistant authorization is needed for on-device definitions.
-    PersonalUiaDirectorySection(
+    PersonalUiaDirectorySection<LocalPersonalUiaChoice>(
         title = R.string.personal_uia_directory_phone,
         owner = localConnection,
         source = phone,
@@ -104,7 +104,7 @@ internal fun PersonalUiaDirectory(
             ) onOpenLocal(choice.id)
         },
     )
-    PersonalUiaDirectorySection(
+    PersonalUiaDirectorySection<MobilePersonalUiaChoice>(
         title = R.string.personal_uia_directory_server,
         owner = connection,
         source = source,

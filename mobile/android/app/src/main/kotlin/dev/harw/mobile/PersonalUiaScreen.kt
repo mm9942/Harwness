@@ -173,6 +173,19 @@ private class PersonalUiaScreenState(
     fun conversationIdle(): Boolean = selectionIdle() && conversation.historyRead == null
 }
 
+// Returning from the job document picker retires the chat visit. Discovery
+// shares the single native Activity reader with the pending import.
+internal fun personalUiaDirectoryVisible(hasVisit: Boolean, workOpen: Boolean, hasWorkOwner: Boolean): Boolean =
+    !hasVisit && !(workOpen && hasWorkOwner)
+
+internal fun personalUiaSavedChoiceAllowed(
+    slot: Any,
+    selectedSlot: Any?,
+    hasVisit: Boolean,
+    pendingSlots: Set<Any>,
+): Boolean = (slot !== selectedSlot || !hasVisit) &&
+    pendingSlots.all { it === slot && it === selectedSlot }
+
 @Composable
 internal fun PersonalUiaScreen(
     connection: HarwConnection,
@@ -196,6 +209,7 @@ internal fun PersonalUiaScreen(
     val outstanding = selections.selectedSlot?.let(receipts::get)
     val recovery = rememberRecoveryState(connection, source, selections.entries.isEmpty(), requests.recoveryRevision)
     var showWork by remember(source, selections.selectedSlot) { mutableStateOf(false) }
+    val workOwner = selections.selected.takeIf { source != null }
 
     PersonalUiaVisitLifecycle(connection, source, lifecycle, state, selected)
     PersonalUiaSelectionEffect(connection, source, lifecycle, state)
@@ -221,7 +235,7 @@ internal fun PersonalUiaScreen(
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
-            if (selected == null) {
+            if (personalUiaDirectoryVisible(selected != null, showWork, workOwner != null)) {
                 PersonalUiaDirectory(
                     localConnection = localConnection,
                     connection = connection,
@@ -240,7 +254,7 @@ internal fun PersonalUiaScreen(
                 TextButton(enabled = state.conversationIdle(), onClick = {
                     if (state.conversationIdle() && selection.access === selected) {
                         showWork = false
-                        selected.retire()
+                        selected?.retire()
                         selection.access = null
                         selection.receiptNotice = null
                         selection.unavailableHistory = null
@@ -254,14 +268,14 @@ internal fun PersonalUiaScreen(
             }
             // The optional job document picker pauses the Activity. Keep its launcher alive
             // across that pause, scoped to this verified selection, outside the UIA picker.
-            if (source != null && selections.selected != null && (presentation != null || showWork)) {
+            if (source != null && workOwner != null && (presentation != null || showWork)) {
                 TextButton(enabled = state.conversationIdle(), onClick = { showWork = !showWork }) {
                     Text(stringResource(R.string.personal_uia_directory_work))
                 }
                 if (showWork) {
-                    PersonalUiaWorkExport(connection, source, selections.selected, enabled = state.conversationIdle())
+                    PersonalUiaWorkExport(connection, source, workOwner, enabled = state.conversationIdle())
                     PersonalUiaActivityPanel(
-                        connection, source, selections.selected,
+                        connection, source, workOwner,
                         enabled = state.conversationIdle(),
                         onProtectActivity = onProtectHistory,
                     )
@@ -308,13 +322,14 @@ private fun PersonalUiaVisitLifecycle(
     }
     DisposableEffect(lifecycle, source, selected) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE && state.selection.access === selected) {
+            if (event == Lifecycle.Event.ON_PAUSE) {
                 // Receipt lookup owns a separate reader. Cancel it before
                 // releasing a history slot, even if composition is suspended.
                 state.requests.read = null
                 state.selection.receiptRead?.check?.cancel()
                 state.selection.receiptRead = null
-                selected?.retire()
+                // A verified visit can arrive before Compose installs its next observer.
+                state.selection.access?.retire()
                 state.selection.access = null
                 state.conversation.historyRead = null
                 state.conversation.history = null
@@ -639,7 +654,7 @@ private fun PersonalUiaSavedSelections(
 ) {
     selections.entries.forEachIndexed { index, entry ->
         val name = entry.nameFor(source)
-        val idle = state.selectionIdle()
+        val idle = state.conversationIdle()
         val awaitingReceipt = outstanding?.selection === entry.slot
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
@@ -647,8 +662,12 @@ private fun PersonalUiaSavedSelections(
                 enabled = source != null && idle && (outstanding == null || awaitingReceipt) &&
                     (entry.slot !== selections.selectedSlot || state.selection.access == null),
                 onClick = {
-                    if (source != null && state.selectionIdle() && connection.personalUiaSourceCurrent(source) &&
-                        lifecycle.currentState == Lifecycle.State.RESUMED
+                    val current = connection.personalUiaSelections.value
+                    if (source != null && state.conversationIdle() && connection.personalUiaSourceCurrent(source) &&
+                        lifecycle.currentState == Lifecycle.State.RESUMED && current.selectedSlot === selections.selectedSlot &&
+                        current.entries.any { it === entry } && personalUiaSavedChoiceAllowed(
+                            entry.slot, current.selectedSlot, state.selection.access != null, connection.personalUiaReceipts.value.keys,
+                        )
                     ) {
                         state.selection.receiptNotice = null
                         state.requests.read = PersonalUiaRead(source) { connection.reopenPersonalUiaVisit(source, entry) }
@@ -663,7 +682,10 @@ private fun PersonalUiaSavedSelections(
                 })
             }
             TextButton(enabled = idle && !awaitingReceipt, onClick = {
-                removeSavedPersonalUiaSelection(connection, state, entry, selections.selectedSlot)
+                val current = connection.personalUiaSelections.value
+                if (state.conversationIdle() && lifecycle.currentState == Lifecycle.State.RESUMED &&
+                    current.selectedSlot === selections.selectedSlot && current.entries.any { it === entry }
+                ) removeSavedPersonalUiaSelection(connection, state, entry, selections.selectedSlot)
             }) { Text(stringResource(R.string.personal_uia_remove_selection)) }
         }
     }
