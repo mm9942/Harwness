@@ -20,6 +20,15 @@ pub(crate) fn current(instance: &File, record: &PersonalUiaRecord) -> Result<Sna
     store::current(instance, record)
 }
 
+pub(crate) fn with_current_snapshot<T>(
+    instance: &File,
+    record: &PersonalUiaRecord,
+    expected: &Snapshot,
+    action: impl FnOnce() -> Result<T, HostError>,
+) -> Result<T, HostError> {
+    store::with_current_snapshot(instance, record, expected, action)
+}
+
 /// Bind disclosure to the monotone revision as well as the exact rendered bytes.
 /// Legacy approvals describe only revision zero and retain their existing digest.
 pub(crate) fn disclosure_digest(revision: u64, projection: ContentDigest) -> ContentDigest {

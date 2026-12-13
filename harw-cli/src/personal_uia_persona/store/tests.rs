@@ -197,7 +197,10 @@ fn legacy_upgrade_resumes_from_its_published_baseline() -> TestResult {
     let legacy = Ledger::empty(scope);
     let bytes = encode_ledger(&legacy)?;
     write_private(&instance, &Journal::Legacy.name(scope), &bytes)?;
-    write_head(&instance, &Head::new(&legacy, Some(Journal::Legacy), &bytes))?;
+    write_head(
+        &instance,
+        &Head::new(&legacy, Some(Journal::Legacy), &bytes),
+    )?;
     // The coordinator stopped before copying to the new slot. The committed
     // baseline identifies which legacy bytes the next read may complete.
     let reopened = open_private(folder.path())?;
@@ -208,9 +211,36 @@ fn legacy_upgrade_resumes_from_its_published_baseline() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn approved_snapshot_excludes_edit_and_never_runs_publication_after_replacement() -> TestResult {
+    let folder = private_fixture_dir()?;
+    let instance = open_private(folder.path())?;
+    let record = fixture()?;
+    let reviewed = current(&instance, &record)?;
+    assert_eq!(reviewed.revision, 0);
+    let writes = std::cell::Cell::new(0);
+    let publish = || {
+        writes.set(writes.get() + 1);
+        // A separate descriptor shares the same filesystem lock as an edit
+        // or restore on another CLI process.
+        assert!(matches!(write_lock(&instance), Err(HostError::Busy(_))));
+        Ok(())
+    };
+    with_current_snapshot(&instance, &record, &reviewed, publish)?;
+    store_name(&instance, folder.path(), &record, "replacement")?;
+    assert!(matches!(
+        with_current_snapshot(&instance, &record, &reviewed, publish),
+        Err(HostError::Revoked),
+    ));
+    assert_eq!(writes.get(), 1);
+    Ok(())
+}
+
 fn private_fixture_dir() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
     let folder = tempfile::tempdir()?;
-    folder.path().set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    folder
+        .path()
+        .set_permissions(std::fs::Permissions::from_mode(0o700))?;
     Ok(folder)
 }
 
@@ -223,5 +253,13 @@ fn store_name(
     let previous = current(instance, record)?;
     let fields = PersonalPersonaOverrides::new(Some(name.to_owned()), None, None)
         .map_err(|_| unavailable())?;
-    append(instance, path, record, &previous, fields, ContentDigest::of(name.as_bytes()), None)
+    append(
+        instance,
+        path,
+        record,
+        &previous,
+        fields,
+        ContentDigest::of(name.as_bytes()),
+        None,
+    )
 }

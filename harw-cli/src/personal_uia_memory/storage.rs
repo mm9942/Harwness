@@ -193,6 +193,30 @@ impl RecallDirectory {
         Ok(persona)
     }
 
+    /// Check the exact Persona and disclosure row together, before model
+    /// dispatch. Both stay read-locked while the caller checks its send grant.
+    pub(crate) fn revalidate_persona_disclosure(
+        &self,
+        record: &PersonalUiaRecord,
+        persona: &crate::personal_uia_persona::Snapshot,
+        expected: &MemoryRecord,
+        check: impl FnOnce(&MemoryRecord) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if expected.fact_name != PERSONA_DISCLOSURE_SLOT || expected.revoked {
+            return Err(HostError::Revoked);
+        }
+        self.require_current()?;
+        crate::personal_uia_persona::with_current_snapshot(&self.instance, record, persona, || {
+            self.with_current_disclosure(&expected.device, PERSONA_DISCLOSURE_SLOT, |grant| {
+                if grant != expected {
+                    return Err(HostError::Revoked);
+                }
+                check(grant)
+            })?;
+            self.require_current()
+        })
+    }
+
     /// Keep publication or revocation excluded while checking the precise
     /// host/send binding. The CLI's publisher tries the exclusive memory lock
     /// and never waits on it while holding membership or catalog policy.
@@ -526,6 +550,68 @@ mod tests {
             revoked: false,
         };
         Ok((record, member, send, now))
+    }
+
+    #[test]
+    fn persona_preflight_holds_disclosure_while_checking_host_and_excludes_retired_pairs()
+    -> TestResult {
+        let directory = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = directory
+            .path()
+            .canonicalize()
+            .map_err(ctx("fixture path"))?;
+        let instance = Arc::new(open_private(&path).map_err(ctx("private fixture directory"))?);
+        let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
+        let persona = crate::personal_uia_persona::current(&instance, &uia)
+            .map_err(ctx("current Persona"))?;
+        let consent = MemoryRecord::grant(
+            &uia,
+            &member,
+            &send,
+            super::super::GrantDetails {
+                fact_name: PERSONA_DISCLOSURE_SLOT.to_owned(),
+                fact_digest: ContentDigest::of(b"fixture Persona"),
+                processor_route: "fixture-route".to_owned(),
+                expires_at: send.expires_at,
+            },
+            NonZeroU64::MIN,
+        )
+        .map_err(ctx("persona grant"))?;
+        publish(&instance, &path, None, &consent, None).map_err(ctx("publish consent"))?;
+        let revoked = consent.revoke(some_or(consent.revision.checked_add(1), "next revision")?);
+        let mounted = RecallDirectory::new(path.clone(), Arc::clone(&instance));
+
+        let host_checks = std::cell::Cell::new(0);
+        let revalidate_host = |_: &MemoryRecord| {
+            host_checks.set(host_checks.get() + 1);
+            // The standalone owner revoker cannot publish while this exact
+            // preflight holds both the Persona and disclosure read fences.
+            assert!(matches!(
+                publish(&instance, &path, Some(&consent), &revoked, None),
+                Err(HostError::Busy(_)),
+            ));
+            Ok(())
+        };
+
+        let mismatched = crate::personal_uia_persona::Snapshot {
+            revision: persona.revision + 1,
+            fields: persona.fields.clone(),
+        };
+        assert!(matches!(
+            mounted.revalidate_persona_disclosure(&uia, &mismatched, &consent, revalidate_host),
+            Err(HostError::Revoked),
+        ));
+        mounted
+            .revalidate_persona_disclosure(&uia, &persona, &consent, revalidate_host)
+            .map_err(ctx("held preflight"))?;
+        publish(&instance, &path, Some(&consent), &revoked, None)
+            .map_err(ctx("publish revocation"))?;
+        assert!(matches!(
+            mounted.revalidate_persona_disclosure(&uia, &persona, &consent, revalidate_host),
+            Err(HostError::Revoked),
+        ));
+        assert_eq!(host_checks.get(), 1);
+        Ok(())
     }
 
     #[test]

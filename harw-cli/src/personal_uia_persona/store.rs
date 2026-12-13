@@ -60,10 +60,12 @@ impl Ledger {
     }
 
     fn current(&self) -> Snapshot {
-        self.entries.last().map_or_else(Snapshot::default, |entry| Snapshot {
-            revision: self.revision(),
-            fields: entry.fields.clone(),
-        })
+        self.entries
+            .last()
+            .map_or_else(Snapshot::default, |entry| Snapshot {
+                revision: self.revision(),
+                fields: entry.fields.clone(),
+            })
     }
 
     fn fields_at(&self, revision: u64) -> Option<PersonalPersonaOverrides> {
@@ -95,7 +97,11 @@ impl Journal {
     }
 
     fn alternate(current: Option<Self>) -> Self {
-        if current == Some(Self::A) { Self::B } else { Self::A }
+        if current == Some(Self::A) {
+            Self::B
+        } else {
+            Self::A
+        }
     }
 }
 
@@ -125,6 +131,33 @@ impl Head {
 
 pub(super) fn current(instance: &File, record: &PersonalUiaRecord) -> Result<Snapshot, HostError> {
     Ok(read(instance, scope(record)?)?.current())
+}
+
+/// Keep the reviewed Persona record stable through one bounded local check
+/// or publication. The action never performs inference or transport I/O.
+pub(super) fn with_current_snapshot<T>(
+    instance: &File,
+    record: &PersonalUiaRecord,
+    expected: &Snapshot,
+    action: impl FnOnce() -> Result<T, HostError>,
+) -> Result<T, HostError> {
+    let scope = scope(record)?;
+    let _lock = persona_lock(instance, false)?;
+    let ledger = match read_head(instance, scope)? {
+        Some(head) if head.journal != Some(Journal::Legacy) => read_committed(instance, &head)?,
+        Some(_) => return Err(conflict()),
+        None => {
+            require_no_alternates(instance, scope)?;
+            if entry_type_at(instance.as_fd(), Path::new(&Journal::Legacy.name(scope)))?.is_some() {
+                return Err(conflict());
+            }
+            Ledger::empty(scope)
+        }
+    };
+    if ledger.current() != *expected {
+        return Err(HostError::Revoked);
+    }
+    action()
 }
 
 pub(super) fn fields_at(
@@ -222,13 +255,18 @@ fn under_write_lock(instance: &File, scope: ContentDigest) -> Result<(Head, Ledg
         Some(head) => head,
         None => {
             require_no_alternates(instance, scope)?;
-            let baseline = match read_private(instance, &Journal::Legacy.name(scope), MAX_HISTORY_BYTES)? {
-                Some(bytes) => Head::new(&decode_ledger(scope, &bytes)?, Some(Journal::Legacy), &bytes),
-                None => {
-                    let ledger = Ledger::empty(scope);
-                    Head::new(&ledger, None, &encode_ledger(&ledger)?)
-                }
-            };
+            let baseline =
+                match read_private(instance, &Journal::Legacy.name(scope), MAX_HISTORY_BYTES)? {
+                    Some(bytes) => Head::new(
+                        &decode_ledger(scope, &bytes)?,
+                        Some(Journal::Legacy),
+                        &bytes,
+                    ),
+                    None => {
+                        let ledger = Ledger::empty(scope);
+                        Head::new(&ledger, None, &encode_ledger(&ledger)?)
+                    }
+                };
             // Publish the exact legacy or pristine baseline before writing any
             // alternate. The next reader can recover after a crash here.
             write_head(instance, &baseline)?;
@@ -321,7 +359,11 @@ fn require_no_alternates(instance: &File, scope: ContentDigest) -> Result<(), Ho
     Ok(())
 }
 
-fn read_private(instance: &File, name: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, HostError> {
+fn read_private(
+    instance: &File,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, HostError> {
     let path = Path::new(name);
     match entry_type_at(instance.as_fd(), path)? {
         None => return Ok(None),
@@ -339,24 +381,39 @@ fn read_private(instance: &File, name: &str, max_bytes: usize) -> Result<Option<
         return Err(unavailable());
     }
     let mut bytes = Vec::new();
-    (&file).take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != metadata.len()
-        || !same_file_at(instance.as_fd(), path, &file)?
-    {
+    (&file)
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != metadata.len() || !same_file_at(instance.as_fd(), path, &file)? {
         return Err(unavailable());
     }
     Ok(Some(bytes))
 }
 
 fn write_lock(instance: &File) -> Result<File, HostError> {
+    persona_lock(instance, true)
+}
+
+fn persona_lock(instance: &File, exclusive: bool) -> Result<File, HostError> {
     let path = Path::new(LOCK);
+    if entry_type_at(instance.as_fd(), path)?.is_some_and(|kind| kind != EntryType::File) {
+        return Err(HostError::Revoked);
+    }
     let lock = open_beneath(
         instance.as_fd(),
         path,
-        OpenMode { create: true, ..OpenMode::read_write() },
+        OpenMode {
+            create: true,
+            ..OpenMode::read_write()
+        },
     )?;
     ensure_private_regular(&lock)?;
-    lock.try_lock().map_err(|_| conflict())?;
+    let result = if exclusive {
+        lock.try_lock()
+    } else {
+        lock.try_lock_shared()
+    };
+    result.map_err(|_| conflict())?;
     if lock.metadata()?.nlink() != 1 || !same_file_at(instance.as_fd(), path, &lock)? {
         return Err(HostError::Revoked);
     }

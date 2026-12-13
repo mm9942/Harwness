@@ -133,19 +133,25 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
     };
     target.with_current_work_directory(|directory, catalog| {
         let projection = expiry.map(|_| installed_projection(&home, &target, directory, catalog)).transpose()?;
-        let grant = expiry.zip(projection.as_ref()).map(|(expires_at, (projection, processor, revision))| {
+        let grant = expiry.zip(projection.as_ref()).map(|(expires_at, (projection, processor, snapshot))| {
             Ok::<_, HostError>(GrantInput {
                 body: None,
                 processor_route: Some(processor.clone()),
                 digest: personal_uia_persona::disclosure_digest(
-                    *revision, projection.digest().map_err(|_| HostError::NotFound)?,
+                    snapshot.revision, projection.digest().map_err(|_| HostError::NotFound)?,
                 ),
                 expires_at,
                 result_source: None,
             })
         }).transpose()?;
-        let report = review(&target, directory, catalog, &home, PERSONA_DISCLOSURE_SLOT,
-            grant.as_ref(), confirmation)?;
+        let reviewed = || review(&target, directory, catalog, &home, PERSONA_DISCLOSURE_SLOT,
+            grant.as_ref(), confirmation);
+        let report = match projection.as_ref() {
+            Some((_, _, snapshot)) => {
+                personal_uia_persona::with_current_snapshot(directory, catalog, snapshot, reviewed)?
+            }
+            None => reviewed()?,
+        };
         Ok(json!({
             "state": report.state,
             "action": report.action,
@@ -153,7 +159,7 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
             "device": report.device,
             "projection": if report.state == "preview" { projection.as_ref().map(|(fields, _, _)| fields) } else { None },
             "processor_route": projection.as_ref().map(|(_, route, _)| route),
-            "persona_revision": projection.as_ref().map(|(_, _, revision)| revision),
+            "persona_revision": projection.as_ref().map(|(_, _, snapshot)| snapshot.revision),
             "disclosure_digest": report.fact_digest,
             "revision": report.revision,
             "expires_at": report.expires_at,
@@ -197,7 +203,14 @@ fn installed_projection(
     target: &Target,
     directory: &std::fs::File,
     record: &PersonalUiaRecord,
-) -> Result<(PersonalPersonaProjection, String, u64), HostError> {
+) -> Result<
+    (
+        PersonalPersonaProjection,
+        String,
+        personal_uia_persona::Snapshot,
+    ),
+    HostError,
+> {
     let (base, config) = installed_base(home, target, record)?;
     let current = personal_uia_persona::current(directory, record)?;
     let fields = base
@@ -211,5 +224,5 @@ fn installed_projection(
         record.config_revision,
     )
     .map_err(|_| HostError::NotFound)?;
-    Ok((fields, processor, current.revision))
+    Ok((fields, processor, current))
 }

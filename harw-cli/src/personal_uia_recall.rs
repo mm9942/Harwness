@@ -19,7 +19,7 @@ use harw_runtime::{
     },
 };
 use harw_session_host::{
-    AssistantAdmission, AssistantTurnTarget, HostConnection,
+    AssistantAdmission, AssistantTurnTarget, HostConnection, HostError,
     canonical_persistent_uia_user_message_id, uia_catalog::PersonalUiaRecord,
 };
 use harw_types::{ContentDigest, ItemId};
@@ -178,21 +178,25 @@ impl Request {
     fn current(&self) -> Option<MemoryRecord> {
         self.directory
             .with_current_disclosure(&self.admission.member().device, &self.name, |grant| {
-                self.connection
-                    .revalidate_persistent_uia_send_target(&self.admission, &self.target)?;
-                if !grant.permits(
-                    &self.record,
-                    self.admission.member(),
-                    self.admission.grant_revision(),
-                    self.admission.expires_at(),
-                    &self.route,
-                    Timestamp::now(),
-                ) {
-                    return Err(harw_session_host::HostError::Revoked);
-                }
-                Ok(())
+                self.revalidate_grant(grant)
             })
             .ok()
+    }
+
+    fn revalidate_grant(&self, grant: &MemoryRecord) -> Result<(), HostError> {
+        self.connection
+            .revalidate_persistent_uia_send_target(&self.admission, &self.target)?;
+        if !grant.permits(
+            &self.record,
+            self.admission.member(),
+            self.admission.grant_revision(),
+            self.admission.expires_at(),
+            &self.route,
+            Timestamp::now(),
+        ) {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
     }
 
     pub(crate) fn open(self) -> Result<PersonalForegroundRecall, PortError> {
@@ -338,12 +342,13 @@ impl PersonalPersonaDisclosureAuthority for PersonaGrant {
         let bound = Arc::clone(&self.bound);
         let expected = self.persona.clone();
         let revalidate = Arc::new(move || {
-            bound.is_current()
-                && bound
-                    .request
-                    .directory
-                    .current_persona(&bound.request.record)
-                    .is_ok_and(|current| current == expected)
+            let request = &bound.request;
+            request
+                .directory
+                .revalidate_persona_disclosure(&request.record, &expected, &bound.grant, |grant| {
+                    request.revalidate_grant(grant)
+                })
+                .is_ok()
         });
         if !revalidate() {
             return None;
