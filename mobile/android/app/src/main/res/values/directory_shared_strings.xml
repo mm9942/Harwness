@@ -105,6 +105,7 @@
     <string name="personal_uia_history_older">Read older messages</string>
     <string name="personal_uia_history_loading">Loading conversation…</string>
     <string name="personal_uia_history_unavailable">Conversation history could not be verified.</string>
+    <string name="personal_uia_writing_unavailable">Writing could not be verified. Select this assistant again to read the conversation.</string>
     <string name="personal_uia_history_empty">No messages in this conversation.</string>
     <string name="personal_uia_history_you">You</string>
     <string name="personal_uia_history_assistant">Assistant</string>
@@ -121,6 +122,7 @@
     <string name="personal_uia_receipt_unknown">The message outcome is still unconfirmed.</string>
     <string name="personal_uia_receipt_committed">The message was saved. The reply is unconfirmed.</string>
     <string name="personal_uia_receipt_completed">The message and reply were confirmed.</string>
+    <string name="personal_uia_receipt_completed_without_export">The message and reply were confirmed. This receipt cannot be used to export a work reference.</string>
     <string name="personal_uia_receipt_failed">Message status could not be verified.</string>
     <string name="personal_uia_receipt_forget">Forget message status</string>
     <string name="personal_uia_verify_again">Verify selection again</string>

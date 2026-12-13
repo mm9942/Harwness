@@ -105,6 +105,7 @@
     <string name="personal_uia_history_older">Leer los mensajes anteriores</string>
     <string name="personal_uia_history_loading">Cargando la conversación…</string>
     <string name="personal_uia_history_unavailable">No se pudo verificar el historial de la conversación.</string>
+    <string name="personal_uia_writing_unavailable">No se pudo verificar el acceso de escritura. Selecciona de nuevo este asistente para leer la conversación.</string>
     <string name="personal_uia_history_empty">No hay mensajes en esta conversación.</string>
     <string name="personal_uia_history_you">Tú</string>
     <string name="personal_uia_history_assistant">UIA</string>
@@ -121,6 +122,7 @@
     <string name="personal_uia_receipt_unknown">El estado del mensaje sigue sin confirmarse.</string>
     <string name="personal_uia_receipt_committed">El mensaje se guardó. La respuesta no está confirmada.</string>
     <string name="personal_uia_receipt_completed">Se confirmaron el mensaje y la respuesta.</string>
+    <string name="personal_uia_receipt_completed_without_export">Se confirmaron el mensaje y la respuesta. Este recibo no permite exportar una referencia de trabajo.</string>
     <string name="personal_uia_receipt_failed">No se pudo verificar el estado del mensaje.</string>
     <string name="personal_uia_receipt_forget">Olvidar el estado del mensaje</string>
     <string name="personal_uia_verify_again">Volver a verificar la selección</string>

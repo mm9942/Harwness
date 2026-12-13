@@ -105,6 +105,7 @@
     <string name="personal_uia_history_older">Ältere Nachrichten lesen</string>
     <string name="personal_uia_history_loading">Verlauf wird geladen…</string>
     <string name="personal_uia_history_unavailable">Der Gesprächsverlauf konnte nicht bestätigt werden.</string>
+    <string name="personal_uia_writing_unavailable">Schreibzugriff konnte nicht geprüft werden. Wähle diesen Assistenten erneut aus, um den Chat zu lesen.</string>
     <string name="personal_uia_history_empty">Keine Nachrichten in diesem Gespräch.</string>
     <string name="personal_uia_history_you">Du</string>
     <string name="personal_uia_history_assistant">UIA</string>
@@ -121,6 +122,7 @@
     <string name="personal_uia_receipt_unknown">Der Nachrichtenstatus ist weiterhin unbestätigt.</string>
     <string name="personal_uia_receipt_committed">Die Nachricht wurde gespeichert. Die Antwort ist unbestätigt.</string>
     <string name="personal_uia_receipt_completed">Nachricht und Antwort wurden bestätigt.</string>
+    <string name="personal_uia_receipt_completed_without_export">Nachricht und Antwort wurden bestätigt. Mit diesem Beleg lässt sich keine Arbeitsreferenz exportieren.</string>
     <string name="personal_uia_receipt_failed">Der Nachrichtenstatus konnte nicht geprüft werden.</string>
     <string name="personal_uia_receipt_forget">Nachrichtenstatus verwerfen</string>
     <string name="personal_uia_verify_again">Auswahl erneut prüfen</string>

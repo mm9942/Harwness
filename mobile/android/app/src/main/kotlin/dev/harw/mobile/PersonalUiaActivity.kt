@@ -37,6 +37,7 @@ internal fun PersonalUiaActivityPanel(
     source: PersonalUiaSource?,
     entry: PersonalUiaEntry?,
     enabled: Boolean,
+    onProtectActivity: () -> Unit,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val resolver = LocalContext.current.contentResolver
@@ -113,18 +114,23 @@ internal fun PersonalUiaActivityPanel(
     val available = enabled && source != null && read == null && picker == null
     OutlinedButton(enabled = available, onClick = {
         if (source != null && connection.personalUiaActivityCurrent(source, entry)) {
+            onProtectActivity()
             picker = ActivityRead(source, entry)
             launcher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
         }
     }) { Text(stringResource(R.string.personal_uia_activity_import)) }
     if (entry.activity != null) {
         OutlinedButton(enabled = available, onClick = {
-            if (source != null && connection.personalUiaActivityCurrent(source, entry)) read = ActivityRead(source, entry)
+            if (source != null && connection.personalUiaActivityCurrent(source, entry)) {
+                onProtectActivity()
+                read = ActivityRead(source, entry)
+            }
         }) { Text(stringResource(R.string.personal_uia_activity_check)) }
     }
     if (entry.activity != null) {
         OutlinedButton(enabled = available, onClick = {
             if (source != null && connection.personalUiaActivityCurrent(source, entry)) {
+                onProtectActivity()
                 read = ActivityRead(source, entry, reauthorize = true)
             }
         }) { Text(stringResource(R.string.personal_uia_activity_reauthorize)) }

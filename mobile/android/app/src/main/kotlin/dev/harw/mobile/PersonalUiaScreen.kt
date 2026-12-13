@@ -138,6 +138,19 @@ private class PersonalUiaSend(
 
 private class PersonalUiaStatusRead(val source: PersonalUiaSource, val receipt: PersonalUiaReceiptEntry)
 
+internal fun personalUiaReceiptNotice(status: MobilePersonalUiaReceiptStatus, canExportWork: Boolean): Int = when (status) {
+    MobilePersonalUiaReceiptStatus.UNKNOWN -> R.string.personal_uia_receipt_unknown
+    MobilePersonalUiaReceiptStatus.USER_COMMITTED -> R.string.personal_uia_receipt_committed
+    MobilePersonalUiaReceiptStatus.COMPLETED -> if (canExportWork) {
+        R.string.personal_uia_receipt_completed
+    } else R.string.personal_uia_receipt_completed_without_export
+}
+
+internal fun personalUiaHistoryUnavailable(interactive: Boolean): Int = if (interactive) {
+    R.string.personal_uia_writing_unavailable
+} else R.string.personal_uia_history_unavailable
+
+
 @Composable
 internal fun PersonalUiaScreen(
     connection: HarwConnection,
@@ -163,7 +176,7 @@ internal fun PersonalUiaScreen(
     var read by remember { mutableStateOf<PersonalUiaRead?>(null) }
     var access by remember(source) { mutableStateOf<PersonalUiaAccess?>(null) }
     var unavailable by remember(source) { mutableStateOf(false) }
-    var unavailableHistory by remember(source) { mutableStateOf(false) }
+    var unavailableHistory by remember(source) { mutableStateOf<Int?>(null) }
     var historyRead by remember(access) { mutableStateOf<PersonalUiaHistoryRead?>(null) }
     var history by remember(access) { mutableStateOf<PersonalUiaHistoryView?>(null) }
     var send by remember(access) { mutableStateOf<PersonalUiaSend?>(null) }
@@ -197,7 +210,7 @@ internal fun PersonalUiaScreen(
                 receiptNotice = null
                 submitStatus = null
                 unavailable = false
-                unavailableHistory = false
+                unavailableHistory = null
             }
         }
         lifecycle.addObserver(observer)
@@ -219,7 +232,7 @@ internal fun PersonalUiaScreen(
             access?.retire()
             access = null
             unavailable = false
-            unavailableHistory = false
+            unavailableHistory = null
             try {
                 val result = pending.load()
                 if (read === pending && connection.personalUiaSourceCurrent(pending.source) &&
@@ -264,7 +277,7 @@ internal fun PersonalUiaScreen(
             if (source != null && lifecycle.currentState == Lifecycle.State.RESUMED &&
                 connection.personalUiaSourceCurrent(source)
             ) {
-                unavailableHistory = true
+                unavailableHistory = personalUiaHistoryUnavailable(pending.interactive)
                 connection.clearPersonalUiaNames()
             }
         }
@@ -275,7 +288,7 @@ internal fun PersonalUiaScreen(
                 pending.access.presentation() != null
             ) {
                 history = result
-                unavailableHistory = false
+                unavailableHistory = null
                 submitStatus = null
             } else {
                 pending.access.retire()
@@ -332,11 +345,7 @@ internal fun PersonalUiaScreen(
             if (!current()) return@LaunchedEffect
             val status = connection.readPersonalUiaReceipt(pending.source, pending.receipt)
             if (current() && status != null) {
-                receiptNotice = when (status) {
-                    MobilePersonalUiaReceiptStatus.UNKNOWN -> R.string.personal_uia_receipt_unknown
-                    MobilePersonalUiaReceiptStatus.USER_COMMITTED -> R.string.personal_uia_receipt_committed
-                    MobilePersonalUiaReceiptStatus.COMPLETED -> R.string.personal_uia_receipt_completed
-                }
+                receiptNotice = personalUiaReceiptNotice(status, pending.receipt.handle.hasOwnerWorkReference())
                 submitStatus = null
                 if (status == MobilePersonalUiaReceiptStatus.COMPLETED) {
                     connection.completePersonalUiaReceipt(pending.source, pending.receipt)
@@ -361,7 +370,7 @@ internal fun PersonalUiaScreen(
         ) return
         onProtectHistory()
         history = null
-        unavailableHistory = false
+        unavailableHistory = null
         historyRead = PersonalUiaHistoryRead(expected, older, interactive)
     }
     fun submitFrom(expected: PersonalUiaAccess, text: String) {
@@ -409,7 +418,7 @@ internal fun PersonalUiaScreen(
                 }
                 read != null -> R.string.personal_uia_checking
                 unavailable -> R.string.personal_uia_check_failed
-                unavailableHistory -> R.string.personal_uia_history_unavailable
+                unavailableHistory != null -> unavailableHistory ?: R.string.personal_uia_history_unavailable
                 source == null -> R.string.personal_uia_requires_onion
                 else -> R.string.personal_uia_unavailable
             }
@@ -423,7 +432,7 @@ internal fun PersonalUiaScreen(
                         historyRead = null
                         history = null
                         submitStatus = null
-                        unavailableHistory = false
+                        unavailableHistory = null
                         pickerSource = source
                         picker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
                     }
@@ -506,6 +515,7 @@ internal fun PersonalUiaScreen(
                         if (source != null && connection.personalUiaSourceCurrent(source) &&
                             lifecycle.currentState == Lifecycle.State.RESUMED
                         ) {
+                            onProtectHistory()
                             receiptNotice = null
                             receiptRead = PersonalUiaStatusRead(source, outstanding)
                         }
@@ -574,6 +584,7 @@ internal fun PersonalUiaScreen(
                 source = source,
                 entry = selections.selected.takeUnless { viewingLocal },
                 enabled = !deleting && !viewingLocal && read == null,
+                onProtectActivity = onProtectHistory,
             )
             OutlinedButton(onClick = onOpenPrivate, enabled = privateChatAvailable && send == null) {
                 Text(stringResource(if (viewingLocal) R.string.personal_uia_private_local else R.string.personal_uia_private_cloud))
