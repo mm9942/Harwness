@@ -222,65 +222,84 @@ impl Prepared {
         retry_epoch_window(
             job.lease.is_some(),
             || {
-                records.try_with_current_durable_epoch(|epoch| {
-                    target.with_current_catalog(|catalog, record| {
-                        if !same_coordinator(binding, record, epoch)? {
-                            return Err(HostError::Revoked);
-                        }
-                        target.with_current_work_grant(
-                            epoch,
-                            binding.grant_revision,
-                            binding.grant_expiry,
-                            || catalog.with_exact_records(&[record], || {
-                                super::require_local_writer(target)?;
-                                let member = target.member();
-                                if member.device != binding.device
-                                    || member.node != binding.member_node
-                                    || member.key_fingerprint != binding.member_pin
-                                    || member.issued_revision != binding.member_revision
-                                    || destination(
-                                        &load_config(home, target.profile_name())?,
-                                        &binding.route,
-                                    )? != binding.destination
-                                {
-                                    return Err(HostError::Revoked);
-                                }
-                                let scope = resolve_workspace(home, &self.schedule.key.tenant, cwd)?;
-                                revalidate_workspace(
-                                    home,
-                                    &scope,
-                                    &binding.workspace_digest,
-                                    binding.workspace_directory,
-                                )?;
-                                let input =
-                                    harw_plan_bridge::cycle_job::IntentCycleJobInput::from_job(job)?;
-                                if input.personal_execution != Some(self.schedule.source)
-                                    || input.workspace_root.as_deref() != Some(scope.canonical_root())
-                                    || input.learning_root.is_some()
-                                    || TriggerAdmissionStore::new(&target.instance_dir())
-                                        .read_existing_job(
-                                            &self.schedule,
-                                            &job.scope,
-                                            &job.job.kind,
-                                            &job.job.id,
-                                            jobs,
-                                        )
-                                        .map_err(as_host_error)?
-                                        .is_none()
-                                {
-                                    return Err(HostError::Revoked);
-                                }
-                                if Timestamp::now() >= binding.grant_expiry {
-                                    return Err(HostError::Revoked);
-                                }
-                                effect.take().ok_or(HostError::Revoked)?()
-                            }),
-                        )
-                    })
-                })?.transpose()
+                records
+                    .try_with_current_durable_epoch(|epoch| {
+                        self.with_authority(target, epoch, || {
+                            self.require_matching_operation(home, cwd, jobs, target, job)?;
+                            effect.take().ok_or(HostError::Revoked)?()
+                        })
+                    })?
+                    .transpose()
             },
             std::thread::sleep,
         )
+    }
+
+    /// The caller holds the epoch lock. No grant or catalog lock can escape
+    /// into a later epoch retry.
+    fn with_authority<T>(
+        &self,
+        target: &Target,
+        epoch: NonZeroU64,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let binding = &self.binding;
+        target.with_current_catalog(|catalog, record| {
+            if !same_coordinator(binding, record, epoch)? {
+                return Err(HostError::Revoked);
+            }
+            target.with_current_work_grant(epoch, binding.grant_revision, binding.grant_expiry, || {
+                catalog.with_exact_records(&[record], effect)
+            })
+        })
+    }
+
+    fn require_matching_operation(
+        &self,
+        home: &Path,
+        cwd: &Path,
+        jobs: &JobStore,
+        target: &Target,
+        job: &harw_job_runtime::StoredJob,
+    ) -> Result<(), HostError> {
+        super::require_local_writer(target)?;
+        let binding = &self.binding;
+        let member = target.member();
+        if member.device != binding.device
+            || member.node != binding.member_node
+            || member.key_fingerprint != binding.member_pin
+            || member.issued_revision != binding.member_revision
+            || destination(&load_config(home, target.profile_name())?, &binding.route)?
+                != binding.destination
+        {
+            return Err(HostError::Revoked);
+        }
+        let scope = resolve_workspace(home, &self.schedule.key.tenant, cwd)?;
+        revalidate_workspace(
+            home,
+            &scope,
+            &binding.workspace_digest,
+            binding.workspace_directory,
+        )?;
+        let input = harw_plan_bridge::cycle_job::IntentCycleJobInput::from_job(job)?;
+        if input.personal_execution != Some(self.schedule.source)
+            || input.workspace_root.as_deref() != Some(scope.canonical_root())
+            || input.learning_root.is_some()
+            || TriggerAdmissionStore::new(&target.instance_dir())
+                .read_existing_job(
+                    &self.schedule,
+                    &job.scope,
+                    &job.job.kind,
+                    &job.job.id,
+                    jobs,
+                )
+                .map_err(as_host_error)?
+                .is_none()
+            || Timestamp::now() >= binding.grant_expiry
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
     }
 }
 

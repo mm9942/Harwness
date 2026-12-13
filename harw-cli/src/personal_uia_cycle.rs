@@ -89,7 +89,8 @@ enum CycleCommand {
     },
     /// Inspect a committed handoff interrupted before the JobStore write.
     RecoverPending(pending::RecoverPendingArgs),
-    /// Explicitly start an exact unclaimed job that has no recorded launch.
+    /// Start the exact pristine Ready job, superseding an unused ticket if necessary.
+    /// An existing claim or attempt prevents relaunch.
     Launch {
         #[arg(long)]
         trigger: String,
