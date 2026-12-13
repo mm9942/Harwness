@@ -19,12 +19,49 @@ internal fun terminalZoomRequestAllowed(percent: Int?, target: Int, rejected: Te
     percent != null && percent in TerminalMinZoom..TerminalMaxZoom &&
         (percent != target || rejected?.zoomPercent == target)
 
+internal enum class TerminalControlsPlacement { Above, WithKeys, Beside }
+
+internal data class TerminalControlsLayout(
+    val placement: TerminalControlsPlacement,
+    val keyHeight: Int,
+    val insetLimit: Int,
+)
+
+// Each padding edge and button is rounded separately by Compose. Reserve the
+// same key row whether the controls are open or closed, even during IME motion.
+internal fun terminalControlsLayout(
+    height: Int,
+    badge: Int,
+    button: Int,
+    padding: Int,
+    hasKeys: Boolean,
+): TerminalControlsLayout {
+    val keys = if (hasKeys) minOf(height, button + 2 * padding) else 0
+    val half = (height - keys - badge).coerceAtLeast(0) / 2
+    val placement = when {
+        half >= button -> TerminalControlsPlacement.Above
+        hasKeys -> TerminalControlsPlacement.WithKeys
+        else -> TerminalControlsPlacement.Beside
+    }
+    return TerminalControlsLayout(placement, keys, if (half >= button) half else 0)
+}
+
+internal fun terminalControlPadding(height: Int, button: Int, preferred: Int): Int =
+    ((height - button) / 2).coerceIn(0, preferred)
+
 // This is only a temporary fit for the controls. Both axes and the hit
 // region share one transform. The displayed zoom and PTY size stay intact.
-internal fun terminalControlsScale(height: Float, top: Float): Float =
-    if (height > 0f && height.isFinite() && top.isFinite()) {
-        1f - (top / height).coerceIn(0f, 0.5f)
-    } else 1f
+internal fun terminalControlsScale(height: Float, top: Float, beside: Boolean = false): Float = when {
+    beside -> 0.5f
+    height > 0f && height.isFinite() && top.isFinite() -> 1f - (top / height).coerceIn(0f, 0.5f)
+    else -> 1f
+}
+
+internal fun terminalControlsPivotX(beside: Boolean, rtl: Boolean): Float = when {
+    !beside -> 0.5f
+    rtl -> 0f
+    else -> 1f
+}
 
 internal class TerminalPinch(private val initialPercent: Int) {
     private var scale = initialPercent.toFloat()

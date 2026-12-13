@@ -17,17 +17,18 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,6 +73,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -95,6 +97,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -327,22 +330,30 @@ private fun TerminalReceipt(status: MobileTerminalStatus, modifier: Modifier = M
 @Composable
 private fun TerminalTabRow(visit: RemoteTerminalVisit, current: () -> Boolean, modifier: Modifier = Modifier) {
     Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        TerminalControl(stringResource(R.string.remote_terminal_sources), selected = visit.active == null, onClick = {
-            if (current()) visit.showSources()
-        })
-        for (tab in visit.tabs) key(tab.key) {
-            TerminalControl("${tab.number} · ${tab.key.node}", selected = visit.active === tab) {
-                if (current() && visit.active !== tab) visit.focus(tab)
-            }
+        TerminalTabButtons(visit, current)
+    }
+}
+
+@Composable
+private fun TerminalTabButtons(visit: RemoteTerminalVisit, current: () -> Boolean) {
+    TerminalControl(stringResource(R.string.remote_terminal_sources), selected = visit.active == null, onClick = {
+        if (current()) visit.showSources()
+    })
+    for (tab in visit.tabs) key(tab.key) {
+        TerminalControl("${tab.number} · ${tab.key.node}", selected = visit.active === tab) {
+            if (current() && visit.active !== tab) visit.focus(tab)
         }
     }
 }
+
+private val TerminalButtonHeight = 48.dp
+private val TerminalRowPadding = 4.dp
 
 @Composable
 private fun TerminalControl(label: String, description: String? = null, selected: Boolean = false, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
-        modifier = Modifier.height(48.dp).semantics {
+        modifier = Modifier.height(TerminalButtonHeight).semantics {
             if (description != null) contentDescription = description
         },
         shape = RoundedCornerShape(12.dp),
@@ -444,10 +455,36 @@ private fun TerminalWindow(
         onDispose { onVolumeHandler(null) }
     }
 
-    Column(modifier.fillMaxWidth().background(TerminalBackground)) {
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
-            val available = (maxHeight - targetBand).coerceAtLeast(0.dp)
-            val limit = minOf(60.dp, available * 0.5f)
+    val actions: @Composable RowScope.(Boolean) -> Unit = { compact ->
+        TerminalControl("←", description = "Leave terminal") { ime?.closeKeyboard(); onBack() }
+        if (compact) TerminalTabButtons(visit, current)
+        else TerminalTabRow(visit, current, Modifier.weight(1f))
+        TerminalControl("ⓘ", description = "Terminal connection details", selected = info) { info = !info }
+        Text("Onion", Modifier.padding(horizontal = 3.dp), color = MaterialTheme.colorScheme.tertiary,
+            style = MaterialTheme.typography.labelMedium, maxLines = 1)
+    }
+    val compactActions: @Composable (Modifier) -> Unit = { row ->
+        Row(
+            row.horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) { actions(true) }
+    }
+    BoxWithConstraints(modifier.fillMaxWidth().background(TerminalBackground)) {
+        val hasKeys = ticket != null && visit.inputReady && keyboardVisible
+        val button = with(density) { TerminalButtonHeight.roundToPx() }
+        val pad = with(density) { TerminalRowPadding.roundToPx() }
+        val layout = terminalControlsLayout(
+            constraints.maxHeight, with(density) { targetBand.roundToPx() }, button, pad, hasKeys,
+        )
+        // With no IME row to share, put the controls beside the entire PTY.
+        val beside = controls && layout.placement == TerminalControlsPlacement.Beside
+        val withKeys = controls && layout.placement == TerminalControlsPlacement.WithKeys
+        val sideWidth = if (beside) with(density) { (constraints.maxWidth / 2).toDp() } else 0.dp
+        val pivotX = terminalControlsPivotX(beside, LocalLayoutDirection.current == LayoutDirection.Rtl)
+        val keys = with(density) { layout.keyHeight.toDp() }
+        Box(Modifier.fillMaxSize().padding(bottom = keys).clipToBounds()) {
+            val limit = minOf(60.dp, with(density) { layout.insetLimit.toDp() })
             val animated by animateDpAsState(
                 if (controls) limit else 0.dp, tween(durationMillis = 180), label = "terminal-controls",
             )
@@ -458,8 +495,8 @@ private fun TerminalWindow(
                 visit, current, tab,
                 Modifier.fillMaxSize().padding(top = targetBand).graphicsLayer {
                     val top = inset.toPx()
-                    val fit = terminalControlsScale(size.height, top)
-                    transformOrigin = TransformOrigin(0.5f, 0f)
+                    val fit = terminalControlsScale(size.height, top, beside)
+                    transformOrigin = TransformOrigin(pivotX, if (beside) 0.5f else 0f)
                     translationY = top
                     scaleX = fit
                     scaleY = fit
@@ -469,19 +506,25 @@ private fun TerminalWindow(
                 canType = ticket != null && visit.inputReady,
             )
             if (ticket != null && !visit.inputReady && attached) {
-                Column(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(top = inset).background(TerminalBackground)) {
+                Column(
+                    Modifier.align(Alignment.TopStart).padding(start = sideWidth, top = inset)
+                        .fillMaxWidth().background(TerminalBackground),
+                ) {
                     TerminalAttachReceipt(visit, current, ticket)
                 }
             }
             if (visit.canReconnect(tab)) {
-                OutlinedButton(onClick = { if (current()) visit.reconnect(tab) }, modifier = Modifier.align(Alignment.Center)) {
+                OutlinedButton(
+                    onClick = { if (current()) visit.reconnect(tab) },
+                    modifier = Modifier.align(Alignment.Center).padding(start = sideWidth),
+                ) {
                     Text(stringResource(R.string.remote_terminal_reconnect))
                 }
             }
             if (ticket != null) {
                 TerminalTargetBadge(
                     visit, ticket,
-                    Modifier.align(Alignment.TopEnd).padding(top = inset + 4.dp, end = 4.dp),
+                    Modifier.align(Alignment.TopEnd).padding(start = sideWidth, top = inset + 4.dp, end = 4.dp),
                     historyNotice = historyNotice,
                 )
             }
@@ -527,32 +570,35 @@ private fun TerminalWindow(
                     )
                 }
             }
-            if (inset > 0.dp) {
-                Box(Modifier.fillMaxWidth().height(inset).background(TerminalBackground).clipToBounds()) {
-                    Row(
-                        Modifier.fillMaxWidth().wrapContentHeight(Alignment.Top, unbounded = true).padding(horizontal = 6.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        TerminalControl("←", description = "Leave terminal") { ime?.closeKeyboard(); onBack() }
-                        TerminalTabRow(visit, current, Modifier.weight(1f))
-                        TerminalControl("ⓘ", description = "Terminal connection details", selected = info) { info = !info }
-                        Text("Onion", Modifier.padding(horizontal = 3.dp), color = MaterialTheme.colorScheme.tertiary,
-                            style = MaterialTheme.typography.labelMedium)
-                    }
-                }
+            // Never expose a cropped action or hit target during the reveal.
+            val insetPixels = with(density) { inset.roundToPx() }
+            if (beside) {
+                compactActions(Modifier.align(Alignment.CenterStart).widthIn(max = sideWidth))
+            } else if (insetPixels >= button) {
+                val padding = with(density) { terminalControlPadding(insetPixels, button, pad).toDp() }
+                Row(
+                    Modifier.fillMaxWidth().heightIn(max = inset).padding(horizontal = 6.dp, vertical = padding),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) { actions(false) }
             }
         }
-        if (ticket != null && visit.inputReady && keyboardVisible) {
-            TerminalAccessoryBar(
-                modifiers, onModifiers = { modifiers = it },
-                onKey = { sendKey(it) },
-                onPaste = {
-                    clipboard.getText()?.text?.let { text ->
-                        if (current() && visit.paste(ticket, text)) modifiers = TerminalModifiers()
-                    }
-                },
-            )
+        if (ticket != null && hasKeys) {
+            val padding = with(density) { terminalControlPadding(layout.keyHeight, button, pad).toDp() }
+            // Independent scrollers keep special keys reachable even with many tabs.
+            Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(keys).padding(vertical = padding)) {
+                if (withKeys) compactActions(Modifier.weight(1f))
+                TerminalAccessoryBar(
+                    modifier = Modifier.weight(1f),
+                    keys = modifiers, onModifiers = { modifiers = it },
+                    onKey = { sendKey(it) },
+                    onPaste = {
+                        clipboard.getText()?.text?.let { text ->
+                            if (current() && visit.paste(ticket, text)) modifiers = TerminalModifiers()
+                        }
+                    },
+                )
+            }
         }
     }
     if (info) {
@@ -1061,14 +1107,16 @@ private fun styled(row: MobileTerminalRow): AnnotatedString = buildAnnotatedStri
 
 @Composable
 private fun TerminalAccessoryBar(
+    modifier: Modifier,
     keys: TerminalModifiers,
     onModifiers: (TerminalModifiers) -> Unit,
     onKey: (TerminalKey) -> Unit,
     onPaste: () -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp),
+        modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         TerminalControl("Ctrl", selected = keys.ctrl) { onModifiers(keys.copy(ctrl = !keys.ctrl)) }
         TerminalControl("Alt", selected = keys.alt) { onModifiers(keys.copy(alt = !keys.alt)) }

@@ -72,6 +72,68 @@ class TerminalZoomTest : TestCase() {
         assertNull(terminalZoomStep(TerminalMaxZoom, increase = true))
     }
 
+    fun testShortWindowKeepsWholeButtonsAndPreservesThePtyScaleBound() {
+        for (hasKeys in listOf(false, true)) {
+            val keyHeight = if (hasKeys) 56 else 0
+            for (height in listOf(96, 97, 102, 103, 104, 111, 112, 120, 600)) {
+                val layout = terminalControlsLayout(height + 24 + keyHeight, 24, 48, 4, hasKeys)
+                assertEquals(TerminalControlsPlacement.Above, layout.placement)
+                assertEquals(keyHeight, layout.keyHeight)
+                val inset = minOf(60, layout.insetLimit)
+                val padding = terminalControlPadding(inset, 48, 4)
+                assertTrue(48 + 2 * padding <= inset)
+                val scale = terminalControlsScale(height.toFloat(), inset.toFloat())
+                assertTrue(scale >= 0.5f)
+                assertEquals(height.toFloat(), inset + height * scale, 0.001f)
+            }
+        }
+        assertEquals(0, terminalControlPadding(48, 48, 4))
+        assertEquals(2, terminalControlPadding(52, 48, 4))
+        assertEquals(4, terminalControlPadding(60, 48, 4))
+    }
+
+    fun testCompactControlsReuseTheKeyRowUntilAnEntireButtonFitsAbove() {
+        for (button in listOf(48, 63, 72, 127)) {
+            val keys = button + 2 * 5
+            val threshold = 31 + keys + 2 * button
+            for (height in listOf(0, button, keys, threshold - 1)) {
+                val layout = terminalControlsLayout(height, 31, button, 5, hasKeys = true)
+                assertEquals(TerminalControlsPlacement.WithKeys, layout.placement)
+                assertEquals(minOf(height, keys), layout.keyHeight)
+                assertEquals(0, layout.insetLimit)
+            }
+            val above = terminalControlsLayout(threshold, 31, button, 5, hasKeys = true)
+            assertEquals(TerminalControlsPlacement.Above, above.placement)
+            assertEquals(button, above.insetLimit)
+            assertEquals(keys, above.keyHeight)
+        }
+    }
+
+    fun testSideControlsKeepPointerCellsInTheOtherHalfInBothDirections() {
+        val window = TerminalScrollViewport(7uL, TerminalGrid(4u, 57u), 411, 80, 20, 7.15f)
+        val layout = terminalControlsLayout(window.height + 24, 24, 48, 4, hasKeys = false)
+        val beside = layout.placement == TerminalControlsPlacement.Beside
+        assertTrue(beside)
+        assertEquals(0, layout.insetLimit)
+        assertEquals(0, layout.keyHeight)
+        val scale = terminalControlsScale(window.height.toFloat(), 0f, beside)
+        for (rtl in listOf(false, true)) {
+            val left = terminalControlsPivotX(beside, rtl) * window.width * (1f - scale)
+            val top = window.height * (1f - scale) / 2f
+            if (rtl) assertTrue(left + window.width * scale <= window.width / 2f)
+            else assertTrue(left >= window.width / 2f)
+            for (row in listOf(0, 3)) {
+                val y = top + (row + 0.5f) * window.rowPixels * scale
+                assertEquals(row.toUShort(), window.rowAt((y - top) / scale))
+            }
+            for (col in listOf(0, 56)) {
+                val x = left + (col + 0.5f) * window.colPixels * scale
+                assertTrue(x >= 0 && x < window.width)
+                assertEquals(col.toUShort(), window.colAt((x - left) / scale))
+            }
+        }
+    }
+
     fun testControlsFitTheWholePtyAndPreservePointerCellsWithoutChangingZoom() {
         val window = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
         for (inset in listOf(0f, 10.5f, 37f, 60f, 180f, 440f, 0f)) {
