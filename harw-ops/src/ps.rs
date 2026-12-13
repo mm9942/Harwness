@@ -153,6 +153,20 @@ fn split_kind(args: PsArgs) -> Result<(Option<Kind>, Option<String>), OpError> {
     }
 }
 
+/// Whether a model call explicitly selects a process-only view. This uses
+/// the same argument parser as the operation, before any store is accessed.
+#[must_use]
+pub fn is_process_only_model_call(arguments: &serde_json::Value) -> bool {
+    let Ok(args) = serde_json::from_value::<PsArgs>(arguments.clone()) else {
+        return false;
+    };
+    match split_kind(args) {
+        Ok((Some(Kind::Process), _)) => true,
+        Ok((None, Some(status))) => status.trim().eq_ignore_ascii_case(SUSPENDED_FILTER),
+        _ => false,
+    }
+}
+
 /// Listet alle laufenden Jobs und Kindprozesse.
 ///
 /// # Beschreibung

@@ -328,19 +328,34 @@ pub fn build_personal_work_model(
     Ok(Arc::new(AdmittedPersonalWorkModel { backend, admission }))
 }
 
-/// These durable launch operations need a separate Personal UIA origin and
-/// approval. The TUI-owned WorkDriver launcher and local cycle command provide
-/// those bindings. The MCP bridge's Harw submit operation creates a generic
-/// worker job through a separate authority and cannot carry that binding.
+/// Personal Work needs an exact origin for durable job operations. The
+/// operator-owned launcher and activity view have that origin. The model
+/// tools below address the shared job store by tenant, workspace or bare ID,
+/// so they cannot safely launch, inspect or stop a Personal WorkDriver.
 #[must_use]
 pub fn personal_work_model_tool_allowed(name: &str) -> bool {
-    if matches!(name, "work_driver.enqueue" | "intent_cycle.start") {
+    if matches!(
+        name,
+        "work_driver.enqueue"
+            | "work_driver.status"
+            | "work_driver.stop"
+            | "intent_cycle.start"
+            | "work.result"
+            | "cancel"
+            | "stop"
+    ) {
         return false;
     }
     !name
         .strip_prefix("mcp.")
-        .and_then(|qualified| qualified.strip_suffix(".harw_job_submit"))
-        .is_some_and(|server| !server.is_empty())
+        .and_then(|qualified| qualified.rsplit_once('.'))
+        .is_some_and(|(server, tool)| {
+            !server.is_empty()
+                && matches!(
+                    tool,
+                    "harw_job_submit" | "harw_job_status" | "harw_job_cancel"
+                )
+        })
 }
 
 struct AdmittedPersonalWorkModel {
@@ -353,6 +368,12 @@ impl ModelProvider for AdmittedPersonalWorkModel {
         // Keep results private until the same live authority accepts them.
         request.stream = None;
         request.tools.retain(|tool| personal_work_model_tool_allowed(tool.name()));
+        for harw_tools::ToolSpec::Function(tool) in &mut request.tools {
+            if tool.name.as_str() == "ps" {
+                tool.description
+                    .push_str(" Personal Work allows only the process view (kind=process).");
+            }
+        }
         Box::pin(async move {
             let before = Arc::clone(&self.admission);
             let result = harw_provider_http::ExactRequestAdmission::with_scope(
@@ -369,9 +390,13 @@ impl ModelProvider for AdmittedPersonalWorkModel {
                     "personal UIA work authorization changed".into(),
                 ));
             }
-            if result.tool_calls.iter().any(|call| !personal_work_model_tool_allowed(call.name.as_str())) {
+            if result.tool_calls.iter().any(|call| {
+                let name = call.name.as_str();
+                !personal_work_model_tool_allowed(name)
+                    || (name == "ps" && !harw_ops::ps::is_process_only_model_call(&call.arguments))
+            }) {
                 return Err(ModelError::RequestFailed(
-                    "personal UIA work requires a separately approved background launch".into(),
+                    "the requested job operation has no authorized Personal UIA work scope".into(),
                 ));
             }
             Ok(result)
@@ -1241,26 +1266,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn governed_work_model_cannot_offer_or_dispatch_generic_background_starts() -> TestResult {
-        struct ModelRequestsGenericStart(&'static str);
+    async fn governed_work_model_cannot_offer_or_dispatch_unscoped_job_tools() -> TestResult {
+        struct ModelRequestsUnscopedJobTool {
+            name: &'static str,
+            ps_arguments: Option<serde_json::Value>,
+        }
 
-        impl ModelProvider for ModelRequestsGenericStart {
+        impl ModelProvider for ModelRequestsUnscopedJobTool {
             fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
                 assert_eq!(
                     request.tools.iter().map(harw_tools::ToolSpec::name).collect::<Vec<_>>(),
                     vec![
-                        "mcp.team_queue.harw_job_status",
-                        "mcp.team_queue.harw_job_cancel",
                         "mcp.team_queue.harw_job_submit_preview",
                         "fs.read",
+                        "plan",
+                        "goal",
+                        "status",
+                        "ps",
                     ],
                 );
                 Box::pin(async {
+                    // Simulate a model already knowing a job ID of another
+                    // Personal UIA in the very same workspace.
+                    let foreign_work = "foreign-personal-work-driver";
+                    let arguments = match self.name {
+                        "work_driver.status" | "work_driver.stop" | "stop" => {
+                            serde_json::json!({"job_id": foreign_work})
+                        }
+                        "cancel" | "work.result" => serde_json::json!({"work_id": foreign_work}),
+                        "ps" => self.ps_arguments.clone().unwrap_or_default(),
+                        name if name.ends_with(".harw_job_status")
+                            || name.ends_with(".harw_job_cancel") =>
+                        {
+                            serde_json::json!({"work_id": foreign_work})
+                        }
+                        _ => serde_json::json!({}),
+                    };
                     let mut response = harw_core::ModelResponse::text("fixture tool request");
                     response.tool_calls.push(harw_tools::ToolCall {
                         id: harw_types::ToolCallId::new(),
-                        name: harw_tools::ToolName::new(self.0),
-                        arguments: serde_json::json!({}),
+                        name: harw_tools::ToolName::new(self.name),
+                        arguments,
                     });
                     Ok(response)
                 })
@@ -1269,24 +1315,58 @@ mod tests {
 
         let blocked = [
             "work_driver.enqueue",
+            "work_driver.status",
+            "work_driver.stop",
             "intent_cycle.start",
+            "work.result",
+            "cancel",
+            "stop",
             "mcp.team_queue.harw_job_submit",
             "mcp.other_server.harw_job_submit",
             "mcp.scope.nested.harw_job_submit",
+            "mcp.team_queue.harw_job_status",
+            "mcp.scope.nested.harw_job_cancel",
         ];
         let allowed = [
-            "mcp.team_queue.harw_job_status",
-            "mcp.team_queue.harw_job_cancel",
             "mcp.team_queue.harw_job_submit_preview",
             "fs.read",
+            "plan",
+            "goal",
+            "status",
+            "ps",
         ];
-        for (name, admitted) in blocked
+        for (name, ps_arguments, admitted) in blocked
             .into_iter()
-            .map(|name| (name, false))
-            .chain(allowed.into_iter().map(|name| (name, true)))
+            .map(|name| (name, None, false))
+            .chain(
+                allowed
+                    .into_iter()
+                    .filter(|name| *name != "ps")
+                    .map(|name| (name, None, true)),
+            )
+            .chain([
+                ("ps", Some(serde_json::json!({})), false),
+                ("ps", Some(serde_json::json!({"kind":"work"})), false),
+                (
+                    "ps",
+                    Some(serde_json::json!({"kind":"process","status":"work"})),
+                    false,
+                ),
+                (
+                    "ps",
+                    Some(serde_json::json!({"kind":"process","status":"running"})),
+                    true,
+                ),
+                (
+                    "ps",
+                    Some(serde_json::json!({"status":"process","kind":"running"})),
+                    true,
+                ),
+                ("ps", Some(serde_json::json!({"status":"suspended"})), true),
+            ])
         {
             let model = AdmittedPersonalWorkModel {
-                backend: Arc::new(ModelRequestsGenericStart(name)),
+                backend: Arc::new(ModelRequestsUnscopedJobTool { name, ps_arguments }),
                 admission: Arc::new(|| true),
             };
             let mut request = empty_request();
