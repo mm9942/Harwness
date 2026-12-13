@@ -7,17 +7,14 @@
 // ohnehin über Next.js/Vite-kompatibles Tooling erwartet), `jsdom` als
 // DOM-Umgebung (der Datenblock-Test braucht ein echtes DOM, um zu prüfen,
 // dass kein `<img>`/`<a>` entsteht). Auf `@vitejs/plugin-react` wird
-// verzichtet: `esbuild.jsx = "automatic"` reicht für die JSX-Transformation
+// verzichtet. Vites automatische JSX-Transformation reicht für diese Tests
 // in Tests aus und spart eine weitere Abhängigkeit.
 //
-// Diese Tests werden von diesem Knoten aus **nicht ausgeführt** (harte
-// Regel: kein `npm`/`pnpm`/`yarn` in diesem Auftrag) — sie stehen bereit für
-// den zentralen, sequentiellen Verifikationslauf.
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
-  esbuild: {
-    jsx: "automatic",
+  oxc: {
+    jsx: { runtime: "automatic" },
   },
   resolve: {
     // Die Route-Gruppen unter `app/**` importieren über `@/` --

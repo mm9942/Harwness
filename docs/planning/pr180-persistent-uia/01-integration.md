@@ -39,4 +39,10 @@ Review all non-overlapping changes too; these are merely the first hotspots. Com
 ## Wave I3 — PR structure
 Separate commits for integration, regression fixes, identity/entry policy, model config, observation, durable orchestration, mobile settings, mobile Inbox, tests. Keep each runnable. Include migration ledger with PR/source SHA, code/tests and status. Re-evaluate current heads before merge; if source PRs continue, explicitly incorporate their newer commits or document exclusion with owner approval. Do not mark ready, merge dev, close PRs, publish OTA, or restart live services until actual acceptance and operator review.
 
-Preserve the signed multi-parent integration ref for review. The linear-history rule on `dev` applies to final landing. If the approved method is a squash or an equivalent linear transfer, record and verify the source SHA and accepted integrated-tree mapping to `dev`, and rerun required exact-head gates before retiring the original PRs.
+The multi-parent integration ref preserves exact source ancestry for review. GitHub accepted updates to that candidate under its configured exception. The `dev` landing requires the normal signed, linear review path. If the approved method is a squash or an equivalent linear transfer, record and verify the source SHA and accepted integrated-tree mapping to `dev`, and rerun required exact-head gates before retiring the original PRs.
+
+## First personal UIA implementation
+
+- Rust tests passed for the UIA wire vocabulary, memory routing, persona schema, durable trigger persistence and exact-approved Intent Cycle handoff. The handoff leaves execution and durability to the existing JobStore and worker.
+- The Web typecheck, production build and 148 tests passed with Next 16.5.1, TypeScript 7.0.2 and Vitest 5.1.2. The personal assistant entry shows the absence of an authorized selection. Its authenticated backend remains a separate integration gate.
+- The first host and runtime contract binds a personal instance to one canonical transcript, a coordinator and the exact approved model route. The attached caller supplies fresh authority for each turn. The transport must mount a live grant provider and deliver verified receipts before the personal conversation acceptance matrix is complete.
