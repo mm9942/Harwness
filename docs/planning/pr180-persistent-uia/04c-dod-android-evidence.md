@@ -90,6 +90,26 @@ At 11:29:49 UTC on 2026-12-13 the [Beta feed](https://upd.harw.dev/v1/latest?cha
 
 A background notification, a visible in-app offer and a confirmed installation are separate device observations. Both physical migrations and a real xAI exchange remain open. Later commits require their own builds.
 
+## Signed Beta 75 and OTA delivery
+
+At 19:26:58 UTC on 2026-12-13 the [Beta feed](https://upd.harw.dev/v1/latest?channel=beta) advanced to 75. [Stable](https://upd.harw.dev/v1/latest?channel=stable) remained at 61. The retained release and event records bind this observation to a particular binary even when the feeds later change.
+
+| Check | Result |
+| --- | --- |
+| Source and package | Clean `3c0ab06f312f7f74648061f6f823902270c77671`, tree `7d5d9b77e434bcf6e6aaeec563983bc53c7124e4`. Package `dev.harw.mobile`, version `0.4.20-beta.14` (75), `arm64-v8a`. Default capabilities plus `local-llama`, `android-vpn`, `fleet-hub-publisher` and `vault-uia-chat`. |
+| Mobile Rust | `harw_mobile_ffi-8005f02afd551f4c` built with `local-host,live-onion-approvals`. In a clean Linux namespace 365 tests passed over private loopback in 65.088 s. Its sole ignored test, `tests::live_onion_waiting_chat_replays_request_without_reconnecting_other_chat`, passed separately over real Tor in 150.630 s. |
+| Android | 620 JVM tests in 99 reports, 0 skipped or failed. Debug and minified release APKs passed native, binding, local UIA and 16 KiB alignment checks. Signature verified against the retained Stable 61 and Beta 74 packages. Certificate SHA-256 `515c54bff3dc692a5c90c7f54fab3c17a30bd19f96bff6510ff149aa4ec518ea`. |
+| Build inputs | SHA-256 for the mobile lockfile `272e1a7f1593bf199bb43183f3c4ac67c54c7b91aa71f51f78d239d17c2166cb`, generated Kotlin `9a460fe17e45429a253b03030bfa24d7135d90cff0d24219253def1d1b3dbde1`, packaged native library `b916ad08f40a21976805c2c6fd46916e18cb6c8265913183ec10367f1408441b`. |
+| Delivery | The HTTPS manifest, live update event and [complete APK download](https://upd.harw.dev/apk/harw-beta-75.apk) agreed at 19:27:30 UTC on 120,226,986 bytes and SHA-256 `1b08f1506fb33b4cb33cb62cb4af3758ee56937490d53dd5d3a7d819314618a0`. No broadcast was sent. Device-side installation and upgrade acceptance remain open. |
+
+The [ordinary local chat route](../../../mobile/rust/src/local.rs) omitted all three output-token parameters for direct xAI in the request fixtures and preserved the end of a long streamed reply. The built-in phone template no longer requests short answers. The [migration](../../../mobile/rust/src/uia.rs) matches known boilerplate and preserves user edits. Provider-side limits and a user's explicit instructions still apply. The test did not use a paid xAI account. See the [physical checks](android-walkthrough.md#2-first-on-device-chat-with-xai-direct-grok-46).
+
+## UIA directory after Beta 75
+
+`388464f22b903bdc1a9e25255de182aaee1cf30c` introduces the [device and server picker](../../../mobile/android/app/src/main/kotlin/dev/harw/mobile/PersonalUiaDirectory.kt). The phone resolves its own UIA profiles offline. Each choice opens an unsent local chat draft. The [server list](../../../harw-session-host/src/host/persistent_uia/discovery.rs) requires the optional `assistant.discovery.v1` feature over the authenticated Assistant channel. The server checks current membership and a device-specific Discover grant for each mounted UIA. A selection is rechecked against its original connection, coordinator, user, definition and revision before use. Reading and sending require separate authorization.
+
+The picker never needs an instance file. [The walkthrough](v0-walkthrough.md#diagnose-a-missing-server-choice) distinguishes local definitions, granted instances and unsupported servers. A saved visit can still be reverified against a compatible older gateway. The explicit work reference export and job reference import remain separate actions for a selected UIA. Their presence does not authorize an assistant or new work.
+
 ## Beta 74 and inherited Android device acceptance
 
 The [handset procedure](android-walkthrough.md) pins the published source and the two upgrade paths. The earlier **native** ARM64 build with local UIA, VPN, Fleet Hub publisher and the local model engine completed on `e0402ca5b08a43978dbc8658e1d0ba111c2d0c45` (tree `106f509adede1b4c1e5eec748da57414aea57d6e`). This stage generated the UniFFI bindings. Later changes `de4c86d7` and `757c894e` address an empty terminal stream and local failure visibility across restarts. The rebuild and preflight for these changes are recorded above. The device run remains open.

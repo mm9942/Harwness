@@ -8,7 +8,7 @@ The [hosted gate history](01-integration.md#integrated-checkpoint-9ef55019) and 
 
 The goal is one or more independently persistent, user-defined personal UIAs visible by selected name in the APK, configurable in Settings, capable of long-horizon thinking, authorized cross-server and cross-session monitoring, delegation and durable execution. Preserve private local/cloud/shared rooms as distinct trust boundaries.
 
-[Beta 74](04c-dod-android-evidence.md#signed-beta-74-and-ota-delivery) shipped from `7f965f91` on 2026-12-13. Its release evidence includes 590 Android JVM tests, 353 Linux mobile-core tests including a live Tor approval replay, and the complete public download. [Physical upgrade and handset checks](android-walkthrough.md) remain open. Later branch changes are outside that APK.
+[Beta 75](04c-dod-android-evidence.md#signed-beta-75-and-ota-delivery) shipped from `3c0ab06f` on 2026-12-13. Its release evidence includes 620 Android JVM tests, 365 Linux mobile-core tests, a separate live Tor approval replay and a complete public download. [Device and server UIA discovery](04c-dod-android-evidence.md#uia-directory-after-beta-75) first appears in later source. [Physical upgrade and handset checks](android-walkthrough.md) remain open.
 
 ## Source pins rechecked on 2026-12-13
 | Ref | exact inspected head | role |

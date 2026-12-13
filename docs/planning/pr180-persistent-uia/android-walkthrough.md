@@ -1,4 +1,4 @@
-# Beta 74 physical Android walkthrough
+# Beta 74 and successor physical Android walkthrough
 
 Published Beta `7f965f91bc8eb7be2c541e283e7bad09bcd03a39`, `dev.harw.mobile`, version `0.4.20-beta.13` (`versionCode 74`). Use the corresponding staged server build for host-dependent checks and record its full SHA separately. Use Beta 74 as the release baseline. Repeat on the separately signed successor for the changes identified below. Record the observed build for each row and keep handset results open until observed. See the [acceptance matrix](20a-acceptance.md) and [existing Android evidence](04c-dod-android-evidence.md).
 
@@ -16,7 +16,7 @@ On separate handset runs, start from the retained Stable and Beta 73 builds with
 
 ### Successor upgrade from Beta 74
 
-For the version 75 candidate at `b0dbe0bf`, retain the previous manifests and signed APKs for Stable 61 and Beta 74. Verify that only the opted-in Beta client offers 75. After installing 75, check the following behavior against a controlled update service in a test build, keeping production signing and real users out of the simulation.
+For [published Beta 75](04c-dod-android-evidence.md#signed-beta-75-and-ota-delivery) at `3c0ab06f312f7f74648061f6f823902270c77671`, retain the previous manifests and signed APKs for Stable 61 and Beta 74. Verify that only the opted-in Beta client offers 75. After installing 75, check the following behavior against a controlled update service in a test build, keeping production signing and real users out of the simulation.
 
 - Resume the main screen with a prior event stream still waiting on a read. Delay the initial status response until after a newer event. The current offer must remain visible and **App-Updates** must perform a fresh query.
 - Defer one release, resume, open an update notification twice and switch channels. Check for no stale dialog, no downgrade, a manual check despite deferral, and an offer when the next version appears.
@@ -35,6 +35,14 @@ For the version 75 candidate at `b0dbe0bf`, retain the previous manifests and si
    The completed local transcript must survive without duplicate turns. Send one new marker and require a new reply on the selected route. Leave an unsent local draft, switch to a staged cloud profile and verify the unrelated view reveals none of that draft or transcript. Return to the original local chat. For the auth-failure variant, revoke a disposable working credential at the provider, send once and require a visible error without credential text or silent provider fallback. Close the chat and restart the app. A short error should still explain the failed message without the original provider payload. Confirm the login or replace the key and explicitly send a new marker in the same chat. The failed prompt must not resend automatically. [Local chat fixture coverage and remaining cases](04c-dod-android-evidence.md#beta-74-and-inherited-android-device-acceptance).
 
 4. With an authorized loopback provider fixture in a test build, also send a stream with reasoning or usage and a terminal `[DONE]` but no visible text. Repeat with whitespace and an explicit `stop`. Require a visible notice, an idle chat and one request per prompt. Restart before sending again, confirm the notice survives, then send one normal message and require a visible reply without repeating the prior prompt. Keep the synthetic result separate from the direct xAI account run.
+
+5. For Beta 75 or newer, repeat on the default phone persona and on a user-edited persona. Request a long explanation with a distinct end marker. On the fixture verify that normal xAI requests omit `max_tokens`, `max_completion_tokens` and `max_output_tokens` even after selecting an imported model with a low reserve. Check the end marker after reopening. Keep application limits, model behavior and explicit user preferences separate in the report.
+
+### Personal UIA selection in the successor to Beta 75
+
+- Start after onboarding with no network. Use **Personal UIA** from Home. Check the names under **On this device** and tap the second of two identically named entries. No file browser should open. Start the on-device host if needed. Verify the selected persona on first send. Before sending, check Back preserves the prior project and tab. Switching to a cloud draft must expose no local text, UIA, files or images.
+- Follow the [two-device setup](v0-walkthrough.md#provision-and-grant-access) using a discovery-capable staging gateway. On both Home tabs, check **On the server** lists only granted assistants. Test a server with no device grant separately from an older server without discovery and from a disconnected handset. The device list must remain usable in all cases.
+- Change the grant, profile or coordinator before tapping a row. It must not open another assistant or replay a prior message. Check recovery after process death with and without a pending receipt. Review existing job references only after selecting the corresponding assistant. Never use a document to choose an assistant.
 
 ## 3. Questions and approvals across reconnect
 
