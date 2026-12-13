@@ -571,7 +571,6 @@ fn open_worker_log(path: &Path) -> Result<std::fs::File, String> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-#[path = "chat_work_driver_real_test.rs"]
 mod real_worker_tests;
 
 #[cfg(test)]
