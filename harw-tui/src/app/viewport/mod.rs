@@ -64,6 +64,42 @@ fn provider_spinner_prefix(spinner: &str, retry: Option<std::time::Duration>) ->
     tr_args("chrome.thinking", "{spinner} thinking… · ", &[("spinner", spinner)])
 }
 
+fn usage_segment(usage: &TokenUsage) -> status_line::StatusSegment {
+    use crate::agent_monitor::human_tokens;
+
+    let total = human_tokens(state_access::displayed_tokens(usage));
+    let cache = if usage.cached_tokens.is_none() && usage.cache_write_tokens.is_none() {
+        String::new()
+    } else {
+        let count = |value: Option<u64>| value.map_or_else(|| "—".to_owned(), human_tokens);
+        tr_args(
+            "chrome.cache",
+            ", cache {read} / new {write}",
+            &[
+                ("read", &count(usage.cached_tokens)),
+                ("write", &count(usage.cache_write_tokens)),
+            ],
+        )
+    };
+    status_line::StatusSegment::new(
+        10,
+        vec![
+            tr_args(
+                "chrome.tokens",
+                " | Σ Tokens: {total} (in {input}, out {output}{cache})",
+                &[
+                    ("total", &total),
+                    ("input", &human_tokens(usage.prompt_tokens())),
+                    ("output", &human_tokens(usage.output_tokens)),
+                    ("cache", &cache),
+                ],
+            ),
+            format!(" | Σ {total}"),
+            String::new(),
+        ],
+    )
+}
+
 pub(super) fn render_viewport_scoped(
     frame: &mut ratatui::Frame<'_>,
     app: &ChatApp,
@@ -253,20 +289,6 @@ pub(super) fn render_viewport_scoped(
         PermissionCycleStage::Plan => tr("chrome.permission_plan", "Plan"),
     };
     let usage = app.display_usage();
-    let cached = usage.cached_tokens.unwrap_or(0);
-    let cache_write = usage.cache_write_tokens.unwrap_or(0);
-    let cache_suffix = if cached > 0 || cache_write > 0 {
-        tr_args(
-            "chrome.cache",
-            ", cache {read} / new {write}",
-            &[
-                ("read", &crate::agent_monitor::human_tokens(cached)),
-                ("write", &crate::agent_monitor::human_tokens(cache_write)),
-            ],
-        )
-    } else {
-        String::new()
-    };
     // Kontextfenster der Wurzel als Balken (aus `ContextUpdated`).
     let context_percent = app
         .agent_monitor
@@ -455,7 +477,6 @@ pub(super) fn render_viewport_scoped(
         live_model.as_deref(),
         STATUS_MODEL_MAX_CHARS / 2,
     );
-    let total_tokens = crate::agent_monitor::human_tokens(usage.total());
     let context_short = context_percent
         .map(|pct| {
             tr_args(
@@ -503,29 +524,7 @@ pub(super) fn render_viewport_scoped(
             200,
             vec![format!(" | {model_segment}"), format!(" | {model_short}")],
         ),
-        Seg::new(
-            10,
-            vec![
-                tr_args(
-                    "chrome.tokens",
-                    " | Σ Tokens: {total} (in {input}, out {output}{cache})",
-                    &[
-                        ("total", &total_tokens),
-                        (
-                            "input",
-                            &crate::agent_monitor::human_tokens(usage.prompt_tokens()),
-                        ),
-                        (
-                            "output",
-                            &crate::agent_monitor::human_tokens(usage.output_tokens),
-                        ),
-                        ("cache", &cache_suffix),
-                    ],
-                ),
-                format!(" | Σ {total_tokens}"),
-                String::new(),
-            ],
-        ),
+        usage_segment(&usage),
         Seg::new(20, vec![context_suffix, context_short, String::new()]),
         Seg::optional(60, agents_suffix),
         Seg::optional(30, explorer_suffix),
@@ -901,4 +900,39 @@ pub(super) fn render_viewport_scoped(
         .saturating_add(u16::try_from(cursor_row.saturating_sub(input_top)).unwrap_or(u16::MAX))
         .min(max_y);
     frame.set_cursor_position((cursor_x, cursor_y));
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn status_keeps_reported_cache_zero_and_fits_the_normalized_total() {
+        crate::i18n::with_language(harw_config::UiLanguage::English, || {
+            let mut usage = TokenUsage {
+                input_tokens: 10,
+                output_tokens: 4,
+                cached_tokens: Some(90),
+                cache_separate: true,
+                ..Default::default()
+            };
+            let segments = [usage_segment(&usage)];
+            let wide = status_line::fit_segments(&segments, 80);
+            assert!(
+                wide.contains("104 (in 100, out 4, cache 90 / new —)"),
+                "{wide}"
+            );
+            assert_eq!(status_line::fit_segments(&segments, 8), " | Σ 104");
+            for width in 0..=48 {
+                let line = status_line::fit_segments(&segments, width);
+                assert!(status_line::display_width(&line) <= width);
+            }
+            usage.cached_tokens = None;
+            usage.cache_write_tokens = Some(0);
+            let zero = status_line::fit_segments(&[usage_segment(&usage)], 80);
+            assert!(zero.contains("cache — / new 0"), "{zero}");
+            usage.cache_write_tokens = None;
+            assert!(!status_line::fit_segments(&[usage_segment(&usage)], 80).contains("cache"));
+        });
+    }
 }

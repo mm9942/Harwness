@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// Match the prompt shown in the status line, including separately billed cache tokens.
+pub(super) fn displayed_tokens(usage: &TokenUsage) -> u64 {
+    usage.prompt_tokens().saturating_add(usage.output_tokens)
+}
+
 impl ChatApp {
     /// Setzt die read-only Step-/TODO-Ansicht (h22). Der Aufrufer (Step-
     /// Owner, z. B. ein Driver oder die `plan`-Brücke) publisht den
@@ -48,7 +53,9 @@ impl ChatApp {
     /// Bus Daten liefert, sonst die Turn-Summen aus `SessionEvent`s.
     pub(super) fn display_usage(&self) -> TokenUsage {
         let live = self.agent_monitor.totals();
-        if live.total() >= self.total_usage.total() {
+        if live != TokenUsage::default()
+            && displayed_tokens(&live) >= displayed_tokens(&self.total_usage)
+        {
             live
         } else {
             self.total_usage.clone()

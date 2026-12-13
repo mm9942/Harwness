@@ -1,6 +1,6 @@
 //! Hosted session composition of the ordinary ChatApp viewport and editor.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use harw_protocol::items::BackgroundResultItem;
 use harw_protocol::session_wire::{
@@ -153,6 +153,56 @@ pub(crate) async fn run(
     result
 }
 
+/// A turn may arrive on both session and turn streams, in either order.
+/// Keep the presence of a report separate from the numeric sum (including zero).
+#[derive(Default)]
+struct TranscriptUsage {
+    turns: HashMap<TurnId, bool>,
+    reports: usize,
+    reads: usize,
+    writes: usize,
+    reasoning: usize,
+}
+
+impl TranscriptUsage {
+    fn record(&mut self, total: &mut TokenUsage, turn: TurnId, usage: Option<TokenUsage>) {
+        let counted = self.turns.entry(turn).or_default();
+        let Some(usage) = usage else {
+            return;
+        };
+        if *counted {
+            return;
+        }
+        *counted = true;
+        self.reports += 1;
+        self.reads += usize::from(usage.cached_tokens.is_some());
+        self.writes += usize::from(usage.cache_write_tokens.is_some());
+        self.reasoning += usize::from(usage.reasoning_tokens.is_some());
+        total.add(&usage);
+    }
+
+    fn report(&self, total: &TokenUsage) -> String {
+        if self.reports == 0 {
+            return "Observed transcript usage unavailable.".to_owned();
+        }
+        let turns = self.turns.len();
+        let counter = |value: Option<u64>, reports: usize| match value {
+            None => "n/v".to_owned(),
+            Some(n) if reports < turns => format!("{n} ({reports}/{turns} turns)"),
+            Some(n) => n.to_string(),
+        };
+        format!(
+            "Observed transcript usage (tokens)\nPrompt: {}\nOutput: {}\n\
+             Cache read: {}\nCache write: {}\nReasoning: {}",
+            counter(Some(total.prompt_tokens()), self.reports),
+            counter(Some(total.output_tokens), self.reports),
+            counter(total.cached_tokens, self.reads),
+            counter(total.cache_write_tokens, self.writes),
+            counter(total.reasoning_tokens, self.reasoning),
+        )
+    }
+}
+
 struct View {
     source: String,
     visit: Visit,
@@ -177,7 +227,7 @@ struct View {
     turns: TurnEventState,
     items: HashSet<(SessionId, ItemId)>,
     completed_tools: HashSet<harw_types::ToolCallId>,
-    usages: HashSet<TurnId>,
+    usages: TranscriptUsage,
     approvals: VecDeque<ApprovalRequest>,
     approval_shown: Option<Instant>,
     deciding: Option<ApprovalId>,
@@ -209,7 +259,7 @@ impl View {
             turns: TurnEventState::default(),
             items: HashSet::new(),
             completed_tools: HashSet::new(),
-            usages: HashSet::new(),
+            usages: TranscriptUsage::default(),
             approvals: VecDeque::new(),
             approval_shown: None,
             deciding: None,
@@ -312,7 +362,7 @@ impl View {
             self.turns = TurnEventState::default();
             self.items.clear();
             self.completed_tools.clear();
-            self.usages.clear();
+            self.usages = TranscriptUsage::default();
             self.active = None;
             let mut next = ChatApp::hosted(attached.summary.session_id.clone(), self.title());
             if same {
@@ -548,7 +598,8 @@ impl View {
                 app.absorb_child_stream_handles();
             }
             SessionFrame::Session(SessionEvent::TurnCompleted { turn_id, usage, .. }) => {
-                self.add_usage(app, turn_id, usage);
+                self.usages
+                    .record(&mut app.total_usage, turn_id, Some(usage));
             }
             SessionFrame::Session(SessionEvent::SessionConfigured { model, .. }) => {
                 Self::model(
@@ -615,9 +666,8 @@ impl View {
                 app.clear_live_stream();
             }
             TurnEvent::TurnCompleted { turn_id, usage } => {
-                if let Some(usage) = usage {
-                    self.add_usage(app, turn_id.clone(), usage);
-                }
+                self.usages
+                    .record(&mut app.total_usage, turn_id.clone(), usage);
                 self.finish_turn(app, &turn_id);
             }
             TurnEvent::TurnAborted { turn_id } => {
@@ -714,12 +764,6 @@ impl View {
             self.active = None;
             self.state = Some(HostedState::Idle);
             app.clear_live_stream();
-        }
-    }
-
-    fn add_usage(&mut self, app: &mut ChatApp, turn: TurnId, usage: TokenUsage) {
-        if self.usages.insert(turn) {
-            app.total_usage.add(&usage);
         }
     }
 
@@ -1022,19 +1066,8 @@ impl View {
             ),
         );
         if include_usage {
-            if self.usages.is_empty() {
-                Self::notice(app, "Observed transcript usage unavailable.");
-            } else {
-                let usage = &app.total_usage;
-                Self::notice(
-                    app,
-                    &format!(
-                        "Observed transcript usage · prompt {} tokens · output {} tokens",
-                        usage.prompt_tokens(),
-                        usage.output_tokens,
-                    ),
-                );
-            }
+            let report = self.usages.report(&app.total_usage);
+            Self::notice(app, &report);
         }
         if let Some(context) = app.session_controller.context_usage() {
             Self::notice(app, &harw_ops::status::format_context_line(&context));
@@ -1514,6 +1547,141 @@ mod tests {
 #[cfg(test)]
 mod context_tests {
     use super::*;
+
+    fn usage_report(view: &View, app: &mut ChatApp) -> String {
+        app.export_entries.clear();
+        view.report_status(app, true);
+        app.export_entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ExportEntry::System(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn hosted_usage_counts_each_completed_turn_once_and_keeps_rounds_separate() {
+        for session_first in [false, true] {
+            let mut view = View::new("worker".into(), Visit::new());
+            let session_id = SessionId::new();
+            let mut app = ChatApp::hosted(session_id.clone(), view.title());
+            let turn_id = TurnId::new();
+            let usage = TokenUsage {
+                input_tokens: 100,
+                cached_tokens: Some(90),
+                ..Default::default()
+            };
+            let session = SessionFrame::Session(SessionEvent::TurnCompleted {
+                session_id,
+                turn_id: turn_id.clone(),
+                usage: usage.clone(),
+            });
+            let turn = SessionFrame::Turn(TurnEvent::TurnCompleted {
+                turn_id,
+                usage: Some(usage),
+            });
+            let frames = if session_first {
+                [session, turn]
+            } else {
+                [turn, session]
+            };
+            for frame in frames {
+                view.frame(&mut app, frame);
+            }
+            let turn_id = TurnId::new();
+            let usage = TokenUsage {
+                input_tokens: 10,
+                cached_tokens: Some(90),
+                cache_write_tokens: Some(5),
+                cache_separate: true,
+                ..Default::default()
+            };
+            view.turn(
+                &mut app,
+                TurnEvent::ContextUpdated {
+                    turn_id: turn_id.clone(),
+                    used_tokens: 91,
+                    window_tokens: 300,
+                    history_items_dropped: 0,
+                    estimated_next_tokens: None,
+                    threshold_tokens: None,
+                    reserve_tokens: None,
+                    diagnostics: Some(harw_types::RequestDiagnostics {
+                        estimated_prompt_tokens: 17,
+                        observed_usage: Some(usage.clone()),
+                        ..Default::default()
+                    }),
+                },
+            );
+            view.turn(
+                &mut app,
+                TurnEvent::TurnCompleted {
+                    turn_id,
+                    usage: Some(usage),
+                },
+            );
+            let report = usage_report(&view, &mut app);
+            assert!(
+                report.contains("Prompt: 205\nOutput: 0\nCache read: 180"),
+                "{report}"
+            );
+            assert!(
+                report.contains("Cache write: 5 (1/2 turns)\nReasoning: n/v"),
+                "{report}"
+            );
+            assert!(report.contains("17 Tokens / 0 Byte"), "{report}");
+            assert!(
+                report.contains("Prompt 105, Cache-Read 90, Cache-Write 5"),
+                "{report}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_completion_can_be_filled_by_a_later_report_of_zero() {
+        let mut view = View::new("worker".into(), Visit::new());
+        let session_id = SessionId::new();
+        let mut app = ChatApp::hosted(session_id.clone(), view.title());
+        let turn_id = TurnId::new();
+        view.turn(
+            &mut app,
+            TurnEvent::TurnCompleted {
+                turn_id: turn_id.clone(),
+                usage: None,
+            },
+        );
+        assert!(usage_report(&view, &mut app).contains("Observed transcript usage unavailable."));
+        view.frame(
+            &mut app,
+            SessionFrame::Session(SessionEvent::TurnCompleted {
+                session_id,
+                turn_id,
+                usage: TokenUsage {
+                    cache_write_tokens: Some(0),
+                    ..Default::default()
+                },
+            }),
+        );
+        assert_eq!(app.display_usage().cache_write_tokens, Some(0));
+        let report = usage_report(&view, &mut app);
+        assert!(report.contains("Prompt: 0\nOutput: 0"), "{report}");
+        assert!(
+            report.contains("Cache read: n/v\nCache write: 0"),
+            "{report}"
+        );
+        view.turn(
+            &mut app,
+            TurnEvent::TurnCompleted {
+                turn_id: TurnId::new(),
+                usage: None,
+            },
+        );
+        let partial = usage_report(&view, &mut app);
+        assert!(partial.contains("Prompt: 0 (1/2 turns)"), "{partial}");
+        assert!(partial.contains("Cache write: 0 (1/2 turns)"), "{partial}");
+    }
 
     #[test]
     fn hosted_status_uses_round_diagnostics_and_clears_an_older_sender_projection() {
