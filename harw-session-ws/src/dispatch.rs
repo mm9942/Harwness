@@ -70,9 +70,14 @@ use harw_protocol::{
     ClientCaps, FrameSource, GatewayPort, PortError, RequestEnvelope, ResponseEnvelope,
     SessionPort, ToolPort,
 };
-use harw_protocol::channel::{ASSISTANT_PRESENTATION_FEATURE, AssistantPresentationRequest};
-use harw_protocol::methods::METHOD_ASSISTANT_PRESENTATION;
-use harw_protocol::uia::{AssistantCapability, AssistantInstanceId, AssistantPresentationSnapshot};
+use harw_protocol::channel::{
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, AssistantPresentationRequest,
+};
+use harw_protocol::methods::{METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_PRESENTATION};
+use harw_protocol::uia::{
+    AssistantCapability, AssistantHistoryPage, AssistantHistoryRequest, AssistantInstanceId,
+    AssistantPresentationSnapshot,
+};
 use harw_types::SessionId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -115,16 +120,39 @@ pub struct Ports {
     pub tools: Option<Arc<dyn ToolPort>>,
     pub gateway: Option<Arc<dyn GatewayPort>>,
     pub agent_tools: Option<Arc<dyn AgentToolPort>>,
-    pub assistant_presentation: Option<Arc<dyn AssistantPresentationPort>>,
+    pub assistant_presentation: Option<Arc<AssistantCarrier>>,
     pub dod_carrier: Option<Arc<dyn Fn(CarrierDecisionGate) + Send + Sync>>,
 }
 
-/// The dedicated Assistant carrier has exactly one application read.
+/// Application read operations on an authenticated dedicated Assistant carrier.
 pub trait AssistantPresentationPort: Send + Sync {
     fn presentation(
         &self,
         instance: AssistantInstanceId,
     ) -> harw_protocol::PortFuture<'_, AssistantPresentationSnapshot>;
+
+    fn history_available(&self) -> bool {
+        false
+    }
+
+    fn history(
+        &self,
+        _request: AssistantHistoryRequest,
+    ) -> harw_protocol::PortFuture<'_, AssistantHistoryPage> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+}
+
+#[doc(hidden)]
+pub struct AssistantCarrier {
+    reader: Arc<dyn AssistantPresentationPort>,
+    features: std::sync::OnceLock<AssistantFeatures>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AssistantFeatures {
+    presentation: bool,
+    history: bool,
 }
 
 /// A short synchronous decision ordered against this WebSocket's retirement.
@@ -186,14 +214,17 @@ impl Ports {
         }
     }
 
-    /// Select only the presentation port and the narrowed session hello.
+    /// Create a new dedicated Assistant read carrier with its own hello state.
     #[must_use]
     pub fn assistant_only(
         session: Arc<dyn SessionPort>,
         presentation: Arc<dyn AssistantPresentationPort>,
     ) -> Self {
         Self {
-            assistant_presentation: Some(presentation),
+            assistant_presentation: Some(Arc::new(AssistantCarrier {
+                reader: presentation,
+                features: std::sync::OnceLock::new(),
+            })),
             ..Self::session_only(session)
         }
     }
@@ -262,10 +293,10 @@ pub(crate) async fn dispatch_ports_with_background_results(
     background_results: bool,
     request: RequestEnvelope,
 ) -> Dispatched {
-    if let Some(presentation) = &ports.assistant_presentation {
+    if let Some(assistant) = &ports.assistant_presentation {
         return Dispatched::Response(
-            dispatch_assistant_presentation(
-                ports.session.as_ref(), presentation.as_ref(), granted, request,
+            dispatch_assistant(
+                ports.session.as_ref(), assistant, granted, request,
             ).await,
         );
     }
@@ -317,52 +348,92 @@ pub(crate) async fn dispatch_ports_with_background_results(
     Dispatched::Response(response)
 }
 
-async fn dispatch_assistant_presentation(
+async fn dispatch_assistant(
     session: &dyn SessionPort,
-    presentation: &dyn AssistantPresentationPort,
+    carrier: &AssistantCarrier,
     granted: ClientCaps,
     request: RequestEnvelope,
 ) -> ResponseEnvelope {
     let RequestEnvelope {
         id, method, params, ..
     } = request;
+    let negotiated = carrier.features.get().copied().unwrap_or_default();
     match method.as_str() {
         METHOD_SESSION_HELLO => {
             decoded_call(id, params, |mut params: HelloParams| async move {
-                if !params.features.iter().any(|feature| feature == ASSISTANT_PRESENTATION_FEATURE)
-                    || params.requested_caps.is_some_and(|caps| !caps.observe)
-                {
-                    return Err(PortError::Denied("Assistant presentation was not requested".into()));
+                let requested = |feature| params.features.iter().any(|offered| offered == feature);
+                let features = AssistantFeatures {
+                    presentation: requested(ASSISTANT_PRESENTATION_FEATURE),
+                    history: requested(ASSISTANT_HISTORY_FEATURE) && carrier.reader.history_available(),
+                };
+                if (!features.presentation && !features.history)
+                    || params.requested_caps.is_some_and(|caps| !caps.observe) {
+                    return Err(PortError::Denied("Assistant feature unavailable".into()));
                 }
                 params.requested_caps = Some(ClientCaps::OBSERVE);
                 params.features.clear();
                 let mut ack = session.hello(params).await?;
                 if ack.granted != ClientCaps::OBSERVE {
-                    return Err(PortError::Denied("Assistant presentation unavailable".into()));
+                    return Err(PortError::Denied("Assistant channel unavailable".into()));
                 }
-                ack.features = vec![ASSISTANT_PRESENTATION_FEATURE.into()];
+                carrier.features.set(features).map_err(|_| {
+                    PortError::Protocol("Assistant hello already completed".into())
+                })?;
+                ack.features = [
+                    (features.presentation, ASSISTANT_PRESENTATION_FEATURE),
+                    (features.history, ASSISTANT_HISTORY_FEATURE),
+                ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
                 Ok(ack)
             }).await
         }
-        METHOD_ASSISTANT_PRESENTATION if granted == ClientCaps::OBSERVE => {
+        METHOD_ASSISTANT_PRESENTATION if granted == ClientCaps::OBSERVE && negotiated.presentation => {
             let Ok(params) = serde_json::from_value::<AssistantPresentationRequest>(params) else {
                 return error_response(id, error_codes::INVALID_PARAMS, "invalid Assistant presentation request");
             };
             let requested = params.instance_id;
-            let response = presentation.presentation(requested.clone()).await.and_then(|mut snapshot| {
+            let response = carrier.reader.presentation(requested.clone()).await.and_then(|mut snapshot| {
                 if snapshot.instance.key.instance_id != requested {
                     return Err(PortError::NotFound);
                 }
-                snapshot.capabilities.retain(|capability| *capability == AssistantCapability::Discover);
-                snapshot.unread_count = None;
+                let history_current = negotiated.history && carrier.reader.history_available();
+                snapshot.capabilities.retain(|capability| {
+                    *capability == AssistantCapability::Discover
+                        || (history_current && *capability == AssistantCapability::ReadConversation)
+                });
+                if !snapshot.capabilities.contains(&AssistantCapability::ReadConversation) {
+                    snapshot.unread_count = None;
+                }
                 snapshot.avatar = None;
                 snapshot.validate().map_err(|_| PortError::Protocol("invalid Assistant presentation".into()))?;
                 Ok(snapshot)
             });
             encode(id, response)
         }
-        METHOD_ASSISTANT_PRESENTATION => {
-            error_response(id, error_codes::DENIED, "Assistant presentation unavailable")
+        METHOD_ASSISTANT_HISTORY if granted == ClientCaps::OBSERVE && negotiated.history
+            && carrier.reader.history_available() => {
+            let Ok(request) = serde_json::from_value::<AssistantHistoryRequest>(params) else {
+                return error_response(id, error_codes::INVALID_PARAMS, "invalid Assistant history request");
+            };
+            if request.validate().is_err() {
+                return error_response(id, error_codes::INVALID_PARAMS, "invalid Assistant history request");
+            }
+            let instance_id = request.instance_id.clone();
+            let revision = request.config_revision;
+            let limit = usize::from(request.limit.get());
+            let response = carrier.reader.history(request).await.and_then(|page| {
+                if page.instance.key.instance_id != instance_id || page.config_revision != revision {
+                    return Err(PortError::NotFound);
+                }
+                if page.messages.len() > limit || (page.next.is_some() && page.messages.len() != limit) {
+                    return Err(PortError::Protocol("invalid Assistant history page".into()));
+                }
+                page.validate().map_err(|_| PortError::Protocol("invalid Assistant history page".into()))?;
+                Ok(page)
+            });
+            encode(id, response)
+        }
+        METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY => {
+            error_response(id, error_codes::DENIED, "Assistant method unavailable")
         }
         _ => error_response(id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel"),
     }
@@ -1563,6 +1634,7 @@ mod tests {
         struct Reader {
             snapshot: AssistantPresentationSnapshot,
             calls: AtomicUsize,
+            history_calls: AtomicUsize,
         }
 
         impl AssistantPresentationPort for Reader {
@@ -1573,11 +1645,28 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async { Ok(self.snapshot.clone()) })
             }
+
+            fn history_available(&self) -> bool {
+                true
+            }
+
+            fn history(&self, _: AssistantHistoryRequest) -> PortFuture<'_, AssistantHistoryPage> {
+                self.history_calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async {
+                    Ok(AssistantHistoryPage {
+                        instance: self.snapshot.instance.clone(),
+                        config_revision: self.snapshot.config_revision,
+                        messages: Vec::new(),
+                        next: None,
+                    })
+                })
+            }
         }
 
         let session = Arc::new(FakePort::new(false)?);
         let reader = Arc::new(Reader {
             calls: AtomicUsize::new(0),
+            history_calls: AtomicUsize::new(0),
             snapshot: AssistantPresentationSnapshot {
                 instance: AssistantInstanceRef {
                     key: AssistantInstanceKey {
@@ -1627,9 +1716,6 @@ mod tests {
             let reply = plain(dispatch_ports(&selected, ClientCaps::OBSERVE, call(method, json!({}))).await)?;
             assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
         }
-        let invalid = call(METHOD_ASSISTANT_PRESENTATION, json!({"instance_id": "uia-1", "owner": "other"}));
-        let reply = plain(dispatch_ports(&selected, ClientCaps::OBSERVE, invalid).await)?;
-        assert_eq!(error_code(&reply), Some(error_codes::INVALID_PARAMS));
         assert_eq!(reader.calls.load(Ordering::Relaxed), 0);
         assert!(session.calls().is_empty());
 
@@ -1642,6 +1728,9 @@ mod tests {
         assert_eq!(ack.features, vec![ASSISTANT_PRESENTATION_FEATURE]);
         assert_eq!(ack.granted, ClientCaps::OBSERVE);
 
+        let invalid = call(METHOD_ASSISTANT_PRESENTATION, json!({"instance_id": "uia-1", "owner": "other"}));
+        let reply = plain(dispatch_ports(&selected, ack.granted, invalid).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::INVALID_PARAMS));
         let mismatch = call(METHOD_ASSISTANT_PRESENTATION, json!({"instance_id": "uia-2"}));
         let reply = plain(dispatch_ports(&selected, ack.granted, mismatch).await)?;
         assert_eq!(error_code(&reply), Some(error_codes::NOT_FOUND));
@@ -1653,6 +1742,38 @@ mod tests {
         assert!(snapshot.unread_count.is_none());
         assert_eq!(reader.calls.load(Ordering::Relaxed), 2);
         assert_eq!(session.calls(), vec!["hello"]);
+
+        let history = || call(METHOD_ASSISTANT_HISTORY, json!({
+            "instance_id": "uia-1", "config_revision": 1, "limit": 8,
+        }));
+        let reply = plain(dispatch_ports(&regular, ClientCaps::OBSERVE, history()).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
+        let reply = plain(dispatch_ports(&selected, ack.granted, history()).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+        assert_eq!(reader.history_calls.load(Ordering::Relaxed), 0);
+
+        let history_carrier = Ports::assistant_only(Arc::new(FakePort::new(false)?), reader.clone());
+        let hello = call(METHOD_SESSION_HELLO, json!({
+            "client_label": "fixture", "wire_minor": 1, "features": [ASSISTANT_HISTORY_FEATURE],
+        }));
+        let reply = plain(dispatch_ports(&history_carrier, ClientCaps::NONE, hello).await)?;
+        let ack: HelloAck = ctx(serde_json::from_value(reply.result.ok_or("missing hello")?), "hello")?;
+        assert_eq!(ack.features, vec![ASSISTANT_HISTORY_FEATURE]);
+        let reply = plain(dispatch_ports(&history_carrier, ack.granted, presentation()).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+        let invalid = call(METHOD_ASSISTANT_HISTORY, json!({
+            "instance_id": "uia-1", "config_revision": 1, "limit": 9,
+        }));
+        let reply = plain(dispatch_ports(&history_carrier, ack.granted, invalid).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::INVALID_PARAMS));
+        let mismatch = call(METHOD_ASSISTANT_HISTORY, json!({
+            "instance_id": "uia-1", "config_revision": 2, "limit": 8,
+        }));
+        let reply = plain(dispatch_ports(&history_carrier, ack.granted, mismatch).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::NOT_FOUND));
+        let reply = plain(dispatch_ports(&history_carrier, ack.granted, history()).await)?;
+        assert!(reply.error.is_none());
+        assert_eq!(reader.history_calls.load(Ordering::Relaxed), 2);
         Ok(())
     }
 

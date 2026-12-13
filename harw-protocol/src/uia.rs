@@ -11,6 +11,13 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::MediaRef;
 
+mod history_wire;
+pub use history_wire::{
+    AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
+    AssistantHistoryToken, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
+    MAX_ASSISTANT_HISTORY_TEXT_BYTES,
+};
+
 const MAX_INSTANCE_ID_BYTES: usize = 96;
 const MAX_SCOPE_ID_BYTES: usize = 192;
 const MAX_CURSOR_BYTES: usize = 256;

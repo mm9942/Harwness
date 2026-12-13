@@ -16,6 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+mod assistant;
+
 #[cfg(feature = "read-only-workspace-tools")]
 mod agent_tool_intake;
 #[cfg(feature = "read-only-workspace-tools")]
@@ -71,8 +74,6 @@ use harw_session_ws::codec::CloseReason;
 use harw_session_ws::conn::{
     ConnectionAdmission, serve_admitted_scoped_connection_until, serve_scoped_connection_until,
 };
-#[cfg(all(target_os = "linux", feature = "onion-files"))]
-use harw_session_ws::dispatch::AssistantPresentationPort;
 use harw_session_ws::dispatch::Ports;
 use harw_session_ws::{WsLimits, upgrade};
 use http::{Request, Response, StatusCode};
@@ -356,28 +357,6 @@ impl ConnectionAdmission for ClientConnectionAdmission {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "onion-files"))]
-struct AssistantPresentationReader(Arc<HostConnection>);
-
-#[cfg(all(target_os = "linux", feature = "onion-files"))]
-impl AssistantPresentationPort for AssistantPresentationReader {
-    fn presentation(
-        &self,
-        instance: harw_protocol::uia::AssistantInstanceId,
-    ) -> harw_protocol::PortFuture<'_, harw_protocol::uia::AssistantPresentationSnapshot> {
-        Box::pin(async move {
-            self.0.read_persistent_uia_presentation(instance).await.map_err(|error| {
-                match error {
-                    HostError::NotFound | HostError::Denied(_) => harw_protocol::PortError::NotFound,
-                    HostError::Revoked => harw_protocol::PortError::Revoked,
-                    HostError::Busy(_) => harw_protocol::PortError::Busy("Assistant presentation is busy".into()),
-                    _ => harw_protocol::PortError::Transport("Assistant presentation unavailable".into()),
-                }
-            })
-        })
-    }
-}
-
 fn status(code: StatusCode, reason: &'static str) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::from_static(reason.as_bytes())));
     *response.status_mut() = code;
@@ -640,6 +619,8 @@ impl UpgradeHandler {
         } else {
             self.limits
         };
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        let assistant_host = (channel == ClientChannel::Assistant).then(|| self.host.clone());
         match upgrade::upgrade_server_for(
             request,
             limits.tungstenite_config(),
@@ -669,8 +650,11 @@ impl UpgradeHandler {
                     Ports::session_only(port.clone())
                 };
                 #[cfg(all(target_os = "linux", feature = "onion-files"))]
-                let ports = if channel == ClientChannel::Assistant {
-                    Ports::assistant_only(port.clone(), Arc::new(AssistantPresentationReader(port.clone())))
+                let ports = if let Some(host) = assistant_host {
+                    Ports::assistant_only(
+                        port.clone(),
+                        Arc::new(assistant::Reader::new(port.clone(), host)),
+                    )
                 } else {
                     ports
                 };
