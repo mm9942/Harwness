@@ -618,7 +618,7 @@ async fn exercise_waiting_chat_replay(fixture: &HostFixture, limit: Duration) ->
     let core = &fixture.core;
     let other = core.create_session(None)?.session_id;
     core.open_session(other.clone())?;
-    let other_visit = wait_for_within(core, &other, limit, |view| view.online)
+    let mut other_visit = wait_for_within(core, &other, limit, |view| view.online)
         .await?
         .approval_visit
         .ok_or("other chat visit")?;
@@ -672,28 +672,35 @@ async fn exercise_waiting_chat_replay(fixture: &HostFixture, limit: Duration) ->
             1
         );
 
-        // Run an actual turn on the sibling chat while this request is
-        // still parked. The unchanged view token below also checks that the
-        // sibling did not reconnect across replay or resolution.
-        let other_head = wait_for_within(core, &other, limit, |view| view.can_submit)
-            .await?
-            .head
-            .ok_or("other chat head")?;
+        // Reopening the waiting chat must leave the sibling attachment intact.
+        let sibling = core.snapshot(other.clone())?;
+        assert!(sibling.can_submit);
+        assert_eq!(
+            sibling.approval_visit.as_deref(),
+            Some(other_visit.as_str())
+        );
+        let other_head = sibling.head.ok_or("other chat head")?;
         let probe = format!("other chat during {prompt}");
         let expected = format!("Reply to {probe}");
+        let probe_id = format!("other-{}", prompt.replace(' ', "-"));
         assert_eq!(
-            core.submit(other.clone(), probe, other_head, format!("other-{prompt}"))?
+            core.submit(other.clone(), probe, other_head, probe_id)?
                 .outcome,
             SubmitOutcome::Accepted
         );
+        // Completing the sibling's own turn deliberately refreshes its
+        // canonical tail and rotates its visit. Resolution in the first
+        // chat must leave that new visit untouched.
         let other_view = wait_for_within(core, &other, limit, |view| {
-            view.online && view.transcript.iter().any(|entry| entry.text == expected)
+            view.online
+                && view
+                    .head
+                    .is_some_and(|head| head.durable > other_head.durable)
+                && view.approval_visit.as_deref() != Some(other_visit.as_str())
+                && view.transcript.iter().any(|entry| entry.text == expected)
         })
         .await?;
-        assert_eq!(
-            other_view.approval_visit.as_deref(),
-            Some(other_visit.as_str())
-        );
+        other_visit = other_view.approval_visit.ok_or("refreshed sibling visit")?;
         assert_eq!(
             fixture.driver.approvals.pending(&SessionId::try_from_str(id.as_str())?)?.len(),
             1

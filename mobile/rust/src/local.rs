@@ -1297,6 +1297,7 @@ mod tests {
             "missing default must report a turn failure"
         );
         assert_eq!(home.active_local_model()?.as_deref(), Some("removed-model"));
+        drop(frames);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         std::fs::write(
@@ -1306,7 +1307,7 @@ mod tests {
                 listener.local_addr()?,
             ),
         )?;
-        let store = ProviderStore::from_parts(home, keystore);
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
         store
             .resolver()
             .store("route-xai", b"rejected-fixture-key".to_vec().into())
@@ -1329,17 +1330,7 @@ mod tests {
             "unexpected provider failure: {reason}"
         );
         assert!(!reason.contains("rejected-fixture-key"));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if port.list().await?.iter().any(|session| {
-                    session.session_id == selected && session.state == HostedState::Idle
-                }) {
-                    return Ok::<(), PortError>(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
+        wait_for_fixture_idle(port, &selected).await?;
         assert!(
             tokio::time::timeout(Duration::from_millis(50), listener.accept())
                 .await
@@ -1360,25 +1351,86 @@ mod tests {
         )
         .await?;
         assert_eq!(reply?, "Local fixture reply");
-        let history = port
-            .history(HistoryParams {
-                session_id: selected,
-                before: completed,
-                limit: 32,
-            })
-            .await?;
+        // A live completion is forwarded before DurableAdvanced. Android
+        // reattaches to obtain the authoritative replay and history cursor.
+        wait_for_fixture_idle(port, &selected).await?;
+        assert_fixture_reply_saved(port, &selected, completed).await?;
+        drop(backend);
+        let reopened = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+        assert_fixture_reply_saved(reopened.port(), &selected, completed).await?;
         assert!(
-            history
-                .iter()
-                .any(|frame| fixture_assistant_text(&frame.frame).as_deref()
-                    == Some("Local fixture reply"))
-        );
-        assert!(
-            port.list()
+            reopened
+                .port()
+                .list()
                 .await?
                 .iter()
                 .any(|session| session.session_id == unavailable)
         );
+        Ok(())
+    }
+
+    async fn wait_for_fixture_idle(
+        port: &dyn SessionPort,
+        selected: &harw_types::SessionId,
+    ) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if port.list().await?.iter().any(|session| {
+                    session.session_id == *selected && session.state == HostedState::Idle
+                }) {
+                    return Ok::<(), PortError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        Ok(())
+    }
+
+    async fn assert_fixture_reply_saved(
+        port: &dyn SessionPort,
+        selected: &harw_types::SessionId,
+        completed: Cursor,
+    ) -> TestResult {
+        let (ack, mut replay) = port
+            .attach(AttachParams {
+                session_id: selected.clone(),
+                from: None,
+                profile: StreamProfile::Full,
+                tail_items: 32,
+            })
+            .await?;
+        assert_eq!(ack.head.generation, completed.generation);
+        assert!(ack.head.durable >= completed.durable);
+        let mut replies = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = replay.next().await? {
+                if matches!(frame.frame, SessionFrame::Presence { .. }) {
+                    return Ok::<(), PortError>(());
+                }
+                if let Some(message) = fixture_assistant_text(&frame.frame) {
+                    replies.push(message);
+                }
+            }
+            Err(PortError::Protocol(
+                "fixture replay ended before presence".into(),
+            ))
+        })
+        .await??;
+        assert_eq!(replies, ["Local fixture reply"]);
+        let history = port
+            .history(HistoryParams {
+                session_id: selected.clone(),
+                before: ack.head,
+                limit: 32,
+            })
+            .await?;
+        let saved: Vec<_> = history
+            .iter()
+            .filter_map(|frame| fixture_assistant_text(&frame.frame))
+            .collect();
+        assert_eq!(saved, replies);
+        port.detach(selected.clone()).await?;
         Ok(())
     }
 

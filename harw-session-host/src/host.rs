@@ -3006,7 +3006,7 @@ impl HostConnection {
                 .from
                 .filter(|c| c.generation == generation)
                 .map(|c| c.live);
-            if let Some(turn_id) = state.ring.active_turn().cloned() {
+            if state.ring.active_turn().is_some() {
                 let resumed = live_from.and_then(|live| state.ring.since(live)).is_some_and(|frames| {
                     queue.try_attach(frames.into_iter().map(|(live, frame)| FrameEnvelope {
                         session_id: slot.id.clone(),
@@ -3015,22 +3015,28 @@ impl HostConnection {
                     }))
                 });
                 if !resumed {
-                    let mut frame = state.ring.snapshot().unwrap_or(SessionFrame::Snapshot {
-                        turn_id,
-                        assistant_text: String::new(),
-                        reasoning_collapsed: false,
-                        reasoning_text: None,
-                    });
-                    if params.profile == StreamProfile::Compact
-                        && let SessionFrame::Snapshot { reasoning_text, .. } = &mut frame
-                    {
-                        *reasoning_text = None;
-                    }
-                    if queue.try_attach([control(frame)]) {
-                        // These redacted observations share the authenticated
-                        // snapshot cursor and never advance the live replay head.
-                        for frame in state.ring.snapshot_context() {
-                            let _ = queue.try_attach([control(frame)]);
+                    if let Some((live, frame)) = state.ring.terminal_frame() {
+                        let _ = queue.try_attach([FrameEnvelope {
+                            session_id: slot.id.clone(),
+                            cursor: Cursor {
+                                generation,
+                                durable: head,
+                                live,
+                            },
+                            frame: frame.clone(),
+                        }]);
+                    } else if let Some(mut frame) = state.ring.snapshot() {
+                        if params.profile == StreamProfile::Compact
+                            && let SessionFrame::Snapshot { reasoning_text, .. } = &mut frame
+                        {
+                            *reasoning_text = None;
+                        }
+                        if queue.try_attach([control(frame)]) {
+                            // These redacted observations share the authenticated
+                            // snapshot cursor and never advance the live replay head.
+                            for frame in state.ring.snapshot_context() {
+                                let _ = queue.try_attach([control(frame)]);
+                            }
                         }
                     }
                 }
@@ -3101,8 +3107,14 @@ impl HostConnection {
         } else {
             state.broadcast_presence(&slot.id);
         }
+        let mut session = self.host.summary(&state);
+        if session.state == HostedState::Running && state.ring.is_finished() {
+            // The turn is already finished on the wire. Settlement still owns
+            // the actual session state, queue and lease until the driver returns.
+            session.state = HostedState::Idle;
+        }
         let ack = AttachAck {
-            session: self.host.summary(&state),
+            session,
             granted,
             head: state.head_cursor(),
             replay_from,
