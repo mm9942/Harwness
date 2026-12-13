@@ -1232,7 +1232,25 @@ pub(crate) fn build_model_provider(
     let selection = home.active_route()?.ok_or_else(|| MobileError::Session {
         detail: "no active provider route".to_owned(),
     })?;
-    build_model_provider_for_route(home, resolver, &selection)
+    Ok(build_model_provider_for_route(home, resolver, &selection)?.model)
+}
+
+/// Bind the output policy to the same resolved route as the credential and
+/// provider. The active profile may use a different model than this chat.
+#[cfg(feature = "local-host")]
+#[derive(Clone)]
+pub(crate) struct ChatRoute {
+    pub(crate) model: Arc<dyn harw_core::ModelProvider>,
+    pub(crate) provider_sized_replies: bool,
+}
+
+#[cfg(feature = "local-host")]
+fn provider_sized_replies(id: &str, api: &str, base_url: &str) -> bool {
+    matches!(api, API_OPENAI_CHAT | API_OPENAI_RESPONSES)
+        && (id.eq_ignore_ascii_case("xai")
+            || base_url
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case("https://api.x.ai/v1"))
 }
 
 /// Build against an in-memory route selection, never by rewriting config.toml.
@@ -1241,7 +1259,7 @@ pub(crate) fn build_model_provider_for_route(
     home: &AppHome,
     resolver: &KeystoreSecretResolver,
     selection: &(String, String),
-) -> Result<Arc<dyn harw_core::ModelProvider>, MobileError> {
+) -> Result<ChatRoute, MobileError> {
     if selection.1.is_empty() {
         return Err(MobileError::Session { detail: "no active model".into() });
     }
@@ -1264,6 +1282,8 @@ pub(crate) fn build_model_provider_for_route(
         .providers
         .get(&selection.0)
         .ok_or_else(unknown_route)?;
+    let provider_sized_replies =
+        provider_sized_replies(&selection.0, &active.api, &active.base_url);
     // The Android "without streaming" switch covers the whole route.
     // Keep imported model preferences on disk so turning it off restores
     // their previous behavior, including aliases and provider defaults.
@@ -1286,7 +1306,42 @@ pub(crate) fn build_model_provider_for_route(
     .map_err(|e| MobileError::Internal {
         detail: e.to_string(),
     })?;
-    Ok(Arc::from(provider))
+    Ok(ChatRoute {
+        model: Arc::from(provider),
+        provider_sized_replies,
+    })
+}
+
+#[cfg(all(test, feature = "local-host"))]
+#[test]
+fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
+    for api in [API_OPENAI_CHAT, API_OPENAI_RESPONSES] {
+        assert!(provider_sized_replies(
+            "xai",
+            api,
+            "http://127.0.0.1:8080/v1"
+        ));
+        assert!(provider_sized_replies(
+            "personal",
+            api,
+            "https://api.x.ai/v1/"
+        ));
+        assert!(!provider_sized_replies(
+            "personal",
+            api,
+            "https://api.x.ai.invalid/v1"
+        ));
+        assert!(!provider_sized_replies(
+            "other",
+            api,
+            "https://example.invalid/v1"
+        ));
+    }
+    assert!(!provider_sized_replies(
+        "xai",
+        "anthropic",
+        "https://example.invalid/v1"
+    ));
 }
 
 impl ProviderStore {

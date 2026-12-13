@@ -212,7 +212,8 @@ enum ModelCacheKey {
 #[cfg(feature = "local-host")]
 #[derive(Clone)]
 enum CachedProvider {
-    Other(Arc<dyn harw_core::ModelProvider>),
+    Api(crate::providers::ChatRoute),
+    Unavailable,
     Local {
         model: Arc<harw_llama::LocalGgufProvider>,
         vision_files: Option<VisionFiles>,
@@ -224,7 +225,8 @@ enum CachedProvider {
 impl CachedProvider {
     fn for_chat(&self) -> Arc<dyn harw_core::ModelProvider> {
         match self {
-            Self::Other(model) => Arc::clone(model),
+            Self::Api(route) => Arc::clone(&route.model),
+            Self::Unavailable => Arc::new(NoModel),
             Self::Local { model, .. } => model.clone(),
         }
     }
@@ -559,7 +561,7 @@ impl SwitchingModel {
             if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1) {
                 return Err(Busy);
             }
-            *current = (ModelCacheKey::Route(None), None, None, CachedProvider::Other(Arc::new(NoModel)));
+            *current = (ModelCacheKey::Route(None), None, None, CachedProvider::Unavailable);
             let home = self.home.clone();
             let id = selected.0.clone();
             // Keep remapping exclusion with the blocking loader even if
@@ -847,7 +849,7 @@ impl SwitchingModel {
             if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1) {
                 return Err(failed("Das lokale Modell wird noch verwendet. Bitte erneut versuchen.".into()));
             }
-            *current = (ModelCacheKey::Route(None), None, None, CachedProvider::Other(Arc::new(NoModel)));
+            *current = (ModelCacheKey::Route(None), None, None, CachedProvider::Unavailable);
             let home = self.home.clone();
             let resolver = self.resolver.clone();
             let built = load_model(move || build_selected_model(&home, &resolver, selection.as_ref()))
@@ -897,8 +899,18 @@ impl harw_core::ModelProvider for SwitchingModel {
                     LOCAL_INFERENCE.wait_idle().await;
                     response
                 }
-                CachedProvider::Other(model) => {
-                    let model = Arc::clone(model);
+                CachedProvider::Unavailable => harw_core::ModelProvider::respond(&NoModel, request).await,
+                CachedProvider::Api(route) => {
+                    // A chat's context reserve is a local compaction estimate.
+                    // It may even describe a different profile model. Let xAI
+                    // decide the length of ordinary replies. Keep explicit
+                    // budgets on child, summary and other internal requests.
+                    if route.provider_sized_replies
+                        && request.identity.as_ref().is_some_and(|id| id.agent == id.session)
+                    {
+                        request.max_output_tokens = None;
+                    }
+                    let model = Arc::clone(&route.model);
                     drop(current);
                     model.respond(request).await
                 }
@@ -944,7 +956,7 @@ fn unloaded_chat_provider() -> ProviderCache {
         ModelCacheKey::Route(None),
         None,
         None,
-        CachedProvider::Other(Arc::new(NoModel)),
+        CachedProvider::Unavailable,
     )
 }
 
@@ -1004,8 +1016,8 @@ fn build_selected_model(
 ) -> Result<CachedProvider, MobileError> {
     match selection {
         Some((provider, model_id)) if provider == crate::home::LOCAL_ROUTE_ID => build_local_gguf(home, model_id),
-        Some(selection) => crate::providers::build_model_provider_for_route(home, resolver, selection).map(CachedProvider::Other),
-        None => Ok(CachedProvider::Other(Arc::new(NoModel))),
+        Some(selection) => crate::providers::build_model_provider_for_route(home, resolver, selection).map(CachedProvider::Api),
+        None => Ok(CachedProvider::Unavailable),
     }
 }
 
@@ -1522,6 +1534,17 @@ mod tests {
         RejectKey,
         ReasoningOnly,
         HeartbeatOnly,
+        LongAnswer,
+    }
+
+    fn long_fixture_reply() -> String {
+        format!("{}Schluss der Antwort.", "Ein ausführlicher Absatz mit Beispielen.\n".repeat(512))
+    }
+
+    fn assert_xai_reply_is_uncapped(request: &serde_json::Value) {
+        for field in ["max_completion_tokens", "max_tokens", "max_output_tokens"] {
+            assert!(request.get(field).is_none(), "unexpected xAI output ceiling in {field}");
+        }
     }
 
     async fn run_fixture_api_turn(
@@ -1540,6 +1563,7 @@ mod tests {
         })
         .await??;
         assert_eq!(request["model"], "grok-4.6");
+        assert_xai_reply_is_uncapped(&request);
         assert_eq!(request["stream"], true);
         let sent = request["messages"].to_string();
         assert!(sent.contains(prompt));
@@ -1570,7 +1594,7 @@ mod tests {
         std::fs::write(
             home.providers_dir().join("xai.toml"),
             format!(
-                "name = 'xai'\napi = 'openai-chat'\nbase_url = '{url}'\nauth = 'secrets:{slot}'\nmodels = ['grok-4.6']\n{options}"
+                "name = 'xai'\napi = 'openai-chat'\nbase_url = '{url}'\nauth = 'secrets:{slot}'\nmodels = ['grok-4.6']\nmax_tokens_field = 'max_completion_tokens'\n{options}"
             ),
         )?;
         Ok(())
@@ -1684,7 +1708,7 @@ mod tests {
         std::fs::create_dir_all(&models)?;
         let model_path = models.join("xai--grok-4.6.toml");
         let imported =
-            "id = 'grok-4.6'\nprovider = 'xai'\ncontext_window = 128000\nstream = true\n";
+            "id = 'grok-4.6'\nprovider = 'xai'\ncontext_window = 128000\nmax_tokens = 128\nstream = true\n";
         std::fs::write(&model_path, imported)?;
         store.set_route_synchronous("xai".into(), true)?;
         home.set_active_route("xai", "grok-4.6")?;
@@ -1716,6 +1740,7 @@ mod tests {
                 .is_none_or(|stream| stream.as_bool() == Some(false))
         );
         assert_eq!(request["model"], "grok-4.6");
+        assert_xai_reply_is_uncapped(&request);
         assert_eq!(reply?, "Synchronous reply");
         store.set_route_synchronous("xai".into(), false)?;
         assert_eq!(std::fs::read_to_string(model_path)?, imported);
@@ -1726,10 +1751,12 @@ mod tests {
             &streaming,
             "Streaming prompt",
             "fixture-key",
-            FixtureReply::Answer,
+            FixtureReply::LongAnswer,
         )
         .await?;
-        assert_eq!(reply?, "Local fixture reply");
+        // The profile file still describes a 128-token output reserve. It
+        // must neither constrain this wire request nor clip the committed item.
+        assert_eq!(reply?, long_fixture_reply());
         Ok(())
     }
 
@@ -1840,6 +1867,21 @@ mod tests {
         let mut payload = vec![0; length];
         request.read_exact(&mut payload).await?;
         let payload: serde_json::Value = serde_json::from_slice(&payload)?;
+        if matches!(reply, FixtureReply::LongAnswer) {
+            let socket = request.get_mut();
+            socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            ).await?;
+            let text = long_fixture_reply();
+            for part in text.split_inclusive('\n') {
+                let frame = serde_json::json!({"choices":[{"index":0,"delta":{"content":part}}]});
+                socket.write_all(format!("data: {frame}\n\n").as_bytes()).await?;
+            }
+            socket.write_all(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ).await?;
+            return Ok(payload);
+        }
         if matches!(reply, FixtureReply::HeartbeatOnly) {
             let socket = request.get_mut();
             socket
