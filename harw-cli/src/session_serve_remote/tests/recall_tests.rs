@@ -684,7 +684,9 @@ async fn exercise_ingress(
         assert!(a_selected.definition == original_selection.definition);
         assert_eq!(a_selected.config_revision, revision);
         assert_eq!(b_selected.config_revision, revision);
+        assert_eq!(a_selected.display_name, persona::REVISION_ONE_NAME);
         assert_eq!(b_selected.display_name, persona::REVISION_ONE_NAME);
+        assert!(a_selected.description.is_none() && b_selected.description.is_none());
         let a_scope = a_presentation.receipt_recovery_scope()?;
         let b_scope = b_presentation.receipt_recovery_scope()?;
         // A dropped Onion visit can still occupy a listener slot until
@@ -776,6 +778,7 @@ async fn exercise_ingress(
             .presentation(&current, &cancel)
             .await?;
         assert_eq!(visible.display_name, persona::PERSONA_NAME);
+        assert!(visible.description.is_none());
         assert!(visible.definition == original_selection.definition);
         assert_eq!(visible.config_revision, revision);
         let mut a_conversation = origin
@@ -796,6 +799,16 @@ async fn exercise_ingress(
             requests.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+        Box::pin(persona::renew_after_restore(
+            &owner_home,
+            &phone.id,
+            &current,
+            revision,
+            &mut a_conversation,
+            &mut requests,
+            &cancel,
+        ))
+        .await?;
         tokio::task::spawn_blocking(replay_correction).await??;
         correction::assert_recalled_after_restart(
             &current,

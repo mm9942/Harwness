@@ -105,6 +105,85 @@ pub(super) async fn owner_cli(home: &Path, device: &NodeId, action: &[&str]) -> 
     .await?
 }
 
+mod restore;
+
+fn grant_args(deadline: &str) -> [&str; 4] {
+    [
+        "grant",
+        "--expires-at",
+        deadline,
+        "--allow-canonical-readership",
+    ]
+}
+
+fn with_confirmation<'a>(action: &[&'a str], preview: &'a Value) -> TestResult<Vec<&'a str>> {
+    let token = preview["confirmation"]
+        .as_str()
+        .ok_or("missing Persona confirmation")?;
+    Ok([action, &["--confirm", token]].concat())
+}
+
+pub(super) async fn renew_after_restore(
+    home: &Path,
+    device: &NodeId,
+    instance: &AssistantInstanceRef,
+    revision: NonZeroU64,
+    connection: &mut AssistantConversationConnection,
+    requests: &mut mpsc::Receiver<Value>,
+    cancel: &ConnectCancellation,
+) -> TestResult {
+    let deadline = Timestamp::now()
+        .checked_add(SignedDuration::from_secs(300))?
+        .to_string();
+    let grant = grant_args(&deadline);
+    let preview = owner_cli(home, device, &grant).await?;
+    assert_eq!(preview["persona_revision"], 2);
+    assert_eq!(preview["projection"]["name"], PERSONA_NAME);
+    let applied = owner_cli(home, device, &with_confirmation(&grant, &preview)?).await?;
+    assert_eq!(applied["state"], "applied");
+    assert!(matches!(
+        submit(connection, instance, revision, PERSONA_REQUEST, cancel).await?,
+        AssistantSubmitOutcome::Completed { .. }
+    ));
+    let payload = next_request(requests).await?;
+    assert_original_projection(&payload)?;
+
+    // Reapply the same historical fields. The revision-2 consent is still
+    // unexpired, with identical data and route, but cannot cover revision 3.
+    let restore = ["restore", "--revision", "0"];
+    let review = owner_cli(home, device, &restore).await?;
+    assert_eq!(review["previous"], preview["projection"]);
+    assert_eq!(review["previous"], review["proposed"]);
+    let restored = owner_cli(home, device, &with_confirmation(&restore, &review)?).await?;
+    assert_eq!(restored["persona_revision"], 3);
+    assert!(matches!(
+        submit(connection, instance, revision, PERSONA_REQUEST, cancel).await?,
+        AssistantSubmitOutcome::RefreshRequired
+    ));
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    Ok(())
+}
+
+fn assert_original_projection(payload: &Value) -> TestResult {
+    let messages = payload["messages"]
+        .as_array()
+        .ok_or("provider messages missing")?;
+    let data = messages
+        .iter()
+        .find(|msg| msg["content"].to_string().contains(PERSONA_BODY))
+        .ok_or("explicit Persona text missing from provider data")?;
+    assert_eq!(data["role"], "user");
+    let text = data["content"].to_string();
+    assert!(text.contains("personal.persona") && text.contains("trust=Data"));
+    assert!(text.contains(PERSONA_NAME) && text.contains(PERSONA_STYLE));
+    assert!(!payload.to_string().contains(EXCLUDED_DESCRIPTION));
+    assert!(!text.contains(REVISION_ONE_NAME));
+    Ok(())
+}
+
 pub(super) struct AdmissionFixture<'a> {
     pub(super) root: &'a Path,
     pub(super) owner_device: &'a NodeId,
@@ -204,18 +283,7 @@ pub(super) async fn exercise_admission(fixture: AdmissionFixture<'_>) -> TestRes
         AssistantSubmitOutcome::Completed { .. }
     ));
     let payload = next_request(requests).await?;
-    let messages = payload["messages"]
-        .as_array()
-        .ok_or("provider messages missing")?;
-    let data = messages
-        .iter()
-        .find(|msg| msg["content"].to_string().contains(PERSONA_BODY))
-        .ok_or("explicit Persona text missing from provider data")?;
-    assert_eq!(data["role"], "user");
-    let text = data["content"].to_string();
-    assert!(text.contains("personal.persona") && text.contains("trust=Data"));
-    assert!(text.contains(PERSONA_NAME) && text.contains(PERSONA_STYLE));
-    assert!(!payload.to_string().contains(EXCLUDED_DESCRIPTION));
+    assert_original_projection(&payload)?;
 
     let revoke = owner_cli(&home, owner_device, &["revoke"]).await?;
     let token = revoke["confirmation"]
