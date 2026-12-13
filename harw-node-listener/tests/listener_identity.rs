@@ -409,15 +409,20 @@ struct Rig {
 
 impl Rig {
     fn new() -> TestResult<Self> {
+        Self::with_nodes(
+            test_node("gateway", 1)?,
+            test_node("node-a", 2)?,
+            test_node("node-x", 3)?,
+        )
+    }
+
+    fn with_nodes(gateway: TestNode, enrolled: TestNode, unknown: TestNode) -> TestResult<Self> {
         let dir = tempfile::tempdir()?;
         DeviceRegistry::new(dir.path()).enroll(&record(
             "node-a",
             "dev-1",
             PermissionTier::Operator,
         ))?;
-        let gateway = test_node("gateway", 1)?;
-        let enrolled = test_node("node-a", 2)?;
-        let unknown = test_node("node-x", 3)?;
         let mut server_peers = PinnedPeers::new();
         server_peers.pin_identity(&enrolled.identity)?;
         server_peers.pin_identity(&unknown.identity)?;

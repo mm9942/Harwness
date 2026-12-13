@@ -12,7 +12,9 @@ use harw_node_transport::{
 };
 use harw_onion::{AcceptLimits, IsolationScope};
 use harw_protocol::{
+    SessionFrame,
     channel::CLIENT_ONION_SERVICE,
+    internal_probe::{InternalProbeReply, MAX_INTERNAL_PROBE_RESPONSE},
     onion_rollover::{
         COMMITTED_PATH, CandidateChallenge, CandidateResponse, CommittedAck, DecisionKind,
         INTERNAL_STAGE_QUERY, INTERNAL_STAGED_QUERY, MAX_ROLLOVER_MESSAGE,
@@ -29,6 +31,12 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Limited};
 
 const WIRE_STEP: Duration = Duration::from_secs(12);
+
+fn fresh_bytes<const N: usize>() -> TestResult<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes)
+}
 
 struct FixtureAuthHub {
     owner: NodeId,
@@ -151,7 +159,12 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         return Err("set HARW_TEST_LIVE_INTERNAL_ONION=1 to run this disposable fixture".into());
     }
     let root = tempfile::tempdir()?;
-    let rig = Rig::new()?;
+    // Keep the live Client pins separate from the deterministic local tests.
+    let rig = Rig::with_nodes(
+        node_from_seed("gateway", &fresh_bytes()?)?,
+        node_from_seed("node-a", &fresh_bytes()?)?,
+        node_from_seed("node-x", &fresh_bytes()?)?,
+    )?;
     let _active = rig.listener.activate_accepted()?;
     let (processor, processor_signer) = internal_identity("fixture-internal-processor")?;
     let (agent, agent_signer) = internal_identity("fixture-internal-enrolled")?;
@@ -225,8 +238,8 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
             generation: next.generation().get(),
             locator: next.locator().to_string(),
         },
-        rotation_id: [5; 16],
-        probe_nonce: [6; 32],
+        rotation_id: fresh_bytes()?,
+        probe_nonce: fresh_bytes()?,
         not_before_ms: now,
         expires_at_ms: now + 30 * 60 * 1000,
     };
@@ -250,9 +263,27 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         plane: RolloverPlane::Client,
         ..scope.clone()
     };
+    // Sign a consistent Client offer so a scope mismatch cannot mask a missing plane check.
+    let client_anchor = signed.offer.prior.anchor(&wrong_plane, digest(authority))?;
+    let client_offer = RouteOffer {
+        scope: wrong_plane.clone(),
+        prior_record: client_anchor,
+        prior_lineage: client_anchor,
+        ..signed.offer.clone()
+    };
+    let client_signed = SignedOffer {
+        signature: sign(&signer, &client_offer.transcript()?)?,
+        offer: client_offer,
+    };
     assert!(
         intake
-            .authorize_rollover_candidate(&wrong_plane, authority, anchor, signed.clone(), || true,)
+            .authorize_rollover_candidate(
+                &wrong_plane,
+                authority,
+                client_anchor,
+                client_signed,
+                || true,
+            )
             .is_err()
     );
     let (mut owner, route) =
@@ -278,12 +309,19 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
             },
         ],
     )?;
+    let (refused, mut refusals) = tokio::sync::mpsc::channel(1);
     let mut predecessor = manager.start(&id, |_| {}, {
         let intake = intake.clone();
         move |stream| {
             let intake = intake.clone();
+            let refused = refused.clone();
             async move {
-                let _ = intake.serve_onion(stream, TASK_TIMEOUT).await;
+                if matches!(
+                    intake.serve_onion(stream, TASK_TIMEOUT).await,
+                    Err(ListenerError::UnknownPeer)
+                ) {
+                    let _ = refused.try_send(());
+                }
             }
         }
     })?;
@@ -374,7 +412,7 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     .await?;
     let chat = RemotePort::new(chat);
     let session = chat.create(CreateParams::default()).await?.session_id;
-    let (attached, chat_frames) = chat
+    let (attached, mut chat_frames) = chat
         .attach(AttachParams {
             session_id: session.clone(),
             from: None,
@@ -383,6 +421,12 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         })
         .await?;
     assert_eq!(attached.session.session_id, session);
+    assert_eq!(attached.host_epoch, rig.host.epoch());
+    let ready = tokio::time::timeout(WIRE_STEP, chat_frames.next())
+        .await??
+        .ok_or("Client Chat closed before cutover")?;
+    assert_eq!(ready.session_id, session);
+    assert!(matches!(ready.frame, SessionFrame::Presence { .. }));
 
     let mut connection = internal_dial(&client, &next, &agent_node, &processor).await?;
     let closed = connection
@@ -401,7 +445,7 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         rotation_id: signed.offer.rotation_id,
         probe_nonce: signed.offer.probe_nonce,
         staged_checkpoint: signed.offer.staged_checkpoint(anchor)?,
-        challenge: [7; 32],
+        challenge: fresh_bytes()?,
     };
     let response = connection
         .send_request(request(
@@ -461,12 +505,22 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     // Keep an actual authenticated connection on the old publication across
     // activation. Readiness is the only application method on this inlet.
     let mut old = internal_dial(&client, &prior, &agent_node, &processor).await?;
+    let reply = old
+        .send_request(request(Method::GET, INTERNAL_PROBE_PATH, empty_body())?)
+        .await?;
+    assert_eq!(reply.status(), StatusCode::OK);
+    // Dropping an unread HTTP body can close the connection before retirement.
+    let readiness = Limited::new(reply.into_body(), MAX_INTERNAL_PROBE_RESPONSE)
+        .collect()
+        .await?
+        .to_bytes();
     assert_eq!(
-        old.send_request(request(Method::GET, INTERNAL_PROBE_PATH, empty_body())?)
-            .await?
-            .status(),
-        StatusCode::OK
+        serde_json::from_slice::<InternalProbeReply>(&readiness)?,
+        active
     );
+    let old_channel = old
+        .owner_process_channel_binding()
+        .ok_or("missing authenticated predecessor channel")?;
     let decided_at_ms = now_ms()?;
     let decision = RouteDecision {
         version: VERSION,
@@ -484,6 +538,15 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         decision: decision.clone(),
     };
     assert!(owner.activate(&successor, &wrong).is_err());
+    let stale = RouteDecision {
+        candidate_generation: prior.generation().get(),
+        ..decision.clone()
+    };
+    let stale = SignedDecision {
+        signature: sign(&signer, &stale.transcript()?)?,
+        decision: stale,
+    };
+    assert!(owner.activate(&successor, &stale).is_err());
     let decision = SignedDecision {
         signature: sign(&signer, &decision.transcript()?)?,
         decision,
@@ -497,6 +560,10 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         &serde_json::to_vec(&decision)?,
         harw_fsutil::AtomicWriteOptions::private(),
     )?;
+    assert!(
+        old_channel.is_live(),
+        "predecessor closed before retirement"
+    );
     intake.retire_publication();
     owner.activate(&successor, &decision)?;
     assert!(
@@ -509,15 +576,13 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     );
     let stale = request(Method::GET, INTERNAL_PROBE_PATH, empty_body())?;
     if let Ok(reply) = tokio::time::timeout(TASK_TIMEOUT, old.send_request(stale)).await? {
-        assert_ne!(
-            reply.status(),
-            StatusCode::OK,
-            "predecessor served admission after Commit"
-        );
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
     }
+    tokio::time::timeout(WIRE_STEP, old_channel.retired()).await?;
 
     // Confirm Tor can still reach the exact predecessor publication. The
     // resumed service handshake must fail at the retired application intake.
+    assert!(refusals.is_empty());
     let stale_io = client
         .dial_isolated(
             prior.locator(),
@@ -536,17 +601,11 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         "predecessor admitted a fresh ServiceHandshake"
     );
 
-    let read = probe_internal(
-        &InternalProbeDialer::Onion(&client),
-        &probe_target(next.clone())?,
-        agent,
-        agent_signer,
-        Duration::from_secs(120),
-        &cancel,
-    )
-    .await?;
-    assert_eq!(read.locator_generation, next.generation().get());
-    assert_eq!(read.publication_generation, successor.generation());
+    // Require rejection by the still-live listener even if the dialer saw an I/O error.
+    tokio::time::timeout(WIRE_STEP, refusals.recv())
+        .await?
+        .ok_or("predecessor stopped before refusing the new stream")?;
+    assert!(primary.is_live());
     let mut active = internal_dial(&client, &next, &agent_node, &processor).await?;
     let staged = active
         .send_request(request(
@@ -603,9 +662,24 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     })
     .await??;
 
+    drop(active);
+    predecessor.stop_and_confirm().await?;
+    assert!(!primary.is_live());
+    candidate.promote(&successor)?;
+    let read = probe_internal(
+        &InternalProbeDialer::Onion(&client),
+        &probe_target(next.clone())?,
+        agent,
+        agent_signer,
+        Duration::from_secs(120),
+        &cancel,
+    )
+    .await?;
+    assert_eq!(read.locator_generation, next.generation().get());
+    assert_eq!(read.publication_generation, successor.generation());
+
     // Reconnect and read the exact receipt retained by the fixture
     // controller. A new lookup may observe the Commit without restaging it.
-    drop(active);
     let mut fresh = internal_dial(&client, &next, &agent_node, &processor).await?;
     let lookup = request(Method::GET, &ack.read_path()?, empty_body())?;
     let read_receipt = async {
@@ -631,14 +705,21 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     })
     .await??;
 
-    predecessor.stop_and_confirm().await?;
-    candidate.promote(&successor)?;
+    // The host has no heartbeat timer. This frame must cross the original
+    // attachment after the Internal predecessor is gone.
     assert!(chat_pub.is_live());
+    rig.host.heartbeat();
+    let frame = tokio::time::timeout(WIRE_STEP, chat_frames.next())
+        .await??
+        .ok_or("original Client Chat attachment closed during cutover")?;
+    assert_eq!(frame.session_id, session);
+    assert_eq!(frame.cursor, attached.head);
+    assert!(matches!(frame.frame, SessionFrame::Heartbeat));
     assert!(
         chat.list()
             .await?
             .iter()
-            .any(|entry| entry.session_id == session)
+            .any(|entry| entry.session_id == session && entry.attached == 1)
     );
     drop(chat_frames);
     drop(chat);
