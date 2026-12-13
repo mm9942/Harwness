@@ -93,6 +93,23 @@ The 20-package Linux check passed on [`9ef5501969e08cedef0e39b731bd0436f28b0dc4`
 
 At `55ecd6dcb6cbd5fa6d60358914da0c409c7e4190` the local architecture gates passed, including 2,456 spawn checks. The Owner provisioning suite passed 14 tests and the mobile script suite passed 23 tests. All 132 Android values XML files parsed. All 15 shell snippets in the V0, Persona and WorkDriver instructions passed syntax checks. The script changes through `ccb7c77b` passed 25 release, 3 simulated notification, 15 Owner provisioning and 24 mobile script tests. These results cover the helper scripts and local fixtures only. Signed APK, real update delivery and device behavior each require separate evidence.
 
+### Later checkpoints after f5993e8a
+
+- The [hosted analysis on `f5993e8a`](https://github.com/mm9942/Harwness/runs/150976936771) failed the new-code reliability threshold on December 13 at 07:21 UTC. The issue query for PR 180 returned two Rust S7493 findings, both blocking reads in the lost-acknowledgment transport fixture. Change `4eab880c` moves the reads to Tokio and enables its filesystem feature in test dependencies. Check the subsequent hosted result separately.
+- On `d8eb0c689411bbaf3fac06515c06350f04ff0b87` (tree `10da5d6c8f8f39a3a2c778850748afa151ee034d`) the 24-package locked offline Linux `cargo check --tests` passed. The command below specifies the package and feature scope. This verifies compilation of test targets. It leaves test execution, remaining workspace members and other platform profiles open.
+- On `32d553b1137d4a27e439eb7607c50658748a1173` (tree `6ea174bab869283dfc737b89baaa6a568081c745`) the local architecture checks passed, including 3,782 dependency edges, 3,156 architecture checks, 2,457 spawn checks and 186 operator decisions. There were 25 release, 3 simulated notification, 15 Owner provisioning and 24 mobile script tests with no failures. The 132 Android values XML files parsed. The inventory, document links and 22 shell blocks in the VM, V0, Persona and WorkDriver guides passed their structural checks.
+
+```bash
+cargo check --offline --locked --keep-going -j1 --tests \
+  -p harw-cli -p harw-runtime -p harw-local-host -p harw-node-listener \
+  -p harw-session-host -p harw-session-ws -p harw-plan-bridge -p harw-tui \
+  -p harwness-sdk -p harw-plan -p harw-memory -p harw-session-store \
+  -p harw-session-remote -p harw-provider-http -p harw-protocol -p harw-core \
+  -p harw-job-runtime -p harw-agent-runner -p harw-onion -p harw-ops \
+  -p harw-agent-compiler -p harw-agent-dsl -p harw-registry-defaults -p harw-cloud-gateway \
+  --features harw-cli/linux-product,harw-cli/onion-agent-tools,harw-cli/onion-child-info-broker,harw-node-listener/live-onion-terminal-rollover,harw-node-listener/live-onion-internal
+```
+
 ### Automatic merge review
 
 On `f5993e8a9b9e3af7daec937feb2cd473429cc97b` (tree `a5cb8b2e43e96f1fece90109fbedf38428fb2f9d`), compare the [inventory](integration-paths.tsv) with the pinned bases, both parents, merge `e4ad06ee` and initial review `3d5200d1`. The 67 automatically merged paths include 59 plain merges and eight with recorded adjustments. In the merge, 42 combined both parents, 17 matched the second parent and eight matched the first. On this checkpoint 41 remained identical to the merge and 26 had since changed. All 67 were compared at the source level using entries, declarations and lines added by the parents. The separate [conflict decisions](01a-merge-decisions.md) cover the 185 conflicts.

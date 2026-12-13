@@ -4,7 +4,7 @@
 
 Start with [the outstanding work for #177–#179](04-source-closeout.md), [the conflict decisions](01a-merge-decisions.md) and [the delivery ledger](20-unified-delivery-ledger.md). The [29 acceptance chains](20a-acceptance.md) require evidence on the integrated revision. [The first working-assistant milestone](v0-walkthrough.md) is a normal conversation with explicitly authorized recall, one independently approved background job, conversation during execution, restart recovery and review of the same result from two authorized clients.
 
-The [latest recorded hosted gate](01-integration.md#integrated-checkpoint-9ef55019) and the [later local checks](01-integration.md#later-integration-evidence) identify their exact commits. The [reviewed Persona editor](../../design/personal-uia-persona-disclosure.md) and [read-only WorkDriver status](../../design/personal-uia-workdriver-observation.md) have distinct authorization and acceptance paths.
+The [hosted gate history](01-integration.md#integrated-checkpoint-9ef55019) and the [later analysis and local checks](01-integration.md#later-checkpoints-after-f5993e8a) identify their exact commits. The [reviewed Persona editor](../../design/personal-uia-persona-disclosure.md) and [read-only WorkDriver status](../../design/personal-uia-workdriver-observation.md) have distinct authorization and acceptance paths.
 
 The goal is one or more independently persistent, user-defined personal UIAs visible by selected name in the APK, configurable in Settings, capable of long-horizon thinking, authorized cross-server and cross-session monitoring, delegation and durable execution. Preserve private local/cloud/shared rooms as distinct trust boundaries.
 
