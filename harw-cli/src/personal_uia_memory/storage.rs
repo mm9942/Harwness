@@ -292,6 +292,25 @@ impl RecallDirectory {
         })
     }
 
+    /// Keep the reviewed recall row current while releasing its reply into
+    /// the canonical transcript. The caller already holds sender authority.
+    pub(crate) fn with_exact_recall_disclosure(
+        &self,
+        expected: &MemoryRecord,
+        effect: impl FnOnce(&MemoryRecord) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if !valid_fact_name(&expected.fact_name) || expected.revoked {
+            return Err(HostError::Revoked);
+        }
+        self.with_current_disclosure(&expected.device, &expected.fact_name, |current| {
+            if current != expected || Timestamp::now() >= current.expires_at {
+                return Err(HostError::Revoked);
+            }
+            effect(current)
+        })
+        .map(|_| ())
+    }
+
     /// Keep publication or revocation excluded while checking the precise
     /// host/send binding. The CLI's publisher tries the exclusive memory lock
     /// and never waits on it while holding membership or catalog policy.
@@ -857,6 +876,50 @@ mod tests {
             Err(HostError::Revoked),
         ));
         assert_eq!(host_checks.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn recall_reply_holds_exact_disclosure_until_append_and_denies_earlier_withdrawal() -> TestResult
+    {
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = Arc::new(open_private(&path).map_err(ctx("private fixture directory"))?);
+        let mounted = RecallDirectory::new(path.clone(), Arc::clone(&instance));
+        let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
+        let body = "Read-only synthetic recall.\n";
+        let current =
+            test_fact_record(&uia, &member, &send, "example-fact", body, NonZeroU64::MIN)?;
+        publish(&instance, &path, None, &current, Some(body)).map_err(ctx("seed fact"))?;
+        let revoked = current.revoke(some_or(current.revision.checked_add(1), "revoke revision")?);
+        let mut writes = 0;
+        // A separate open of the real write lock must fail while the reply's
+        // callback is between exact row admission and durable visibility.
+        mounted
+            .with_exact_recall_disclosure(&current, |_| {
+                assert!(matches!(
+                    publish(&instance, &path, Some(&current), &revoked, None),
+                    Err(HostError::Busy(_))
+                ));
+                writes += 1;
+                Ok(())
+            })
+            .map_err(ctx("commit while recall grant is held"))?;
+        assert_eq!(writes, 1);
+        // An independently retired processor can fail under the same gate.
+        assert!(matches!(
+            mounted.with_exact_recall_disclosure(&current, |_| Err(HostError::Revoked)),
+            Err(HostError::Revoked)
+        ));
+        publish(&instance, &path, Some(&current), &revoked, None).map_err(ctx("withdraw fact"))?;
+        assert!(matches!(
+            mounted.with_exact_recall_disclosure(&current, |_| {
+                writes += 1;
+                Ok(())
+            }),
+            Err(HostError::Revoked)
+        ));
+        assert_eq!(writes, 1);
         Ok(())
     }
 

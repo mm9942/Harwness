@@ -3,7 +3,11 @@
 use std::{num::NonZeroU64, sync::Arc};
 
 use harw_context::{Fragment, FragmentLabel, FragmentOrigin, SectionName, Stability, TrustClass};
-use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl};
+use harw_core::{
+    state_store::{StateStoreError, StateStoreResult},
+    turn_loop::{PersonalTurnPurpose, TurnControl},
+};
+use harw_session_store::SessionStoreError;
 use harw_lens_types::CostEstimate;
 use harw_memory::routing::MemoryProcessingMode;
 pub use harw_memory::routing::mounted_facts::CurrentFactAccess;
@@ -23,6 +27,19 @@ pub const PERSONAL_RECALL_SECTION: &str = TurnControl::PERSONAL_RECALL_SECTION;
 const MAX_FACT_BYTES: usize = TurnControl::MAX_PERSONAL_RECALL_BYTES;
 
 pub type PersonalRecallSendCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// One synchronous effect under the exact independently held disclosure row.
+/// The coordinator has already fenced sender authority when invoking it.
+pub type PersonalRecallCommitGate = Arc<
+    dyn Fn(&mut dyn FnMut() -> StateStoreResult<()>) -> StateStoreResult<()> + Send + Sync,
+>;
+
+pub(super) fn recall_commit_denied() -> StateStoreError {
+    SessionStoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "personal recall reply disclosure is no longer available",
+    )).into()
+}
 
 /// One explicit fact selection from the coordinator's dedicated store.
 /// The authority is created by the authenticated submission handler.
@@ -52,10 +69,26 @@ impl BoundPersonalRecall {
     ) -> RuntimeResult<PreparedPersonalRecall> {
         let mut prepared = self.prepare_current(&input)?;
         let digest = prepared.fragment.digest;
+        let binding = self.binding.clone();
+        let recheck_input = Arc::new(input);
+        let send_input = Arc::clone(&recheck_input);
         let check = Arc::clone(&prepared.provider_check);
         prepared.provider_check = Arc::new(move || {
-            self.prepare_current(&input).is_ok_and(|current| {
+            self.prepare_current(&send_input).is_ok_and(|current| {
                 current.fragment.digest == digest && (current.provider_check)() && check()
+            })
+        });
+        let gate = Arc::clone(&prepared.commit_gate);
+        prepared.commit_gate = Arc::new(move |append| {
+            gate(&mut || {
+                // The exact row is held here. Re-read only the selected fact
+                // bytes; preparation would re-enter coordinator admission.
+                let current = fact_projection_digest(&binding, &recheck_input.store, &recheck_input.fact_name)
+                    .map_err(|_| recall_commit_denied())?;
+                if current != digest {
+                    return Err(recall_commit_denied());
+                }
+                append()
             })
         });
         Ok(prepared)
@@ -298,6 +331,18 @@ pub trait PersonalRecallAuthority: Send + Sync {
         check: &PersonalRecallCheck<'_>,
         fact_digest: ContentDigest,
     ) -> Option<PersonalRecallSendCheck>;
+
+    /// Keep publication or revocation of this exact grant excluded during
+    /// the synchronous assistant append. Return the grant's exclusive expiry
+    /// so the runtime can check it again after reading the approved bytes.
+    /// An absent gate refuses recall.
+    fn commit_gate(
+        &self,
+        _check: &PersonalRecallCheck<'_>,
+        _fact_digest: ContentDigest,
+    ) -> Option<(PersonalRecallCommitGate, jiff::Timestamp)> {
+        None
+    }
 }
 
 /// One private fact projection admitted against the exact foreground message.
@@ -313,6 +358,8 @@ pub struct PreparedPersonalRecall {
     remote_route: Option<String>,
     fragment: Fragment,
     provider_check: PersonalRecallSendCheck,
+    commit_gate: PersonalRecallCommitGate,
+    commit_expires_at: jiff::Timestamp,
 }
 
 impl PreparedPersonalRecall {
@@ -320,7 +367,7 @@ impl PreparedPersonalRecall {
         self,
         turn: &PersonalTurnCheck<'_>,
         processor_route: &str,
-    ) -> RuntimeResult<(Fragment, PersonalRecallSendCheck)> {
+    ) -> RuntimeResult<(Fragment, PersonalRecallSendCheck, PersonalRecallCommitGate)> {
         if &self.binding != turn.binding
             || self.expected_head != turn.expected_head
             || &self.message_id != turn.message_id
@@ -332,7 +379,19 @@ impl PreparedPersonalRecall {
         {
             return Err(denied());
         }
-        Ok((self.fragment, self.provider_check))
+        let gate = self.commit_gate;
+        let expires_at = self.commit_expires_at;
+        let commit: PersonalRecallCommitGate = Arc::new(move |append| {
+            gate(&mut || {
+                // A shared disclosure lock excludes a concurrent withdrawal,
+                // but the grant can expire during configuration and fact I/O.
+                if jiff::Timestamp::now() >= expires_at {
+                    return Err(recall_commit_denied());
+                }
+                append()
+            })
+        });
+        Ok((self.fragment, self.provider_check, commit))
     }
 }
 
@@ -386,8 +445,12 @@ impl<'store> PersonalRecallMount<'store> {
         let fragment = self.read_for_processing(turn, route, name, |_, _, _, _| {
             authority.current_access(&check)
         })?.ok_or_else(denied)?;
+        let fragment_digest = fragment.digest;
         let provider_check = authority
-            .provider_pre_send(&check, fragment.digest)
+            .provider_pre_send(&check, fragment_digest)
+            .ok_or_else(denied)?;
+        let (commit_gate, commit_expires_at) = authority
+            .commit_gate(&check, fragment_digest)
             .ok_or_else(denied)?;
         Ok(PreparedPersonalRecall {
             binding: turn.binding.clone(),
@@ -403,6 +466,8 @@ impl<'store> PersonalRecallMount<'store> {
             },
             fragment,
             provider_check,
+            commit_gate,
+            commit_expires_at,
         })
     }
 
@@ -540,6 +605,21 @@ mod tests {
             }
             let live = Arc::clone(&self.live);
             Some(Arc::new(move || live.load(Ordering::Acquire)))
+        }
+
+        fn commit_gate(
+            &self,
+            check: &PersonalRecallCheck<'_>,
+            digest: ContentDigest,
+        ) -> Option<(PersonalRecallCommitGate, jiff::Timestamp)> {
+            let current = self.provider_pre_send(check, digest)?;
+            let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+                if !current() {
+                    return Err(recall_commit_denied());
+                }
+                append()
+            });
+            Some((gate, jiff::Timestamp::MAX))
         }
     }
 
@@ -754,11 +834,14 @@ mod tests {
         let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
         assert!(requested.for_turn(&turn, "other-route").is_err());
         let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
-        let (projection, dispatch) = requested.for_turn(&turn, "approved-route")?;
+        let (projection, dispatch, commit) = requested.for_turn(&turn, "approved-route")?;
         assert_eq!(projection.digest, fragment.digest);
         assert!(dispatch());
         live.store(false, Ordering::Release);
         assert!(!dispatch());
+        let writes = std::cell::Cell::new(0);
+        assert!(commit(&mut || { writes.set(writes.get() + 1); Ok(()) }).is_err());
+        assert_eq!(writes.get(), 0);
 
         live.store(true, Ordering::Release);
         let bound = BoundPersonalRecall {
@@ -776,12 +859,14 @@ mod tests {
             store: Arc::clone(&store),
             authority: Arc::new(authority),
         })?;
-        let (_, dispatch) = requested.for_turn(&turn, route.route)?;
+        let (_, dispatch, commit) = requested.for_turn(&turn, route.route)?;
         assert!(dispatch());
         fact.name = "approved-fact".to_owned();
         fact.body = "Changed after preparation".to_owned();
         store.write(&fact)?;
         assert!(!dispatch());
+        assert!(commit(&mut || { writes.set(writes.get() + 1); Ok(()) }).is_err());
+        assert_eq!(writes.get(), 0);
         Ok(())
     }
 }

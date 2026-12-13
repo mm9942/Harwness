@@ -278,11 +278,23 @@ impl HostConnection {
         admission: &AssistantAdmission,
         target: &AssistantTurnTarget,
     ) -> Result<(), HostError> {
+        self.with_current_persistent_uia_send_target(admission, target, || Ok(()))
+    }
+
+    /// Run a short source admission operation under the exact live sender.
+    /// Callers may acquire their source lock inside the callback and must not
+    /// call back into sender admission or perform model or network I/O.
+    pub fn with_current_persistent_uia_send_target<T>(
+        &self,
+        admission: &AssistantAdmission,
+        target: &AssistantTurnTarget,
+        action: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
         let mount = self
             .persistent_uia_authority(AssistantCapability::SendMessage)?
             .writer_for(admission.instance())
             .ok_or_else(unavailable)?;
-        self.with_personal_send(admission, target, mount, || Ok(()))
+        self.with_personal_send(admission, target, mount, action)
     }
 
     fn with_personal_send<T>(
@@ -467,6 +479,28 @@ impl AssistantTurnWriter {
     /// Append one bounded foreground item to the exact canonical transcript.
     /// Failed publication requires a fresh authoritative read and admission.
     pub fn append_turn(&self, item: &TurnItem) -> Result<(), HostError> {
+        self.append_turn_inner(item, |append| append())
+    }
+
+    /// Publish an assistant reply with its independently approved disclosure
+    /// still held. The synchronous gate runs inside current sender admission
+    /// and must invoke the supplied append exactly once on success.
+    pub fn append_disclosed_reply(
+        &self,
+        item: &TurnItem,
+        gate: impl FnOnce(&mut dyn FnMut() -> Result<(), HostError>) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if !matches!(item, TurnItem::AssistantMessage(_)) {
+            return Err(HostError::Revoked);
+        }
+        self.append_turn_inner(item, gate)
+    }
+
+    fn append_turn_inner(
+        &self,
+        item: &TurnItem,
+        gate: impl FnOnce(&mut dyn FnMut() -> Result<(), HostError>) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
         if !valid_item(item) {
             return Err(HostError::Protocol("invalid personal UIA turn item".into()));
         }
@@ -481,20 +515,27 @@ impl AssistantTurnWriter {
         self.connection
             .with_personal_send(&self.admission, &self.target, &self.mount, || {
                 let snapshot = self.mount.horizon(session, sequence, u64::MAX)?;
-                self.mount.transcripts.append_after_snapshot(
-                    &TranscriptRecord {
-                        session_id: session.clone(),
-                        thread: ThreadRef::try_from_str(session.as_str()).map_err(|_| {
-                            HostError::Storage("invalid personal UIA thread".into())
-                        })?,
-                        sequence,
-                        recorded_at: Timestamp::now(),
-                        kind: RecordKind::Item,
-                        payload,
-                    },
-                    snapshot.as_ref(),
-                )?;
-                Ok(())
+                let mut payload = Some(payload);
+                let mut committed = false;
+                gate(&mut || {
+                    let payload = payload.take().ok_or(HostError::Revoked)?;
+                    self.mount.transcripts.append_after_snapshot(
+                        &TranscriptRecord {
+                            session_id: session.clone(),
+                            thread: ThreadRef::try_from_str(session.as_str()).map_err(|_| {
+                                HostError::Storage("invalid personal UIA thread".into())
+                            })?,
+                            sequence,
+                            recorded_at: Timestamp::now(),
+                            kind: RecordKind::Item,
+                            payload,
+                        },
+                        snapshot.as_ref(),
+                    )?;
+                    committed = true;
+                    Ok(())
+                })?;
+                committed.then_some(()).ok_or(HostError::Revoked)
             })?;
         *head = Some(next);
         Ok(())

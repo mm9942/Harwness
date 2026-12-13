@@ -18,6 +18,7 @@ use harw_protocol::{Cursor, items::TurnItem, uia::AssistantCapability};
 use harw_runtime::{
     PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
     personal_persona::PersonalPersonaDisclosureAuthority,
+    personal_recall::PersonalRecallCommitGate,
     PersonalTurnMessage, PersonalUiaComposer, RuntimeError,
 };
 use harw_session_host::{
@@ -342,12 +343,37 @@ impl PersonalTurnLease for HostTurnLease {
     }
 
     fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>> {
+        self.append_item(item, None)
+    }
+
+    fn append_disclosed_reply<'a>(
+        &'a self,
+        item: &'a TurnItem,
+        gate: PersonalRecallCommitGate,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
+        self.append_item(item, Some(gate))
+    }
+}
+
+impl HostTurnLease {
+    fn append_item<'a>(
+        &'a self,
+        item: &'a TurnItem,
+        gate: Option<PersonalRecallCommitGate>,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
         let writer = Arc::clone(&self.writer);
         let item = item.clone();
         let messages = self.messages.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                writer.append_turn(&item).map_err(|_| transcript_failed())?;
+                match gate {
+                    Some(gate) => writer.append_disclosed_reply(&item, |append| {
+                        gate(&mut || append().map_err(|_| transcript_failed()))
+                            .map_err(|_| harw_session_host::HostError::Revoked)
+                    }),
+                    None => writer.append_turn(&item),
+                }
+                .map_err(|_| transcript_failed())?;
                 if let Some(messages) = messages {
                     let mut messages = messages.lock().map_err(|_| transcript_failed())?;
                     match item {

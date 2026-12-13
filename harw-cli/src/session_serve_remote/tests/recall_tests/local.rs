@@ -16,8 +16,9 @@ use harw_runtime::{
     ModelSource, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
     PersonalTurnMessage, RuntimeError,
     personal_recall::{
-        CurrentFactAccess, PersonalRecallAuthority, PersonalRecallCheck, PersonalRecallInput,
-        PersonalRecallSendCheck, ProcessorDestination, RemoteProcessingAuthority,
+        CurrentFactAccess, PersonalRecallAuthority, PersonalRecallCheck, PersonalRecallCommitGate,
+        PersonalRecallInput, PersonalRecallSendCheck, ProcessorDestination,
+        RemoteProcessingAuthority,
     },
 };
 use harw_session_host::{AssistantGrantAuthority, HostError, membership::VerifiedUserMembership};
@@ -179,7 +180,7 @@ async fn run_local_fixture() -> TestResult {
             id: ItemId::new(),
             text: RECALL.to_owned(),
         };
-        let input = |sender| -> TestResult<PersonalRecallInput> {
+        let input_with_deadline = |sender, commit_expires_at| -> TestResult<PersonalRecallInput> {
             Ok(PersonalRecallInput {
                 fact_name: FACT.to_owned(),
                 store: open_fact_store(&state, &grant)?,
@@ -189,10 +190,12 @@ async fn run_local_fixture() -> TestResult {
                     instance: instance.clone(),
                     record: record.clone(),
                     approved: grant.clone(),
+                    commit_expires_at,
                     sender,
                 }),
             })
         };
+        let input = |sender| input_with_deadline(sender, grant.expires_at);
 
         assert!(matches!(
             composer
@@ -290,6 +293,40 @@ async fn run_local_fixture() -> TestResult {
         );
         assert_no_provider_request(&mut model.requests);
 
+        // The sender, fact and processor stay approved through the model
+        // response. Only the independent reply deadline has elapsed.
+        let expired = message();
+        let expired_id = expired.id.clone();
+        let prepared = composer
+            .prepare_recall(
+                expected_head,
+                purpose,
+                &expired,
+                input_with_deadline(member.clone(), Timestamp::MIN)?,
+            )
+            .await?;
+        let result = composer
+            .compose_with_recall(
+                &LocalLease(&transcript, &record.canonical_session),
+                expected_head,
+                purpose,
+                expired,
+                CancelToken::new(),
+                prepared,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(harw_core::CoreError::SessionStore(harw_session_store::SessionStoreError::Io(error)))
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        let sent = next_request(&mut model.requests).await?;
+        assert!(sent["messages"].to_string().contains(APPROVED_BODY));
+        let history = transcript.load_history(&record.canonical_session).await?;
+        assert_eq!(history.len(), 7);
+        assert!(matches!(history.last(), Some(TurnItem::UserMessage(user)) if user.id == expired_id));
+
+        let expected_head = Cursor { durable: 7, ..head };
         let stale = message();
         let prepared = composer
             .prepare_recall(expected_head, purpose, &stale, input(member)?)
@@ -352,6 +389,7 @@ struct LocalDisclosure {
     instance: AssistantInstanceRef,
     record: PersonalUiaRecord,
     approved: MemoryRecord,
+    commit_expires_at: Timestamp,
     sender: VerifiedUserMembership,
 }
 
@@ -419,6 +457,26 @@ impl PersonalRecallAuthority for LocalDisclosure {
         let route = check.route.route.to_owned();
         Some(Arc::new(move || authority.is_current(&route)))
     }
+
+    fn commit_gate(
+        &self,
+        check: &PersonalRecallCheck<'_>,
+        digest: ContentDigest,
+    ) -> Option<(PersonalRecallCommitGate, Timestamp)> {
+        let current = self.provider_pre_send(check, digest)?;
+        let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+            if !current() {
+                return Err(
+                    harw_session_store::SessionStoreError::Io(std::io::Error::other(
+                        "fixture recall grant withdrawn",
+                    ))
+                    .into(),
+                );
+            }
+            append()
+        });
+        Some((gate, self.commit_expires_at))
+    }
 }
 
 struct LocalLease<'a>(&'a InMemoryStateStore, &'a SessionId);
@@ -455,5 +513,32 @@ impl PersonalTurnLease for LocalLease<'_> {
 
     fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>> {
         self.0.save_turn(self.1, item)
+    }
+
+    fn append_disclosed_reply<'a>(
+        &'a self,
+        item: &'a TurnItem,
+        gate: PersonalRecallCommitGate,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
+        Box::pin(async move {
+            use std::task::{Context, Poll, Waker};
+
+            gate(&mut || {
+                // The testing store's append uses only a synchronous mutex.
+                // Never suspend or perform asynchronous I/O inside this gate.
+                match self
+                    .0
+                    .save_turn(self.1, item)
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => Err(harw_session_store::SessionStoreError::Io(
+                        std::io::Error::other("fixture append unexpectedly suspended"),
+                    )
+                    .into()),
+                }
+            })
+        })
     }
 }

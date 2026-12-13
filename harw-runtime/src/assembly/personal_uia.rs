@@ -26,7 +26,8 @@ pub mod persona;
 pub mod recall;
 use persona::{DeclaredPersona, PersonalPersonaDisclosureAuthority, PersonalPersonaSendCheck, PreparedPersonalPersona};
 use recall::{
-    BoundPersonalRecall, PersonalRecallInput, PersonalRecallSendCheck, PreparedPersonalRecall,
+    BoundPersonalRecall, PersonalRecallCommitGate, PersonalRecallInput, PersonalRecallSendCheck,
+    PreparedPersonalRecall, recall_commit_denied,
 };
 
 /// Exact identity metadata from the trusted coordinator's personal catalog.
@@ -100,6 +101,15 @@ pub trait PersonalTurnLease: Send + Sync {
     /// success advances the lease's expected head. If durability is uncertain,
     /// the coordinator must reconcile under the same writer before any retry.
     fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>>;
+
+    /// Append a recalled assistant reply inside both the sender and fact gates.
+    fn append_disclosed_reply<'a>(
+        &'a self,
+        _item: &'a TurnItem,
+        _gate: PersonalRecallCommitGate,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
+        Box::pin(async { Err(recall_commit_denied()) })
+    }
 }
 
 /// One private driver for the canonical personal transcript.
@@ -404,15 +414,15 @@ impl PersonalUiaComposer {
             model: &self.model_id,
             purpose,
         };
-        let recall_provider_check = if let Some(recall) = recall {
+        let (recall_provider_check, recall_commit_gate) = if let Some(recall) = recall {
             let processor = self.recall_processor_route().ok_or_else(recall_unavailable)?;
-            let (fragment, recall_check) = recall
+            let (fragment, recall_check, commit_gate) = recall
                 .for_turn(&check, processor)
                 .map_err(|_| recall_unavailable())?;
             control = control.with_personal_recall(fragment)?;
-            Some(recall_check)
+            (Some(recall_check), Some(commit_gate))
         } else {
-            None
+            (None, None)
         };
         let persona_provider_check = if let Some(persona) = persona {
             let processor = self.recall_processor_route().ok_or_else(persona_unavailable)?;
@@ -436,6 +446,7 @@ impl PersonalUiaComposer {
             message_id: &message.id,
             message_digest,
             lease: lease.as_ref(),
+            recall_commit_gate,
         };
         let model = AdmittedModel {
             inner: self.provider.as_ref(),
@@ -460,6 +471,7 @@ struct AdmittedState<'a> {
     message_id: &'a ItemId,
     message_digest: ContentDigest,
     lease: &'a dyn PersonalTurnLease,
+    recall_commit_gate: Option<PersonalRecallCommitGate>,
 }
 
 impl StateStore for AdmittedState<'_> {
@@ -483,6 +495,14 @@ impl StateStore for AdmittedState<'_> {
             };
             if !admitted {
                 return Err(denied_transcript_operation().into());
+            }
+            if matches!(item, TurnItem::AssistantMessage(_))
+                && let Some(gate) = &self.recall_commit_gate
+            {
+                return self
+                    .lease
+                    .append_disclosed_reply(item, Arc::clone(gate))
+                    .await;
             }
             self.lease.append_turn(item).await
         })

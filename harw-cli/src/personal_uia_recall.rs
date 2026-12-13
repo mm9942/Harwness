@@ -14,7 +14,7 @@ use harw_runtime::{
     },
     personal_recall::{
         CurrentFactAccess, MemoryStorageScope, PersonalFactNamespace, PersonalRecallAuthority,
-        PersonalRecallCheck, PersonalRecallSendCheck, ProcessorDestination,
+        PersonalRecallCheck, PersonalRecallCommitGate, PersonalRecallSendCheck, ProcessorDestination,
         RemoteProcessingAuthority, processor_route_for_config,
     },
 };
@@ -22,6 +22,7 @@ use harw_session_host::{
     AssistantAdmission, AssistantTurnTarget, HostConnection, HostError,
     canonical_persistent_uia_user_message_id, uia_catalog::PersonalUiaRecord,
 };
+use harw_session_store::SessionStoreError;
 use harw_types::{ContentDigest, IngressSurface, ItemId, PermissionTier, Principal, PrincipalKind};
 use jiff::Timestamp;
 
@@ -231,16 +232,19 @@ fn bind_request(
 
 impl Request {
     fn current(&self) -> Option<MemoryRecord> {
-        self.directory
-            .with_current_disclosure(&self.admission.member().device, &self.name, |grant| {
+        self.with_current_sender(|| {
+            self.directory.with_current_disclosure(&self.admission.member().device, &self.name, |grant| {
                 self.revalidate_grant(grant)
             })
-            .ok()
+        }).ok()
     }
 
+    fn with_current_sender<T>(&self, effect: impl FnOnce() -> Result<T, HostError>) -> Result<T, HostError> {
+        self.connection.with_current_persistent_uia_send_target(&self.admission, &self.target, effect)
+    }
+
+    // The caller acquires current sender authority before the disclosure lock.
     fn revalidate_grant(&self, grant: &MemoryRecord) -> Result<(), HostError> {
-        self.connection
-            .revalidate_persistent_uia_send_target(&self.admission, &self.target)?;
         if !grant.permits(
             &self.record,
             self.admission.member(),
@@ -386,6 +390,36 @@ impl PersonalRecallAuthority for RecallGrant {
             bound.processor.matches(&bound.request) && bound.is_current()
         }))
     }
+
+    fn commit_gate(
+        &self,
+        check: &PersonalRecallCheck<'_>,
+        fact_digest: ContentDigest,
+    ) -> Option<(PersonalRecallCommitGate, Timestamp)> {
+        if self.0.grant.fact_digest != fact_digest || !self.0.request.matches(check) {
+            return None;
+        }
+        let bound = Arc::clone(&self.0);
+        let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+            let request = &bound.request;
+            // The writer holds host admission here. Stay inside the original
+            // disclosure row and do not enter the host a second time.
+            let mut append_result = Ok(());
+            request.directory.with_exact_recall_disclosure(&bound.grant, |current| {
+                request.revalidate_grant(current)?;
+                if !bound.processor.matches(request) {
+                    return Err(HostError::Revoked);
+                }
+                append_result = append();
+                // The caller propagates the durable writer's own error.
+                Ok(())
+            }).map_err(|_| SessionStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied, "personal recall reply disclosure unavailable",
+            )))?;
+            append_result
+        });
+        Some((gate, self.0.grant.expires_at))
+    }
 }
 
 struct PersonaGrant {
@@ -416,12 +450,10 @@ impl PersonalPersonaDisclosureAuthority for PersonaGrant {
         let revalidate = Arc::new(move || {
             let request = &bound.request;
             bound.processor.matches(request)
-                && request
-                    .directory
-                    .revalidate_persona_disclosure(&request.record, &expected, &bound.grant, |grant| {
-                        request.revalidate_grant(grant)
-                    })
-                    .is_ok()
+                && request.with_current_sender(|| {
+                    request.directory.revalidate_persona_disclosure(&request.record, &expected, &bound.grant,
+                        |grant| request.revalidate_grant(grant))
+                }).is_ok()
         });
         if !revalidate() {
             return None;
