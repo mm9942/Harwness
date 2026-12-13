@@ -391,7 +391,7 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         "version": 1, "label": "Managed fixture", "server_node_id": owner.id,
         "server_public_key_hex": hex(&owner.identity.public_key), "onion": genesis.to_string(),
         "owner_status_hub": {
-            "node_id": hub.id, "public_key_hex": hex(&hub.identity.public_key), "onion": onion.hub_locator,
+            "node_id": hub.id, "public_key_hex": hex(&hub.identity.public_key), "onion": onion.hub_locator.to_string(),
         },
     }).to_string())?;
     let authority = LocatorAuthority::from_trusted_key(

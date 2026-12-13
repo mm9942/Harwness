@@ -52,6 +52,7 @@ struct EnrollmentFile {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 struct SignedCheckpoint {
     checkpoint: HubObserverCheckpoint,

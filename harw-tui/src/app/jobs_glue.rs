@@ -806,13 +806,13 @@ mod tests {
     fn work_driver_idle_tick_skips_the_process_listing_but_job_events_refresh_it() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
         let mut app = ChatApp::new(Vec::new(), sandbox(dir.path())?, SessionId::new());
-        app.jobs_ui.test_manager = Some(Arc::new(
+        app.jobs_ui.test_manager = Some(
             JobManager::new(
                 JobManagerConfig::new(dir.path().join("state")),
                 Arc::new(NoopNotifier),
             )
             .map_err(ctx("manager"))?,
-        ));
+        );
 
         refresh_idle(&mut app);
         assert!(app.jobs_ui.last_refresh.is_some());

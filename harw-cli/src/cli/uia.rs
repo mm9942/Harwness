@@ -125,6 +125,7 @@ impl UiaAction {
             | Self::Capabilities { .. }
             | Self::Work { .. }
             | Self::Memory(_)
+            | Self::Persona(_)
             | Self::CyclePersonal(_)
             | Self::Team(_)
             | Self::GrantPersonal { .. }

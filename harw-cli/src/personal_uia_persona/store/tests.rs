@@ -34,10 +34,7 @@ fn fixture() -> Result<PersonalUiaRecord, Box<dyn std::error::Error>> {
 
 #[test]
 fn revision_survives_reopen_and_rollback_appends_to_the_exact_instance() -> TestResult {
-    let folder = tempfile::tempdir()?;
-    folder
-        .path()
-        .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    let folder = private_fixture_dir()?;
     let instance = open_private(folder.path())?;
     let record = fixture()?;
     let empty = current(&instance, &record)?;
@@ -238,9 +235,7 @@ fn approved_snapshot_excludes_edit_and_never_runs_publication_after_replacement(
 
 fn private_fixture_dir() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
     let folder = tempfile::tempdir()?;
-    folder
-        .path()
-        .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700))?;
     Ok(folder)
 }
 
