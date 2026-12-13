@@ -87,13 +87,6 @@ internal sealed interface DodReadResult {
     data object Busy : DodReadResult
 }
 
-internal data class DodFollowupScope(val profile: String, val device: String, val resetEpoch: Long)
-
-internal data class RetainedDodAnswer(val scope: DodFollowupScope, val request: MobileDodAnswerRequest)
-
-internal fun dodFollowupScope(state: WorkspaceState): DodFollowupScope? =
-    dodAlertScope(state)?.let { DodFollowupScope(it.profile, it.device, state.sessionResetEpoch) }
-
 @Composable
 internal fun HomeDestinationSwitch(
     selected: HomeDestination, enabled: Boolean, pendingDodQuestions: UInt?, onSelect: (HomeDestination) -> Unit,
