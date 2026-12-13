@@ -541,7 +541,7 @@ async fn exercise_work_driver_activity() -> TestResult {
         trigger_id: WorkId::try_from_str("fixture-intent-cycle-trigger")?,
         work_id: request.work_id.clone(),
     };
-    let sampled_at = jiff::Timestamp::UNIX_EPOCH;
+    let sampled_at = serde_json::from_str("\"1970-01-01T00:00:00Z\"")?;
     let cycle_job = Arc::new(Mutex::new(AssistantJobStatusReply {
         instance: instance.clone(),
         config_revision: cycle_request.config_revision,

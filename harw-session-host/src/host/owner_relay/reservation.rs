@@ -292,13 +292,13 @@ impl SessionHost {
         id: OwnerObservationReservationId,
         expected: OwnerObservationScope<'_>,
     ) -> Result<ClaimedOwnerObservation, HostError> {
-        self.claim_reservation(id, expected, None)
+        self.claim_reservation(&id, expected, None)
     }
 
     /// Managed signing has a distinct claim domain even on the same host.
     pub fn claim_managed_owner_observation_reservation(
         &self,
-        id: OwnerObservationReservationId,
+        id: &OwnerObservationReservationId,
         expected: OwnerObservationScope<'_>,
         stamp: ManagedStatusStamp,
         publication: &Arc<dyn ManagedOwnerStatusPublication>,
@@ -309,7 +309,7 @@ impl SessionHost {
 
     fn claim_reservation(
         &self,
-        id: OwnerObservationReservationId,
+        id: &OwnerObservationReservationId,
         expected: OwnerObservationScope<'_>,
         managed: Option<(ManagedStatusStamp, &Arc<dyn ManagedOwnerStatusPublication>)>,
     ) -> Result<ClaimedOwnerObservation, HostError> {

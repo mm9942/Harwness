@@ -36,7 +36,10 @@ use hyper_util::rt::TokioIo;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
-use super::*;
+use super::{
+    ApprovalActor, ContentDigest, EntryKind, IngressSurface, JobStore, StoredJob, WorkId,
+    ordinary_activity_matches, prepare,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -44,6 +47,7 @@ const TEST: &str = "chat_work_driver::real_worker_tests::detached_goal_worker_ke
 const BIN: &str = "HARW_DETACHED_TEST_BIN";
 const CHILD_HOME: &str = "HARW_TEST_WORKDRIVER_LAUNCHER_HOME";
 const CHILD_WORK: &str = "HARW_TEST_WORKDRIVER_LAUNCHER_WORK";
+const HOME_PREFIX: &str = "harw-test-goal-workdriver-";
 const PROFILE: &str = "workdriver-process-fixture";
 const MODEL: &str = "workdriver-loopback";
 const GOAL: &str = "fixture-goal";
@@ -58,19 +62,34 @@ fn detached_goal_worker_keeps_one_attempt_after_launcher_exit() -> TestResult {
     let binary =
         PathBuf::from(std::env::var_os(BIN).ok_or("set HARW_DETACHED_TEST_BIN")?).canonicalize()?;
     if let Some(home) = std::env::var_os(CHILD_HOME) {
-        let home = PathBuf::from(home).canonicalize()?;
+        let home = PathBuf::from(home);
+        if home != std::env::current_dir()?
+            || home != home.canonicalize()?
+            || !home
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with(HOME_PREFIX))
+        {
+            return Err("WorkDriver launcher requires the isolated test home".into());
+        }
+        let root = fs::File::from(harw_fsutil::open_dir_nofollow(&home)?);
+        harw_fsutil::ensure_owned_directory(&root)?;
         let work = std::env::var(CHILD_WORK)?;
         let mut command = worker(&binary, &home, &work);
         detach_command(&mut command);
         let detached = command
-            .stderr(fs::File::create(home.join("worker.stderr"))?)
+            .stderr(fs::File::create_new(home.join("worker.stderr"))?)
             .spawn()?;
         // Closing the handle must leave the production worker running.
         drop(detached);
         return Ok(());
     }
 
-    let temp = tempfile::tempdir()?;
+    let temp = tempfile::Builder::new().prefix(HOME_PREFIX).tempdir()?;
+    fs::set_permissions(
+        temp.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
     let home = temp.path().canonicalize()?;
     let workspace = home.join("workspace");
     fs::create_dir(&workspace)?;
@@ -98,6 +117,7 @@ fn detached_goal_worker_keeps_one_attempt_after_launcher_exit() -> TestResult {
     let mut launcher = Command::new(std::env::current_exe()?);
     let launcher = launcher
         .env_clear()
+        .current_dir(&home)
         .env(BIN, &binary)
         .env(CHILD_HOME, &home)
         .env(CHILD_WORK, work.as_str())

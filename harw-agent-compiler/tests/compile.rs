@@ -861,7 +861,7 @@ pronouns = ["they", "them"]
         binary: "harw-persona-fixture".to_owned(),
         definition_id: compiled.unit.ir.id.to_string(),
         home_name: Some("persona-fixture".to_owned()),
-        version: compiled.unit.ir.version.to_string(),
+        version: compiled.unit.ir.version.0.to_string(),
         harw_src: env.cwd.clone(),
         features: Default::default(),
         transport: None,

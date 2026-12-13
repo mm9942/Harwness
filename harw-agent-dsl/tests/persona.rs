@@ -1,7 +1,7 @@
 //! Persona is declared metadata across the source and artifact compiler paths.
 
 use harw_agent_dsl::{
-    DefinitionId, ExecutableAgentIr, compile_agent, diagnostics::SourceFile, ir_v2::AgentIr,
+    ExecutableAgentIr, compile_agent, diagnostics::SourceFile, ids::DefinitionId, ir_v2::AgentIr,
     layers::DefinitionLayer, lower, lower_v2::LowerSources, parse::parse_toml,
     resolve::resolve_definition,
 };
