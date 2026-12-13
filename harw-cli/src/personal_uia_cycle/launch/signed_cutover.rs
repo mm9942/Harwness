@@ -169,8 +169,10 @@ impl<'a> Cutover<'a> {
                     Some(&host.node.identity.node_id),
                 );
                 predecessor.create(CreateParams::default()).await?;
-                let activity = client.connect_assistant_activity(deadline, &cancel).await?;
-                routes.stage(&client, &cancel, deadline).await?;
+                let activity = client.connect_assistant_activity(deadline, &cancel).await
+                    .map_err(|error| format!("initial activity on the predecessor: {error}"))?;
+                routes.stage(&client, &cancel, deadline).await
+                    .map_err(|error| format!("stage the signed Client candidate: {error}"))?;
                 Ok::<_, Box<dyn std::error::Error>>((predecessor, activity))
             })
             .await?
@@ -248,7 +250,8 @@ impl<'a> Cutover<'a> {
         let routes = self.server.routes()?;
         let (activity, successor) = runtime.block_on(async {
             timeout_at(deadline, async {
-                routes.commit(&self.client, &self.cancel, deadline).await?;
+                routes.commit(&self.client, &self.cancel, deadline).await
+                    .map_err(|error| format!("publish and confirm the signed Client decision: {error}"))?;
 
                 let refused = self.predecessor.create(CreateParams::default()).await;
                 // A failed dial or unrelated disconnect is not a drain verdict.
@@ -268,7 +271,8 @@ impl<'a> Cutover<'a> {
                 let activity = self
                     .client
                     .connect_assistant_activity(deadline, &self.cancel)
-                    .await?;
+                    .await
+                    .map_err(|error| format!("open successor activity after confirmation: {error}"))?;
                 assert_eq!(
                     activity.coordinator_epoch(),
                     self.activity.coordinator_epoch()
