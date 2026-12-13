@@ -21,6 +21,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -85,6 +86,7 @@ internal class PersonalUiaAccess(
     private val visit: MobilePersonalUiaVisit,
     private val current: () -> Boolean,
     val recoveredReceipt: MobilePersonalUiaReceipt? = null,
+    val recoveryTicket: Long? = null,
 ) {
     fun presentation() = if (current()) visit.presentation() else null
 
@@ -153,6 +155,7 @@ internal fun personalUiaHistoryUnavailable(interactive: Boolean): Int = if (inte
 
 private class PersonalUiaScreenRequests {
     var deleting by mutableStateOf(false)
+    var recoveryRevision by mutableIntStateOf(0)
     var pickerSource by mutableStateOf<PersonalUiaSource?>(null)
     var read by mutableStateOf<PersonalUiaRead?>(null)
 }
@@ -204,7 +207,7 @@ internal fun PersonalUiaScreen(
     val selections by connection.personalUiaSelections.collectAsState()
     val receipts by connection.personalUiaReceipts.collectAsState()
     val outstanding = selections.selectedSlot?.let(receipts::get).takeUnless { viewingLocal }
-    val canRestore by produceState(false, connection, source, selections.entries.isEmpty()) {
+    val canRestore by produceState(false, connection, source, selections.entries.isEmpty(), requests.recoveryRevision) {
         value = source != null && selections.entries.isEmpty() && connection.personalUiaRecoveryAvailable()
     }
 
@@ -228,7 +231,7 @@ internal fun PersonalUiaScreen(
                 )),
                 style = MaterialTheme.typography.bodyMedium,
             )
-            PersonalUiaSelectionControls(connection, source, lifecycle, state, selections, canRestore)
+            PersonalUiaSelectionControls(connection, source, lifecycle, state, selections, canRestore, outstanding)
             PersonalUiaReceiptControls(connection, source, lifecycle, state, outstanding, onProtectHistory)
             if (presentation != null) {
                 PersonalUiaConversationControls(connection, source, lifecycle, state, outstanding, onProtectHistory)
@@ -426,11 +429,16 @@ private fun PersonalUiaSendEffect(
         fun current() = state.selection.access === pending.access && state.conversation.send === pending &&
             lifecycle.currentState == Lifecycle.State.RESUMED && pending.access.presentation() != null
         try {
+            if (source == null || !current()) return@LaunchedEffect
+            val ready = connection.persistPendingPersonalUiaReceipt(source, pending.receipt)
             if (!current()) return@LaunchedEffect
-            if (source != null) connection.persistPendingPersonalUiaReceipt(source, pending.receipt)
-            if (!current()) return@LaunchedEffect
+            if (!ready || !connection.personalUiaReceiptCurrent(source, pending.receipt)) {
+                state.selection.receiptNotice = R.string.personal_uia_submit_not_started
+                state.conversation.submitStatus = null
+                return@LaunchedEffect
+            }
             val result = pending.attempt.submit()
-            if (result == MobilePersonalUiaSubmitResult.CONFIRMED && source != null) {
+            if (result == MobilePersonalUiaSubmitResult.CONFIRMED) {
                 connection.completePersonalUiaReceipt(source, pending.receipt)
             } else if (!pending.receipt.handle.isRecoverable()) {
                 connection.forgetPersonalUiaReceipt(pending.receipt)
@@ -500,6 +508,7 @@ private fun PersonalUiaSelectionControls(
     state: PersonalUiaScreenState,
     selections: PersonalUiaSelections,
     canRestore: Boolean,
+    outstanding: PersonalUiaReceiptEntry?,
 ) {
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val expected = state.requests.pickerSource
@@ -510,9 +519,11 @@ private fun PersonalUiaSelectionControls(
         }
     }
     OutlinedButton(
-        enabled = source != null && state.selectionIdle(),
+        enabled = source != null && state.selectionIdle() && !canRestore && outstanding == null,
         onClick = {
-            if (source != null && connection.personalUiaSourceCurrent(source)) {
+            if (source != null && connection.personalUiaSourceCurrent(source) && state.selectionIdle() &&
+                !canRestore && connection.personalUiaReceipts.value.isEmpty()
+            ) {
                 state.selection.access?.retire()
                 state.selection.access = null
                 state.conversation.historyRead = null
@@ -525,7 +536,8 @@ private fun PersonalUiaSelectionControls(
         },
     ) { Text(stringResource(R.string.personal_uia_import_selection)) }
     PersonalUiaRestoreControls(connection, source, lifecycle, state, canRestore && selections.entries.isEmpty())
-    PersonalUiaSavedSelections(connection, source, lifecycle, state, selections)
+    if (outstanding != null) Text(stringResource(R.string.personal_uia_receipt_selection_held))
+    PersonalUiaSavedSelections(connection, source, lifecycle, state, selections, outstanding)
 }
 
 @Composable
@@ -537,22 +549,39 @@ private fun PersonalUiaRestoreControls(
     canRestore: Boolean,
 ) {
     if (!canRestore || source == null) return
-    val ready = state.requests.read == null && state.requests.pickerSource == null &&
-        lifecycle.currentState == Lifecycle.State.RESUMED
+    val ready = state.selectionIdle() && lifecycle.currentState == Lifecycle.State.RESUMED
+    Text(stringResource(R.string.personal_uia_saved_recovery_available))
     OutlinedButton(
         enabled = ready,
         onClick = {
-            if (connection.personalUiaSourceCurrent(source)) {
+            if (state.selectionIdle() && lifecycle.currentState == Lifecycle.State.RESUMED && connection.personalUiaSourceCurrent(source)) {
                 state.requests.read = PersonalUiaRead(source) { connection.restorePersonalUiaVisit(source) }
             }
         },
     ) { Text(stringResource(R.string.personal_uia_verify_again)) }
+    TextButton(enabled = ready, onClick = {
+        if (state.selectionIdle() && lifecycle.currentState == Lifecycle.State.RESUMED) {
+            state.requests.deleting = true
+            state.scope.launch {
+                try {
+                    if (connection.discardUnopenedPersonalUiaRecovery(source)) {
+                        state.requests.recoveryRevision++
+                        state.selection.unavailable = false
+                    } else {
+                        state.selection.unavailable = true
+                    }
+                } finally {
+                    state.requests.deleting = false
+                }
+            }
+        }
+    }) { Text(stringResource(R.string.personal_uia_discard_saved_recovery)) }
     if (state.selection.unavailable) {
         Text(stringResource(R.string.personal_uia_reauthorize_selection_note))
         OutlinedButton(
             enabled = ready && !state.requests.deleting,
             onClick = {
-                if (connection.personalUiaSourceCurrent(source)) {
+                if (state.selectionIdle() && lifecycle.currentState == Lifecycle.State.RESUMED && connection.personalUiaSourceCurrent(source)) {
                     state.requests.read = PersonalUiaRead(source) {
                         connection.restorePersonalUiaVisit(source, reauthorizeSelectionOnly = true)
                     }
@@ -569,16 +598,19 @@ private fun PersonalUiaSavedSelections(
     lifecycle: Lifecycle,
     state: PersonalUiaScreenState,
     selections: PersonalUiaSelections,
+    outstanding: PersonalUiaReceiptEntry?,
 ) {
     selections.entries.forEachIndexed { index, entry ->
         val name = entry.nameFor(source)
         val idle = state.selectionIdle()
+        val awaitingReceipt = outstanding?.selection === entry.slot
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 modifier = Modifier.weight(1f),
-                enabled = source != null && idle && (entry.slot !== selections.selectedSlot || state.selection.access == null),
+                enabled = source != null && idle && (outstanding == null || awaitingReceipt) &&
+                    (entry.slot !== selections.selectedSlot || state.selection.access == null),
                 onClick = {
-                    if (source != null && connection.personalUiaSourceCurrent(source) &&
+                    if (source != null && state.selectionIdle() && connection.personalUiaSourceCurrent(source) &&
                         lifecycle.currentState == Lifecycle.State.RESUMED
                     ) {
                         state.selection.receiptNotice = null
@@ -593,7 +625,7 @@ private fun PersonalUiaSavedSelections(
                     else -> name
                 })
             }
-            TextButton(enabled = idle, onClick = {
+            TextButton(enabled = idle && !awaitingReceipt, onClick = {
                 removeSavedPersonalUiaSelection(connection, state, entry, selections.selectedSlot)
             }) { Text(stringResource(R.string.personal_uia_remove_selection)) }
         }
@@ -639,8 +671,8 @@ private fun PersonalUiaReceiptControls(
             enabled = !state.requests.deleting && source != null && state.selection.receiptRead == null &&
                 state.conversation.historyRead == null && state.requests.read == null && outstanding.handle.isRecoverable(),
             onClick = {
-                if (source != null && connection.personalUiaSourceCurrent(source) &&
-                    lifecycle.currentState == Lifecycle.State.RESUMED
+                if (source != null && state.conversationIdle() && connection.personalUiaReceiptCurrent(source, outstanding) &&
+                    outstanding.handle.isRecoverable() && lifecycle.currentState == Lifecycle.State.RESUMED
                 ) {
                     onProtectHistory()
                     state.selection.receiptNotice = null

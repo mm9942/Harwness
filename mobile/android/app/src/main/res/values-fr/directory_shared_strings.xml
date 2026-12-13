@@ -128,6 +128,10 @@
     <string name="personal_uia_receipt_completed_without_export">Le message et la réponse sont confirmés. Ce reçu ne permet pas d’exporter une référence de travail.</string>
     <string name="personal_uia_receipt_failed">Impossible de vérifier l’état du message.</string>
     <string name="personal_uia_receipt_forget">Oublier l’état du message</string>
+    <string name="personal_uia_saved_recovery_available">Vérifiez d’abord la sélection enregistrée pour récupérer l’état de tout message en attente.</string>
+    <string name="personal_uia_discard_saved_recovery">Supprimer la sélection enregistrée et l’état du message</string>
+    <string name="personal_uia_receipt_selection_held">Vérifiez ou oubliez l’état du message en attente avant de choisir un autre assistant.</string>
+    <string name="personal_uia_submit_not_started">Le message n’a pas été envoyé. Vérifiez la sélection et réessayez.</string>
     <string name="personal_uia_verify_again">Vérifier à nouveau la sélection</string>
     <string name="personal_uia_reauthorize_selection_action">Réautoriser l’assistant enregistré après redémarrage</string>
     <string name="personal_uia_reauthorize_selection_note">Après un redémarrage du coordinateur, vérifiez de nouveau la sélection enregistrée. Vous pouvez ensuite vérifier le statut d’un message en attente sans le renvoyer.</string>

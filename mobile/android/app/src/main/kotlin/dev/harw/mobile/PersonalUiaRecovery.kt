@@ -92,12 +92,20 @@ internal class PersonalUiaRecoveryStore(private val store: PersonalUiaRecoveryDi
         }
     }
 
-    suspend fun replace(owner: PersonalUiaRecoveryOwner, native: ByteArray?, ticket: Long): PersonalUiaRecoveryWrite {
+    suspend fun replace(
+        owner: PersonalUiaRecoveryOwner,
+        native: ByteArray?,
+        ticket: Long,
+        requireEmpty: Boolean = false,
+        preserveOnFailure: Boolean = false,
+    ): PersonalUiaRecoveryWrite {
         try {
             return runOrNull {
                 withContext(Dispatchers.IO) {
                     storage.withLock {
-                        if (ticket != current() || store.hasPendingReset()) return@withLock PersonalUiaRecoveryWrite.Unchanged
+                        if (ticket != current() || store.hasPendingReset() ||
+                            requireEmpty && store.hasPersonalUiaRecovery()
+                        ) return@withLock PersonalUiaRecoveryWrite.Unchanged
                         if (native == null) {
                             store.clearPersonalUiaRecovery()
                             return@withLock PersonalUiaRecoveryWrite.Volatile
@@ -107,7 +115,9 @@ internal class PersonalUiaRecoveryStore(private val store: PersonalUiaRecoveryDi
                             try { store.writePersonalUiaRecovery(bytes) } finally { bytes.fill(0) }
                             PersonalUiaRecoveryWrite.Recorded
                         } catch (_: Exception) {
-                            // A failed replacement must not leave the previous selection available for recovery.
+                            // Resealing a pending receipt must preserve the previous
+                            // encrypted lookup if the replacement cannot be committed.
+                            if (preserveOnFailure) return@withLock PersonalUiaRecoveryWrite.Unchanged
                             store.clearPersonalUiaRecovery()
                             PersonalUiaRecoveryWrite.Volatile
                         }

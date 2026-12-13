@@ -128,6 +128,10 @@
     <string name="personal_uia_receipt_completed_without_export">Se confirmaron el mensaje y la respuesta. Este recibo no permite exportar una referencia de trabajo.</string>
     <string name="personal_uia_receipt_failed">No se pudo verificar el estado del mensaje.</string>
     <string name="personal_uia_receipt_forget">Olvidar el estado del mensaje</string>
+    <string name="personal_uia_saved_recovery_available">Verifica primero la selección guardada para recuperar el estado de cualquier mensaje pendiente.</string>
+    <string name="personal_uia_discard_saved_recovery">Descartar la selección guardada y el estado del mensaje</string>
+    <string name="personal_uia_receipt_selection_held">Consulta u olvida el estado del mensaje pendiente antes de elegir otro asistente.</string>
+    <string name="personal_uia_submit_not_started">No se envió el mensaje. Verifica la selección e inténtalo de nuevo.</string>
     <string name="personal_uia_verify_again">Volver a verificar la selección</string>
     <string name="personal_uia_reauthorize_selection_action">Volver a autorizar el asistente guardado tras el reinicio</string>
     <string name="personal_uia_reauthorize_selection_note">Si el coordinador se reinició, vuelve a verificar la selección guardada. Después puedes consultar el estado de un mensaje pendiente sin reenviarlo.</string>

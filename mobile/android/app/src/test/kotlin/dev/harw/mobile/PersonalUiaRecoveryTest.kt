@@ -64,6 +64,47 @@ class PersonalUiaRecoveryTest {
         assertFalse(store.available())
     }
 
+    @Test
+    fun coldImportCannotReplaceAnUnopenedRecoveryRecord() = runBlocking {
+        val disk = MemoryDisk()
+        val firstProcess = PersonalUiaRecoveryStore(disk, Mutex())
+        val previous = byteArrayOf(5, 6)
+        assertEquals(PersonalUiaRecoveryWrite.Recorded, firstProcess.replace(owner, previous.copyOf(), firstProcess.next()))
+        val restarted = PersonalUiaRecoveryStore(disk, Mutex())
+        val incoming = byteArrayOf(9)
+        val attempt = restarted.next()
+        assertEquals(PersonalUiaRecoveryWrite.Unchanged, restarted.replace(owner, incoming, attempt, requireEmpty = true))
+        assertArrayEquals(byteArrayOf(0), incoming)
+        assertArrayEquals(previous, restarted.read(owner, attempt))
+        assertTrue(restarted.clear(restarted.next()))
+        assertEquals(PersonalUiaRecoveryWrite.Recorded, restarted.replace(owner, byteArrayOf(9), restarted.next(), requireEmpty = true))
+    }
+
+    @Test
+    fun failedResealKeepsTheOriginalEncryptedRecordForAnotherLookup() = runBlocking {
+        val disk = MemoryDisk()
+        val store = PersonalUiaRecoveryStore(disk, Mutex())
+        val original = byteArrayOf(1, 2)
+        assertEquals(PersonalUiaRecoveryWrite.Recorded, store.replace(owner, original.copyOf(), store.next()))
+        disk.failWrite = true
+        val ticket = store.next()
+        val pending = byteArrayOf(3)
+        assertEquals(PersonalUiaRecoveryWrite.Unchanged, store.replace(owner, pending, ticket, preserveOnFailure = true))
+        assertArrayEquals(byteArrayOf(0), pending)
+        assertArrayEquals(original, store.read(owner, ticket))
+    }
+
+    @Test
+    fun unresolvedReceiptOnlyPermitsTheSameSelectionOrAnExplicitReauthorization() {
+        val selected = Any()
+        val other = Any()
+        assertTrue(personalUiaSelectionKeepsReceipt(null, other, sameReference = false, reauthorized = false))
+        assertTrue(personalUiaSelectionKeepsReceipt(selected, selected, sameReference = true, reauthorized = false))
+        assertFalse(personalUiaSelectionKeepsReceipt(selected, selected, sameReference = false, reauthorized = false))
+        assertTrue(personalUiaSelectionKeepsReceipt(selected, selected, sameReference = false, reauthorized = true))
+        assertFalse(personalUiaSelectionKeepsReceipt(selected, other, sameReference = true, reauthorized = true))
+    }
+
     private class MemoryDisk : PersonalUiaRecoveryDisk {
         private var document: ByteArray? = null
         var reset = false

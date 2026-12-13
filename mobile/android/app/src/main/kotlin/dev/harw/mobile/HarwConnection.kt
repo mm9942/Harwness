@@ -2179,9 +2179,14 @@ internal class HarwConnection(private val context: Context, private val localBac
         val previous = selections.entries.firstOrNull { it.reference.sameInstance(reference) }
         if (previous == null && selections.entries.size >= MaxPersonalUiaSelections) return false
         val exact = previous?.takeIf { it.reference.sameReference(reference) }
-        if (previous != null && exact == null) {
-            personalUiaReceipts.value[previous.slot]?.let { forgetPersonalUiaReceipt(it, persistSelection = false) }
-            previous.completedReceipt?.handle?.purge()
+        val receipts = personalUiaReceipts.value
+        val restored = access.recoveredReceipt?.takeIf { it.isRecoverable() }
+        if (receipts.keys.any { pending ->
+                !personalUiaSelectionKeepsReceipt(pending, previous?.slot, exact != null, restored != null)
+            } || access.recoveryTicket?.let { it != personalUiaRecovery.current() } == true
+        ) {
+            restored?.purge()
+            return false
         }
         val activity = previous?.takeIf { it.reference.sameConfiguration(reference) }?.activity
         val entry = PersonalUiaEntry(
@@ -2190,15 +2195,21 @@ internal class HarwConnection(private val context: Context, private val localBac
         val entries = if (previous == null) selections.entries + entry else selections.entries.map {
             if (it === previous) entry else it
         }
-        val existing = exact?.slot?.let { personalUiaReceipts.value[it] }
-        val restored = access.recoveredReceipt?.takeIf { it.isRecoverable() }
+        val existing = exact?.slot?.let(receipts::get)
         val durable = personalUiaRecovery.next()
-        val written = savePersonalUiaRecovery(expected, entry, existing?.handle ?: restored, durable)
+        val written = savePersonalUiaRecovery(
+            expected, entry, existing?.handle ?: restored, durable,
+            requireEmpty = selections.entries.isEmpty() && access.recoveryTicket == null,
+        )
         if (written == PersonalUiaRecoveryWrite.Unchanged || durable != personalUiaRecovery.current() ||
-            !personalUiaSourceCurrent(expected)
+            !personalUiaSourceCurrent(expected) || personalUiaReceipts.value !== receipts
         ) {
             restored?.purge()
             return false
+        }
+        if (previous != null && exact == null) {
+            receipts[previous.slot]?.let { forgetPersonalUiaReceipt(it, persistSelection = false) }
+            previous.completedReceipt?.handle?.purge()
         }
         mutablePersonalUiaSelections.value = PersonalUiaSelections(entries, entry.slot)
         if (restored != null && existing == null) {
@@ -2211,6 +2222,12 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     suspend fun personalUiaRecoveryAvailable(): Boolean = personalUiaRecovery.available()
+
+    suspend fun discardUnopenedPersonalUiaRecovery(expected: PersonalUiaSource): Boolean {
+        if (!personalUiaSourceCurrent(expected) || personalUiaSelections.value.entries.isNotEmpty()) return false
+        val ticket = personalUiaRecovery.next()
+        return personalUiaRecovery.clear(ticket) && ticket == personalUiaRecovery.current()
+    }
 
     suspend fun restorePersonalUiaVisit(
         expected: PersonalUiaSource,
@@ -2239,7 +2256,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             visit.retire()
             return null
         }
-        return PersonalUiaAccess(visit, { core === native && personalUiaSourceCurrent(expected) }, pending)
+        return PersonalUiaAccess(visit, { core === native && personalUiaSourceCurrent(expected) }, pending, ticket)
     }
 
     private suspend fun savePersonalUiaRecovery(
@@ -2247,6 +2264,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         entry: PersonalUiaEntry,
         pending: MobilePersonalUiaReceipt?,
         ticket: Long,
+        requireEmpty: Boolean = false,
+        preserveOnFailure: Boolean = pending != null,
     ): PersonalUiaRecoveryWrite {
         if (!personalUiaSourceCurrent(expected) || state.value.personalUiaReceiptScope() != entry.scope) {
             return PersonalUiaRecoveryWrite.Unchanged
@@ -2256,13 +2275,17 @@ internal class HarwConnection(private val context: Context, private val localBac
         } catch (_: Exception) {
             null
         }
-        return personalUiaRecovery.replace(entry.scope.recoveryOwner(), document, ticket)
+        if (pending != null && document == null) return PersonalUiaRecoveryWrite.Unchanged
+        return personalUiaRecovery.replace(entry.scope.recoveryOwner(), document, ticket, requireEmpty, preserveOnFailure)
     }
 
-    suspend fun persistPendingPersonalUiaReceipt(expected: PersonalUiaSource, receipt: PersonalUiaReceiptEntry) {
-        val selected = personalUiaSelections.value.selected ?: return
-        if (selected.slot !== receipt.selection || personalUiaReceipts.value[receipt.selection] !== receipt) return
-        savePersonalUiaRecovery(expected, selected, receipt.handle, personalUiaRecovery.next())
+    suspend fun persistPendingPersonalUiaReceipt(expected: PersonalUiaSource, receipt: PersonalUiaReceiptEntry): Boolean {
+        val selected = personalUiaSelections.value.selected ?: return false
+        if (!personalUiaReceiptCurrent(expected, receipt)) return false
+        val ticket = personalUiaRecovery.next()
+        val recorded = savePersonalUiaRecovery(expected, selected, receipt.handle, ticket, preserveOnFailure = false)
+        return recorded != PersonalUiaRecoveryWrite.Unchanged && ticket == personalUiaRecovery.current() &&
+            personalUiaReceiptCurrent(expected, receipt)
     }
 
     private fun clearPersonalUiaRecovery() {
@@ -2282,7 +2305,7 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     suspend fun removePersonalUiaSelection(entry: PersonalUiaEntry): Boolean {
         val current = personalUiaSelections.value
-        if (current.entries.none { it.slot === entry.slot }) return false
+        if (current.entries.none { it.slot === entry.slot } || entry.slot in personalUiaReceipts.value) return false
         if (current.selectedSlot === entry.slot) {
             val ticket = personalUiaRecovery.next()
             if (!personalUiaRecovery.clear(ticket) || ticket != personalUiaRecovery.current()) return false
@@ -2395,7 +2418,9 @@ internal class HarwConnection(private val context: Context, private val localBac
             personalUiaSelections.value.selectedSlot !== entry.selection
         ) return false
         val receipts = personalUiaReceipts.value
-        return entry.selection !in receipts && mutablePersonalUiaReceipts.compareAndSet(receipts, receipts + (entry.selection to entry))
+        if (receipts.isNotEmpty() || !mutablePersonalUiaReceipts.compareAndSet(receipts, mapOf(entry.selection to entry))) return false
+        personalUiaRecovery.next()
+        return true
     }
 
     fun forgetPersonalUiaReceipt(entry: PersonalUiaReceiptEntry, persistSelection: Boolean = true) {
@@ -2408,14 +2433,16 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
+    fun personalUiaReceiptCurrent(expected: PersonalUiaSource, entry: PersonalUiaReceiptEntry): Boolean =
+        personalUiaSourceCurrent(expected) && state.value.personalUiaReceiptScope() == entry.scope &&
+            personalUiaSelections.value.selectedSlot === entry.selection && personalUiaReceipts.value[entry.selection] === entry
+
     suspend fun readPersonalUiaReceipt(
         expected: PersonalUiaSource,
         entry: PersonalUiaReceiptEntry,
     ): MobilePersonalUiaReceiptStatus? {
         val native = core ?: return null
-        fun current() = core === native && personalUiaSourceCurrent(expected) &&
-            state.value.personalUiaReceiptScope() == entry.scope && personalUiaSelections.value.selectedSlot === entry.selection &&
-            personalUiaReceipts.value[entry.selection] === entry
+        fun current() = core === native && personalUiaReceiptCurrent(expected, entry)
         if (!current()) return null
         return native.readPersonalUiaReceipt(expected.profile, entry.handle).takeIf { current() }
     }

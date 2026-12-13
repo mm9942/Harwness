@@ -128,6 +128,10 @@
     <string name="personal_uia_receipt_completed_without_export">The message and reply were confirmed. This receipt cannot be used to export a work reference.</string>
     <string name="personal_uia_receipt_failed">Message status could not be verified.</string>
     <string name="personal_uia_receipt_forget">Forget message status</string>
+    <string name="personal_uia_saved_recovery_available">Verify the saved selection first to recover any pending message.</string>
+    <string name="personal_uia_discard_saved_recovery">Discard saved selection and message status</string>
+    <string name="personal_uia_receipt_selection_held">Check or forget the pending message status before choosing another assistant.</string>
+    <string name="personal_uia_submit_not_started">The message was not sent. Verify the selection and try again.</string>
     <string name="personal_uia_verify_again">Verify selection again</string>
     <string name="personal_uia_reauthorize_selection_action">Reauthorize saved assistant after restart</string>
     <string name="personal_uia_reauthorize_selection_note">If the coordinator restarted, verify the saved selection again. You can then check a pending message. Its text will never be sent again automatically.</string>
