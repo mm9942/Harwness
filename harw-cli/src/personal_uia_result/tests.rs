@@ -66,12 +66,6 @@ struct CompletedCycle {
     status: TriggerJobStatus,
 }
 
-impl CompletedCycle {
-    fn jobs_root(&self) -> PathBuf {
-        self.directory.path().join("jobs")
-    }
-}
-
 async fn complete_real_read_only_cycle() -> TestResult<CompletedCycle> {
     let directory = tempfile::tempdir().map_err(ctx("fixture root"))?;
     let workspace_root = directory.path().join("workspace");
@@ -128,7 +122,7 @@ async fn complete_real_read_only_cycle() -> TestResult<CompletedCycle> {
         .plan(&input.intent_id)
         .map_err(ctx("read-only plan"))?;
     let now = Timestamp::now();
-    let jobs = Arc::new(JobStore::new(&directory.path().join("jobs")));
+    let jobs = Arc::new(JobStore::new(directory.path()));
     let ready = build_ready_cycle_job(&binding, work.clone(), &input, Some(1_000), now, now)
         .map_err(ctx("construct canonical ready job"))?;
     jobs.admit(&ready).map_err(ctx("admit fixture job"))?;
@@ -240,17 +234,17 @@ fn stored_bytes(root: &Path) -> io::Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
 #[tokio::test]
 async fn verifies_fenced_read_only_result_after_reopen_without_writes() -> TestResult {
     let fixture = complete_real_read_only_cycle().await?;
-    let root = fixture.jobs_root();
-    let before = stored_bytes(&root).map_err(ctx("snapshot ledgers"))?;
+    let profile = fixture.directory.path();
+    let before = stored_bytes(profile).map_err(ctx("snapshot ledgers"))?;
 
     // No original JobStore, CycleStore or fixture worker is still alive.
-    let jobs = JobStore::new(&root);
+    let jobs = JobStore::new(profile);
     let first = some_or(
         verified(&jobs, &fixture.status).map_err(ctx("verify result"))?,
         "verified result",
     )?;
     let cycles = some_or(
-        CycleStore::open_existing_in_job_root(&root).map_err(ctx("reopen cycle store"))?,
+        CycleStore::open_existing_in_job_root(jobs.root()).map_err(ctx("reopen cycle store"))?,
         "reopened cycle store",
     )?;
     let checkpoint = cycles
@@ -265,15 +259,18 @@ async fn verifies_fenced_read_only_result_after_reopen_without_writes() -> TestR
         verified(&jobs, &fixture.status).map_err(ctx("re-read result"))?,
         Some(first)
     );
-    assert_eq!(stored_bytes(&root).map_err(ctx("compare ledgers"))?, before);
+    assert_eq!(
+        stored_bytes(profile).map_err(ctx("compare ledgers"))?,
+        before
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn refuses_stale_status_substituted_checkpoint_and_substituted_outcome() -> TestResult {
     let fixture = complete_real_read_only_cycle().await?;
-    let root = fixture.jobs_root();
-    let jobs = JobStore::new(&root);
+    let jobs = JobStore::new(fixture.directory.path());
+    let root = jobs.root();
     let id = fixture.status.work_id.as_str();
     let mut stale = fixture.status.clone();
     stale.revision -= 1;
@@ -325,7 +322,7 @@ async fn refuses_stale_status_substituted_checkpoint_and_substituted_outcome() -
     );
 
     let records = some_or(
-        RecordStore::<StoredJob>::open_existing_ambient(&root)
+        RecordStore::<StoredJob>::open_existing_ambient(root)
             .map_err(ctx("open fixture job records"))?,
         "fixture job records",
     )?;

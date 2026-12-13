@@ -60,7 +60,9 @@ pub struct MemoryArgs {
 enum MemoryAction {
     /// Einen benannten Fakt aus stdin zur ausdrücklichen Offenlegung freigeben.
     Grant(GrantArgs),
-    /// Den verifizierten Bericht eines abgeschlossenen Intent Cycle freigeben. Liest kein stdin.
+    /// Den verifizierten Bericht eines abgeschlossenen Intent Cycle freigeben.
+    /// Liest kein stdin.
+    #[command(verbatim_doc_comment)]
     GrantResult {
         /// Exakte Trigger-ID des zugelassenen Auftrags.
         #[arg(long)]
