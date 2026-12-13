@@ -85,6 +85,19 @@ fn real_detached_cli_survives_submit_process_exit() -> TestResult {
     run_fixture(Some(&PathBuf::from(binary).canonicalize()?), false)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux pidfd support and the separately built Linux harw CLI with onion"]
+fn real_killed_cycle_worker_is_not_replayed_after_coordinator_recovery() -> TestResult {
+    let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
+        .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
+    run_overlap_fixture(
+        Some(&PathBuf::from(binary).canonicalize()?),
+        None,
+        WorkerEnding::Kill,
+    )
+}
+
 #[test]
 #[ignore = "requires live Tor and HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
 fn real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_restart()
@@ -102,6 +115,7 @@ fn real_goal_worker_continues_through_parallel_personal_onion_chat() -> TestResu
     run_overlap_fixture(
         Some(&PathBuf::from(binary).canonicalize()?),
         Some(LiveWork::Goal),
+        WorkerEnding::Complete,
     )
 }
 
@@ -111,11 +125,26 @@ enum LiveWork {
     Goal,
 }
 
-fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
-    run_overlap_fixture(binary, live_overlap.then_some(LiveWork::Cycle))
+#[derive(Clone, Copy)]
+enum WorkerEnding {
+    Complete,
+    #[cfg(target_os = "linux")]
+    Kill,
 }
 
-fn run_overlap_fixture(binary: Option<&Path>, live: Option<LiveWork>) -> TestResult {
+fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
+    run_overlap_fixture(
+        binary,
+        live_overlap.then_some(LiveWork::Cycle),
+        WorkerEnding::Complete,
+    )
+}
+
+fn run_overlap_fixture(
+    binary: Option<&Path>,
+    live: Option<LiveWork>,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] worker_ending: WorkerEnding,
+) -> TestResult {
     let live_overlap = live.is_some();
     let goal_overlap = matches!(live, Some(LiveWork::Goal));
     let root = tempfile::tempdir()?;
@@ -372,10 +401,21 @@ fn run_overlap_fixture(binary: Option<&Path>, live: Option<LiveWork>) -> TestRes
         // output() has reaped the submit CLI before returning its receipt.
         assert_eq!(cli(&confirmed)?["launch"], "requested");
         seen.push(requests.recv_timeout(PROCESS_TIMEOUT)?);
-        worker_proc = Some(detached_worker(&home, &work)?);
         let running = jobs.get(&work)?;
         assert_eq!(running.job.state, JobState::Running);
         assert!(running.lease.is_some());
+        #[cfg(target_os = "linux")]
+        if matches!(worker_ending, WorkerEnding::Kill) {
+            assert_eq!(seen[0]["model"], PERSONAL_MODEL);
+            verify_abrupt_worker_loss(binary, &home, &jobs, &records, &work, &running)?;
+            // Keep the synthetic response blocked until both recovery commands
+            // have finished. The first model request is the only one received.
+            drop(release);
+            assert!(requests.try_recv().is_err());
+            assert_eq!(fs::read_to_string(readme)?, README);
+            return Ok(());
+        }
+        worker_proc = Some(detached_worker(&home, &work)?);
         if let (Some(visits), Some(live)) = (visits, overlap.as_mut()) {
             let pending = authhub.block_on(visits.exercise(
                 &instance,
@@ -909,6 +949,81 @@ fn detached_worker(home: &Path, work: &WorkId) -> TestResult<PathBuf> {
         );
     }
     found.ok_or_else(|| "no exact detached worker was found in /proc".into())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_abrupt_worker_loss(
+    binary: &Path,
+    home: &Path,
+    jobs: &JobStore,
+    records: &HostRecords,
+    work: &WorkId,
+    running: &harw_job_runtime::StoredJob,
+) -> TestResult {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+
+    let original_lease = running.lease.as_ref().ok_or("missing original lease")?;
+    assert_eq!(running.lease_epoch, 1);
+    assert_eq!(running.job.attempts, 0);
+    let worker = detached_worker(home, work)?;
+    let pid = worker
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.parse::<i32>().ok())
+        .and_then(Pid::from_raw)
+        .ok_or("missing exact fixture worker PID")?;
+    let handle = pidfd_open(pid, PidfdFlags::empty())?;
+    // Check the uniquely scoped fixture command again after opening its pidfd.
+    // Send through the handle so a reused PID cannot receive the signal.
+    assert_eq!(detached_worker(home, work)?, worker);
+    pidfd_send_signal(&handle, Signal::KILL)?;
+    wait_for_worker_exit(&worker)?;
+
+    let previous_epoch = records.durable_epoch()?.get();
+    let recovered_epoch = records.next_epoch()?;
+    assert_eq!(recovered_epoch, previous_epoch + 1);
+    let found = jobs.get(work)?;
+    let lease = found.lease.as_ref().ok_or("missing unreconciled lease")?;
+    assert_eq!(lease.nonce, original_lease.nonce);
+    assert_eq!(found.lease_epoch, running.lease_epoch);
+    assert!(found.completion.is_none());
+    let recover = ["recover", "--trigger", TRIGGER, "--work", work.as_str()];
+    let launch = ["launch", "--trigger", TRIGGER, "--work", work.as_str()];
+    let observed = invoke_process(binary, home, &recover)?;
+    assert_eq!(observed["activity"]["work_id"], work.as_str());
+    assert_eq!(
+        observed["activity"]["instance"]["coordinator"]["epoch"],
+        recovered_epoch
+    );
+    assert!(matches!(
+        observed["status"]["state"].as_str(),
+        Some("running" | "outcome_unknown")
+    ));
+    assert_eq!(observed["status"]["revision"], found.revision);
+    assert_eq!(observed.get("result"), Some(&Value::Null));
+    assert!(invoke_process(binary, home, &launch).is_err());
+    assert_eq!(jobs.get(work)?, found);
+
+    // Advance the reconciliation clock to the persisted lease deadline. The
+    // worker has already exited, so no renewal can race this operation.
+    let sweep = jobs.reconcile_expired(lease.expires_at, 1, None)?;
+    assert_eq!(sweep.expired.len(), 1);
+    assert_eq!(&sweep.expired[0].work_id, work);
+    assert_eq!(sweep.expired[0].expired_lease.nonce, original_lease.nonce);
+    assert!(sweep.expired[0].retry_scheduled_for.is_none());
+    let terminal = jobs.get(work)?;
+    assert_eq!(terminal.job.state, JobState::Failed);
+    assert!(terminal.lease.is_none());
+    assert_eq!(terminal.lease_epoch, running.lease_epoch + 1);
+    let observed = invoke_process(binary, home, &recover)?;
+    assert_eq!(observed["activity"]["work_id"], work.as_str());
+    assert_eq!(observed["status"]["state"], "failed");
+    assert_eq!(observed["status"]["revision"], terminal.revision);
+    assert_eq!(observed.get("result"), Some(&Value::Null));
+    assert!(invoke_process(binary, home, &launch).is_err());
+    assert_eq!(jobs.get(work)?, terminal);
+    assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
+    Ok(())
 }
 
 fn proc_field<'a>(status: &'a str, label: &str) -> Option<&'a str> {
