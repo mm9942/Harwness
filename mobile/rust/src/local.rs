@@ -1521,6 +1521,7 @@ mod tests {
         Answer,
         RejectKey,
         ReasoningOnly,
+        HeartbeatOnly,
     }
 
     async fn run_fixture_api_turn(
@@ -1542,7 +1543,10 @@ mod tests {
         assert_eq!(request["stream"], true);
         let sent = request["messages"].to_string();
         assert!(sent.contains(prompt));
-        for notice in MODEL_FAILURE_NOTICES {
+        for notice in MODEL_FAILURE_NOTICES
+            .into_iter()
+            .chain([INCOMPLETE_MODEL_NOTICE])
+        {
             assert!(
                 !sent.contains(notice),
                 "a local failure notice entered the model context"
@@ -1551,16 +1555,14 @@ mod tests {
         Ok(result)
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn local_chat_route_synchronous_overrides_imported_model_until_switched_back()
-    -> TestResult {
-        let dir = tempfile::tempdir()?;
-        let home = AppHome::open(dir.path())?;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    fn configure_fixture_xai(
+        home: &AppHome,
+        store: &ProviderStore,
+        listener: &tokio::net::TcpListener,
+        options: &str,
+    ) -> TestResult {
         let url = format!("http://{}/v1", listener.local_addr()?);
         let slot = crate::secrets::route_target_slot("xai", "openai-chat", &url);
-        let keystore = MemoryKeystore::new();
-        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
         store
             .resolver()
             .store(&slot, b"fixture-key".to_vec().into())
@@ -1568,9 +1570,116 @@ mod tests {
         std::fs::write(
             home.providers_dir().join("xai.toml"),
             format!(
-                "name = 'xai'\napi = 'openai-chat'\nbase_url = '{url}'\nauth = 'secrets:{slot}'\nmodels = ['grok-4.6']\n"
+                "name = 'xai'\napi = 'openai-chat'\nbase_url = '{url}'\nauth = 'secrets:{slot}'\nmodels = ['grok-4.6']\n{options}"
             ),
         )?;
+        Ok(())
+    }
+
+    const INCOMPLETE_MODEL_NOTICE: &str =
+        "The model request failed before a complete reply was available.";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_xai_heartbeats_end_once_with_a_visible_mobile_failure() -> TestResult {
+        use crate::TranscriptKind;
+        use crate::projection::{FrameAction, SessionState};
+        use harw_protocol::session_wire::{DEFAULT_TAIL_ITEMS, features};
+
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        // Match cloud retry policy even though the fixture is on loopback.
+        configure_fixture_xai(
+            &home,
+            &store,
+            &listener,
+            "stream_idle_timeout_secs = 1\nretry_timeouts = true\n",
+        )?;
+        home.set_active_route("xai", "grok-4.6")?;
+        let features = vec![features::COMPACT.into(), features::COMPACT_REASONING.into()];
+        let backend = open_local_home(home, keystore, features, (None, None)).await?;
+        let port = backend.port();
+        let session = port.create(CreateParams::default()).await?.session_id;
+        let prompt = "Heartbeat only prompt";
+        let (failed, _) = run_fixture_api_turn(
+            port,
+            &listener,
+            &session,
+            prompt,
+            "fixture-key",
+            FixtureReply::HeartbeatOnly,
+        )
+        .await?;
+        let reason = failed.expect_err("the idle chat stream must fail");
+        assert!(reason.contains("chat stream made no progress"), "{reason}");
+        wait_for_fixture_idle(port, &session).await?;
+
+        // Recreate the Android view from the compact tail without any live
+        // error retained from the original attachment.
+        let (ack, mut replay) = port
+            .attach(AttachParams {
+                session_id: session.clone(),
+                from: None,
+                profile: StreamProfile::CompactReasoning,
+                tail_items: DEFAULT_TAIL_ITEMS,
+            })
+            .await?;
+        let mut view = SessionState::default();
+        view.attached(&ack, true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = replay.next().await? {
+                assert!(matches!(view.observe(&frame), FrameAction::Continue));
+                if matches!(frame.frame, SessionFrame::Presence { .. }) {
+                    return Ok::<(), PortError>(());
+                }
+            }
+            Err(PortError::Protocol("missing replay presence".into()))
+        })
+        .await??;
+        let snapshot = view.snapshot(&session, true);
+        assert!(snapshot.online && snapshot.can_submit);
+        assert!(snapshot.running_turn_id.is_none() && snapshot.live_text.is_none());
+        assert!(!snapshot.last_turn_interrupted);
+        let rows: Vec<_> = snapshot
+            .transcript
+            .iter()
+            .map(|row| (row.kind, row.text.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (TranscriptKind::User, prompt),
+                (TranscriptKind::Error, INCOMPLETE_MODEL_NOTICE),
+            ]
+        );
+        port.detach(session.clone()).await?;
+
+        // The next request must contain the new prompt. An automatic retry
+        // would either block the first turn or be first in the accept queue.
+        let (reply, _) = run_fixture_api_turn(
+            port,
+            &listener,
+            &session,
+            "Explicit follow up",
+            "fixture-key",
+            FixtureReply::Answer,
+        )
+        .await?;
+        assert_eq!(reply?, "Local fixture reply");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_chat_route_synchronous_overrides_imported_model_until_switched_back()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        configure_fixture_xai(&home, &store, &listener, "")?;
         let models = home.home().join("models");
         std::fs::create_dir_all(&models)?;
         let model_path = models.join("xai--grok-4.6.toml");
@@ -1731,6 +1840,26 @@ mod tests {
         let mut payload = vec![0; length];
         request.read_exact(&mut payload).await?;
         let payload: serde_json::Value = serde_json::from_slice(&payload)?;
+        if matches!(reply, FixtureReply::HeartbeatOnly) {
+            let socket = request.get_mut();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            // Keep the connection busy beyond the configured one-second
+            // deadline. A client counting bytes as progress would reach DONE.
+            let beat =
+                b": heartbeat\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+            for _ in 0..10 {
+                if socket.write_all(beat).await.is_err() {
+                    return Ok(payload);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let _ = socket.write_all(b"data: [DONE]\n\n").await;
+            return Ok(payload);
+        }
         let (status, content_type, body) = if matches!(reply, FixtureReply::RejectKey) {
             (
                 "401 Unauthorized",
