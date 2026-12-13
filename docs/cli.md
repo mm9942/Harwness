@@ -41,6 +41,7 @@ Configuration
 Agents and knowledge
   agent uia-new | list [QUERY] | skills [ARGS…] | plugins [ARGS…]
   uia list                                      Installed UIA definitions
+  uia discover --host ALIAS                     Personal UIAs visible to this device (Linux with Onion)
   uia provision-personal | configure-personal-model | grant-personal
       | revoke-personal | export-personal-reference | capabilities
       | work | memory | persona | cycle-personal | team  (Linux with Onion)
@@ -150,6 +151,24 @@ notices; it does not translate completed historical content.
 
 ## Personal UIA (`harw uia`)
 
+### Discover personal instances from an enrolled client
+
+On Linux with `onion`, run `harw uia discover --host ALIAS` using an existing
+Client Onion alias from `harw attach --host`. Use the same alias store, Harw
+home and active profile as for attach. The profile needs its enrolled AuthHub
+device identity and the pinned gateway key. A managed alias also needs its
+existing rollover enrollment and checkpoint. There is no direct or local fallback.
+
+`harw --json uia discover --host ALIAS` returns `assistants` with `instance_id`,
+`display_name` and `availability` for each visible instance. Use the ID to
+distinguish identical names. Discovery opens no conversation and grants no
+additional access. An empty array means no instance is visible to this device.
+Check its membership and unexpired Discover grants on the gateway. If the
+command fails, check the selected profile, alias, pin and gateway support for
+`assistant.discovery.v1`. A failed page discards the entire list.
+
+### List installed definitions on the gateway
+
 Run `harw --json uia list` on the server under the gateway account with its
 normal Harw home (`~/.harw` by default) and active profile. Match any `--home`
 and `HARW_PROFILE` overrides. The command reads installed `user-interface`
@@ -157,6 +176,8 @@ definitions from the home and profile layers. Use
 `.definitions[].definition_id` to identify a definition with a safe display
 name. `selected_for_profile` marks the local default. It grants no phone
 access.
+
+### Manage personal instances on the gateway
 
 The following operations require a Linux build with `onion` and the account
 that owns the gateway state. First verify the [device membership](setup/cloud-device-membership.md).

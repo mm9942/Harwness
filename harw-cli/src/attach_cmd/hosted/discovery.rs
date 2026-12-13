@@ -52,10 +52,7 @@ pub(crate) fn run(global: &GlobalArgs, alias: &str) -> Result<(), String> {
         )
         .await
     })?;
-    Printer::new(global.output()).value(
-        &text(&rows),
-        serde_json::json!({"version": 1, "scope": "personal_remote", "assistants": rows}),
-    )
+    Printer::new(global.output()).value(&text(&rows), json_report(&rows))
 }
 
 fn require_onion(target: &Target) -> Result<(), String> {
@@ -205,6 +202,10 @@ async fn collect(
             availability: row.availability,
         })
         .collect())
+}
+
+fn json_report(rows: &[Row]) -> serde_json::Value {
+    serde_json::json!({"version": 1, "scope": "personal_remote", "assistants": rows})
 }
 
 fn text(rows: &[Row]) -> String {
