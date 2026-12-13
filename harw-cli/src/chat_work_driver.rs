@@ -11,6 +11,9 @@ use harw_job_runtime::detached::spawn_local_work_driver;
 use harw_job_runtime::{JobState, StoredJob};
 use harw_job_store::{RecordLock, RecordStore, StoreError};
 use harw_runtime::EntryKind;
+use harw_session_store::job_store::{
+    WORK_DRIVER_LAUNCHES as LAUNCHES, WORK_DRIVER_PERSONAL_ROUTES as PERSONAL_ROUTES,
+};
 use harw_session_store::{JobStore, SessionStoreError};
 use harw_tui::WorkDriverLaunchPhase;
 use harw_types::{ApprovalActor, ContentDigest, IngressSurface, WorkId};
@@ -20,8 +23,6 @@ use crate::job_worker::{
     run_admitted_work_driver,
 };
 
-const PERSONAL_ROUTES: &str = "work-driver-personal-routes";
-const LAUNCHES: &str = "work-driver-launches";
 const STARTUP_PROBE: Duration = Duration::from_millis(150);
 const OWNER_CHECK: Duration = Duration::from_millis(250);
 const WORKER_OWNER: &str = "durable-job-worker-owner-v1";
@@ -658,6 +659,165 @@ mod tests {
         let reopened = JobStore::new(&root);
         assert!(ordinary_activity_matches(&reopened, &first, &work));
         assert!(!ordinary_activity_matches(&reopened, &second, &work));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepared_status_and_stop_require_the_same_project_and_launch_route() -> TestResult {
+        use harw_operations::{OpContext, OpError, OpInput, Operation, ServiceMap};
+        use harw_ops::work_driver::{
+            WORK_DRIVER_JOB_KIND, WorkDriverLaunchScope, WorkDriverStatusOperation,
+            WorkDriverStopOperation,
+        };
+        use harw_types::{SessionId, TurnId};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().map_err(ctx("shared profile"))?;
+        let root = temp.path().canonicalize().map_err(ctx("profile"))?;
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir(&first).map_err(ctx("first project"))?;
+        std::fs::create_dir(&second).map_err(ctx("second project"))?;
+        let jobs = Arc::new(JobStore::new(&root));
+        let sandbox = |path: &Path| harw_runtime::root_sandbox(EntryKind::Tui, path);
+        let one = sandbox(&first).map_err(ctx("first sandbox"))?;
+        let two = sandbox(&second).map_err(ctx("second sandbox"))?;
+        assert_eq!(one.workspace().reference(), two.workspace().reference());
+        assert_ne!(
+            one.workspace().canonical_root(),
+            two.workspace().canonical_root()
+        );
+        let actor = crate::runtime_entry::local_principal(IngressSurface::Tui);
+        let id = |seed: &[u8]| WorkId::from_str(format!("work-driver-{}", ContentDigest::of(seed)));
+        let ordinary = id(b"ordinary");
+        let personal = id(b"personal");
+        let partial = id(b"partial");
+        let other_owner = id(b"other-owner");
+        let direct = id(b"manual");
+        prepare(&jobs, &first, &ordinary, false).map_err(TestError::Unexpected)?;
+        prepare(&jobs, &first, &other_owner, false).map_err(TestError::Unexpected)?;
+        let metadata = super::launch_store(&jobs).map_err(TestError::Unexpected)?;
+        for work in [&personal, &partial] {
+            metadata
+                .write_sidecar(super::PERSONAL_ROUTES, work.as_str(), b"fixture origin")
+                .map_err(ctx("origin"))?;
+        }
+        prepare(&jobs, &first, &personal, true).map_err(TestError::Unexpected)?;
+        for work in [&ordinary, &personal, &partial, &other_owner, &direct] {
+            let now = Timestamp::now();
+            let delay = SignedDuration::from_secs(1);
+            let mut job = Job::new(
+                work.clone(),
+                JobKind::Custom(WORK_DRIVER_JOB_KIND.to_owned()),
+                Budget::unbounded(),
+                RetryPolicy::try_new(1, delay, 1.0, delay).map_err(ctx("retry"))?,
+                now,
+            );
+            job.mark_ready(now).map_err(ctx("ready"))?;
+            let owner = if work == &other_owner {
+                "other"
+            } else {
+                actor.id()
+            };
+            jobs.admit(&StoredJob {
+                job,
+                scope: JobScope::new(
+                    one.workspace().tenant().clone(),
+                    one.workspace().workspace().clone(),
+                    ApprovalActor::Operator {
+                        id: owner.to_owned(),
+                    },
+                ),
+                input: serde_json::json!({}),
+                submitted_at: now,
+                not_before: now,
+                lease: None,
+                lease_epoch: 0,
+                completion: None,
+                cancellation: None,
+                revision: 0,
+                trace: None,
+            })
+            .map_err(ctx("admit"))?;
+        }
+
+        let host =
+            |root: &Path, route: Option<&'static [u8]>| -> TestResult<Arc<WorkDriverLaunchScope>> {
+                let workspace = sandbox(root).map_err(ctx("host"))?.workspace().clone();
+                let path = workspace.canonical_root().to_owned();
+                Ok(Arc::new(WorkDriverLaunchScope::new(
+                    workspace,
+                    Arc::new(move |jobs, id| match route {
+                        None => ordinary_activity_matches(jobs, &path, id),
+                        Some(expected) => super::launch_store(jobs)
+                            .and_then(|store| super::require_launch_binding(&store, &path, id))
+                            .is_ok_and(|route| route.as_deref() == Some(expected)),
+                    }),
+                )))
+            };
+        let view =
+            |root: &Path, scope: Option<Arc<WorkDriverLaunchScope>>| -> TestResult<OpContext> {
+                let mut services = ServiceMap::new();
+                services.insert(Arc::clone(&jobs));
+                services.insert(actor.clone());
+                if let Some(scope) = scope {
+                    services.insert(scope);
+                }
+                Ok(OpContext::new(
+                    SessionId::new(),
+                    TurnId::new(),
+                    sandbox(root).map_err(ctx("viewer"))?,
+                    services,
+                ))
+            };
+        let local = view(&first, Some(host(&first, None)?))?;
+        let foreign = view(&second, Some(host(&second, None)?))?;
+        let stale = view(&second, Some(host(&first, None)?))?;
+        let catalog = view(&first, Some(host(&first, Some(b"fixture origin"))?))?;
+        let other_catalog = view(&first, Some(host(&first, Some(b"different origin"))?))?;
+        let unbound = view(&first, None)?;
+        let args = |id: &WorkId| OpInput::model_tool(serde_json::json!({"job_id":id.as_str()}));
+        let operations: [&dyn Operation; 2] =
+            [&WorkDriverStatusOperation, &WorkDriverStopOperation];
+        for (viewer, work) in [
+            (&foreign, &ordinary),
+            (&stale, &ordinary),
+            (&unbound, &ordinary),
+            (&local, &other_owner),
+            (&local, &personal),
+            (&catalog, &ordinary),
+            (&other_catalog, &personal),
+            (&local, &partial),
+            (&catalog, &partial),
+        ] {
+            let before = jobs.get(work).map_err(ctx("before denial"))?;
+            for operation in operations {
+                let result = operation.run(viewer, args(work)).await;
+                assert!(matches!(result, Err(OpError::InvalidArguments(message))
+                    if message == format!("unknown work_driver job `{work}`")));
+            }
+            assert_eq!(jobs.get(work).map_err(ctx("after denial"))?, before);
+        }
+        WorkDriverStatusOperation
+            .run(&unbound, args(&direct))
+            .await
+            .map_err(ctx("direct status without host"))?;
+        for (viewer, work) in [
+            (&local, &ordinary),
+            (&catalog, &personal),
+            (&local, &direct),
+        ] {
+            for operation in operations {
+                operation
+                    .run(viewer, args(work))
+                    .await
+                    .map_err(ctx("approved operation"))?;
+            }
+            assert_eq!(
+                jobs.get(work).map_err(ctx("stopped"))?.job.state,
+                super::JobState::Cancelled
+            );
+        }
         Ok(())
     }
 

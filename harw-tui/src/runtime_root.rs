@@ -630,8 +630,7 @@ pub type WorkDriverLauncher =
 
 /// Restricts WorkDriver activity to rows belonging to the composed local work
 /// lane. The callback runs off the UI thread after principal/workspace checks.
-pub type WorkDriverActivityFilter =
-    Arc<dyn Fn(&harw_session_store::JobStore, &WorkId) -> bool + Send + Sync>;
+pub type WorkDriverActivityFilter = harw_ops::work_driver::WorkDriverLaunchFilter;
 
 /// Runs the local TUI with an optional process launcher supplied by its CLI.
 ///
@@ -667,7 +666,8 @@ impl TuiClientSources {
         self
     }
 
-    /// Installs the local host's WorkDriver activity scope.
+    /// Installs the local host's WorkDriver activity scope for LIVE and
+    /// prepared job status and stop operations.
     #[must_use]
     pub fn with_work_driver_activity_filter(mut self, filter: WorkDriverActivityFilter) -> Self {
         self.work_driver_activity_filter = Some(filter);
@@ -719,6 +719,22 @@ pub fn run_tui_with_sources(
 ) -> Result<(), TuiError> {
     let work_driver_launcher = sources.work_driver.clone();
     let work_driver_activity_filter = sources.work_driver_activity_filter.clone();
+    // Keep the original root paired with this host's filter on /new and
+    // /resume too. Service maps are created for each model call.
+    let launch_scope = work_driver_activity_filter.as_ref().map(|filter| {
+        Arc::new(harw_ops::work_driver::WorkDriverLaunchScope::new(
+            assembly.sandbox().workspace().clone(),
+            Arc::clone(filter),
+        ))
+    });
+    if !assembly
+        .services()
+        .bind_work_driver_launch_scope(launch_scope.as_ref())
+    {
+        return Err(TuiError::Core(
+            "WorkDriver launch scope already bound".into(),
+        ));
+    }
     let TuiRunOptions {
         wiring,
         resume,
@@ -989,6 +1005,15 @@ pub fn run_tui_with_sources(
                                 assembly: next_assembly,
                                 runtime: next_runtime,
                             } = next;
+                            if !next_assembly
+                                .services()
+                                .bind_work_driver_launch_scope(launch_scope.as_ref())
+                            {
+                                next_assembly.close_session(next_assembly.root_session_id());
+                                push_system_text(&mut app, "WorkDriver launch scope already bound");
+                                frame_req.schedule_frame();
+                                continue;
+                            }
                             // Ein Wechsel verwirft die bisherige Session aus
                             // dem Gateway. Ihren Modus, ihre Aktivierung und
                             // aggregierte Nutzung deshalb vor dem Austausch

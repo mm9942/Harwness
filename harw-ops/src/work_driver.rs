@@ -132,6 +132,51 @@ const ACTIVE_SCAN_PAGE: usize = 200;
 /// Default cancellation reason of `work_driver.stop`.
 const DEFAULT_STOP_REASON: &str = "stopped through work_driver.stop";
 
+/// The host's existing LIVE predicate checks the prepared workspace and
+/// ordinary or Personal UIA origin. It receives no model-supplied route.
+pub type WorkDriverLaunchFilter = Arc<dyn Fn(&JobStore, &WorkId) -> bool + Send + Sync>;
+
+/// A trusted launch filter tied to the full workspace that supplied it.
+/// Local project directories can share both the profile ledger and the
+/// tenant/workspace aliases, so the canonical root is part of this check.
+pub struct WorkDriverLaunchScope {
+    workspace: WorkspaceBinding,
+    matches_launch: WorkDriverLaunchFilter,
+}
+
+impl WorkDriverLaunchScope {
+    /// Bind the host's predicate once, before the first root model turn.
+    #[must_use]
+    pub fn new(workspace: WorkspaceBinding, matches_launch: WorkDriverLaunchFilter) -> Self {
+        Self {
+            workspace,
+            matches_launch,
+        }
+    }
+
+    fn admits(&self, ctx: &OpContext, jobs: &JobStore, record: &StoredJob) -> bool {
+        let Some(principal) = ctx.service::<Principal>() else {
+            return false;
+        };
+        ctx.sandbox().workspace() == &self.workspace
+            && principal.kind() == PrincipalKind::Human
+            && matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == principal.id())
+            && (self.matches_launch)(jobs, &record.job.id)
+    }
+}
+
+// Direct jobs can also have deterministic proposal IDs. Only the durable
+// launch sidecars distinguish these from jobs prepared by a local host.
+fn launch_visible(ctx: &OpContext, jobs: &JobStore, record: &StoredJob) -> bool {
+    match jobs.has_work_driver_launch_metadata(&record.job.id) {
+        Ok(false) => true,
+        Ok(true) => ctx
+            .service::<Arc<WorkDriverLaunchScope>>()
+            .is_some_and(|scope| scope.admits(ctx, jobs, record)),
+        Err(_) => false,
+    }
+}
+
 // ── Caller service ───────────────────────────────────────────────────────────
 
 /// The calling orchestrator's `[work_driver]` settings, put into the
@@ -2148,6 +2193,11 @@ fn load_driver_job(
     if !is_work_driver_job(&record) {
         return Err(OpError::InvalidArguments(format!(
             "job `{raw}` is not a work_driver job"
+        )));
+    }
+    if record.job.id != work_id || !launch_visible(ctx, jobs, &record) {
+        return Err(OpError::InvalidArguments(format!(
+            "unknown work_driver job `{raw}`"
         )));
     }
     Ok(record)

@@ -56,6 +56,11 @@ const APPROVALS_KIND: &str = "approvals";
 const WORK_DRIVER_DECLINES_KIND: &str = "work-driver-declines";
 const MAX_WORK_DRIVER_DECLINES: usize = 64;
 
+/// Immutable canonical workspace binding written before detached admission.
+pub const WORK_DRIVER_LAUNCHES: &str = "work-driver-launches";
+/// Optional Personal UIA route paired with a detached workspace binding.
+pub const WORK_DRIVER_PERSONAL_ROUTES: &str = "work-driver-personal-routes";
+
 /// Reason recorded when an explicit [`JobStore::reclaim`] exhausts the retry
 /// budget (unchanged wire text).
 const RECLAIM_EXHAUSTED_REASON: &str = "job reclaimed and retry budget is exhausted";
@@ -357,6 +362,25 @@ impl JobStore {
         drop(declines.drain(..overflow));
         let bytes = serde_json::to_vec(&declines)?;
         store.write_sidecar_checked(WORK_DRIVER_DECLINES_KIND, &scope, &bytes, || Ok(()))
+    }
+
+    /// Checks whether an admitted WorkDriver job needs host launch validation.
+    /// Either sidecar requires the check, including a partial preparation. The
+    /// host alone can validate the binding. This returns no route data.
+    ///
+    /// # Errors
+    /// Unsafe IDs, unavailable stores or unreadable sidecars.
+    pub fn has_work_driver_launch_metadata(&self, work_id: &WorkId) -> SessionStoreResult<bool> {
+        let id = validate_id(work_id.as_str())?;
+        let store = self
+            .existing_store()?
+            .ok_or_else(|| SessionStoreError::JobNotFound {
+                work_id: work_id.clone(),
+            })?;
+        Ok(store.read_sidecar(WORK_DRIVER_LAUNCHES, id)?.is_some()
+            || store
+                .read_sidecar(WORK_DRIVER_PERSONAL_ROUTES, id)?
+                .is_some())
     }
 
     /// Reads a WorkDriver checkpoint for observation, without claiming it.
