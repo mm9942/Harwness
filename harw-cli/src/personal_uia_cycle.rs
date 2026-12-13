@@ -716,7 +716,6 @@ fn unavailable() -> HostError {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use clap::Parser as _;
 
     #[test]

@@ -1078,12 +1078,7 @@ mod tests {
         if let Some(home) = &home {
             services.insert(Arc::clone(home));
         }
-        services.insert(Principal::trusted_ingress(
-            PrincipalKind::Model,
-            "model:explorer",
-            IngressSurface::Cli,
-            PermissionTier::Operator,
-        ));
+        services.insert(model_principal());
         let op_ctx = OpContext::new(SessionId::new(), TurnId::new(), sandbox, services);
         let op_ctx = match tenant {
             Some(tenant) => op_ctx.with_tenant(TenantId::from_str(tenant)),

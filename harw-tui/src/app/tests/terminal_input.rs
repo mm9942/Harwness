@@ -3,7 +3,6 @@
 use std::{future::Future, pin::Pin, task::Poll};
 
 use crossterm::event::Event;
-use harw_session_remote::terminal::TerminalSize;
 use tokio::sync::{mpsc, oneshot};
 
 use super::*;

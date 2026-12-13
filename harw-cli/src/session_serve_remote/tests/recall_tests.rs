@@ -624,7 +624,7 @@ async fn exercise_ingress(
             .history(&current, revision, None, limit, &cancel)
             .await?;
         assert!(!b_page.can_submit);
-        assert!(b_page.messages == peer_page.messages);
+        assert!(b_page.history.messages == peer_page.messages);
 
         let a_scope = a_presentation.receipt_recovery_scope()?;
         let b_scope = b_presentation.receipt_recovery_scope()?;
