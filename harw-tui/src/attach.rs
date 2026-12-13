@@ -27,7 +27,7 @@ use harw_protocol::{
     SessionEvent, SessionFrame, SessionPort, StreamProfile, ToolCallResult, TurnEvent, TurnItem,
 };
 use harw_tool_plan::ask_user::{self, AskUserArgs};
-use harw_types::{ApprovalId, ReviewDecision, SessionId};
+use harw_types::{ApprovalId, ItemId, ReviewDecision, SessionId};
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 
@@ -308,14 +308,20 @@ fn text_of(parts: &[ContentPart]) -> String {
         .join("\n")
 }
 
+// Keep one attach tail of printed notice IDs across lag recovery and managed
+// reconnect. A live item and its durable replay can have different cursors.
+type RecentNotices = VecDeque<(SessionId, ItemId)>;
+
 fn render_turn(
     event: &TurnEvent,
+    recipient: &SessionId,
     origin: Option<&str>,
+    notices: &mut RecentNotices,
     out: &mut dyn Write,
 ) -> Result<(), AttachError> {
     let tag = origin.map(|role| format!("[{role}] ")).unwrap_or_default();
     match event {
-        TurnEvent::ItemAdded { item, .. } => match item {
+        TurnEvent::ItemAdded { turn_id, item } => match item {
             TurnItem::UserMessage(m) => render_cell(
                 &UserHistoryCell {
                     text: text_of(&m.content),
@@ -354,9 +360,17 @@ fn render_turn(
                 writeln!(out, "{tag}  -> {status} ({} ms)", result.duration_ms)?;
             }
             TurnItem::BackgroundResult(item) => {
-                if item.result.is_valid() {
+                if &item.turn == turn_id && item.result.valid_for(recipient) {
+                    let key = (recipient.clone(), item.result.id().clone());
+                    if notices.contains(&key) {
+                        return Ok(());
+                    }
                     let text = crate::sanitize::sanitize_display(item.result.body());
                     writeln!(out, "{tag}{}", text)?;
+                    if notices.len() >= DEFAULT_TAIL_ITEMS as usize {
+                        notices.pop_front();
+                    }
+                    notices.push_back(key);
                 }
             }
             TurnItem::Error(e) => {
@@ -454,6 +468,7 @@ struct View<'a> {
     can_steer: bool,
     can_approve: bool,
     pending: VecDeque<ApprovalRequest>,
+    notices: RecentNotices,
     counter: u64,
     #[cfg(all(unix, feature = "onion-operator-command"))]
     commands: Option<Workspace>,
@@ -471,9 +486,19 @@ impl View<'_> {
             self.head = env.cursor;
         }
         match &env.frame {
-            SessionFrame::Turn(event) => render_turn(event, None, self.out)?,
-            SessionFrame::Child { role, event, .. } => {
-                render_turn(event, Some(role.as_str()), self.out)?;
+            SessionFrame::Turn(event) => {
+                render_turn(event, &self.session, None, &mut self.notices, self.out)?;
+            }
+            SessionFrame::Child {
+                agent, role, event, ..
+            } => {
+                render_turn(
+                    event,
+                    agent,
+                    Some(role.as_str()),
+                    &mut self.notices,
+                    self.out,
+                )?;
             }
             SessionFrame::Session(SessionEvent::SessionError { message, .. }) => {
                 writeln!(
@@ -833,6 +858,7 @@ async fn attach_loop_inner(
         can_steer: ack.granted.steer,
         can_approve: ack.granted.approve,
         pending: VecDeque::new(),
+        notices: RecentNotices::new(),
         counter: 0,
         #[cfg(all(unix, feature = "onion-operator-command"))]
         commands,
@@ -1061,6 +1087,72 @@ mod tests {
     use harw_protocol::{ClientCaps, HostedState, PortFuture};
 
     use super::*;
+
+    fn notice_event(
+        recipient: &SessionId,
+        id: &ItemId,
+        body: &str,
+    ) -> Result<TurnEvent, AttachError> {
+        use harw_protocol::items::BackgroundResultItem;
+        use harw_types::TurnId;
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+
+        let turn = TurnId::new();
+        let result = BackgroundResult::capture_with_id(
+            id.clone(),
+            recipient.clone(),
+            BackgroundSource::OperatorShell {
+                request: id.clone(),
+            },
+            body.into(),
+        )
+        .ok_or_else(|| AttachError::Output("invalid fixture".into()))?;
+        Ok(TurnEvent::ItemAdded {
+            turn_id: turn.clone(),
+            item: TurnItem::BackgroundResult(BackgroundResultItem { turn, result }),
+        })
+    }
+
+    #[test]
+    fn line_attach_only_prints_a_notice_for_its_recipient_and_turn() -> Result<(), AttachError> {
+        let recipient = SessionId::new();
+        let event = notice_event(&recipient, &ItemId::new(), "worker result")?;
+        let mut wrong = event.clone();
+        if let TurnEvent::ItemAdded { turn_id, .. } = &mut wrong {
+            *turn_id = harw_types::TurnId::new();
+        }
+        let mut notices = RecentNotices::new();
+        let mut out = Vec::new();
+        render_turn(&event, &SessionId::new(), None, &mut notices, &mut out)?;
+        render_turn(&wrong, &recipient, None, &mut notices, &mut out)?;
+        assert!(out.is_empty());
+        assert!(notices.is_empty());
+        render_turn(&event, &recipient, Some("worker"), &mut notices, &mut out)?;
+        assert_eq!(out, b"[worker] worker result\n");
+        Ok(())
+    }
+
+    #[test]
+    fn line_notice_window_evicts_only_the_oldest_identity() -> Result<(), AttachError> {
+        let recipient = SessionId::new();
+        let mut notices = RecentNotices::new();
+        let mut out = Vec::new();
+        let oldest = ItemId::new();
+        let first = notice_event(&recipient, &oldest, "same text")?;
+        render_turn(&first, &recipient, None, &mut notices, &mut out)?;
+        for _ in 0..DEFAULT_TAIL_ITEMS {
+            let event = notice_event(&recipient, &ItemId::new(), "same text")?;
+            render_turn(&event, &recipient, None, &mut notices, &mut out)?;
+            render_turn(&event, &recipient, None, &mut notices, &mut out)?;
+        }
+        assert_eq!(notices.len(), DEFAULT_TAIL_ITEMS as usize);
+        assert!(!notices.contains(&(recipient, oldest)));
+        assert_eq!(
+            out.len(),
+            (DEFAULT_TAIL_ITEMS as usize + 1) * b"same text\n".len()
+        );
+        Ok(())
+    }
 
     fn summary(id: &str) -> SessionSummary {
         SessionSummary {
@@ -1320,6 +1412,88 @@ mod tests {
         });
         let (result, _) = drive(fake, Some("s1"), &[]).await;
         assert!(matches!(result, Err(AttachError::Revoked)));
+    }
+
+    #[tokio::test]
+    async fn managed_reattach_keeps_answers_and_deduplicates_notices_across_cursors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use harw_protocol::items::AssistantMessageItem;
+
+        let session = SessionId::new();
+        let child = SessionId::new();
+        let id = ItemId::new();
+        let notice = notice_event(&session, &id, "root notice")?;
+        let envelope = |durable, frame| FrameEnvelope {
+            session_id: session.clone(),
+            cursor: Cursor {
+                durable,
+                ..Cursor::default()
+            },
+            frame,
+        };
+        let predecessor = Arc::new(Fake {
+            frames: Mutex::new(vec![envelope(1, SessionFrame::Turn(notice.clone()))]),
+            stream_error: Some(PortError::Transport("retired".into())),
+            ..Fake::default()
+        });
+        let child_frame = SessionFrame::Child {
+            event: notice_event(&child, &id, "child notice")?,
+            agent: child,
+            parent: Some(session.clone()),
+            role: "worker".into(),
+        };
+        let answer = SessionFrame::Turn(TurnEvent::ItemAdded {
+            turn_id: harw_types::TurnId::new(),
+            item: TurnItem::AssistantMessage(AssistantMessageItem {
+                id: ItemId::new(),
+                content: vec![ContentPart::Text {
+                    text: "ordinary answer".into(),
+                }],
+                phase: Some(harw_types::MessagePhase::FinalAnswer),
+            }),
+        });
+        let successor = Arc::new(Fake {
+            frames: Mutex::new(vec![
+                envelope(2, SessionFrame::Turn(notice)),
+                envelope(2, answer),
+                envelope(3, child_frame.clone()),
+                envelope(4, child_frame),
+                envelope(5, SessionFrame::Revoked),
+            ]),
+            ..Fake::default()
+        });
+        let reconnect = AttachReconnect::new(4, move |previous| {
+            assert_eq!(previous, 4);
+            let port = Arc::clone(&successor) as Arc<dyn SessionPort>;
+            Box::pin(async move { Ok(Some((port, 5))) })
+        });
+        let (_tx, lines) = mpsc::unbounded_channel();
+        let input = AttachInput {
+            lines,
+            advance: None,
+            reconnect: Some(reconnect),
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        let mut out = Vec::new();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            attach_loop_inner(
+                predecessor,
+                Some(session),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                None,
+            ),
+        )
+        .await?;
+        assert!(matches!(result, Err(AttachError::Revoked)));
+        let output = String::from_utf8_lossy(&out);
+        assert_eq!(output.matches("root notice").count(), 1);
+        assert_eq!(output.matches("child notice").count(), 1);
+        assert_eq!(output.matches("ordinary answer").count(), 1);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1594,6 +1768,7 @@ mod tests {
             can_steer: true,
             can_approve: true,
             pending: VecDeque::new(),
+            notices: RecentNotices::new(),
             counter: 0,
             #[cfg(all(unix, feature = "onion-operator-command"))]
             commands: None,

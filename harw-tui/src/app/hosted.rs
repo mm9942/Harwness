@@ -2,6 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use harw_protocol::items::BackgroundResultItem;
 use harw_protocol::session_wire::{
     ApprovalRespondParams, CatalogLive, ClientCaps, HostedState, SessionSummary,
 };
@@ -174,7 +175,7 @@ struct View {
     caps: ClientCaps,
     active: Option<TurnId>,
     turns: TurnEventState,
-    items: HashSet<ItemId>,
+    items: HashSet<(SessionId, ItemId)>,
     completed_tools: HashSet<harw_types::ToolCallId>,
     usages: HashSet<TurnId>,
     approvals: VecDeque<ApprovalRequest>,
@@ -534,6 +535,14 @@ impl View {
                 role,
                 event,
             } => {
+                if let TurnEvent::ItemAdded {
+                    turn_id,
+                    item: TurnItem::BackgroundResult(notice),
+                } = &event
+                    && !self.accept_notice(&agent, turn_id, notice)
+                {
+                    return;
+                }
                 app.child_stream
                     .apply(&agent, parent.as_ref(), &role, &event);
                 app.absorb_child_stream_handles();
@@ -629,14 +638,42 @@ impl View {
         }
     }
 
+    fn accept_notice(
+        &mut self,
+        recipient: &SessionId,
+        turn: &TurnId,
+        notice: &BackgroundResultItem,
+    ) -> bool {
+        // Validate against the enclosing event before reserving the ID. A
+        // replay can belong to an older turn while an approval is pending.
+        &notice.turn == turn
+            && notice.result.valid_for(recipient)
+            && self
+                .items
+                .insert((recipient.clone(), notice.result.id().clone()))
+    }
+
     fn item(&mut self, app: &mut ChatApp, turn_id: TurnId, item: TurnItem) {
         match item {
-            TurnItem::UserMessage(message) if self.items.insert(message.id.clone()) => {
+            TurnItem::UserMessage(message)
+                if self
+                    .items
+                    .insert((app.session_id().clone(), message.id.clone())) =>
+            {
                 app.push_line(Role::User, visible_message_text(&message.content));
             }
-            TurnItem::AssistantMessage(message) if self.items.insert(message.id.clone()) => {
+            TurnItem::AssistantMessage(message)
+                if self
+                    .items
+                    .insert((app.session_id().clone(), message.id.clone())) =>
+            {
                 app.clear_live_stream();
                 app.push_line(Role::Assistant, visible_message_text(&message.content));
+            }
+            TurnItem::BackgroundResult(notice)
+                if self.accept_notice(app.session_id(), &turn_id, &notice) =>
+            {
+                app.push_background_result(&notice.result);
             }
             TurnItem::ToolCall(call)
                 if !self.turns.pending_tool_cells.contains_key(&call.call_id) =>
@@ -665,7 +702,7 @@ impl View {
                     },
                 );
             }
-            TurnItem::Reasoning(_) | TurnItem::Error(_) | TurnItem::BackgroundResult(_) => {
+            TurnItem::Reasoning(_) | TurnItem::Error(_) => {
                 handle_turn_event(app, &mut self.turns, TurnEvent::ItemAdded { turn_id, item });
             }
             _ => {}
@@ -1270,8 +1307,174 @@ fn auxiliary_pane_open(app: &ChatApp) -> bool {
 #[cfg(test)]
 mod tests {
     use harw_protocol::items::AssistantMessageItem;
+    use harw_types::background_result::{BackgroundResult, BackgroundSource};
 
     use super::*;
+    use crate::test_support::{TestError, TestResult};
+
+    fn notice(
+        recipient: &SessionId,
+        turn: &TurnId,
+        id: &ItemId,
+        text: &str,
+    ) -> TestResult<TurnEvent> {
+        let result = BackgroundResult::capture_with_id(
+            id.clone(),
+            recipient.clone(),
+            BackgroundSource::OperatorShell {
+                request: id.clone(),
+            },
+            text.to_owned(),
+        )
+        .ok_or(TestError::Missing("background result"))?;
+        Ok(TurnEvent::ItemAdded {
+            turn_id: turn.clone(),
+            item: TurnItem::BackgroundResult(BackgroundResultItem {
+                turn: turn.clone(),
+                result,
+            }),
+        })
+    }
+
+    #[test]
+    fn notice_replay_and_live_share_one_row_without_disturbing_approval_or_answer() -> TestResult {
+        for replay_first in [true, false] {
+            let mut view = View::new("worker".into(), Visit::new());
+            view.caps = ClientCaps::OPERATE;
+            let mut app = ChatApp::hosted(SessionId::new(), view.title());
+            let turn = TurnId::new();
+            let event = notice(app.session_id(), &turn, &ItemId::new(), "worker result")?;
+            if replay_first {
+                view.active = Some(TurnId::new());
+                view.frame(&mut app, SessionFrame::Turn(event.clone()));
+                assert_eq!(app.cells.len(), 1);
+            }
+            view.active = Some(turn.clone());
+            view.frame(&mut app, SessionFrame::Turn(event.clone()));
+            let answer = TurnEvent::ItemAdded {
+                turn_id: turn.clone(),
+                item: TurnItem::AssistantMessage(AssistantMessageItem {
+                    id: ItemId::new(),
+                    content: vec![ContentPart::Text {
+                        text: "answer".into(),
+                    }],
+                    phase: Some(harw_types::MessagePhase::FinalAnswer),
+                }),
+            };
+            view.turn(&mut app, answer.clone());
+            view.turn(
+                &mut app,
+                TurnEvent::TurnCompleted {
+                    turn_id: turn,
+                    usage: None,
+                },
+            );
+
+            let now = jiff::Timestamp::now();
+            let request = ApprovalRequest {
+                id: ApprovalId::new(),
+                work_id: harw_types::WorkId::new(),
+                kind: ApprovalKind::DynamicTool {
+                    turn_id: TurnId::new(),
+                    tool_name: "fs.read".into(),
+                    arguments: serde_json::json!({ "path": "notes" }),
+                },
+                summary: "Review read".into(),
+                risk: harw_types::RiskLevel::Medium,
+                requested_at: now,
+                timeout_at: ApprovalRequest::default_timeout_at(now),
+                decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+            };
+            view.active = Some(request.kind.turn_id().clone());
+            let id = request.id.clone();
+            view.frame(&mut app, SessionFrame::ApprovalRequested(request));
+            if !replay_first {
+                view.frame(&mut app, SessionFrame::Turn(event));
+            }
+            view.turn(&mut app, answer);
+            assert_eq!(view.approvals.front().map(|r| &r.id), Some(&id));
+            assert!(app.pending_approval_dialog.is_some());
+            assert_eq!(app.cells.len(), 2);
+            assert_eq!(
+                app.export_entries,
+                [
+                    ExportEntry::Notice("worker result".into()),
+                    ExportEntry::Assistant("answer".into())
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_recipient_and_turn_do_not_reserve_an_id_or_enter_history() -> TestResult {
+        let mut view = View::new("worker".into(), Visit::new());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let turn = TurnId::new();
+        let id = ItemId::new();
+        let foreign = notice(&SessionId::new(), &turn, &id, "wrong recipient")?;
+        view.turn(&mut app, foreign);
+        let mut wrong = notice(app.session_id(), &turn, &id, "wrong turn")?;
+        if let TurnEvent::ItemAdded { turn_id, .. } = &mut wrong {
+            *turn_id = TurnId::new();
+        }
+        view.turn(&mut app, wrong);
+        assert!(app.cells.is_empty());
+        assert!(app.export_entries.is_empty());
+        assert!(view.items.is_empty());
+
+        for distinct in [id, ItemId::new()] {
+            let valid = notice(app.session_id(), &turn, &distinct, "same text")?;
+            view.turn(&mut app, valid);
+        }
+        assert_eq!(app.cells.len(), 2);
+        assert_eq!(
+            app.export_entries,
+            vec![ExportEntry::Notice("same text".into()); 2]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn child_notice_is_bound_to_the_agent_and_does_not_consume_a_root_id() -> TestResult {
+        let mut view = View::new("worker".into(), Visit::new());
+        let root = SessionId::new();
+        let child = SessionId::new();
+        let mut app = ChatApp::hosted(root.clone(), view.title());
+        app.child_stream
+            .set_mode(crate::child_stream::ChildStreamMode::All);
+        let block = app
+            .child_stream
+            .attach_root_child(child.as_str(), "worker")
+            .ok_or(TestError::Missing("child block"))?;
+        let turn = TurnId::new();
+        let id = ItemId::new();
+        let root_notice = notice(&root, &turn, &id, "root only")?;
+        let child_notice = notice(&child, &turn, &id, "child only")?;
+        for event in [root_notice.clone(), child_notice.clone(), child_notice] {
+            view.frame(
+                &mut app,
+                SessionFrame::Child {
+                    agent: child.clone(),
+                    parent: Some(root.clone()),
+                    role: "worker".into(),
+                    event,
+                },
+            );
+        }
+        let lines = block
+            .lock()
+            .map_err(|_| TestError::Unexpected("child block lock poisoned".into()))?
+            .display_lines(100, style::Theme::Dark);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].to_string().contains("child only"));
+        view.turn(&mut app, root_notice);
+        assert_eq!(
+            app.export_entries,
+            [ExportEntry::Notice("root only".into())]
+        );
+        Ok(())
+    }
 
     #[test]
     fn hosted_projection_has_no_local_authority() {
