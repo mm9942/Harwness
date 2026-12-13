@@ -14,6 +14,7 @@ import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityKind
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityStatus
+import uniffi.harw_mobile_ffi.MobilePersonalUiaWorkDriverObservation
 import uniffi.harw_mobile_ffi.ServerProfile
 
 class PersonalUiaSourceTest {
@@ -93,6 +94,7 @@ class PersonalUiaSourceTest {
             updatedAt = "2026-12-13T00:00:00Z",
             verifiedCriteria = null,
             requiresOwnerAcceptance = false,
+            workDriver = MobilePersonalUiaWorkDriverObservation("a5b9c3d7e1f2", 4uL, 1uL),
         )
         assertNull(PersonalUiaActivityObservation(old, state).visible(true, renewed))
         val observed = PersonalUiaActivityObservation(renewed, state)

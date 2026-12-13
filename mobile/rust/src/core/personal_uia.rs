@@ -184,9 +184,18 @@ pub struct MobilePersonalUiaActivityStatus {
     pub updated_at: String,
     pub verified_criteria: Option<u32>,
     pub requires_owner_acceptance: bool,
+    pub work_driver: Option<MobilePersonalUiaWorkDriverObservation>,
 }
 
-/// The job identifier and revision remain private to the verified read path.
+/// Redacted correlation for a verified WorkDriver status.
+#[derive(uniffi::Record)]
+pub struct MobilePersonalUiaWorkDriverObservation {
+    pub display_code: String,
+    pub job_revision: u64,
+    pub attempt_epoch: Option<u64>,
+}
+
+/// The original job identifier and admission stay in the verified read path.
 #[derive(uniffi::Object)]
 pub struct MobilePersonalUiaActivityReference {
     #[cfg(feature = "onion")]

@@ -95,6 +95,7 @@ pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedP
 pub use core::{MobileApprovalAuthorization, MobileCore};
 pub use core::personal_uia::{
     MobilePersonalUiaActivityKind, MobilePersonalUiaActivityReference, MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState, MobilePersonalUiaActivityStatus,
+    MobilePersonalUiaWorkDriverObservation,
     MobilePersonalUiaAvailability, MobilePersonalUiaConversationPage, MobilePersonalUiaHistoryPage,
     MobilePersonalUiaMessage, MobilePersonalUiaMessageRole, MobilePersonalUiaPresentation,
     MobilePersonalUiaPendingSend, MobilePersonalUiaReceipt, MobilePersonalUiaReceiptStatus, MobilePersonalUiaRecovery,

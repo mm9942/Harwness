@@ -82,6 +82,8 @@
     <string name="personal_uia_activity_failed_read">Der Jobstatus konnte nicht geprüft werden.</string>
     <string name="personal_uia_activity_pending">Ausstehend</string>
     <string name="personal_uia_activity_work_driver_status">WorkDriver · %1$s</string>
+    <string name="personal_uia_activity_work_driver_reference">Arbeitsreferenz %1$s · Revision %2$s</string>
+    <string name="personal_uia_activity_work_driver_attempt">Versuch %1$s</string>
     <string name="personal_uia_activity_cycle_status">Intent-Cycle · %1$s</string>
     <string name="personal_uia_activity_ready">Bereit</string>
     <string name="personal_uia_activity_running">Läuft</string>

@@ -82,6 +82,8 @@
     <string name="personal_uia_activity_failed_read">Impossible de vérifier l’état du travail.</string>
     <string name="personal_uia_activity_pending">En attente</string>
     <string name="personal_uia_activity_work_driver_status">WorkDriver · %1$s</string>
+    <string name="personal_uia_activity_work_driver_reference">Référence de travail %1$s · révision %2$s</string>
+    <string name="personal_uia_activity_work_driver_attempt">Tentative %1$s</string>
     <string name="personal_uia_activity_cycle_status">Cycle d’intention · %1$s</string>
     <string name="personal_uia_activity_ready">Prêt</string>
     <string name="personal_uia_activity_running">En cours</string>

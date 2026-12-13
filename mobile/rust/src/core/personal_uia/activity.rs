@@ -2,12 +2,14 @@
 //! after a restart keeps the last accepted observation and changes only the epoch.
 
 use harw_protocol::uia::{AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest};
+use harw_types::ContentDigest;
 
 use super::{
     Arc, AssistantInstanceRef, AssistantJobState, AssistantJobStatusReply,
     AssistantJobStatusRequest, ConnectCancellation, Instant, MAX_SELECTION_BYTES, MobileError,
     MobilePersonalUiaActivityKind as Kind, MobilePersonalUiaActivityState as State,
-    MobilePersonalUiaActivityStatus as Status, Mutex, NonZeroU64, PersonalUiaReader,
+    MobilePersonalUiaActivityStatus as Status, MobilePersonalUiaWorkDriverObservation, Mutex,
+    NonZeroU64, PersonalUiaReader,
     activity_status_progresses, parse_activity_reference, refresh_personal_instance, unavailable,
 };
 
@@ -134,7 +136,7 @@ impl ScopedActivity {
                     .await
                     .map_err(MobileError::from)?;
                 reply.validate_for(request).map_err(|_| unavailable())?;
-                let status = project(Kind::WorkDriver, reply.state, reply.updated_at.to_string());
+                let status = project_work_driver(&reply);
                 remember(last, reply, |previous, next| next.follows(previous))?;
                 Ok(status)
             }
@@ -168,6 +170,25 @@ fn remember<R>(
     Ok(())
 }
 
+fn project_work_driver(reply: &AssistantWorkDriverStatusReply) -> Status {
+    // This display code is stable across reauthorization and separate viewers.
+    // It is not the raw job ID or the admission proof and is never read back.
+    let mut scoped = b"harw.personal-uia.work-driver-display/v1\0".to_vec();
+    scoped.extend_from_slice(reply.request.admission.as_bytes());
+    let display_code = ContentDigest::of(&scoped)
+        .to_string()
+        .chars()
+        .take(12)
+        .collect();
+    let mut status = project(Kind::WorkDriver, reply.state, reply.updated_at.to_string());
+    status.work_driver = Some(MobilePersonalUiaWorkDriverObservation {
+        display_code,
+        job_revision: reply.job_revision,
+        attempt_epoch: (reply.attempt_epoch != 0).then_some(reply.attempt_epoch),
+    });
+    status
+}
+
 fn project(kind: Kind, state: AssistantJobState, updated_at: String) -> Status {
     Status {
         kind,
@@ -185,6 +206,7 @@ fn project(kind: Kind, state: AssistantJobState, updated_at: String) -> Status {
         updated_at,
         verified_criteria: None,
         requires_owner_acceptance: false,
+        work_driver: None,
     }
 }
 
@@ -192,6 +214,64 @@ fn project(kind: Kind, state: AssistantJobState, updated_at: String) -> Status {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn work_driver_display_correlation_is_redacted_and_stable_across_epochs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wire = json!({
+            "instance": {
+                "key": { "scope": {
+                    "issuer": "issuer", "issuer_key_fingerprint": vec![1; 32],
+                    "tenant": "tenant", "user_id": "owner"
+                }, "instance_id": "named" },
+                "coordinator": { "node": "coordinator", "key_fingerprint": vec![2; 32], "epoch": 4 }
+            },
+            "config_revision": 1, "work_id": "sensitive-fixture-work-id", "version": 1,
+            "admission": "42".repeat(32),
+        });
+        let mut reply = AssistantWorkDriverStatusReply {
+            request: serde_json::from_value(wire)?,
+            job_revision: 0,
+            attempt_epoch: 0,
+            state: AssistantJobState::Ready,
+            updated_at: serde_json::from_value(json!("2026-04-04T00:00:00Z"))?,
+        };
+        let ready = project_work_driver(&reply)
+            .work_driver
+            .ok_or("missing WorkDriver details")?;
+        assert_eq!(ready.display_code.len(), 12);
+        assert!(
+            ready
+                .display_code
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        );
+        assert_ne!(ready.display_code, reply.request.work_id.as_str());
+        assert_ne!(
+            ready.display_code,
+            &reply.request.admission.to_string()[..12]
+        );
+        assert_eq!(ready.attempt_epoch, None);
+
+        reply.request.instance.coordinator.epoch =
+            NonZeroU64::new(5).ok_or("invalid fixture epoch")?;
+        reply.job_revision = 2;
+        reply.attempt_epoch = 1;
+        reply.state = AssistantJobState::Running;
+        let running = project_work_driver(&reply)
+            .work_driver
+            .ok_or("missing WorkDriver details")?;
+        assert_eq!(running.display_code, ready.display_code);
+        assert_eq!(running.job_revision, 2);
+        assert_eq!(running.attempt_epoch, Some(1));
+
+        reply.request.admission = ContentDigest::of(b"separate fixture admission");
+        let other = project_work_driver(&reply)
+            .work_driver
+            .ok_or("missing WorkDriver details")?;
+        assert_ne!(other.display_code, running.display_code);
+        Ok(())
+    }
 
     #[test]
     fn work_driver_reauthorization_keeps_the_same_job_and_highest_observation()

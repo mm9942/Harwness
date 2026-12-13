@@ -185,6 +185,12 @@ private fun ActivityStatusText(observed: MobilePersonalUiaActivityStatus) {
         MobilePersonalUiaActivityKind.WORK_DRIVER -> R.string.personal_uia_activity_work_driver_status
     }
     Text(stringResource(source, stringResource(label)))
+    observed.workDriver?.let { work ->
+        Text(stringResource(R.string.personal_uia_activity_work_driver_reference, work.displayCode, work.jobRevision.toString()))
+        work.attemptEpoch?.let { attempt ->
+            Text(stringResource(R.string.personal_uia_activity_work_driver_attempt, attempt.toString()))
+        }
+    }
     Text(stringResource(R.string.personal_uia_activity_updated, observed.updatedAt))
     observed.verifiedCriteria?.let { count ->
         Text(stringResource(R.string.personal_uia_activity_verified_criteria, count.toLong()))
