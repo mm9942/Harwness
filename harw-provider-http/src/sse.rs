@@ -9,6 +9,8 @@
 use harw_core::{ModelError, ModelStreamEvent, StreamSink};
 use harw_types::TokenUsage;
 use serde_json::{Map, Value};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Obergrenze eines einzelnen SSE-Events (Schutz gegen endlose Zeilen).
 pub(crate) const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
@@ -98,7 +100,7 @@ pub(crate) async fn read_sse(
     idle_timeout: Option<std::time::Duration>,
     mut on_frame: impl FnMut(SseFrame) -> Result<bool, ModelError>,
 ) -> Result<(), ModelError> {
-    read_sse_controlled(response, idle_timeout, |frame| {
+    read_sse_controlled(response, idle_timeout.map(SseIdle::Chunk), |frame| {
         Ok(if on_frame(frame)? {
             SseControl::Finish
         } else {
@@ -108,20 +110,89 @@ pub(crate) async fn read_sse(
     .await
 }
 
-pub(crate) enum SseControl {
+pub(crate) async fn read_chat_stream(
+    response: reqwest::Response,
+    idle_timeout: Duration,
+    accumulator: &mut ChatStreamAccumulator,
+    sink: &StreamSink,
+) -> Result<(), ModelError> {
+    let idle = SseIdle::Chat {
+        limit: idle_timeout,
+        last_progress: Instant::now(),
+    };
+    read_sse_controlled(response, Some(idle), |frame| {
+        accumulator.push_controlled(&frame, Some(sink))
+    })
+    .await
+}
+
+// Only Chat Completions uses decoded progress. Other SSE transports retain
+// their existing per-chunk timeout, including the unlimited mode.
+enum SseIdle {
+    Chunk(Duration),
+    Chat {
+        limit: Duration,
+        last_progress: Instant,
+    },
+}
+
+impl SseIdle {
+    fn remaining(&self, now: Instant) -> Result<Duration, ModelError> {
+        match self {
+            Self::Chunk(limit) => Ok(*limit),
+            Self::Chat {
+                limit,
+                last_progress,
+            } => limit
+                .checked_sub(now.saturating_duration_since(*last_progress))
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| self.expired()),
+        }
+    }
+
+    fn observe(&mut self, control: SseControl, now: Instant) {
+        if let Self::Chat { last_progress, .. } = self
+            && control == SseControl::Progress
+        {
+            *last_progress = now;
+        }
+    }
+
+    fn expired(&self) -> ModelError {
+        match self {
+            Self::Chunk(limit) => ModelError::Timeout {
+                message: format!(
+                    "provider stream was idle for {} s (stream_idle_timeout_secs)",
+                    limit.as_secs()
+                ),
+            },
+            // The provider accepted the request. A retryable timeout could
+            // submit it again. The caller retains any visible prefix instead.
+            Self::Chat { limit, .. } => ModelError::Truncated {
+                message: format!(
+                    "chat stream made no progress for {} s (stream_idle_timeout_secs)",
+                    limit.as_secs()
+                ),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SseControl {
     Continue,
+    Progress,
     Finish,
     /// The output is complete. Briefly allow final usage before closing.
     DrainUsage,
 }
 
-pub(crate) async fn read_sse_controlled(
+async fn read_sse_controlled(
     mut response: reqwest::Response,
-    idle_timeout: Option<std::time::Duration>,
+    mut idle: Option<SseIdle>,
     mut on_frame: impl FnMut(SseFrame) -> Result<SseControl, ModelError>,
 ) -> Result<(), ModelError> {
-    use std::time::Duration;
-    use tokio::time::{Instant, timeout, timeout_at};
+    use tokio::time::{timeout, timeout_at};
 
     const TRAILING_USAGE_GRACE: Duration = Duration::from_secs(1);
 
@@ -137,18 +208,15 @@ pub(crate) async fn read_sse_controlled(
                 Ok(next) => next,
                 Err(_) => return Ok(()),
             }
-        } else if let Some(idle) = idle_timeout {
-            match timeout(idle, response.chunk()).await {
-                Ok(next) => next,
-                Err(_) => {
-                    return Err(ModelError::Timeout {
-                        message: format!(
-                            "provider stream was idle for {} s (stream_idle_timeout_secs)",
-                            idle.as_secs()
-                        ),
-                    });
-                }
-            }
+        } else if let Some(idle) = &idle {
+            // Tokio may return an immediately ready chunk even when the clock
+            // has expired. Check the budget on each pass through a busy stream.
+            let wait = idle.remaining(Instant::now())?;
+            let next = timeout(wait, response.chunk())
+                .await
+                .map_err(|_| idle.expired())?;
+            let _ = idle.remaining(Instant::now())?;
+            next
         } else {
             response.chunk().await
         };
@@ -158,8 +226,12 @@ pub(crate) async fn read_sse_controlled(
             break;
         };
         for frame in decoder.push(&chunk)? {
-            match on_frame(frame)? {
-                SseControl::Continue => {}
+            let control = on_frame(frame)?;
+            if let Some(idle) = &mut idle {
+                idle.observe(control, Instant::now());
+            }
+            match control {
+                SseControl::Continue | SseControl::Progress => {}
                 SseControl::Finish => return Ok(()),
                 SseControl::DrainUsage => {
                     drain_deadline.get_or_insert_with(|| Instant::now() + TRAILING_USAGE_GRACE);
@@ -699,26 +771,32 @@ pub(crate) struct ChatStreamAccumulator {
     finish_reason: Option<Value>,
     stream_failure: Option<harw_core::model::StopReason>,
     usage: Option<Value>,
+    usage_high_water: [u64; 6],
     done: bool,
     /// Runde 7, Teil L7: Live-Filter für `<think>`/Tool-Call-Marker.
     live: LiveTextFilter,
 }
 
 impl ChatStreamAccumulator {
-    /// Verarbeitet einen Frame; `Ok(true)` bei `[DONE]`.
-    pub(crate) fn push(
+    #[cfg(test)]
+    fn push(&mut self, frame: &SseFrame, sink: Option<&StreamSink>) -> Result<bool, ModelError> {
+        Ok(self.push_controlled(frame, sink)? == SseControl::Finish)
+    }
+
+    fn push_controlled(
         &mut self,
         frame: &SseFrame,
         sink: Option<&StreamSink>,
-    ) -> Result<bool, ModelError> {
+    ) -> Result<SseControl, ModelError> {
         let data = frame.data.trim();
-        if data.is_empty() {
-            return Ok(false);
+        if data.is_empty() || data.eq_ignore_ascii_case("ping") || data.eq_ignore_ascii_case("pong")
+        {
+            return Ok(SseControl::Continue);
         }
         if data == "[DONE]" {
             self.done = true;
             emit_live(sink, self.live.flush());
-            return Ok(true);
+            return Ok(SseControl::Finish);
         }
         let chunk: Value = serde_json::from_str(data)?;
         if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
@@ -730,32 +808,50 @@ impl ChatStreamAccumulator {
                 Some(code) => StopReason::Other(code.to_owned()),
                 None => StopReason::IncompleteUnknown,
             });
-            return Ok(true);
+            return Ok(SseControl::Finish);
         }
         if self.id.is_none() {
             self.id = chunk.get("id").cloned();
             self.model = chunk.get("model").cloned();
         }
+        let mut progress = false;
         if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
             self.usage = Some(usage.clone());
-            emit(
-                sink,
-                ModelStreamEvent::Usage(crate::extract_openai_usage(
-                    &serde_json::json!({ "usage": usage }),
-                    crate::Transport::Chat,
-                )),
-            );
+            let tokens = crate::extract_openai_usage(&chunk, crate::Transport::Chat);
+            // Empty, repeated and out-of-order counters are not new work.
+            let counts = [
+                tokens.input_tokens,
+                tokens.output_tokens,
+                tokens.reasoning_tokens.unwrap_or(0),
+                tokens.cached_tokens.unwrap_or(0),
+                tokens.cache_write_tokens.unwrap_or(0),
+                usage
+                    .get("total_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            ];
+            for (high, count) in self.usage_high_water.iter_mut().zip(counts) {
+                if count > *high {
+                    *high = count;
+                    progress = true;
+                }
+            }
+            emit(sink, ModelStreamEvent::Usage(tokens));
         }
-        if self.has_finish_reason() {
+        if self.finish_reason.is_some() {
             // Only usage and stream controls are processed after completion.
-            return Ok(false);
+            return Ok(SseControl::DrainUsage);
         }
         let Some(choice) = chunk
             .get("choices")
             .and_then(Value::as_array)
             .and_then(|c| c.first())
         else {
-            return Ok(false);
+            return Ok(if progress {
+                SseControl::Progress
+            } else {
+                SseControl::Continue
+            });
         };
         let finished = choice.get("finish_reason").filter(|reason| {
             reason
@@ -767,6 +863,7 @@ impl ChatStreamAccumulator {
         }
         let delta = &choice["delta"];
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
+            progress |= !text.trim().is_empty();
             self.has_content = true;
             self.content.push_str(text);
             emit_live(sink, self.live.push(text));
@@ -785,23 +882,31 @@ impl ChatStreamAccumulator {
         if let Some(fragment) = delta.get("refusal").and_then(Value::as_str) {
             let remaining =
                 crate::error::MAX_REFUSAL_DETAIL_CHARS.saturating_sub(self.refusal.chars().count());
+            progress |= remaining > 0 && !fragment.trim().is_empty();
             self.refusal.extend(fragment.chars().take(remaining));
         }
         for key in ["reasoning_content", "reasoning"] {
             if let Some(text) = delta.get(key).and_then(Value::as_str) {
+                progress |= !text.trim().is_empty();
                 self.reasoning.push_str(text);
                 emit(sink, ModelStreamEvent::ReasoningDelta(text.to_owned()));
             }
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
-                self.append_tool_call_delta(call, sink);
+                progress |= self.append_tool_call_delta(call, sink);
             }
         }
-        Ok(false)
+        Ok(if finished.is_some() {
+            SseControl::DrainUsage
+        } else if progress {
+            SseControl::Progress
+        } else {
+            SseControl::Continue
+        })
     }
 
-    fn append_tool_call_delta(&mut self, call: &Value, sink: Option<&StreamSink>) {
+    fn append_tool_call_delta(&mut self, call: &Value, sink: Option<&StreamSink>) -> bool {
         let index = call
             .get("index")
             .and_then(Value::as_u64)
@@ -819,6 +924,7 @@ impl ChatStreamAccumulator {
         }
         let entry = &mut self.tool_calls[index];
         let id = call.get("id").and_then(Value::as_str);
+        let first_id = !entry.contains_key("id") && id.is_some_and(|id| !id.trim().is_empty());
         if let Some(id) = id {
             entry.insert("id".into(), Value::String(id.to_owned()));
         }
@@ -843,10 +949,7 @@ impl ChatStreamAccumulator {
                 arguments_fragment: args.to_owned(),
             },
         );
-    }
-
-    pub(crate) fn has_finish_reason(&self) -> bool {
-        self.finish_reason.is_some()
+        first_id || name.is_some_and(|name| !name.trim().is_empty()) || !args.trim().is_empty()
     }
 
     fn visible_prefix(&self) -> String {
@@ -877,7 +980,7 @@ impl ChatStreamAccumulator {
         if self.finish_reason.is_some() || self.stream_failure.is_some() {
             return Some(self.finish());
         }
-        (!self.visible_prefix().is_empty()).then(|| {
+        (!self.visible_prefix().trim().is_empty()).then(|| {
             self.interrupted(harw_core::model::StopReason::StreamTransportInterrupted)
         })
     }
@@ -1522,6 +1625,114 @@ mod tests {
         }
         let body = completed_chat_body(acc)?;
         assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        Ok(())
+    }
+
+    #[test]
+    fn chat_heartbeats_and_empty_frames_cannot_extend_the_idle_deadline() -> TestResult {
+        let start = Instant::now();
+        let limit = Duration::from_secs(10);
+        let mut idle = SseIdle::Chat {
+            limit,
+            last_progress: start,
+        };
+        let mut acc = ChatStreamAccumulator::default();
+        let mut decoder = SseDecoder::default();
+        let noise = concat!(
+            ": heartbeat\n\nevent: ping\n\ndata: ping\n\ndata:\n\n",
+            "data: {\"type\":\"ping\"}\n\n",
+            "data: {\"choices\":[],\"usage\":{}}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" \",\"reasoning\":\"\",\"tool_calls\":[]}}]}\n\n",
+        );
+        for second in 1..10 {
+            let now = start + Duration::from_secs(second);
+            for chunk in noise.as_bytes().chunks(7) {
+                for frame in decoder.push(chunk)? {
+                    let control = acc.push_controlled(&frame, None)?;
+                    assert_eq!(control, SseControl::Continue);
+                    idle.observe(control, now);
+                }
+            }
+            assert_eq!(idle.remaining(now)?, Duration::from_secs(10 - second));
+        }
+        let error = idle
+            .remaining(start + limit)
+            .err()
+            .ok_or("chat stayed open")?;
+        assert!(!error.is_retryable());
+        assert!(matches!(error, ModelError::Truncated { .. }));
+        assert!(acc.finish_after_transport_error().is_none());
+        assert_eq!(SseIdle::Chunk(limit).remaining(start + limit)?, limit);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_progress_can_outlive_the_request_without_counting_duplicate_metadata() -> TestResult {
+        use serde_json::json;
+        use SseControl::{Continue, DrainUsage, Finish, Progress};
+
+        let limit = Duration::from_secs(10);
+        let mut now = Instant::now();
+        let mut idle = SseIdle::Chat {
+            limit,
+            last_progress: now,
+        };
+        let mut acc = ChatStreamAccumulator::default();
+        let delta = |value: Value| json!({"choices":[{"delta":value}]});
+        let tool = |call: Value| delta(json!({"tool_calls":[call]}));
+        for (value, expected) in [
+            (delta(json!({"reasoning_content":"thinking"})), Progress),
+            (delta(json!({"reasoning":"more"})), Progress),
+            (delta(json!({"content":"answer"})), Progress),
+            (tool(json!({"index":0,"id":"call"})), Progress),
+            (tool(json!({"index":0,"id":"call"})), Continue),
+            (
+                tool(json!({"index":0,"function":{"name":"read"}})),
+                Progress,
+            ),
+            (
+                tool(json!({"index":0,"function":{"arguments":"{}"}})),
+                Progress,
+            ),
+            (json!({"usage":{"completion_tokens":3}}), Progress),
+            (json!({"usage":{"completion_tokens":1}}), Continue),
+            (json!({"usage":{"completion_tokens":3}}), Continue),
+            (
+                json!({"usage":{"completion_tokens_details":{"reasoning_tokens":2}}}),
+                Progress,
+            ),
+            (
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+                DrainUsage,
+            ),
+            (json!({"usage":{"completion_tokens":8}}), DrainUsage),
+        ] {
+            now += Duration::from_secs(3);
+            let remaining = idle.remaining(now)?;
+            let frame = SseFrame {
+                event: None,
+                data: value.to_string(),
+            };
+            let control = acc.push_controlled(&frame, None)?;
+            assert_eq!(control, expected);
+            idle.observe(control, now);
+            let expected_wait = if expected == Progress {
+                limit
+            } else {
+                remaining
+            };
+            assert_eq!(idle.remaining(now)?, expected_wait);
+        }
+        let done = SseFrame {
+            event: None,
+            data: "[DONE]".into(),
+        };
+        assert_eq!(acc.push_controlled(&done, None)?, Finish);
+        let body = completed_chat_body(acc)?;
+        assert_eq!(body["choices"][0]["message"]["content"], "answer");
+        assert_eq!(body["usage"]["completion_tokens"], 8);
         Ok(())
     }
 

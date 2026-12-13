@@ -5055,18 +5055,7 @@ async fn read_native_stream(
                 return Ok(sse::NativeStreamOutcome::Completed(body));
             }
             let mut accumulator = sse::ChatStreamAccumulator::default();
-            match sse::read_sse_controlled(response, Some(idle_timeout), |frame| {
-                use sse::SseControl;
-                Ok(if accumulator.push(&frame, Some(sink))? {
-                    SseControl::Finish
-                } else if accumulator.has_finish_reason() {
-                    SseControl::DrainUsage
-                } else {
-                    SseControl::Continue
-                })
-            })
-            .await
-            {
+            match sse::read_chat_stream(response, idle_timeout, &mut accumulator, sink).await {
                 Ok(()) => Ok(accumulator.finish()),
                 Err(error @ (ModelError::Truncated { .. } | ModelError::Timeout { .. })) => {
                     accumulator.finish_after_transport_error().ok_or(error)

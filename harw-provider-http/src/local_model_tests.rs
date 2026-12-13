@@ -394,27 +394,36 @@ async fn streaming_auth_error_cannot_wait_forever_for_a_diagnostic_body() -> Tes
 }
 
 #[tokio::test]
-async fn stalled_stream_hits_idle_timeout() -> TestResult {
-    let (base_url, _requests, server) = fake_server(vec![Script {
-        parts: vec![
-            (Duration::ZERO, SSE_HEAD.as_bytes().to_vec()),
-            (Duration::ZERO, sse_delta("Hal")),
-        ],
-        hold: Duration::from_secs(2),
+async fn stalled_chat_retains_visible_text_without_replaying_the_request() -> TestResult {
+    let mut parts = vec![
+        (Duration::ZERO, SSE_HEAD.as_bytes().to_vec()),
+        (Duration::ZERO, sse_delta("Hal")),
+    ];
+    let tool = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+        "index":0, "id":"call", "function":{"name":"read","arguments":"{"}
+    }]}}]});
+    parts.push((Duration::ZERO, format!("data: {tool}\n\n").into_bytes()));
+    // A byte-based idle timeout would accept this late suffix and [DONE].
+    parts.extend((0..10).map(|_| (Duration::from_millis(100), b": heartbeat\n\n".to_vec())));
+    parts.push((Duration::ZERO, sse_delta("lo")));
+    parts.push((Duration::ZERO, b"data: [DONE]\n\n".to_vec()));
+    let (base_url, requests, server) = fake_server(vec![Script {
+        parts,
+        hold: Duration::ZERO,
     }])?;
     let mut provider = streaming_provider(&base_url)?;
     provider.stream_idle_timeout = Duration::from_millis(300);
     let (request, seen) = streaming_request();
-    let started = std::time::Instant::now();
-    let Err(error) = provider.respond(request).await else {
-        return Err(TestError::Unexpected(
-            "stalled stream must time out".to_owned(),
-        ));
-    };
-    assert!(matches!(error, ModelError::Timeout { .. }), "{error}");
-    assert!(started.elapsed() < Duration::from_millis(1_800));
+    let partial = provider
+        .respond(request)
+        .await
+        .map_err(ctx("retain partial reply"))?;
+    assert_eq!(partial.stop, StopReason::StreamTransportInterrupted);
+    assert_eq!(partial.message.as_deref(), Some("Hal"));
+    assert!(partial.tool_calls.is_empty());
     assert_eq!(seen.lock().map(|g| g.clone()).unwrap_or_default(), "Hal");
     server.join().map_err(join_error)??;
+    assert_eq!(requests.try_iter().count(), 1);
     Ok(())
 }
 
