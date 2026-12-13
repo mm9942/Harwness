@@ -328,7 +328,11 @@ fn run_overlap_fixture(
     if let Some(model) = goal_model {
         let live = overlap.take().ok_or("missing Goal fixture host")?;
         let result = (|| {
-            let visits = authhub.block_on(live.prepare(&instance, record.config_revision))?;
+            let visits = authhub.block_on(live.prepare(
+                &instance,
+                record.config_revision,
+                LiveWork::Goal,
+            ))?;
             run_goal_overlap(
                 binary.ok_or("missing detached Goal binary")?,
                 &home,
@@ -349,10 +353,12 @@ fn run_overlap_fixture(
         write_completed_turn(&state, &record, instance.clone(), &origin)?.encode_document()?
     };
     fs::write(&document, source)?;
-    // Warm both real carriers before starting the detached HTTP barrier.
+    // Warm both enrolled devices before starting the detached HTTP barrier.
     let visits = overlap
         .as_ref()
-        .map(|live| authhub.block_on(live.prepare(&instance, record.config_revision)))
+        .map(|live| {
+            authhub.block_on(live.prepare(&instance, record.config_revision, LiveWork::Cycle))
+        })
         .transpose()?;
     let mut cutover = cutover_host
         .map(|host| signed_cutover::Cutover::start(&authhub, root.path(), &remote, &origin, host))
@@ -479,12 +485,11 @@ fn run_overlap_fixture(
             assert!(requests.try_recv().is_err());
         }
         if let (Some(visits), Some(live)) = (visits, overlap.as_mut()) {
-            let pending = authhub.block_on(visits.exercise(
-                &instance,
-                record.config_revision,
-                &work,
-                &foreground,
-            ))?;
+            let selector = serde_json::from_value(admitted["activity"].clone())?;
+            assert!(
+                selector == onion_overlap::job_request(&instance, record.config_revision, &work)
+            );
+            let pending = authhub.block_on(visits.exercise(selector, &foreground))?;
             let held = jobs.get(&work)?;
             assert_eq!(held.job.state, JobState::Running);
             assert_eq!(held.lease_epoch, running.lease_epoch);
@@ -642,6 +647,8 @@ fn run_overlap_fixture(
     }
     if let Some(live) = overlap {
         let fresh = crate::personal_uia_cycle::instance(&record, records.durable_epoch()?);
+        let refreshed = onion_overlap::job_request(&fresh, record.config_revision, &work);
+        assert_eq!(observed["activity"], serde_json::to_value(&refreshed)?);
         let report = disclose_completed_cycle(
             binary.ok_or("missing detached CLI")?,
             &home,

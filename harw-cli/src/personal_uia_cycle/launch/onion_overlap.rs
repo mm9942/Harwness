@@ -11,16 +11,19 @@ use harw_node_transport::{
     SignFuture, SignerError, TranscriptWrappedSigner, TranscriptWrappedVerifier,
 };
 use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
-use harw_protocol::uia::{
-    AssistantHistoryRole, AssistantInstanceRef, AssistantJobState, AssistantJobStatusRequest,
-    AssistantSubmitOutcome, AssistantSubmitStatus,
+use harw_protocol::{
+    PortError,
+    uia::{
+        AssistantHistoryRole, AssistantInstanceRef, AssistantJobState, AssistantJobStatusReply,
+        AssistantJobStatusRequest, AssistantSubmitOutcome, AssistantSubmitStatus,
+    },
 };
 use harw_registry_defaults::ConfigAgents;
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
 use harw_session_remote::{
-    AssistantActivityConnection, AssistantConversationConnection, ConnectCancellation,
-    AssistantHistoryConnection, AssistantReceiptRecoveryScope,
-    ConnectionProfile, OnionConnectBudgets, OnionConnector,
+    AssistantActivityConnection, AssistantConversationConnection, AssistantHistoryConnection,
+    AssistantHistoryCursor, AssistantReceiptRecoveryScope, ConnectCancellation, ConnectionProfile,
+    OnionConnectBudgets, OnionConnector,
 };
 use harw_types::{ItemId, NodeId};
 
@@ -96,6 +99,8 @@ pub(super) struct ForegroundBarrier {
 
 pub(super) struct PendingForeground {
     checkpoint: Vec<u8>,
+    running: AssistantJobStatusReply,
+    before: AssistantHistoryCursor,
     user: ItemId,
     assistant: ItemId,
 }
@@ -257,10 +262,26 @@ impl LiveHost {
         Ok(reference.encode_document()?)
     }
 
+    fn observer(&self) -> TestResult<OnionConnector> {
+        let mut pins = PinnedPeers::new();
+        pins.pin_identity(&self.node.identity)?;
+        Ok(OnionConnector::with_client(
+            fixture_node(OTHER_DEVICE, 32)?,
+            Arc::new(TranscriptWrappedVerifier::new(pins)),
+            self.connector.onion_client_owner(),
+        )
+        .with_budgets(OnionConnectBudgets {
+            bootstrap: TOR_BOOTSTRAP,
+            dial: TOR_STEP,
+            node_handshake: TOR_STEP,
+        }))
+    }
+
     pub(super) async fn prepare(
         &self,
         instance: &AssistantInstanceRef,
         revision: NonZeroU64,
+        work: LiveWork,
     ) -> TestResult<LiveVisits> {
         let cancel = ConnectCancellation::new();
         let presentation = self
@@ -271,13 +292,18 @@ impl LiveHost {
         assert!(selected.instance == *instance && selected.config_revision == revision);
         let scope = presentation.receipt_recovery_scope()?;
         drop(presentation);
+        // Only the Cycle fixture grants B read-only access. Keep the
+        // original Goal fixture on its single authorized device.
+        let reader = if matches!(work, LiveWork::Cycle) {
+            self.observer()?
+        } else {
+            self.connector.clone()
+        };
         let (mut chat, activity, history) = tokio::try_join!(
             self.connector
                 .connect_assistant_conversation(&self.profile, &cancel),
-            self.connector
-                .connect_assistant_activity(&self.profile, &cancel),
-            self.connector
-                .connect_assistant_history(&self.profile, &cancel),
+            reader.connect_assistant_activity(&self.profile, &cancel),
+            reader.connect_assistant_history(&self.profile, &cancel),
         )?;
         let page = chat
             .history(instance, revision, None, NonZeroU16::MIN, &cancel)
@@ -357,7 +383,7 @@ impl LiveHost {
             assert_eq!(result.verified_criteria.get(), 1);
             assert!(result.requires_owner_acceptance);
             drop((activity, selection, receipts));
-            self.discuss_result(fresh, revision, work, expected_revision)
+            self.discuss_result(fresh, revision, &status, &pending)
                 .await
         }
         .await;
@@ -369,22 +395,24 @@ impl LiveHost {
         &self,
         fresh: &AssistantInstanceRef,
         revision: NonZeroU64,
-        work: &WorkId,
-        expected_revision: u64,
+        completed: &AssistantJobStatusReply,
+        pending: &PendingForeground,
     ) -> TestResult {
         let cancel = ConnectCancellation::new();
-        let mut pins = PinnedPeers::new();
-        pins.pin_identity(&self.node.identity)?;
-        let reader = OnionConnector::with_client(
-            fixture_node(OTHER_DEVICE, 32)?,
-            Arc::new(TranscriptWrappedVerifier::new(pins)),
-            self.connector.onion_client_owner(),
-        )
-        .with_budgets(OnionConnectBudgets {
-            bootstrap: TOR_BOOTSTRAP,
-            dial: TOR_STEP,
-            node_handshake: TOR_STEP,
-        });
+        let reader = self.observer()?;
+        let selection = reader
+            .connect_assistant_presentation(&self.profile, &cancel)
+            .await?;
+        let selected = selection.presentation(fresh, &cancel).await?;
+        assert!(selected.instance == *fresh && selected.config_revision == revision);
+        // ReadConversation allows B to see the pair, but its route/device
+        // binding cannot restore the pending request saved by A.
+        let scope = selection.receipt_recovery_scope()?;
+        assert!(matches!(
+            scope.restore_after_reselection(fresh, revision, &pending.checkpoint),
+            Err(PortError::Denied(_))
+        ));
+        drop(selection);
         let (mut author, mut peer, activity) = tokio::try_join!(
             self.connector
                 .connect_assistant_conversation(&self.profile, &cancel),
@@ -392,15 +420,23 @@ impl LiveHost {
             reader.connect_assistant_activity(&self.profile, &cancel),
         )?;
         let current = activity
-            .job_status(job_request(fresh, revision, work), &cancel)
+            .job_status(job_request(fresh, revision, &completed.work_id), &cancel)
             .await?;
-        assert_eq!(current.job_revision, expected_revision);
-        assert_eq!(current.state, AssistantJobState::Completed);
-        assert!(
-            current
-                .result
-                .is_some_and(|result| result.requires_owner_acceptance)
-        );
+        assert!(current.follows(&pending.running));
+        assert!(current == *completed);
+        // History cursors are bound to a single visit. B must read a new
+        // horizon after reconnecting to the successor coordinator.
+        assert!(matches!(
+            peer.history(
+                fresh,
+                revision,
+                Some(&pending.before),
+                NonZeroU16::MIN,
+                &cancel
+            )
+            .await,
+            Err(PortError::Denied(_))
+        ));
         let page = author
             .history(fresh, revision, None, NonZeroU16::MIN, &cancel)
             .await?;
@@ -415,23 +451,33 @@ impl LiveHost {
             return Err("approved result discussion did not complete".into());
         };
         let limit = NonZeroU16::new(6).ok_or("history page size")?;
+        let pair = NonZeroU16::new(2).ok_or("history pair size")?;
         let (a, b) = tokio::try_join!(
             author.history(fresh, revision, None, limit, &cancel),
-            peer.history(fresh, revision, None, limit, &cancel),
+            peer.history(fresh, revision, None, pair, &cancel),
         )?;
         assert!(a.can_submit && !b.can_submit);
         assert!(
             peer.prepare_submit(fresh, revision, RESULT_QUESTION)
                 .is_err()
         );
-        assert!(a.history.messages == b.history.messages);
-        let [source, welcome, overlap, recovered, question, answer] = b.history.messages.as_slice()
+        let before = b.history.next.as_ref().ok_or("missing fresh B cursor")?;
+        let earlier = peer
+            .history(fresh, revision, Some(before), limit, &cancel)
+            .await?;
+        assert!(!earlier.can_submit && earlier.history.next.is_none() && a.history.next.is_none());
+        let mut messages = earlier.history.messages;
+        messages.extend(b.history.messages);
+        assert!(a.history.messages == messages);
+        let [source, welcome, overlap, recovered, question, answer] = messages.as_slice()
         else {
             return Err("missing one of three canonical turns".into());
         };
         assert_eq!(source.text, OBJECTIVE);
         assert_eq!(welcome.text, ORIGIN_REPLY);
+        assert_eq!(overlap.id, pending.user);
         assert_eq!(overlap.text, MESSAGE);
+        assert_eq!(recovered.id, pending.assistant);
         assert_eq!(recovered.text, REPLY);
         assert_eq!(question.id, user_message);
         assert_eq!(question.text, RESULT_QUESTION);
@@ -518,16 +564,17 @@ impl LiveVisits {
 
     pub(super) async fn exercise(
         mut self,
-        instance: &AssistantInstanceRef,
-        revision: NonZeroU64,
-        work: &WorkId,
+        selector: AssistantJobStatusRequest,
         barrier: &ForegroundBarrier,
     ) -> TestResult<PendingForeground> {
         tokio::time::timeout(FOREGROUND, async {
+            // B receives the exact selector returned to the admitting CLI.
             let status = self
                 .activity
-                .job_status(job_request(instance, revision, work), &self.cancel)
+                .job_status(selector.clone(), &self.cancel)
                 .await?;
+            let instance = &selector.instance;
+            let revision = selector.config_revision;
             // Reissue the exact proof over the already-open carrier. Time
             // spent starting the external CLI cannot age out the proof used.
             let page = self
@@ -535,7 +582,7 @@ impl LiveVisits {
                 .history(instance, revision, None, NonZeroU16::MIN, &self.cancel)
                 .await?;
             assert!(page.can_submit);
-            assert_eq!(status.work_id, *work);
+            assert_eq!(status.work_id, selector.work_id);
             assert_eq!(status.state, AssistantJobState::Running);
             assert!(status.result.is_none());
 
@@ -549,8 +596,9 @@ impl LiveVisits {
                 () = barrier.arrived.notified() => {}
                 _ = &mut submit => return Err("foreground exited before reaching its provider".into()),
             }
-            // Do not poll submit again. Only the independent reader sees the
-            // committed message pair. The app keeps the pre-send bytes alone.
+            // Stop polling A before the provider replies. B must see the
+            // committed pair while the worker is still parked. The submit
+            // future is then dropped without consuming its acknowledgment.
             barrier.release.notify_one();
             let limit = NonZeroU16::new(2).ok_or("page size")?;
             loop {
@@ -562,6 +610,8 @@ impl LiveVisits {
                     assert!(!user.truncated && !assistant.truncated);
                     return Ok(PendingForeground {
                         checkpoint,
+                        running: status,
+                        before: page.next.ok_or("B did not see the older origin turn")?,
                         user: user.id.clone(),
                         assistant: assistant.id.clone(),
                     });
