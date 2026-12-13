@@ -96,7 +96,8 @@ pub use core::{MobileApprovalAuthorization, MobileCore};
 pub use core::personal_uia::{
     MobilePersonalUiaActivityKind, MobilePersonalUiaActivityReference, MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState, MobilePersonalUiaActivityStatus,
     MobilePersonalUiaWorkDriverObservation,
-    MobilePersonalUiaAvailability, MobilePersonalUiaConversationPage, MobilePersonalUiaHistoryPage,
+    MobilePersonalUiaAvailability, MobilePersonalUiaChoice, MobilePersonalUiaConversationPage,
+    MobilePersonalUiaHistoryPage,
     MobilePersonalUiaMessage, MobilePersonalUiaMessageRole, MobilePersonalUiaPresentation,
     MobilePersonalUiaPendingSend, MobilePersonalUiaReceipt, MobilePersonalUiaReceiptStatus, MobilePersonalUiaRecovery,
     MobilePersonalUiaSelection, MobilePersonalUiaSubmitResult, MobilePersonalUiaVisit,

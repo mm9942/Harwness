@@ -32,6 +32,29 @@ pub enum MobilePersonalUiaAvailability {
     Offline,
 }
 
+#[cfg(feature = "onion")]
+impl From<AssistantAvailability> for MobilePersonalUiaAvailability {
+    fn from(value: AssistantAvailability) -> Self {
+        match value {
+            AssistantAvailability::Available => Self::Available,
+            AssistantAvailability::Connecting => Self::Connecting,
+            AssistantAvailability::Offline => Self::Offline,
+        }
+    }
+}
+
+/// One visible choice. Only a fresh visit can authorize the selected instance.
+#[derive(uniffi::Record)]
+pub struct MobilePersonalUiaChoice {
+    pub display_name: String,
+    pub instance_id: String,
+    pub availability: MobilePersonalUiaAvailability,
+    pub selection: Arc<MobilePersonalUiaSelection>,
+}
+
+#[cfg(feature = "onion")]
+mod discovery;
+
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobilePersonalUiaPresentation {
     pub display_name: String,
@@ -213,7 +236,7 @@ pub struct MobilePersonalUiaActivityRefresh {
     pub status: MobilePersonalUiaActivityStatus,
 }
 
-/// A previously verified import. It carries no current grant or cached presentation.
+/// A verified reference from import or discovery. It carries no grant or cached presentation.
 #[derive(uniffi::Object)]
 pub struct MobilePersonalUiaSelection {
     #[cfg(feature = "onion")]
@@ -362,13 +385,15 @@ struct ConversationLane {
 }
 
 #[cfg(feature = "onion")]
-struct PersonalUiaReader {
+// Discovery is pinned to a coordinator before any instance has been chosen.
+// All other operations still require an exact instance reference.
+struct PersonalUiaReader<Expected = AssistantInstanceRef> {
     shared: Arc<Shared>,
     link: Arc<Link>,
     profile: ValidatedProfile,
     route: OptionalOnionRoute,
     local: LocalNode,
-    expected: AssistantInstanceRef,
+    expected: Expected,
     runtime: Handle,
     stop: ConnectCancellation,
 }
@@ -381,6 +406,23 @@ pub use recovery::MobilePersonalUiaRecovery;
 
 #[uniffi::export]
 impl MobileCore {
+    /// List authorized choices on the active profile. Reopen the chosen
+    /// native selection to read its current presentation independently.
+    pub async fn discover_personal_uias(
+        &self,
+        expected_profile: ServerProfile,
+    ) -> Result<Vec<MobilePersonalUiaChoice>, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            discovery::read(self, expected_profile).await
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = expected_profile;
+            Err(unavailable())
+        }
+    }
+
     /// A one-shot presentation read for callers that do not need a history visit.
     pub async fn read_personal_uia_presentation(
         &self,
@@ -593,7 +635,9 @@ impl MobileCore {
         selection: Arc<MobilePersonalUiaSelection>,
         lane: PersonalUiaLane,
     ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
-        if expected_profile != selection.profile {
+        if expected_profile != selection.profile
+            || recovery::device_digest(&self.local) != selection.recovery_device
+        {
             return Err(unavailable());
         }
         let epoch = self.shared.state().active()?.backend.host_epoch();
@@ -601,7 +645,12 @@ impl MobileCore {
         let visit = self
             .open_personal_uia_ref_on(expected_profile, expected, lane)
             .await?;
-        if visit.config_revision < selection.config_revision {
+        if !visit.reader.current()
+            || visit.recovery_scope.binding_digest() != selection.recovery_source
+            || visit.config_revision < selection.config_revision
+            || (visit.config_revision == selection.config_revision
+                && visit.definition != selection.definition)
+        {
             return Err(unavailable());
         }
         Ok(visit)
@@ -643,16 +692,11 @@ impl MobileCore {
                 Ok((snapshot, recovery_scope))
             })
             .await?;
-        let availability = match snapshot.availability {
-            AssistantAvailability::Available => MobilePersonalUiaAvailability::Available,
-            AssistantAvailability::Connecting => MobilePersonalUiaAvailability::Connecting,
-            AssistantAvailability::Offline => MobilePersonalUiaAvailability::Offline,
-        };
         Ok(Arc::new(MobilePersonalUiaVisit {
             reader,
             presentation: MobilePersonalUiaPresentation {
                 display_name: snapshot.display_name,
-                availability,
+                availability: snapshot.availability.into(),
             },
             config_revision: snapshot.config_revision,
             definition: snapshot.definition,
@@ -667,6 +711,17 @@ impl MobileCore {
         expected_profile: ServerProfile,
         expected: AssistantInstanceRef,
     ) -> Result<Arc<PersonalUiaReader>, MobileError> {
+        self.personal_uia_reader_for(expected_profile, |node, fingerprint, epoch| {
+            require_personal_uia_target(&expected, node, fingerprint, epoch)?;
+            Ok(expected)
+        })
+    }
+
+    fn personal_uia_reader_for<Expected>(
+        &self,
+        expected_profile: ServerProfile,
+        bind: impl FnOnce(&harw_types::NodeId, [u8; 32], u64) -> Result<Expected, MobileError>,
+    ) -> Result<Arc<PersonalUiaReader<Expected>>, MobileError> {
         let (link, profile) = {
             let state = self.shared.state();
             let link = state.active()?;
@@ -678,12 +733,7 @@ impl MobileCore {
             (link, profile.clone())
         };
         let fingerprint = super::route::profile_key(&profile).map_err(|_| unavailable())?;
-        require_personal_uia_target(
-            &expected,
-            &profile.expected_node,
-            fingerprint,
-            link.backend.host_epoch(),
-        )?;
+        let expected = bind(&profile.expected_node, fingerprint, link.backend.host_epoch())?;
         let route = self.shared.dialer.auxiliary_onion_route(&profile).map_err(|_| unavailable())?;
         let stop = link.stop.child_token();
         let runtime = self.runtime.as_ref().ok_or_else(unavailable)?.handle().clone();
@@ -988,7 +1038,7 @@ impl PersonalUiaLane {
 }
 
 #[cfg(feature = "onion")]
-impl PersonalUiaReader {
+impl<Expected: Send + Sync + 'static> PersonalUiaReader<Expected> {
     async fn carrier<T, E>(
         &self,
         dial: impl Future<Output = Result<T, E>>,
