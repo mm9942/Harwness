@@ -379,7 +379,12 @@ impl PersonalRecallAuthority for RecallGrant {
             return None;
         }
         let bound = Arc::clone(&self.0);
-        Some(Arc::new(move || bound.is_current()))
+        Some(Arc::new(move || {
+            // This callback runs again after queueing at HTTP dispatch and
+            // when the response arrives. Configuration can change while the
+            // mounted model and its disclosure row still match each other.
+            bound.processor.matches(&bound.request) && bound.is_current()
+        }))
     }
 }
 

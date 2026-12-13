@@ -40,7 +40,7 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 use crate::{
@@ -211,6 +211,7 @@ async fn run_fixture() -> TestResult {
             &record,
             &TranscriptStore::new(&state.join("transcripts")),
             mock.requests,
+            mock.reply_gate,
             || {
                 let store = open_fact_store(&state, &grant)?;
                 let mut changed = store.read(FACT)?.ok_or("fixture approved fact missing")?;
@@ -382,6 +383,7 @@ async fn exercise_ingress(
     record: &PersonalUiaRecord,
     transcripts: &TranscriptStore,
     mut requests: mpsc::Receiver<Value>,
+    reply_gate: ReplyGate,
     change_fact_and_make_peer_read_only: impl FnOnce() -> TestResult,
     restart: impl AsyncFnOnce() -> TestResult<RemoteIngress>,
 ) -> TestResult {
@@ -527,6 +529,17 @@ async fn exercise_ingress(
                 .await
                 .is_err()
         );
+
+        recall_drops_response_after_processor_change(
+            &owner_home,
+            &mut authorized,
+            instance,
+            revision,
+            &mut requests,
+            &reply_gate,
+            &cancel,
+        )
+        .await?;
 
         let page = authorized
             .history(instance, revision, None, NonZeroU16::MIN, &cancel)
@@ -792,6 +805,52 @@ async fn exercise_ingress(
     result
 }
 
+async fn recall_drops_response_after_processor_change(
+    home: &Path,
+    connection: &mut AssistantConversationConnection,
+    instance: &AssistantInstanceRef,
+    revision: NonZeroU64,
+    requests: &mut mpsc::Receiver<Value>,
+    reply_gate: &ReplyGate,
+    cancel: &ConnectCancellation,
+) -> TestResult {
+    let profile = harw_home::profile_dir(home, &harw_home::active_profile_name(home))?;
+    let config_file = profile.join("providers").join(format!("{PROVIDER}.toml"));
+    let original = tokio::fs::read_to_string(&config_file).await?;
+    let changed = original.replace("/v1\"", "/v1-retired\"");
+    assert_ne!(original, changed);
+    let (release, pause) = oneshot::channel();
+    let previous = reply_gate
+        .lock()
+        .map_err(|_| "fixture reply gate poisoned")?
+        .replace(pause);
+    assert!(previous.is_none());
+    let text = format!("/recall {FACT} Which fact is currently approved?");
+    let mutate = async {
+        let payload = next_request(requests).await?;
+        assert!(payload["messages"].to_string().contains(APPROVED_BODY));
+        tokio::fs::write(&config_file, changed).await?;
+        release.send(()).map_err(|_| "model response gate closed")?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (outcome, mutation) = tokio::join!(
+        submit(connection, instance, revision, &text, cancel),
+        mutate
+    );
+    tokio::fs::write(&config_file, original).await?;
+    mutation?;
+    assert!(matches!(outcome?, AssistantSubmitOutcome::RefreshRequired));
+    let history = connection
+        .history(instance, revision, None, NonZeroU16::MIN, cancel)
+        .await?;
+    let [last] = history.history.messages.as_slice() else {
+        return Err("rejected recall did not leave its committed user item".into());
+    };
+    assert_eq!(last.role, AssistantHistoryRole::User);
+    assert_eq!(last.text, text);
+    Ok(())
+}
+
 async fn submit(
     connection: &mut AssistantConversationConnection,
     instance: &AssistantInstanceRef,
@@ -817,17 +876,17 @@ async fn assert_stale_processor_declines(
 ) -> TestResult {
     let profile = harw_home::profile_dir(home, &harw_home::active_profile_name(home))?;
     let path = profile.join("providers").join(format!("{PROVIDER}.toml"));
-    let original = fs::read(&path)?;
-    fs::write(
+    let original = tokio::fs::read(&path).await?;
+    tokio::fs::write(
         &path,
         format!(
             "name = \"{PROVIDER}\"\napi = \"openai-chat\"\nbase_url = \"http://127.0.0.1:1/v1\"\nauth_header = \"none\"\n",
         ),
-    )?;
+    ).await?;
     // The old gateway model is still mounted. Changing only the provider
     // file must suppress the authorized disclosure to that old backend.
     let outcome = submit(connection, instance, revision, request, cancel).await;
-    fs::write(&path, original)?;
+    tokio::fs::write(&path, original).await?;
     assert!(matches!(outcome?, AssistantSubmitOutcome::RefreshRequired));
     assert!(matches!(
         requests.try_recv(),
@@ -842,9 +901,12 @@ async fn next_request(requests: &mut mpsc::Receiver<Value>) -> TestResult<Value>
         .ok_or_else(|| "loopback model received no request".into())
 }
 
+type ReplyGate = Arc<Mutex<Option<oneshot::Receiver<()>>>>;
+
 struct LoopbackModel {
     address: SocketAddr,
     requests: mpsc::Receiver<Value>,
+    reply_gate: ReplyGate,
     _task: AbortModelOnDrop,
 }
 
@@ -861,10 +923,15 @@ impl LoopbackModel {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let (send, requests) = mpsc::channel(8);
+        let reply_gate = ReplyGate::default();
+        let response_gate = Arc::clone(&reply_gate);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let send = send.clone();
-                let service = service_fn(move |request| model_response(request, send.clone()));
+                let response_gate = Arc::clone(&response_gate);
+                let service = service_fn(move |request| {
+                    model_response(request, send.clone(), Arc::clone(&response_gate))
+                });
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
                     .await;
@@ -873,6 +940,7 @@ impl LoopbackModel {
         Ok(Self {
             address,
             requests,
+            reply_gate,
             _task: AbortModelOnDrop(task),
         })
     }
@@ -881,6 +949,7 @@ impl LoopbackModel {
 async fn model_response(
     request: Request<Incoming>,
     sink: mpsc::Sender<Value>,
+    reply_gate: ReplyGate,
 ) -> Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
     if request.method() != http::Method::POST || request.uri().path() != "/v1/chat/completions" {
         return Ok(Response::builder()
@@ -893,7 +962,14 @@ async fn model_response(
         .to_bytes();
     let value: Value = serde_json::from_slice(&body)?;
     let stream = value["stream"] == true;
+    let pause = reply_gate
+        .lock()
+        .map_err(|_| "fixture reply gate poisoned")?
+        .take();
     sink.try_send(value)?;
+    if let Some(pause) = pause {
+        pause.await?;
+    }
     let (content_type, body) = if stream {
         (
             "text/event-stream",
