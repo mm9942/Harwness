@@ -393,7 +393,8 @@ pub(super) fn publish(
     if Some(next.revision) != revision || body.is_some() != body_required {
         return Err(HostError::Revoked);
     }
-    publish_record(instance, instance_path, expected, next, body)
+    let data = body.map_or(FactPublication::MetadataOnly, FactPublication::Replace);
+    publish_record(instance, instance_path, expected, next, data)
 }
 
 /// Record the selected author sequence in the same commit as the reviewed fact.
@@ -415,8 +416,18 @@ pub(super) fn publish_correction(
     {
         return Err(HostError::Revoked);
     }
-    let body = (next.fact_digest != expected.fact_digest).then_some(body);
-    publish_record(instance, instance_path, Some(expected), next, body)
+    let data = if next.fact_digest == expected.fact_digest {
+        FactPublication::Retain(expected)
+    } else {
+        FactPublication::Replace(body)
+    };
+    publish_record(instance, instance_path, Some(expected), next, data)
+}
+
+enum FactPublication<'a> {
+    MetadataOnly,
+    Replace(&'a str),
+    Retain(&'a MemoryRecord),
 }
 
 fn publish_record(
@@ -424,12 +435,27 @@ fn publish_record(
     instance_path: &Path,
     expected: Option<&MemoryRecord>,
     next: &MemoryRecord,
-    body: Option<&str>,
+    data: FactPublication<'_>,
 ) -> Result<(), HostError> {
     let directory = private_child(instance, DIR)?;
     let _lock = lock_current_update(instance, instance_path, &directory, expected, next)?;
-    if let Some(body) = body {
-        write_fact(&directory, instance_path, next, body)?;
+    match data {
+        FactPublication::MetadataOnly => {}
+        FactPublication::Replace(body) => write_fact(&directory, instance_path, next, body)?,
+        FactPublication::Retain(current) => {
+            // Advancing the observation cursor promises we retained the exact
+            // approved value. Verify the durable generation under the same CAS.
+            let store = open_fact_store(instance_path, current)?;
+            let digest = fact_projection_digest(
+                &current.binding_for_local_check(),
+                &store,
+                &current.fact_name,
+            )
+            .map_err(|_| storage_error())?;
+            if digest != current.fact_digest {
+                return Err(storage_error());
+            }
+        }
     }
     if !next.revoked && Timestamp::now() >= next.expires_at {
         return Err(HostError::Revoked);
@@ -831,6 +857,69 @@ mod tests {
             Err(HostError::Revoked),
         ));
         assert_eq!(host_checks.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn equal_correction_preserves_the_observation_until_the_exact_fact_is_readable() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = open_private(&path).map_err(ctx("private fixture directory"))?;
+        let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
+        let body = "Original synthetic value.\n";
+        let fact_name = "same-value";
+        let mut current = test_fact_record(&uia, &member, &send, fact_name, body, NonZeroU64::MIN)?;
+        let code = CorrectionCode::generate().map_err(ctx("correction code"))?;
+        current
+            .enable_corrections(code.clone())
+            .map_err(ctx("enable corrections"))?;
+        publish(&instance, &path, None, &current, Some(body)).map_err(ctx("seed fact"))?;
+        let observation = Observation {
+            sequence: 4,
+            user_message: harw_types::ItemId::new(),
+            witness: ContentDigest::of(b"exact synthetic receipt"),
+        };
+        let observed = some_or(
+            current
+                .corrected(&code, &observation, current.fact_digest)
+                .map_err(ctx("plan correction"))?,
+            "unobserved correction",
+        )?;
+        let mounted = open_fact_store(&path, &current).map_err(ctx("open current generation"))?;
+        let original = some_or(
+            mounted.read(fact_name).map_err(ctx("read original fact"))?,
+            "fact",
+        )?;
+        let mut changed = original.clone();
+        changed.body = "Changed synthetic value.\n".to_owned();
+        mounted
+            .write(&changed)
+            .map_err(ctx("simulate changed fact body"))?;
+        assert!(publish_correction(&instance, &path, &current, &observed, body).is_err());
+        assert!(
+            mounted
+                .delete(fact_name)
+                .map_err(ctx("simulate missing fact body"))?
+        );
+        assert!(publish_correction(&instance, &path, &current, &observed, body).is_err());
+        assert!(
+            load_at(&instance, &member.device, fact_name)
+                .map_err(ctx("current record"))?
+                .is_some_and(|persisted| persisted == current)
+        );
+
+        mounted
+            .write(&original)
+            .map_err(ctx("restore exact fixture value"))?;
+        publish_correction(&instance, &path, &current, &observed, body)
+            .map_err(ctx("record confirmed same-value correction"))?;
+        assert_eq!(observed.revision, current.revision);
+        assert!(
+            observed
+                .corrected(&code, &observation, observed.fact_digest)
+                .map_err(ctx("same receipt replay"))?
+                .is_none()
+        );
         Ok(())
     }
 
