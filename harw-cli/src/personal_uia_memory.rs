@@ -75,6 +75,13 @@ enum MemoryAction {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Widerruft die Offenlegung und entfernt lokale Kopien dieses exakten Fakts.
+    Forget {
+        #[arg(long)]
+        fact: String,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -181,7 +188,9 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
         MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. } => {
             (grant.fact.as_str(), grant.confirm.as_deref())
         }
-        MemoryAction::Revoke { fact, confirm } => (fact.as_str(), confirm.as_deref()),
+        MemoryAction::Revoke { fact, confirm } | MemoryAction::Forget { fact, confirm } => {
+            (fact.as_str(), confirm.as_deref())
+        }
     };
     if !valid_fact_name(fact_name) {
         return Err("Gib einen Faktname aus Kleinbuchstaben, Zahlen und Bindestrichen an.".into());
@@ -215,7 +224,7 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
             };
             (None, Some((source, grant.expiry()?)))
         }
-        MemoryAction::Revoke { .. } => (None, None),
+        MemoryAction::Revoke { .. } | MemoryAction::Forget { .. } => (None, None),
     };
     let home = crate::home::resolve_home(global.home.clone())?;
     let device = DeviceId::try_from_str(args.device.as_str())
@@ -227,6 +236,9 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
     let target = runtime.block_on(Target::open(&home, &device, args.instance.as_deref()))?;
     let report = target
         .with_current_work_directory(|directory, catalog| {
+            if matches!(&args.action, MemoryAction::Forget { .. }) {
+                return review_forget(&target, directory, catalog, fact_name, confirmation);
+            }
             let result_input = result_grant
                 .map(|(source, expiry)| {
                     let result = crate::personal_uia_result::fact_body(
@@ -318,7 +330,8 @@ fn review(
         (next, None)
     };
     let result_source = grant.and_then(|request| request.result_source.as_ref());
-    let token = confirmation_token(target, catalog, current.as_ref(), &next, result_source)?;
+    let effect = result_source.map_or(ConfirmationEffect::Disclosure, ConfirmationEffect::GrantResult);
+    let token = confirmation_token(target, catalog, current.as_ref(), &next, effect)?;
     let preview = match confirmation {
         None => true,
         Some(value) if value == token => {
@@ -367,12 +380,61 @@ fn review(
     })
 }
 
+fn review_forget(
+    target: &Target,
+    directory: &File,
+    catalog: &PersonalUiaRecord,
+    fact_name: &str,
+    confirmation: Option<&str>,
+) -> Result<Report, HostError> {
+    let member = target.member();
+    let current = storage::load_at(directory, &member.device, fact_name)?
+        .filter(|row| row.belongs_to_fact_namespace(catalog, member))
+        .ok_or(HostError::NotFound)?;
+    let next = current.revoke(
+        current.revision.checked_add(1)
+            .ok_or_else(|| HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into()))?,
+    );
+    let token = confirmation_token(
+        target, catalog, Some(&current), &next, ConfirmationEffect::Forget,
+    )?;
+    if let Some(confirmation) = confirmation {
+        if token != confirmation {
+            return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
+        }
+        storage::forget(directory, &target.instance_dir(), &current, &next)?;
+    }
+    Ok(Report {
+        version: 1,
+        state: if confirmation.is_none() { "preview" } else { "applied" },
+        action: "forget",
+        instance: catalog.instance.instance_id.as_str().to_owned(),
+        canonical_session: catalog.canonical_session.to_string(),
+        device: member.device.as_str().to_owned(),
+        fact: fact_name.to_owned(),
+        fact_digest: current.fact_digest,
+        revision: next.revision,
+        expires_at: None,
+        allow_canonical_readership: false,
+        model_route: None,
+        result_source: None,
+        result_preview: None,
+        confirmation: confirmation.is_none().then_some(token),
+    })
+}
+
+enum ConfirmationEffect<'a> {
+    Disclosure,
+    GrantResult(&'a ResultSource),
+    Forget,
+}
+
 fn confirmation_token(
     target: &Target,
     catalog: &PersonalUiaRecord,
     current: Option<&MemoryRecord>,
     next: &MemoryRecord,
-    result_source: Option<&ResultSource>,
+    effect: ConfirmationEffect<'_>,
 ) -> Result<String, HostError> {
     let member = target.member();
     let exact = (
@@ -387,11 +449,14 @@ fn confirmation_token(
         current,
         next,
     );
-    let payload = match result_source {
-        Some(source) => {
+    let payload = match effect {
+        ConfirmationEffect::Disclosure => serde_json::to_vec(&exact),
+        ConfirmationEffect::GrantResult(source) => {
             serde_json::to_vec(&("harw.personal-uia.memory-grant-result/v1", exact, source))
         }
-        None => serde_json::to_vec(&exact),
+        ConfirmationEffect::Forget => {
+            serde_json::to_vec(&("harw.personal-uia.memory-forget/v1", exact))
+        }
     }
     .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
     Ok(ContentDigest::of(&payload).to_string())
@@ -480,7 +545,9 @@ struct Report {
 
 impl Report {
     fn text(&self) -> String {
-        let action = if self.allow_canonical_readership {
+        let action = if self.action == "forget" {
+            "Künftige Offenlegung wird widerrufen. Lokale Kopien dieses Fakts für das ausgewählte Gerät und diese Instanz werden entfernt. Frühere Modellantworten können den Inhalt weiterhin enthalten."
+        } else if self.allow_canonical_readership {
             "Freigegebene Fakten können an das ausgewählte Modell gesendet und in Antworten für alle berechtigten Leser dieses kanonischen Gesprächs sichtbar werden."
         } else {
             "Der Widerruf stoppt künftige Verwendung. Bestehende Modellantworten können den Inhalt weiterhin enthalten."
@@ -517,8 +584,9 @@ impl Report {
             || "Bestätigte Änderung gespeichert.".to_owned(),
             |token| format!("Bestätigung für --confirm: {token}"),
         );
+        let title = if self.action == "forget" { "Fakt vergessen" } else { "Faktfreigabe" };
         format!(
-            "Personal UIA · Faktfreigabe\nInstanz: {}\nGespräch: {}\nGerät: {}\nFakt: {} ({})\nRevision: {}\nModellroute: {route}{expiry}{result}\n{action}\n{confirmation}",
+            "Personal UIA · {title}\nInstanz: {}\nGespräch: {}\nGerät: {}\nFakt: {} ({})\nRevision: {}\nModellroute: {route}{expiry}{result}\n{action}\n{confirmation}",
             self.instance.escape_default(),
             self.canonical_session.escape_default(),
             self.device.escape_default(),
@@ -539,6 +607,22 @@ mod tests {
     struct MemoryCommand {
         #[command(flatten)]
         args: MemoryArgs,
+    }
+
+    #[test]
+    fn forget_is_a_separate_explicit_memory_action() -> TestResult {
+        let parsed = MemoryCommand::try_parse_from([
+            "memory", "--device", "device-a", "--instance", "alice", "forget", "--fact", "named-fact",
+            "--confirm", "fixture-confirmation",
+        ]).map_err(ctx("parse exact forget"))?;
+        assert!(matches!(
+            parsed.args.action,
+            MemoryAction::Forget { fact, confirm: Some(confirm) }
+                if fact == "named-fact" && confirm == "fixture-confirmation",
+        ));
+        assert!(MemoryCommand::try_parse_from(["memory", "--device", "device-a", "forget"]).is_err());
+        assert!(!valid_fact_name(PERSONA_DISCLOSURE_SLOT));
+        Ok(())
     }
 
     #[test]

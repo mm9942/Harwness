@@ -10,7 +10,8 @@ use std::{
 
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
-    ensure_private_regular, open_beneath, open_dir_at, same_file_at, write_atomic_at_with_outcome,
+    EntryType, ensure_private_regular, entry_type_at, open_beneath, open_dir_at,
+    read_dir_names, same_file_at, unlink_at, write_atomic_at_with_outcome,
 };
 use harw_memory::{Fact, FactScope, FactStore, FactType};
 use harw_protocol::uia::{AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef, DefinitionRef};
@@ -103,6 +104,23 @@ impl MemoryRecord {
             revoked: true,
             ..self.clone()
         }
+    }
+
+    /// Local owner maintenance can withdraw a fact even after its model,
+    /// expiry or device grant changed. The original owner and thread must match.
+    pub(super) fn belongs_to_fact_namespace(
+        &self,
+        catalog: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+    ) -> bool {
+        valid_fact_name(&self.fact_name)
+            && self.device == member.device
+            && self.instance == catalog.instance
+            && self.canonical_session == catalog.canonical_session
+            && self.coordinator_node == catalog.coordinator_node
+            && self.coordinator_key == catalog.coordinator_key
+            && self.instance.scope.tenant == member.tenant
+            && self.instance.scope.user_id == member.user_id
     }
 
     pub(crate) fn permits(
@@ -319,6 +337,48 @@ pub(super) fn publish(
         return Err(HostError::Revoked);
     }
     let directory = private_child(instance, DIR)?;
+    let _lock = lock_current_update(instance, instance_path, &directory, expected, next)?;
+    if let Some(body) = body {
+        write_fact(&directory, instance_path, next, body)?;
+    }
+    if !next.revoked && Timestamp::now() >= next.expires_at {
+        return Err(HostError::Revoked);
+    }
+    write_record(&directory, next)
+}
+
+/// Revoke durably before unlinking any local copy. A cleanup interruption
+/// leaves the exact slot closed to recall and a new preview can retry.
+pub(super) fn forget(
+    instance: &File,
+    instance_path: &Path,
+    expected: &MemoryRecord,
+    next: &MemoryRecord,
+) -> Result<(), HostError> {
+    if !valid_fact_name(&expected.fact_name)
+        || expected.revision.checked_add(1) != Some(next.revision)
+        || *next != expected.revoke(next.revision)
+    {
+        return Err(HostError::Revoked);
+    }
+    let directory = open_disclosures(instance)?.ok_or(HostError::NotFound)?;
+    let _lock = lock_current_update(instance, instance_path, &directory, Some(expected), next)?;
+    write_record(&directory, next)?;
+    if remove_fact_copies(&directory, next).is_err() {
+        return Err(HostError::Storage(
+            "Die Faktfreigabe ist widerrufen. Das Entfernen lokaler Kopien ist unvollständig. Erstelle eine neue Vorschau für forget.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn lock_current_update(
+    instance: &File,
+    instance_path: &Path,
+    directory: &File,
+    expected: Option<&MemoryRecord>,
+    next: &MemoryRecord,
+) -> Result<File, HostError> {
     let lock = open_beneath(
         directory.as_fd(),
         Path::new(LOCK),
@@ -332,7 +392,7 @@ pub(super) fn publish(
         .map_err(|_| HostError::Busy("Personal-UIA-Faktfreigabe ist belegt.".into()))?;
     if lock.metadata()?.nlink() != 1
         || !same_file_at(directory.as_fd(), Path::new(LOCK), &lock)?
-        || read_record(&directory, &next.device, &next.fact_name)?.as_ref() != expected
+        || read_record(directory, &next.device, &next.fact_name)?.as_ref() != expected
     {
         return Err(HostError::Revoked);
     }
@@ -340,12 +400,14 @@ pub(super) fn publish(
     if !same_identity(instance, &reopened)? {
         return Err(HostError::Revoked);
     }
-    if let Some(body) = body {
-        write_fact(&directory, instance_path, next, body)?;
-    }
-    if !next.revoked && Timestamp::now() >= next.expires_at {
+    let current = open_disclosures(&reopened)?.ok_or(HostError::NotFound)?;
+    if !same_identity(directory, &current)? {
         return Err(HostError::Revoked);
     }
+    Ok(lock)
+}
+
+fn write_record(directory: &File, next: &MemoryRecord) -> Result<(), HostError> {
     let bytes = serde_json::to_vec(next).map_err(|_| storage_error())?;
     if bytes.len() > MAX_RECORD_BYTES {
         return Err(storage_error());
@@ -363,6 +425,73 @@ pub(super) fn publish(
                 .into(),
         )),
     }
+}
+
+fn remove_fact_copies(directory: &File, retired: &MemoryRecord) -> Result<(), HostError> {
+    let prefix = format!("{}-", retired.slot()?);
+    let space = PersonalFactNamespace::from_instance(&retired.instance).space;
+    let fact_file = format!("{}.md", retired.fact_name);
+    for entry in read_dir_names(directory.as_fd())? {
+        let Some(name) = entry.to_str() else { continue };
+        let Some(suffix) = name.strip_prefix(&prefix) else { continue };
+        let Ok(revision) = suffix.parse::<NonZeroU64>() else { continue };
+        if suffix != revision.to_string() {
+            continue;
+        }
+        let Some(generation) = optional_private_child(directory, name)? else { continue };
+        let Some(root) = optional_private_child(&generation, &space)? else { continue };
+        if let Some(facts) = optional_private_child(&root, "facts")? {
+            unlink_fact_artifacts(&facts, &[&fact_file])?;
+        }
+        // Each generation belongs to exactly one selected fact. The index
+        // and usage metadata have no data from a different fact slot.
+        unlink_fact_artifacts(&root, &["MEMORY.md", "usage.json"])?;
+    }
+    Ok(())
+}
+
+fn optional_private_child(parent: &File, name: &str) -> Result<Option<File>, HostError> {
+    match open_private_child(parent, name) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn unlink_fact_artifacts(directory: &File, targets: &[&str]) -> Result<(), HostError> {
+    for entry in read_dir_names(directory.as_fd())? {
+        let Some(name) = entry.to_str() else { continue };
+        if !targets.iter().any(|target| name == *target || fact_write_temp(name, target)) {
+            continue;
+        }
+        let path = Path::new(name);
+        if entry_type_at(directory.as_fd(), path)? != Some(EntryType::File) {
+            return Err(storage_error());
+        }
+        let file = open_beneath(directory.as_fd(), path, OpenMode::read_only())?;
+        ensure_private_regular(&file)?;
+        if file.metadata()?.nlink() != 1 || !same_file_at(directory.as_fd(), path, &file)? {
+            return Err(storage_error());
+        }
+        unlink_at(directory.as_fd(), path)?;
+    }
+    directory.sync_all()?;
+    Ok(())
+}
+
+fn fact_write_temp(name: &str, target: &str) -> bool {
+    let Some(suffix) = name.strip_prefix('.')
+        .and_then(|name| name.strip_prefix(target))
+        .and_then(|name| name.strip_prefix('.'))
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let components: Vec<_> = suffix.split('.').collect();
+    matches!(components.as_slice(), [pid, counter, salt]
+        if salt.len() == 16 && [pid, counter, salt].into_iter().all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit())
+        }))
 }
 
 fn write_fact(
@@ -612,6 +741,139 @@ mod tests {
         ));
         assert_eq!(host_checks.get(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn forget_revokes_and_removes_only_the_exact_fact_across_generations() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = Arc::new(open_private(&path).map_err(ctx("private fixture directory"))?);
+        let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
+        let fact = "selected-fact";
+        let initial_body = "Initial synthetic fact.\n";
+        let current_body = "Corrected synthetic fact.\n";
+        let record = |name, body, revision| {
+            test_fact_record(&uia, &member, &send, name, body, revision)
+        };
+        let initial = record(fact, initial_body, NonZeroU64::MIN)?;
+        publish(&instance, &path, None, &initial, Some(initial_body)).map_err(ctx("initial fact"))?;
+        let initial_store = open_fact_store(&path, &initial).map_err(ctx("initial fact path"))?;
+        let current = record(
+            fact, current_body, some_or(initial.revision.checked_add(1), "second revision")?,
+        )?;
+        publish(&instance, &path, Some(&initial), &current, Some(current_body))
+            .map_err(ctx("corrected fact"))?;
+        let current_store = open_fact_store(&path, &current).map_err(ctx("current fact path"))?;
+
+        let sibling = record("other-fact", initial_body, NonZeroU64::MIN)?;
+        publish(&instance, &path, None, &sibling, Some(initial_body)).map_err(ctx("sibling fact"))?;
+        let mut other_member = member.clone();
+        other_member.device = DeviceId::try_from_str("sibling-phone").map_err(ctx("sibling device"))?;
+        let other_device = test_fact_record(
+            &uia, &other_member, &send, fact, initial_body, NonZeroU64::MIN,
+        )?;
+        publish(&instance, &path, None, &other_device, Some(initial_body))
+            .map_err(ctx("other device fact"))?;
+        assert!(current.belongs_to_fact_namespace(&uia, &member));
+        assert!(!current.belongs_to_fact_namespace(&uia, &other_member));
+        let mut other_instance = uia.clone();
+        other_instance.instance.instance_id = AssistantInstanceId::parse("different-instance")
+            .map_err(ctx("other instance"))?;
+        assert!(!current.belongs_to_fact_namespace(&other_instance, &member));
+
+        // An interrupted FactStore write can leave a body in the next slot.
+        let retired = current.revoke(some_or(current.revision.checked_add(1), "retired revision")?);
+        let draft = record(fact, initial_body, retired.revision)?;
+        let disclosures = some_or(open_disclosures(&instance).map_err(ctx("disclosure root"))?,
+            "disclosure directory")?;
+        write_fact(&disclosures, &path, &draft, initial_body).map_err(ctx("synthetic staged fact"))?;
+        let draft_file = path.join(DIR).join(draft.generation().map_err(ctx("draft generation"))?)
+            .join(PersonalFactNamespace::from_instance(&uia.instance).space).join("facts");
+        let draft_temp = draft_file.join(".selected-fact.md.1.2.0000000000000000.tmp");
+        write_atomic_at_with_outcome(
+            open_private(&draft_file).map_err(ctx("draft folder"))?.as_fd(),
+            some_or(draft_temp.file_name(), "draft name")?,
+            b"interrupted synthetic content",
+            AtomicWriteOptions::private(),
+        ).map_err(ctx("synthetic temporary fact"))?;
+
+        let mounted = RecallDirectory::new(path.clone(), Arc::clone(&instance));
+        mounted.with_current_disclosure(&member.device, fact, |_| {
+            assert!(matches!(forget(&instance, &path, &current, &retired), Err(HostError::Busy(_))));
+            Ok(())
+        }).map_err(ctx("held recall disclosure"))?;
+        assert!(matches!(
+            forget(&instance, &path, &initial, &initial.revoke(current.revision)),
+            Err(HostError::Revoked),
+        ));
+        forget(&instance, &path, &current, &retired).map_err(ctx("forget selected fact"))?;
+        assert!(load_at(&instance, &member.device, fact).map_err(ctx("tombstone"))?
+            .is_some_and(|row| row == retired));
+        assert!(initial_store.read(fact).map_err(ctx("initial body"))?.is_none());
+        assert!(current_store.read(fact).map_err(ctx("corrected body"))?.is_none());
+        assert!(!draft_file.join("selected-fact.md").exists());
+        assert!(!draft_temp.exists());
+        for untouched in [&sibling, &other_device] {
+            let mount = open_fact_store(&path, untouched).map_err(ctx("untouched store"))?;
+            let fact = some_or(
+                mount.read(&untouched.fact_name).map_err(ctx("untouched body"))?,
+                "untouched fact",
+            )?;
+            assert_eq!(fact.body, initial_body);
+        }
+        assert!(forget(&instance, &path, &current, &retired).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_forget_leaves_a_revoked_tombstone_and_can_be_retried() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = open_private(&path).map_err(ctx("private fixture directory"))?;
+        let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
+        let body = "Fixture fact.\n";
+        let record = test_fact_record(&uia, &member, &send, "resume-forget", body, NonZeroU64::MIN)?;
+        publish(&instance, &path, None, &record, Some(body)).map_err(ctx("publish fixture"))?;
+        let selected = open_fact_store(&path, &record).map_err(ctx("selected store"))?
+            .path_for(&record.fact_name).map_err(ctx("selected file"))?;
+        let outside = path.join("unrelated-fixture");
+        std::fs::write(&outside, b"unrelated copy").map_err(ctx("unrelated fixture"))?;
+        std::fs::remove_file(&selected).map_err(ctx("replace selected file"))?;
+        symlink(&outside, &selected).map_err(ctx("install unrelated alias"))?;
+
+        let next = record.revoke(some_or(record.revision.checked_add(1), "next revision")?);
+        assert!(matches!(forget(&instance, &path, &record, &next), Err(HostError::Storage(_))));
+        assert!(load_at(&instance, &member.device, &record.fact_name).map_err(ctx("read tombstone"))?
+            .is_some_and(|row| row == next));
+        assert!(open_fact_store(&path, &record).is_err());
+        assert_eq!(std::fs::read(&outside).map_err(ctx("unrelated body"))?, b"unrelated copy");
+        std::fs::remove_file(&selected).map_err(ctx("clear alias"))?;
+        let retry = next.revoke(some_or(next.revision.checked_add(1), "retry revision")?);
+        forget(&instance, &path, &next, &retry).map_err(ctx("reconcile cleanup"))?;
+        assert_eq!(std::fs::read(&outside).map_err(ctx("unrelated body"))?, b"unrelated copy");
+        Ok(())
+    }
+
+    fn test_fact_record(
+        uia: &PersonalUiaRecord,
+        member: &VerifiedUserMembership,
+        send: &PersonalUiaGrantState,
+        name: &str,
+        body: &str,
+        revision: NonZeroU64,
+    ) -> TestResult<MemoryRecord> {
+        MemoryRecord::grant(
+            uia, member, send,
+            super::super::GrantDetails {
+                fact_name: name.to_owned(),
+                fact_digest: fact_text_projection_digest(FACT_DESCRIPTION, body).map_err(ctx("digest"))?,
+                processor_route: "fixture-route".to_owned(),
+                expires_at: send.expires_at,
+            },
+            revision,
+        ).map_err(ctx("fact fixture"))
     }
 
     #[test]
