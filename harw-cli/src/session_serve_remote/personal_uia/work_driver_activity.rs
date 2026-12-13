@@ -12,8 +12,9 @@ use harw_protocol::uia::{
     AssistantInstanceRef, AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
 };
 use harw_session_host::{
-    AssistantWorkDriverStatusProvider, HostError, SessionHost, membership::VerifiedUserMembership,
-    uia_catalog::PersonalUiaRecord,
+    AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider, HostError, SessionHost,
+    membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
+    uia_grants::AssistantMembershipGate,
 };
 use harw_session_store::JobStore;
 use jiff::Timestamp;
@@ -79,7 +80,7 @@ impl AssistantWorkDriverStatusProvider for WorkDriverStatus {
         &self,
         request: &AssistantWorkDriverStatusRequest,
         viewer: &VerifiedUserMembership,
-    ) -> Result<AssistantWorkDriverStatusReply, HostError> {
+    ) -> Result<(AssistantWorkDriverStatusReply, AssistantWorkDriverOrigin), HostError> {
         let mount = self
             .mounts
             .get(&request.instance)
@@ -106,6 +107,9 @@ impl AssistantWorkDriverStatusProvider for WorkDriverStatus {
             },
         )?;
         mount.require_pinned_directory()?;
-        approved.status(request, Timestamp::now())
+        let membership: Arc<dyn AssistantMembershipGate> = self.membership.clone();
+        let origin = AssistantWorkDriverOrigin::new(approved.origin_member().clone(), membership);
+        let reply = approved.status(request, Timestamp::now())?;
+        Ok((reply, origin))
     }
 }

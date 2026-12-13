@@ -6,7 +6,7 @@ use std::{
 };
 
 mod writer;
-pub use writer::{AssistantJobStatusProvider, AssistantWorkDriverStatusProvider};
+pub use writer::{AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider};
 pub use writer::{
     AssistantDeliveryGuard, AssistantDeliveryScope,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,

@@ -2,7 +2,7 @@
 
 mod activity;
 mod work_driver_activity;
-pub use work_driver_activity::AssistantWorkDriverStatusProvider;
+pub use work_driver_activity::{AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider};
 mod delivery;
 mod history;
 mod receipt;

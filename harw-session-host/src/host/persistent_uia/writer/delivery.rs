@@ -6,7 +6,7 @@ use harw_protocol::{PortError, uia::AssistantCapability};
 use jiff::Timestamp;
 
 use super::super::{AssistantAdmission, HostConnection, unavailable};
-use super::{AssistantSendGate, AssistantSubmitHorizon};
+use super::{AssistantSendGate, AssistantSubmitHorizon, AssistantWorkDriverOrigin};
 use crate::{HostError, uia_catalog::PersonalUiaRecord};
 
 /// The authority needed for one response. A turn confirmation still
@@ -35,6 +35,7 @@ pub struct AssistantDeliveryGuard {
     admission: AssistantAdmission,
     binding: PersonalUiaRecord,
     scope: AssistantDeliveryScope,
+    work_driver_origin: Option<AssistantWorkDriverOrigin>,
 }
 
 impl HostConnection {
@@ -108,11 +109,17 @@ impl HostConnection {
             admission,
             binding,
             scope,
+            work_driver_origin: None,
         })
     }
 }
 
 impl AssistantDeliveryGuard {
+    pub(super) fn with_work_driver_origin(mut self, origin: AssistantWorkDriverOrigin) -> Self {
+        self.work_driver_origin = Some(origin);
+        self
+    }
+
     /// Run one synchronous transport decision while the original authority is
     /// held. A nonblocking socket poll may return Pending to its caller, but
     /// may not retain this guard across that wait. Every poll must re-enter.
@@ -120,7 +127,10 @@ impl AssistantDeliveryGuard {
         &self,
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError> {
-        self.with_bound_authority(|| Ok(transmit()))?
+        self.with_bound_authority(|| match &self.work_driver_origin {
+            Some(origin) => origin.with_current(&self.connection.host.revoked_devices, transmit),
+            None => Ok(transmit()),
+        })?
     }
 
     pub(super) fn with_bound_authority<T>(

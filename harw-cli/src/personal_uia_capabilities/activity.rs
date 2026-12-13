@@ -28,6 +28,7 @@ fn unavailable() -> HostError {
 /// source fields are released in the exported selector or status reply.
 pub(crate) struct ApprovedWorkDriver {
     origin: DetachedOrigin,
+    origin_member: VerifiedUserMembership,
     job: StoredJob,
     record: PersonalUiaRecord,
     admission: ContentDigest,
@@ -87,10 +88,15 @@ impl ApprovedWorkDriver {
         .map_err(|_| unavailable())?;
         Ok(Self {
             origin,
+            origin_member: source_member,
             job,
             record: record.clone(),
             admission: ContentDigest::of(&binding),
         })
+    }
+
+    pub(crate) fn origin_member(&self) -> &VerifiedUserMembership {
+        &self.origin_member
     }
 
     fn selector(&self, epoch: NonZeroU64) -> AssistantWorkDriverStatusRequest {
