@@ -573,6 +573,32 @@ fn loopback_client_builds_without_proxy() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn admitted_loopback_model_uses_the_local_listener_without_implicit_auth() -> TestResult {
+    let (base_url, requests, server) = fake_server(vec![Script::json(&chat_reply("ok"))])?;
+    let endpoint = base_url.replace("127.0.0.1", "worker.localhost");
+    let provider = local_provider("fixture", &endpoint, serde_json::json!({}))?;
+    let backend = build_exact_backend_with_admission(
+        &config_with(provider),
+        "fixture",
+        Path::new("."),
+        None,
+        None,
+        Some(ExactRequestAdmission::require_scope()),
+    )
+    .map_err(ctx("build admitted loopback provider"))?;
+    let response = ExactRequestAdmission::with_scope(|| true, backend.respond(plain_request()))
+        .await
+        .map_err(ctx("admitted loopback request"))?;
+    assert_eq!(response.message.as_deref(), Some("ok"));
+    let observed = requests.recv().map_err(ctx("loopback server request"))?;
+    assert!(observed.head.contains("host: worker.localhost:"));
+    assert!(!observed.head.contains("authorization:"));
+    assert!(!observed.head.contains("api-key:"));
+    server.join().map_err(join_error)??;
+    Ok(())
+}
+
 // ── L7: Werkzeuglose Modelle, Reasoning, Text-Tool-Calls ───────────────────
 
 #[test]

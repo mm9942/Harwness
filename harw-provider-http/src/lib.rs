@@ -505,6 +505,10 @@ pub fn build_named_backend(
 /// Account API is instead supported with its registration scope.
 pub fn one_shot_effective_endpoint(provider: &harw_config::ProviderToml) -> HttpProviderResult<String> {
     validate_endpoint_with(&provider.base_url, provider.allow_insecure_lan)?;
+    supported_one_shot_endpoint(provider)
+}
+
+fn supported_one_shot_endpoint(provider: &harw_config::ProviderToml) -> HttpProviderResult<String> {
     if codex::CodexRoute::from_provider(provider)?.is_some() {
         return Err(HttpProviderError::Decode("legacy Codex login cannot authorize this one-shot task".into()));
     }
@@ -554,6 +558,20 @@ enum ExactAdmissionSource {
 
 impl ExactRequestAdmission {
     const DENIED: &str = "local exact model request admission denied";
+
+    /// Resolve the same endpoint for an approval and its eventual dispatch.
+    /// Managed work cannot inherit a local profile's private-LAN HTTP opt-in.
+    ///
+    /// # Errors
+    /// Rejects unsupported providers and plaintext outside loopback.
+    pub fn effective_endpoint(provider: &harw_config::ProviderToml) -> HttpProviderResult<String> {
+        validate_endpoint(&provider.base_url).map_err(|_| {
+            HttpProviderError::Decode(
+                "admitted model requests require a valid HTTPS or loopback endpoint".into(),
+            )
+        })?;
+        supported_one_shot_endpoint(provider)
+    }
 
     /// Bind the independently configured local policy checker.
     pub fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
@@ -621,7 +639,12 @@ pub fn build_exact_backend_with_admission(
     })?;
     let provider = config.providers.get(provider_name).filter(|provider| provider.enabled)
         .ok_or_else(|| HttpProviderError::DefaultProviderNotFound { name: provider_name.to_owned() })?;
-    one_shot_effective_endpoint(provider)?;
+    // Check the route before either adapter resolves a credential or header.
+    if admission.is_some() {
+        ExactRequestAdmission::effective_endpoint(provider)?;
+    } else {
+        one_shot_effective_endpoint(provider)?;
+    }
     if (provider.api == CHATGPT_PLAN_API) != account_scope.is_some() {
         return Err(HttpProviderError::Decode("one-shot ChatGPT account scope does not match the selected route".into()));
     }
@@ -979,7 +1002,7 @@ fn build_named_provider(
         http_provider.one_shot_account_scope = account_scope.map(str::to_owned);
         // Same validated configured origin; never forward the transcript via
         // a redirect or environment proxy.
-        http_provider.client = one_shot_http_client()?;
+        http_provider.client = one_shot_http_client(&http_provider.base_url)?;
         return Ok((Box::new(http_provider), Some(load_control)));
     }
     Ok((
@@ -1238,13 +1261,27 @@ pub(crate) fn http_client() -> HttpProviderResult<reqwest::Client> {
         .map_err(HttpProviderError::ClientBuild)
 }
 
-fn one_shot_http_client() -> HttpProviderResult<reqwest::Client> {
-    reqwest::Client::builder()
+fn one_shot_http_client(endpoint: &str) -> HttpProviderResult<reqwest::Client> {
+    let endpoint = EgressUrl::parse(endpoint)
+        .map_err(|_| HttpProviderError::Decode("invalid provider endpoint".into()))?;
+    let mut builder = reqwest::Client::builder()
+        .https_only(endpoint.is_https())
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(HttpProviderError::ClientBuild)
+        .retry(reqwest::retry::never());
+    // A resolver may forward *.localhost to DNS. Keep the development
+    // exception on this machine even when the OS lacks special handling.
+    if endpoint.host().is_loopback()
+        && let Some(host) = endpoint.as_url().domain()
+    {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+        let addresses = [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port())),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, endpoint.port())),
+        ];
+        builder = builder.resolve_to_addrs(host, &addresses);
+    }
+    builder.build().map_err(HttpProviderError::ClientBuild)
 }
 
 
@@ -4863,7 +4900,8 @@ mod exact_request_admission_tests {
     #[tokio::test]
     async fn required_scope_checks_revocation_after_a_dispatch_wait() -> TestResult {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let request = one_shot_http_client()?.post(format!("http://{}/", listener.local_addr()?));
+        let url = format!("http://{}/", listener.local_addr()?);
+        let request = one_shot_http_client(&url)?.post(url);
         let required = ExactRequestAdmission::require_scope();
         let initial_request = request.try_clone().ok_or("test request is not cloneable")?;
         assert!(matches!(
@@ -4908,7 +4946,8 @@ mod exact_request_admission_tests {
         let origin = TcpListener::bind("127.0.0.1:0").await?;
         let alternate = TcpListener::bind("127.0.0.1:0").await?;
         let alternate_address = alternate.local_addr()?;
-        let request = one_shot_http_client()?.post(format!("http://{}/", origin.local_addr()?));
+        let url = format!("http://{}/", origin.local_addr()?);
+        let request = one_shot_http_client(&url)?.post(url);
         let serve = async {
             let (socket, _) = origin.accept().await?;
             let mut socket = BufReader::new(socket);
@@ -9043,6 +9082,56 @@ mod tests {
         ] {
             assert!(validate_endpoint(endpoint).is_err(), "{endpoint:?}");
         }
+    }
+
+    #[test]
+    fn admitted_backends_reject_private_lan_http_before_credential_resolution() -> TestResult {
+        let resolver = RecordingSecretResolver {
+            value: "fixture",
+            seen: std::cell::RefCell::new(Vec::new()),
+        };
+        for api in [
+            "openai-chat",
+            "openai-responses",
+            "anthropic-messages",
+            "ollama",
+        ] {
+            let mut config = secrets_config(api);
+            for url in [
+                "http://192.168.1.10:8000/v1",
+                "http://[fd00::1]:8000/v1",
+                "http://[::ffff:10.0.0.5]:8000/v1",
+            ] {
+                let provider = config
+                    .providers
+                    .get_mut("secrets-provider")
+                    .ok_or(TestError::Missing("fixture provider"))?;
+                provider.base_url = url.into();
+                provider.allow_insecure_lan = true;
+                assert!(one_shot_effective_endpoint(provider).is_ok());
+                assert!(ExactRequestAdmission::effective_endpoint(provider).is_err());
+                for admission in [
+                    ExactRequestAdmission::new(|| true),
+                    ExactRequestAdmission::require_scope(),
+                ] {
+                    let Err(error) = build_exact_backend_with_admission(
+                        &config,
+                        "secrets-provider",
+                        Path::new("."),
+                        Some(&resolver),
+                        None,
+                        Some(admission),
+                    ) else {
+                        return Err(TestError::Unexpected("admitted plaintext LAN route".into()));
+                    };
+                    assert!(matches!(&error, HttpProviderError::Decode(_)));
+                    assert!(!error.to_string().contains(url));
+                    assert!(!error.to_string().contains("allow_insecure_lan"));
+                    assert!(resolver.seen.borrow().is_empty());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

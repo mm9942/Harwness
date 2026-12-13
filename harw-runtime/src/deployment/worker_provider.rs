@@ -413,6 +413,9 @@ fn configured_export(
         return None;
     }
 
+    // Validate the complete URL before capturing the worker credential.
+    // This export keeps its stricter HTTPS-only requirement above.
+    ExactRequestAdmission::effective_endpoint(provider).ok()?;
     let credential = resolve_provider_credential(
         provider,
         &config.env_layer,

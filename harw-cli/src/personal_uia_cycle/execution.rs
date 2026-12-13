@@ -533,8 +533,7 @@ fn destination(
         route.model.as_str(),
     )
     .map_err(as_host_error)?;
-    let endpoint =
-        harw_provider_http::one_shot_effective_endpoint(selected).map_err(as_host_error)?;
+    let endpoint = ExactRequestAdmission::effective_endpoint(selected).map_err(as_host_error)?;
     let headers: BTreeMap<_, _> = selected.headers.iter().collect();
     // Record a commitment, not endpoint configuration or resolved credentials.
     digest(&(
@@ -800,6 +799,19 @@ mod tests {
             .get_mut(route.provider.as_str())
             .ok_or("test provider")?
             .base_url = "http://127.0.0.1:31124/v1".to_owned();
+        assert_ne!(before, destination(&config, &route)?);
+        let provider = config
+            .providers
+            .get_mut(route.provider.as_str())
+            .ok_or("test provider")?;
+        provider.allow_insecure_lan = true;
+        provider.base_url = "http://10.0.0.5:31124/v1".to_owned();
+        assert!(destination(&config, &route).is_err());
+        config
+            .providers
+            .get_mut(route.provider.as_str())
+            .ok_or("test provider")?
+            .base_url = "https://10.0.0.5:31124/v1".to_owned();
         assert_ne!(before, destination(&config, &route)?);
         Ok(())
     }

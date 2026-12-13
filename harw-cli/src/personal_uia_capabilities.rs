@@ -318,7 +318,7 @@ fn endpoint_fingerprint(
             "WorkDriver personal provider lacks its exact request credential scope.".into(),
         );
     }
-    let endpoint = harw_provider_http::one_shot_effective_endpoint(provider)
+    let endpoint = harw_provider_http::ExactRequestAdmission::effective_endpoint(provider)
         .map_err(|_| "WorkDriver personal endpoint is unavailable.")?;
     // Bind routing configuration without resolving credential references.
     let headers: std::collections::BTreeMap<_, _> = provider.headers.iter().collect();

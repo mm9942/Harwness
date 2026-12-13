@@ -179,7 +179,7 @@ impl AnthropicMessagesProvider {
         &mut self,
         admission: Option<crate::ExactRequestAdmission>,
     ) -> crate::HttpProviderResult<()> {
-        self.client = super::one_shot_http_client()?;
+        self.client = super::one_shot_http_client(&self.messages_url)?;
         self.exact_admission = admission;
         self.credential_pool = None;
         Ok(())

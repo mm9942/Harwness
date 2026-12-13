@@ -179,7 +179,7 @@ pub fn processor_route_for_config(
 ) -> RuntimeResult<String> {
     let configured = crate::model::installed_personal_uia_provider(config, provider, model)?;
     let endpoint =
-        harw_provider_http::one_shot_effective_endpoint(configured).map_err(|_| denied())?;
+        harw_provider_http::ExactRequestAdmission::effective_endpoint(configured).map_err(|_| denied())?;
     let endpoint_id = processor_route_id(
         provider,
         model,
