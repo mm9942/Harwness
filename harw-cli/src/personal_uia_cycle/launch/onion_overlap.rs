@@ -94,6 +94,7 @@ pub(super) struct ForegroundBarrier {
     pub(super) arrived: tokio::sync::Notify,
     pub(super) release: tokio::sync::Notify,
     pub(super) calls: AtomicUsize,
+    pub(super) provider_requests: AtomicUsize,
     pub(super) result_request: OnceLock<Value>,
 }
 
@@ -349,6 +350,40 @@ impl LiveHost {
         .await?
     }
 
+    // The completed job, its observation grant and a successful owner
+    // preview still confer no right to send the result to the model.
+    pub(super) async fn probe_preview(
+        &self,
+        fresh: &AssistantInstanceRef,
+        revision: NonZeroU64,
+    ) -> TestResult<AssistantSubmitReceiptHandle> {
+        let cancel = ConnectCancellation::new();
+        let mut chat = self
+            .connector
+            .connect_assistant_conversation(&self.profile, &cancel)
+            .await?;
+        let limit = NonZeroU16::new(6).ok_or("preview history size")?;
+        let before = chat.history(fresh, revision, None, limit, &cancel).await?;
+        assert!(before.can_submit && before.history.messages.len() == 4);
+        let probe = chat.prepare_submit(
+            fresh,
+            revision,
+            "/recall cycle-result Is the preview available?",
+        )?;
+        let receipt = probe.receipt_handle();
+        assert!(matches!(
+            chat.submit_prepared(probe, &cancel).await?,
+            AssistantSubmitOutcome::RefreshRequired
+        ));
+        assert!(!chat.can_submit() && receipt.is_recoverable());
+        // A dropped transport can also yield RefreshRequired, but retires
+        // this visit. A correlated refusal must leave its history readable.
+        let after = chat.history(fresh, revision, None, limit, &cancel).await?;
+        assert!(after.can_submit && after.history.messages == before.history.messages);
+        assert!(receipt.export_owner_work_reference().is_err());
+        Ok(receipt)
+    }
+
     pub(super) async fn complete(
         mut self,
         fresh: &AssistantInstanceRef,
@@ -356,6 +391,7 @@ impl LiveHost {
         work: &WorkId,
         expected_revision: u64,
         attempt: u64,
+        ungranted: &AssistantSubmitReceiptHandle,
     ) -> TestResult {
         let verify = async {
             let cancel = ConnectCancellation::new();
@@ -386,6 +422,15 @@ impl LiveHost {
             ));
             assert!(!historical.has_owner_work_reference());
             assert!(historical.export_owner_work_reference().is_err());
+            // The later grant cannot retroactively commit the preview probe.
+            // Retire that request. The reviewed question is a distinct turn.
+            assert!(matches!(
+                receipts
+                    .lookup_receipt(fresh, revision, ungranted, &cancel)
+                    .await?,
+                AssistantSubmitStatus::Unknown
+            ));
+            ungranted.purge();
             drop(receipts);
             let activity = self
                 .connector

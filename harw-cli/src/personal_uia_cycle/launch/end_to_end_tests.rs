@@ -29,6 +29,7 @@ use harw_runtime::EntryKind;
 use harw_session_host::{
     HostError, record::RecordStore as HostRecords, uia_grants::PersonalUiaGrantStore,
 };
+use harw_session_remote::AssistantSubmitReceiptHandle;
 use harw_session_store::{JobListQuery, JobStore};
 use harw_types::{ContentDigest, DeviceId, IngressSurface, TenantId, WorkId};
 use http::{Method, Request, Response, StatusCode};
@@ -647,12 +648,27 @@ fn run_overlap_fixture(
         let fresh = crate::personal_uia_cycle::instance(&record, records.durable_epoch()?);
         let refreshed = onion_overlap::job_request(&fresh, record.config_revision, &work);
         assert_eq!(observed["activity"], serde_json::to_value(&refreshed)?);
-        let report = disclose_completed_cycle(
+        // One source turn, three worker proposals and the foreground turn
+        // whose acknowledgment was lost. Recovery must not submit it again.
+        let before_review = foreground.provider_requests.load(Ordering::Acquire);
+        assert_eq!(before_review, 5);
+        let (report, ungranted) = disclose_completed_cycle(
             binary.ok_or("missing detached CLI")?,
             &home,
             fresh.key.instance_id.as_str(),
             &work,
             expiry,
+            || {
+                let receipt =
+                    authhub.block_on(live.probe_preview(&fresh, record.config_revision))?;
+                assert_eq!(
+                    foreground.provider_requests.load(Ordering::Acquire),
+                    before_review
+                );
+                assert!(foreground.result_request.get().is_none());
+                assert_eq!(jobs.get(&work)?, completed);
+                Ok(receipt)
+            },
         )?;
         authhub.block_on(live.complete(
             &fresh,
@@ -660,7 +676,12 @@ fn run_overlap_fixture(
             &work,
             completed.revision,
             completed.lease_epoch,
+            &ungranted,
         ))?;
+        assert_eq!(
+            foreground.provider_requests.load(Ordering::Acquire),
+            before_review + 1
+        );
         assert_eq!(foreground.calls.load(Ordering::Acquire), 1);
         let reply_request = foreground
             .result_request
@@ -697,7 +718,8 @@ fn disclose_completed_cycle(
     instance: &str,
     work: &WorkId,
     expiry: Timestamp,
-) -> TestResult<String> {
+    before_confirmation: impl FnOnce() -> TestResult<AssistantSubmitReceiptHandle>,
+) -> TestResult<(String, AssistantSubmitReceiptHandle)> {
     let deadline = expiry.to_string();
     let review = |device: &str, trigger: &str, confirmation: Option<&str>| {
         let mut command = isolated_process(binary, home);
@@ -745,12 +767,13 @@ fn disclose_completed_cycle(
             .success()
     );
     assert!(!review(OTHER_DEVICE, TRIGGER, None)?.status.success());
+    let ungranted = before_confirmation()?;
     let applied = review(ORIGIN, TRIGGER, Some(token))?;
     assert!(applied.status.success());
     let applied: Value = serde_json::from_slice(&applied.stdout)?;
     assert_eq!(applied["state"], "applied");
     assert_eq!(applied["fact_digest"], preview["fact_digest"]);
-    Ok(report.to_owned())
+    Ok((report.to_owned(), ungranted))
 }
 
 fn invoke(
@@ -889,6 +912,10 @@ async fn script_reply(
     request: Request<Incoming>,
     script: &ModelScript,
 ) -> Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    script
+        .foreground
+        .provider_requests
+        .fetch_add(1, Ordering::AcqRel);
     if request.method() != Method::POST
         || request.uri().path() != "/v1/chat/completions"
         || request.headers().contains_key(http::header::AUTHORIZATION)
