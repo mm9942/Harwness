@@ -33,10 +33,22 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn personal_recall_rechecks_the_exact_fact_before_model_dispatch_without_tor() -> TestResult {
-    tokio::time::timeout(Duration::from_secs(30), run_local_fixture()).await?
+    let fixture = run_local_fixture(RevokeAt::BeforeCompose);
+    tokio::time::timeout(Duration::from_secs(30), Box::pin(fixture)).await?
 }
 
-async fn run_local_fixture() -> TestResult {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn personal_recall_withholds_http_when_device_grant_is_revoked_at_dispatch() -> TestResult {
+    let fixture = run_local_fixture(RevokeAt::Dispatch);
+    tokio::time::timeout(Duration::from_secs(30), Box::pin(fixture)).await?
+}
+
+enum RevokeAt {
+    BeforeCompose,
+    Dispatch,
+}
+
+async fn run_local_fixture(revoke_at: RevokeAt) -> TestResult {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let profile = harw_home::profile_dir(&home, &harw_home::active_profile_name(&home))?;
@@ -250,6 +262,59 @@ async fn run_local_fixture() -> TestResult {
         assert!(request["messages"].to_string().contains(APPROVED_BODY));
 
         let expected_head = Cursor { durable: 4, ..head };
+        if matches!(revoke_at, RevokeAt::Dispatch) {
+            let queued = message();
+            let queued_id = queued.id.clone();
+            let prepared = composer
+                .prepare_recall(expected_head, purpose, &queued, input(member.clone())?)
+                .await?;
+            let withdrawal = Arc::clone(&grants);
+            let (send, received) = std::sync::mpsc::channel();
+            // The outer check runs on the HTTP worker after request construction,
+            // just before the composer's own checks. Always allow dispatch here.
+            let outcome = harw_provider_http::ExactRequestAdmission::with_scope(
+                move || {
+                    let _ = send.send(withdrawal.revoke(&phone_device, send_revision));
+                    true
+                },
+                composer.compose_with_recall(
+                    &LocalLease(&transcript, &record.canonical_session),
+                    expected_head,
+                    purpose,
+                    queued,
+                    CancelToken::new(),
+                    prepared,
+                ),
+            )
+            .await;
+            let revoked_revision = received.try_recv()??;
+            assert!(revoked_revision > send_revision);
+            assert!(received.try_recv().is_err());
+            assert!(grants.current_grant(&instance, &member)?.is_none());
+            let Err(error) = outcome else {
+                return Err("revoked recall unexpectedly returned an outcome".into());
+            };
+            assert!(!error.to_string().contains(APPROVED_BODY));
+            assert!(matches!(
+                error,
+                harw_core::CoreError::Model(harw_core::ModelError::Auth { .. })
+            ));
+            assert_no_provider_request(&mut model.requests);
+
+            let history = transcript.load_history(&record.canonical_session).await?;
+            let tail = history
+                .items()
+                .get(usize::try_from(expected_head.durable)?..)
+                .ok_or("missing history before the queued recall")?;
+            assert!(matches!(
+                tail.first(),
+                Some(TurnItem::UserMessage(user)) if user.id == queued_id
+            ));
+            assert!(!tail.iter().any(|row| matches!(row, TurnItem::AssistantMessage(_))));
+            assert!(!serde_json::to_string(tail)?.contains(APPROVED_BODY));
+            return Ok(());
+        }
+
         // The synthetic reply does not repeat the disclosed bytes. An ordinary
         // follow-up must not inherit the previous turn's private fragment.
         assert!(matches!(
