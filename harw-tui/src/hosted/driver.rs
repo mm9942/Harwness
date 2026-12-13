@@ -65,6 +65,11 @@ pub(crate) struct AttachmentRef {
 }
 
 impl AttachmentRef {
+    #[cfg(test)]
+    pub(crate) fn for_test(source: Visit, id: SessionId) -> Self {
+        Self::new(SessionRef { source, id })
+    }
+
     fn new(session: SessionRef) -> Self {
         Self {
             session,

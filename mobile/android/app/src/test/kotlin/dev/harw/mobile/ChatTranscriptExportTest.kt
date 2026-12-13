@@ -39,6 +39,8 @@ class ChatTranscriptExportTest {
             TranscriptEntry(id = id, kind = kind, text = text, images = images, toolState = null, userPresentation = null)
         val rows = listOf(
             row("u", TranscriptKind.USER, "Question", listOf("opaque-private-media-ref")),
+            row("n1", TranscriptKind.NOTICE, "Worker: [image]"),
+            row("n2", TranscriptKind.NOTICE, "Worker: [image]"),
             row("a", TranscriptKind.ASSISTANT, "Response"),
             row("r", TranscriptKind.REASONING, "hidden"),
             row("t", TranscriptKind.TOOL, "hidden"),
@@ -46,7 +48,12 @@ class ChatTranscriptExportTest {
             row("mobile-new", TranscriptKind.USER, "uncommitted"),
         )
         val text = (renderChatTranscript(rows, "User", "Agent") { "[$it image omitted]" } as ChatTranscriptText.Ready).text
-        assertEquals("User:\nQuestion\n[1 image omitted]\n\nAgent:\nResponse\n", text)
+        assertEquals(
+            "User:\nQuestion\n[1 image omitted]\n\n" +
+                "Hintergrundmeldung:\nWorker: [image]\n\n" +
+                "Hintergrundmeldung:\nWorker: [image]\n\nAgent:\nResponse\n",
+            text,
+        )
         assertFalse(text.contains("opaque-private-media-ref"))
     }
 }

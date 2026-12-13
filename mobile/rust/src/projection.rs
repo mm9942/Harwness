@@ -1490,6 +1490,84 @@ mod tests {
     }
 
     #[test]
+    fn background_notices_keep_recipient_turn_and_identity_through_mobile_replay() -> TestResult {
+        use harw_protocol::items::{BackgroundResultItem, TurnItem};
+        use harw_types::ItemId;
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+
+        let notice = |recipient: &str, inner: &str, id: &str| -> TestResult<SessionFrame> {
+            let result = BackgroundResult::capture_with_id(
+                ItemId::from_str(id),
+                SessionId::from_str(recipient),
+                BackgroundSource::OperatorShell {
+                    request: ItemId::from_str("request"),
+                },
+                "worker result".to_owned(),
+            )
+            .ok_or("invalid background fixture")?;
+            Ok(turn(TurnEvent::ItemAdded {
+                turn_id: TurnId::from_str("earlier"),
+                item: TurnItem::BackgroundResult(BackgroundResultItem {
+                    turn: TurnId::from_str(inner),
+                    result,
+                }),
+            }))
+        };
+        for live_first in [true, false] {
+            let mut state = SessionState::default();
+            state.attached(&ack(HostedState::Running, at(0)), true);
+            feed(&mut state, 0, started());
+            feed(&mut state, 0, notice("s2", "earlier", "n1")?);
+            feed(&mut state, 0, notice("s1", "mismatch", "n1")?);
+            assert!(snapshot(&state).transcript.is_empty());
+
+            let valid = notice("s1", "earlier", "n1")?;
+            feed(&mut state, u32::from(live_first), valid.clone());
+            let repeat = if live_first {
+                Cursor {
+                    durable: DURABLE + 1,
+                    ..at(0)
+                }
+            } else {
+                at(1)
+            };
+            for frame in [valid.clone(), notice("s1", "earlier", "n2")?] {
+                state.observe(&FrameEnvelope {
+                    session_id: SessionId::from_str("s1"),
+                    cursor: repeat,
+                    frame,
+                });
+            }
+            let shown = snapshot(&state);
+            assert_eq!(shown.running_turn_id.as_deref(), Some("t1"));
+            let rows: Vec<_> = shown.transcript.iter().map(|row| row.id.as_str()).collect();
+            assert_eq!(rows, ["n1", "n2"]);
+            assert!(shown.transcript.iter().all(|row| {
+                row.kind == crate::TranscriptKind::Notice && row.text == "worker result"
+            }));
+
+            let mut next = ack(HostedState::Idle, at(0));
+            next.session.session_id = SessionId::from_str("s2");
+            state.attached(&next, true);
+            let session_id = &next.session.session_id;
+            let envelope = |frame| FrameEnvelope {
+                session_id: session_id.clone(),
+                cursor: at(0),
+                frame,
+            };
+            state.observe(&envelope(valid));
+            assert!(state.snapshot(session_id, true).transcript.is_empty());
+            state.observe(&envelope(notice("s2", "earlier", "n1")?));
+            let switched = state.snapshot(session_id, true);
+            let [row] = switched.transcript.as_slice() else {
+                return Err("unexpected number of notices after session switch".into());
+            };
+            assert_eq!(row.id, "n1");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_replayed_question_requires_the_new_visit_even_at_the_same_head() -> TestResult {
         use harw_protocol::{ApprovalKind, ApprovalRequest};
         use harw_types::{ApprovalId, ReviewDecision, RiskLevel, WorkId};

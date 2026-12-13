@@ -1469,6 +1469,64 @@ mod tests {
     }
 
     #[test]
+    fn switching_attachments_replaces_notice_history_and_fences_late_frames() -> TestResult {
+        let visit = Visit::new();
+        let attachment = |session_id: SessionId| Attached {
+            reference: AttachmentRef::for_test(visit.clone(), session_id.clone()),
+            summary: SessionSummary {
+                session_id,
+                title: None,
+                tenant: None,
+                state: HostedState::Idle,
+                attached: 1,
+                updated_at: jiff::Timestamp::UNIX_EPOCH,
+                model: None,
+            },
+            caps: ClientCaps::OBSERVE,
+            reset: true,
+            ready_head: None,
+        };
+        let mut view = View::new("worker".into(), visit.clone());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let turn = TurnId::new();
+        let id = ItemId::new();
+        let first = attachment(SessionId::new());
+        let old = first.reference.session.clone();
+        view.apply(&mut app, DriverEvent::Attached(first));
+        let previous = SessionFrame::Turn(notice(&old.id, &turn, &id, "old")?);
+        view.apply(
+            &mut app,
+            DriverEvent::Frame(old.clone(), previous.clone(), None),
+        );
+        assert!(matches!(
+            app.export_entries.last(),
+            Some(ExportEntry::Notice(text)) if text == "old"
+        ));
+
+        let second = attachment(SessionId::new());
+        let current = second.reference.session.clone();
+        view.apply(&mut app, DriverEvent::Attached(second));
+        let late = SessionFrame::Turn(notice(&current.id, &turn, &id, "stale source")?);
+        view.apply(&mut app, DriverEvent::Frame(old, late, None));
+        view.apply(
+            &mut app,
+            DriverEvent::Frame(current.clone(), previous, None),
+        );
+        assert!(view.items.is_empty());
+        let valid = SessionFrame::Turn(notice(&current.id, &turn, &id, "new")?);
+        view.apply(
+            &mut app,
+            DriverEvent::Frame(current.clone(), valid.clone(), None),
+        );
+        view.apply(&mut app, DriverEvent::Frame(current, valid, None));
+        assert!(matches!(
+            app.export_entries.as_slice(),
+            [ExportEntry::System(_), ExportEntry::Notice(text)] if text == "new"
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn child_notice_is_bound_to_the_agent_and_does_not_consume_a_root_id() -> TestResult {
         let mut view = View::new("worker".into(), Visit::new());
         let root = SessionId::new();
