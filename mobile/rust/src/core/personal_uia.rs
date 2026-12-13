@@ -634,14 +634,12 @@ impl MobileCore {
             (link, profile.clone())
         };
         let fingerprint = super::route::profile_key(&profile).map_err(|_| unavailable())?;
-        if expected.coordinator.node != profile.expected_node
-            || expected.coordinator.key_fingerprint != fingerprint
-            || expected.coordinator.epoch.get() != link.backend.host_epoch()
-        {
-            return Err(MobileError::InvalidProfile {
-                detail: "Personal UIA selection does not match the current pinned server".into(),
-            });
-        }
+        require_personal_uia_target(
+            &expected,
+            &profile.expected_node,
+            fingerprint,
+            link.backend.host_epoch(),
+        )?;
         let route = self.shared.dialer.auxiliary_onion_route(&profile).map_err(|_| unavailable())?;
         let stop = link.stop.child_token();
         let runtime = self.runtime.as_ref().ok_or_else(unavailable)?.handle().clone();
@@ -650,6 +648,31 @@ impl MobileCore {
             local: self.local.clone(), expected, runtime, stop,
         }))
     }
+}
+
+#[cfg(feature = "onion")]
+fn require_personal_uia_target(
+    expected: &AssistantInstanceRef,
+    node: &harw_types::NodeId,
+    fingerprint: [u8; 32],
+    epoch: u64,
+) -> Result<(), MobileError> {
+    if &expected.coordinator.node != node
+        || expected.coordinator.key_fingerprint != fingerprint
+        || epoch < expected.coordinator.epoch.get()
+    {
+        return Err(MobileError::InvalidProfile {
+            detail: "Personal UIA selection does not match the current pinned server".into(),
+        });
+    }
+    if epoch > expected.coordinator.epoch.get() {
+        // A genuine forward epoch requires explicit reauthorization. It
+        // must not enter the invalid-profile path that purges old receipts.
+        return Err(MobileError::Session {
+            detail: "Verify the saved Personal UIA selection again".into(),
+        });
+    }
+    Ok(())
 }
 
 #[uniffi::export]
@@ -1114,6 +1137,26 @@ mod tests {
             previous.coordinator.key_fingerprint
         );
         assert_eq!(refreshed.coordinator.epoch.get(), 6);
+        assert!(
+            require_personal_uia_target(&previous, &previous.coordinator.node, [2; 32], 5).is_ok()
+        );
+        // A pending receipt must survive a forward epoch change so that the
+        // same exact device can still explicitly reauthorize and look it up.
+        assert!(matches!(
+            require_personal_uia_target(&previous, &previous.coordinator.node, [2; 32], 6),
+            Err(MobileError::Session { .. }),
+        ));
+        for (fingerprint, epoch) in [([2; 32], 4), ([3; 32], 6)] {
+            assert!(matches!(
+                require_personal_uia_target(
+                    &previous,
+                    &previous.coordinator.node,
+                    fingerprint,
+                    epoch
+                ),
+                Err(MobileError::InvalidProfile { .. }),
+            ));
+        }
         assert!(refresh_personal_instance(&previous, 4).is_err());
         assert!(refresh_personal_instance(&previous, 0).is_err());
         Ok(())

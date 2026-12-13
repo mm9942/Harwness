@@ -649,7 +649,6 @@ async fn exercise() -> TestResult {
         .await?;
     assert!(recovered == stored.status);
     drop(reader);
-    original.purge();
     drop(transport);
 
     let successor = make_server()?;
@@ -660,6 +659,26 @@ async fn exercise() -> TestResult {
     let alice_status = connect(&alice, &server, &successor, rebuilt.clone(), options()).await?;
     let bob_status = connect(&bob, &server, &successor, rebuilt.clone(), options()).await?;
     let alice_source = alice_status.receipt_recovery_scope()?;
+    let alice_status = AssistantSubmitStatusConnection::new(alice_status);
+    // Checking before reopening the saved selection must send no RPC and
+    // must keep the original handle and checkpoint available for recovery.
+    assert!(matches!(
+        alice_status
+            .lookup_receipt(&initial, revision, &original, &cancel)
+            .await,
+        Err(PortError::Denied(_)),
+    ));
+    assert!(original.is_recoverable());
+    assert_eq!(
+        original.encode_recovery_checkpoint(
+            &initial,
+            revision,
+            original_source.binding_digest()
+        )?,
+        checkpoint,
+    );
+    assert_eq!(endpoint.status_calls.load(Ordering::SeqCst), 1);
+    original.purge();
     let bob_source = bob_status.receipt_recovery_scope()?;
     assert!(
         bob_source
@@ -676,7 +695,6 @@ async fn exercise() -> TestResult {
         &serde_json::to_vec(&same_request)?,
     )?;
     let alice_handle = alice_source.restore_after_reselection(current, revision, &checkpoint)?;
-    let alice_status = AssistantSubmitStatusConnection::new(alice_status);
     let bob_status = AssistantSubmitStatusConnection::new(bob_status);
     let (alice_reply, bob_reply) = tokio::try_join!(
         alice_status.lookup_receipt(current, revision, &alice_handle, &cancel),

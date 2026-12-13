@@ -165,6 +165,12 @@ impl AssistantPresentationConnection {
         self.require_live()
     }
 
+    pub(crate) fn coordinator_advanced(&self, previous: &AssistantInstanceRef) -> bool {
+        previous.coordinator.node == self.node
+            && previous.coordinator.key_fingerprint == self.key_fingerprint
+            && self.coordinator_epoch() > previous.coordinator.epoch.get()
+    }
+
     pub(crate) fn receipt_source(&self) -> &AssistantReceiptSource {
         &self.receipt_source
     }

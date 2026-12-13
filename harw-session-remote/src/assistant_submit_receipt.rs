@@ -428,12 +428,23 @@ impl AssistantSubmitStatusConnection {
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantSubmitStatus, PortError> {
         let request = receipt.query(self.0.receipt_source(), expected, config_revision)?;
-        if request.historical.is_some() && !self.0.has_feature(ASSISTANT_HISTORICAL_RECEIPT_FEATURE)
-        {
-            return Err(receipt_unavailable());
+        if self.0.coordinator_advanced(expected) {
+            // A live successor at the same pin cannot read this old handle
+            // until the user explicitly reauthorizes the selection. Keep the
+            // original request available for that lookup-only conversion.
+            if let Err(error) = self.0.require_live() {
+                return retire_on_refusal(receipt, error);
+            }
+            return Err(PortError::Denied(
+                "Verify the saved Assistant selection again".into(),
+            ));
         }
         if let Err(error) = self.0.require_target(expected) {
             return retire_on_refusal(receipt, error);
+        }
+        if request.historical.is_some() && !self.0.has_feature(ASSISTANT_HISTORICAL_RECEIPT_FEATURE)
+        {
+            return Err(receipt_unavailable());
         }
         let result: Result<AssistantSubmitStatusReply, PortError> = tokio::select! {
             biased;
