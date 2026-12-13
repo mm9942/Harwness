@@ -1,6 +1,6 @@
 # Personal UIA V0 staging walkthrough
 
-Use this procedure on a disposable Linux gateway and tenant with synthetic data. The commands follow the current source for PR #180. Record the results against the CLI, gateway and Android build revisions actually used.
+Use this procedure on a disposable Linux gateway and tenant with synthetic data. Record one candidate commit and tree for the CLI, gateway, worker and both APK installations. Link the run to the applicable [acceptance chains](20a-acceptance.md). Android exports the confirmed turn. Only the local Owner admits the cycle. A can send and read conversation history. B can read that history and observe the admitted work.
 
 ## Prerequisites
 
@@ -52,7 +52,7 @@ In a second terminal, set the same `STAGE_HOME` and use the same active profile.
 harw --home "$STAGE_HOME" gateway
 ```
 
-Wait for the intended Client Onion listener and Personal UIA mount. The grant operations below require the profile's durable coordinator epoch. Confirm readiness by connecting with both pinned devices and opening their authorized UIA views before proceeding to work.
+Wait for the intended Client Onion listener and Personal UIA mount. The grant operations below require the profile's durable coordinator epoch. Check the pinned connections first. Provisioning creates no device grants. Open the authorized views only after confirming the two grants below and exporting their references.
 
 ```bash
 SEND_EXPIRES=$(date -u -d '2 hours' +%FT%TZ)
@@ -81,7 +81,7 @@ review_from "$RUN/fact.txt" uia memory --device "$PHONE_A" --instance "$INSTANCE
     --fact staging-marker --expires-at "$FACT_EXPIRES" --allow-canonical-readership
 ```
 
-Before any recall, send an ordinary question about the marker without writing its value into the chat. The request gets no mounted fact. Then send `/recall staging-marker What is the staging fixture marker?` on A. The named fact is eligible only for that explicit, authorized turn. Its contents can appear in the model's answer and become visible to all authorized readers of the canonical conversation. Use a sanitized provider fixture or request audit if you need to prove which bytes reached the provider. The answer alone cannot prove disclosure.
+Before any recall, send an ordinary question about the marker without writing its value into the chat. The request gets no mounted fact. Then send `/recall staging-marker What is the staging fixture marker?` on A. The named fact is eligible only for that explicit, authorized turn. Its contents can appear in the model's answer and become visible to all authorized readers of the canonical conversation. For [AC-07](20a-acceptance.md#ac-07), use an inspectable staging provider. Record redacted assertions that the ordinary request lacked the marker, the explicit request carried the approved marker to the selected destination, and the provider answered. The answer alone cannot prove disclosure.
 
 Next, on A send exactly the following text as a new ordinary message, without quotes, extra whitespace or a recall prefix. Wait for a confirmed user message and reply, and immediately choose **Export work reference** before sending another message or changing selections. Transfer the resulting `harw-owner-work-reference.json` privately to `$RUN/source.json`. Use the export from the originating Android device.
 
@@ -151,26 +151,45 @@ h uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE" launch \
     --trigger "$TRIGGER" --work "$WORK"
 ```
 
-Record the launch disposition and Work ID before closing Android. While a controlled step is delayed, send an unrelated chat on A, confirm its reply and verify the worker has its original attempt. Force-stop A and restart only the staging gateway process while leaving the detached worker alive. A service manager that stops an entire control group can terminate both processes. Check their PIDs separately. Record the new coordinator epoch and reverify the selected UIA with the pinned identity. Confirm that work under the previous epoch can only continue with current membership, model route, original tenant, workspace, grant, job and lease. A changed pin or withdrawn authorization must block access. If the run finishes too quickly for this exercise, use a delayed test provider with the same staging procedure and a new approved occurrence.
+Use a staging provider that holds only the first worker response and can still answer the foreground chat. Once the worker has claimed the job and reached this barrier, recover the original job and export its exact selector for B.
+
+```bash
+cycle=(uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE")
+h "${cycle[@]}" recover --trigger "$TRIGGER" --work "$WORK" > "$RUN/held.json"
+jq -e --arg work "$WORK" '.status.work_id == $work and .status.state == "running" and .result == null' "$RUN/held.json"
+h "${cycle[@]}" export --trigger "$TRIGGER" --work "$WORK" > "$RUN/held-activity.json"
+```
+
+Transfer `held-activity.json` privately to B and choose **Import job reference**. Require **Intent Cycle · Running**. On A send an unrelated message and confirm its reply before releasing the worker. Record the ordering, the foreground item pair and the unchanged worker attempt from the authorized fixture. A has no ObserveActivity grant. Check denial on Android A separately from the authorized local Owner command.
+
+Force-stop A and restart only the staging gateway process while leaving the detached worker alive. A service manager that stops an entire control group can terminate both processes. Check their PIDs separately. Record the new coordinator epoch and reverify the selected UIA with the pinned identity. Confirm that work under the previous epoch can only continue with current membership, model route, original tenant, workspace, grant, job and lease. A changed pin or withdrawn authorization must block access. Release the worker after verifying the restart. On A reopen the pinned profile, choose **Verify selection again** and, after an epoch mismatch, **Reauthorize saved assistant after restart**. If the run finishes too quickly for this exercise, use a delayed test provider with the same staging procedure and a new approved occurrence.
 
 ## Recover, observe and review the result
 
 On the owner CLI recover the original occurrence and export its exact status reference. Use A's device and the same instance and IDs for both owner operations.
 
 ```bash
-cycle=(uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE")
 h "${cycle[@]}" recover --trigger "$TRIGGER" --work "$WORK" > "$RUN/status.json"
 jq '{work_id: .activity.work_id, epoch: .activity.instance.coordinator.epoch, status, result}' "$RUN/status.json"
 h "${cycle[@]}" export --trigger "$TRIGGER" --work "$WORK" > "$RUN/activity.json"
 sha256sum -c "$RUN/workspace.sha256"
 ```
 
-On B choose that same Personal UIA selection, use **Import job reference**, then **Check job status**. Record the Work ID from the imported reference and the projected state. The native reader checks the Work ID. The Android view displays lifecycle information only. Reading it must start no work. For a successful verified result, expect **Completed**, **Verified criteria** and **Awaiting owner acceptance**. After reconnect, check the saved reference again. Use **Reauthorize saved job** if the current selection needs reauthorization. A missing, failed or blocked result remains a separate state and is not completion evidence.
+On B reverify the same assistant after reconnect. Use **Reauthorize saved job** for the retained reference after the epoch change. After Android process death, reimport the fresh `activity.json` with **Import job reference**. Choose **Check job status**. Compare the Work ID in the selector to the CLI and the projected state to the [native observation](../../../mobile/rust/src/core/personal_uia/activity.rs). Reading it must start no work. For this fixture require **Intent Cycle · Completed**, **Verified criteria: 1** and **Awaiting owner acceptance**. A missing, failed or blocked result remains a separate state and is not completion evidence.
 
 Refresh `status.json` with the same recover command. Check the durable terminal state and verified result before reviewing disclosure.
 
 ```bash
-jq -e '.status.state == "completed" and .result.requires_owner_acceptance == true' "$RUN/status.json"
+h "${cycle[@]}" recover --trigger "$TRIGGER" --work "$WORK" > "$RUN/status.json"
+jq -e --slurpfile first "$RUN/admission.json" --slurpfile selector "$RUN/activity.json" '
+    $first[0].activity as $before
+    | .activity == $selector[0]
+      and (.activity | del(.instance.coordinator.epoch)) == ($before | del(.instance.coordinator.epoch))
+      and .activity.instance.coordinator.epoch > $before.instance.coordinator.epoch
+      and .status.work_id == $before.work_id and .status.state == "completed"
+      and .status.revision > 0 and .result.attempt_epoch == 1 and .result.sequence > 0
+      and .result.verified_criteria == 1 and .result.requires_owner_acceptance == true
+' "$RUN/status.json"
 ```
 
 Review the result disclosure on the owner CLI. Choose a future expiry no later than A's current SendMessage grant. This action reads the verified metadata report directly from the exact occurrence.
@@ -182,15 +201,15 @@ review uia memory --device "$PHONE_A" --instance "$INSTANCE" grant-result \
     --expires-at "$RESULT_EXPIRES" --allow-canonical-readership
 ```
 
-On A send `/recall staging-result What was verified, and what decision is still pending?` The approved report contains the verified criteria count and completion proposal reference. It carries no workspace path, job input, transcript or artifact contents. Disclosure approval allows the report into the named conversation. Owner acceptance of the proposed completion remains outstanding. After A sees the committed reply, use **Read latest messages** on B to check that same reply. B uses its separate ReadConversation grant. Starting a new recall turn on B would require both a SendMessage grant and a separate disclosure approved for B.
+Before confirming, compare the preview’s `result_source` to the original trigger and Work ID. Match its `result_preview` to the recorded attempt, checkpoint and verified count. After confirmation, on A send `/recall staging-result What was verified, and what decision is still pending?` Record a redacted provider assertion for the approved report. The approved report contains the verified criteria count and completion proposal reference. It carries no workspace path, job input, transcript or artifact contents. Disclosure approval allows the report into the named conversation. Owner acceptance of the proposed completion remains outstanding. After A sees the committed reply, use **Read latest messages** on B to check that same reply. B uses its separate ReadConversation grant. Starting a new recall turn on B would require both a SendMessage grant and a separate disclosure approved for B.
 
 ### Lost worker after claim
 
-Use a new approved occurrence with a delayed staging worker. Terminate only that test worker after it claims the job. Once its lease expires, repeated checks on the CLI and B must report an unknown outcome (`.status.state == "outcome_unknown"` in CLI JSON). Compare the work ID and job revision on both projections. Use the authorized fixture's worker/ledger evidence for the attempt identity. There must be no second claim, relaunch or releasable result. A delayed response at the same revision cannot restore the running indicator. Record a separate result if an installed reconciler has already committed a terminal state.
+Use a new approved occurrence with a delayed staging worker. Terminate only that test worker after it claims the job. Once its lease expires, repeated checks on the CLI and B must report an unknown outcome (`.status.state == "outcome_unknown"` in CLI JSON). Compare CLI `.status.work_id` and `.status.revision` with the authorized [wire reply](../../../harw-protocol/src/uia/activity_wire.rs) fields `work_id` and `job_revision`. B displays the Intent Cycle state and update time. Only the separate WorkDriver view displays a job revision. Use the worker ledger for the attempt identity. There must be no second claim, relaunch or releasable result. A delayed response at the same revision cannot restore the running indicator. Record a separate result if an installed reconciler has already committed a terminal state.
 
 ### Lost foreground acknowledgment
 
-Run this as a separate exercise after the happy path. A gateway restart invalidates an earlier work-origin export for new admissions. If returning to the main procedure, freshly authorize the current selection on A and export from another directly confirmed turn. Interrupt the reply to A after the gateway commits the reply. Keep A’s pending receipt, stop only the staging gateway and restart it with the same profile. Reauthorize the saved selection on A and explicitly check the message status. Require the exact message and reply IDs on the new read-only link. Verify a single committed pair on B and one original provider call. The recovered receipt can only be used to read status. Use a fresh, directly confirmed message for any new work export.
+Run this as a separate exercise after the happy path. A gateway restart invalidates an earlier work-origin export for new admissions. If returning to the main procedure, freshly authorize the current selection on A and export from another directly confirmed turn. Interrupt the reply to A after the gateway commits the reply. Keep A’s pending receipt, stop only the staging gateway and restart it with the same profile. Reauthorize the saved selection on A and explicitly check the message status. Require a confirmed pair with no work export on A. Compare exact message and reply IDs on the new read-only link using the [receipt fixture](../../../harw-cli/src/personal_uia_cycle/launch/onion_overlap.rs) or an authorized transport assertion. The Android history view shows text and role. Verify one committed pair on B and one original provider call. The recovered receipt can only be used to read status. Use a fresh, directly confirmed message for any new work export.
 
 A server without the historical receipt extension must decline the cross-epoch lookup. An unchanged epoch can still use the existing status method. Require a fresh read grant and the same user, device, instance, pinned coordinator, route and configuration. An absent completion marker gives an unknown outcome. Refuse a different message digest or configuration. None of these cases can cause an automatic resend.
 
@@ -209,7 +228,7 @@ Expect `.state == "pending_admission"`, `.pending.work_id` equal to the preview 
 
 ## Evidence and negative cases
 
-- Record the planned and admitted Work IDs, the unchanged workspace fixture, the recovered status revision and final attempt/checkpoint, B's authenticated status projection, and the explicit result disclosure revision. Where possible capture an authorized fixture assertion that the named recall reached the configured provider and plain chat did not attach it. Keep released APK or live deployment evidence separate.
+- Record the planned and admitted Work IDs, the unchanged workspace fixture, the recovered status revision and final attempt/checkpoint, B's authenticated status projection, and the explicit result disclosure revision. Keep the provider assertions for ordinary chat, named recall and approved result disclosure with the same run. Keep released APK or live deployment evidence separate.
 - Use a copy of the spec with a different objective, an untrusted workspace, a stale confirmation or a source from another device or instance. Submit must refuse the changed request and leave the original occurrence unchanged. A missing or mismatched trigger/Work ID pair must yield no observation or result disclosure.
 - B's activity observation is independent of send rights. An ungranted device or selection must fail even with a copy of the reference. Try a synthetically unknown fact before testing revocation. Confirm the recall refusal without provider dispatch. A previously recorded answer may still be read under existing conversation rights.
 - After checking the result, run `review uia memory --device "$PHONE_A" --instance "$INSTANCE" revoke --fact staging-result`, then repeat that explicit recall on A. Check that B can still read A's previously committed reply with its current conversation grant. Run `review uia revoke-personal --device "$PHONE_B" --instance "$INSTANCE"` to verify B's later status lookup is denied. Expiration also ends the relevant grant. Neither revocation rolls back replies already committed to the conversation. Restart the gateway again and freshly verify the same pinned selection on A. Repeat the revoked recall on A and attempt to check the original work on B. Both must still fail.
@@ -224,10 +243,12 @@ cargo test --locked --offline -p harw-cli --lib --features onion detached_person
 env -u HARW_PROFILE cargo test --locked --offline -p harw-cli --lib --features onion personal_recall_rechecks_the_exact_fact_before_model_dispatch_without_tor
 ```
 
-These fixtures cover the exact admission ledger, one-use worker ticket and loopback provider bytes. The first worker fixture substitutes a launch function. For an actual detached process, set `HARW_BIN` to the absolute path of the matching Linux CLI built with `onion`. The three ignored Onion fixtures use temporary real Tor publishers and require Tor reachability even when Cargo resolves dependencies offline.
+These fixtures cover the exact admission ledger, one-use worker ticket and loopback provider bytes. The first worker fixture substitutes a launch function. The [live overlap fixture](../../../harw-cli/src/personal_uia_cycle/launch/end_to_end_tests.rs) seeds its completed source turn and uses one enrolled client with both send and observation rights. The [recall fixture](../../../harw-cli/src/session_serve_remote/tests/recall_tests.rs) exercises separate devices. Neither establishes the complete Android export, Owner admission and independent observation on B. For an actual detached process, set `HARW_BIN` to the absolute path of the matching Linux CLI built with `onion`. The four ignored Onion fixtures use temporary real Tor publishers and require Tor reachability even when Cargo resolves dependencies offline.
 
 ```bash
 HARW_DETACHED_TEST_BIN="$HARW_BIN" cargo test --locked --offline -p harw-cli --lib --features onion real_detached_cli_survives_submit_process_exit -- --ignored
+HARW_DETACHED_TEST_BIN="$HARW_BIN" cargo test --locked --offline -p harw-cli --lib --features onion real_killed_cycle_worker_is_not_replayed_after_coordinator_recovery -- --ignored --test-threads=1
+HARW_DETACHED_TEST_BIN="$HARW_BIN" cargo test --locked --offline -p harw-cli --lib --features onion real_detached_cycle_retains_its_lease_through_signed_client_cutover -- --ignored --test-threads=1
 HARW_DETACHED_TEST_BIN="$HARW_BIN" cargo test --locked --offline -p harw-cli --lib --features onion real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_restart -- --ignored
 HARW_DETACHED_TEST_BIN="$HARW_BIN" cargo test --locked --offline -p harw-cli --lib --features onion real_goal_worker_continues_through_parallel_personal_onion_chat -- --ignored --test-threads=1
 env -u HARW_PROFILE cargo test --locked --offline -p harw-cli --lib --features onion live_onion_personal_submit_only_discloses_the_exact_approved_recall -- --ignored
