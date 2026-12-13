@@ -312,6 +312,7 @@ fn observation_attempt_epoch(job: &StoredJob) -> Option<u64> {
 // record. Re-entering the epoch guard here would invert the lock order.
 fn owner_admission(
     home: &Path,
+    cwd: &Path,
     target: &crate::personal_uia_grant::Target,
     directory: &File,
     record: &PersonalUiaRecord,
@@ -321,7 +322,6 @@ fn owner_admission(
     if target.record() != record {
         return Err(unavailable());
     }
-    let cwd = std::env::current_dir().map_err(|_| unavailable())?;
     let profile = harw_home::profile_dir(home, target.profile_name()).map_err(|_| unavailable())?;
     let jobs = JobStore::new(&profile);
     let approved = ApprovedWorkDriver::read(directory, record, &jobs, work, |source| {
@@ -330,7 +330,7 @@ fn owner_admission(
         }
         Ok(target.member().clone())
     })?;
-    approved.require_local_workspace(&jobs, home, &cwd)?;
+    approved.require_local_workspace(&jobs, home, cwd)?;
     Ok((jobs, approved))
 }
 
@@ -338,13 +338,14 @@ fn owner_admission(
 /// preview and confirmation under Target::with_current_work_directory_at_live_epoch.
 pub(crate) fn fact_body(
     home: &Path,
+    cwd: &Path,
     target: &crate::personal_uia_grant::Target,
     directory: &File,
     record: &PersonalUiaRecord,
     work: &WorkId,
     epoch: NonZeroU64,
 ) -> Result<String, HostError> {
-    let (jobs, approved) = owner_admission(home, target, directory, record, work)?;
+    let (jobs, approved) = owner_admission(home, cwd, target, directory, record, work)?;
     approved.success_report(&jobs, epoch)
 }
 
@@ -358,7 +359,8 @@ pub(crate) fn export(
     let (home, target) = open_target(global, device, instance)?;
     let selector = target
         .with_current_work_directory_at_live_epoch(|directory, _, record, epoch| {
-            let (_, approved) = owner_admission(&home, &target, directory, record, &work_id)?;
+            let cwd = std::env::current_dir().map_err(|_| unavailable())?;
+            let (_, approved) = owner_admission(&home, &cwd, &target, directory, record, &work_id)?;
             Ok(approved.selector(epoch))
         })
         .map_err(|error| error.to_string())?;
@@ -369,6 +371,9 @@ pub(crate) fn export(
     let json = serde_json::from_slice(&wire).map_err(|error| error.to_string())?;
     Printer::new(global.output()).value(text, json)
 }
+
+#[cfg(test)]
+pub(crate) use tests::complete_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -445,6 +450,116 @@ mod tests {
         (input, result)
     }
 
+    pub(crate) fn complete_fixture(
+        home: &Path,
+        workspace: &Path,
+        target: &crate::personal_uia_grant::Target,
+    ) -> Result<WorkId, Box<dyn std::error::Error>> {
+        let profile = harw_home::profile_dir(home, target.profile_name())?;
+        let jobs = JobStore::new(&profile);
+        let state = File::open(target.instance_dir())?;
+        let (_, work, now, result) = admit_fixture(
+            home,
+            workspace,
+            &state,
+            target.record(),
+            target.member(),
+            &jobs,
+            false,
+        )?;
+        let claim = jobs.claim(
+            &work,
+            &ClaimRequest {
+                worker_id: "fixture-worker".into(),
+                lease_ttl: SignedDuration::from_secs(5),
+                now,
+            },
+        )?;
+        jobs.complete(
+            &work,
+            &CompleteRequest {
+                token: claim.token,
+                completed_at: now.checked_add(SignedDuration::from_secs(1))?,
+                outcome: JobOutcome::Succeeded { result },
+            },
+        )?;
+        Ok(work)
+    }
+
+    type FixtureAdmission = (DetachedOrigin, WorkId, Timestamp, serde_json::Value);
+
+    fn admit_fixture(
+        home: &Path,
+        workspace: &Path,
+        state: &File,
+        record: &PersonalUiaRecord,
+        owner: &VerifiedUserMembership,
+        jobs: &JobStore,
+        plan_only: bool,
+    ) -> Result<FixtureAdmission, Box<dyn std::error::Error>> {
+        let profile_name = harw_home::active_profile_name(home);
+        let work = origin::WorkOrigin::new(record, SessionId::new(), home, workspace)?;
+        let detached = DetachedOrigin {
+            device: owner.device.clone(),
+            owner: owner_fingerprint(owner)?,
+            work,
+            endpoint: ContentDigest::of(b"approved provider endpoint"),
+        };
+        let work_id = WorkId::from_str(format!(
+            "work-driver-{}",
+            ContentDigest::of(b"approved long-running job")
+        ));
+        origin::publish(state, record, &detached.work)?;
+        crate::chat_work_driver::bind_personal_route(home, &profile_name, &work_id, &detached)?;
+        crate::chat_work_driver::personal_launcher(home, profile_name, workspace)(
+            &work_id,
+            WorkDriverLaunchPhase::Prepare,
+        )?;
+        let original = |_: &DeviceId| Ok(owner.clone());
+        assert!(ApprovedWorkDriver::read(state, record, jobs, &work_id, original).is_err());
+        origin::link_job(state, &detached.work, &work_id)?;
+        assert!(ApprovedWorkDriver::read(state, record, jobs, &work_id, original).is_err());
+
+        let now = Timestamp::now();
+        let mut job = Job::new(
+            work_id.clone(),
+            JobKind::Custom(harw_ops::work_driver::WORK_DRIVER_JOB_KIND.to_owned()),
+            Budget::unbounded(),
+            RetryPolicy {
+                max_attempts: 1,
+                base_delay: SignedDuration::from_secs(1),
+                factor: 1.0,
+                max_delay: SignedDuration::from_secs(1),
+                jitter: 0.0,
+            },
+            now,
+        );
+        job.mark_ready(now)?;
+        let sandbox = harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui, workspace)?;
+        let local = crate::runtime_entry::local_principal(IngressSurface::Tui);
+        let (input, result) = fixture_payload(&work_id, local.id(), plan_only);
+        jobs.admit(&StoredJob {
+            job,
+            scope: JobScope::new(
+                sandbox.workspace().tenant().clone(),
+                sandbox.workspace().workspace().clone(),
+                ApprovalActor::Operator {
+                    id: local.id().to_owned(),
+                },
+            ),
+            input,
+            submitted_at: now,
+            not_before: now,
+            lease: None,
+            lease_epoch: 0,
+            completion: None,
+            cancellation: None,
+            revision: 0,
+            trace: None,
+        })?;
+        Ok((detached, work_id, now, result))
+    }
+
     fn exercise_terminal_observation(
         terminal_state: AssistantJobState,
         plan_only: bool,
@@ -492,65 +607,9 @@ mod tests {
                 model: ModelId::try_from_str("fixture-model")?,
             }),
         };
-        let work = origin::WorkOrigin::new(&record, SessionId::new(), &home, &workspace)?;
-        let detached = DetachedOrigin {
-            device: owner.device.clone(),
-            owner: owner_fingerprint(&owner)?,
-            work,
-            endpoint: ContentDigest::of(b"approved provider endpoint"),
-        };
-        let work_id = WorkId::from_str(format!(
-            "work-driver-{}",
-            ContentDigest::of(b"approved long-running job")
-        ));
-        origin::publish(&state, &record, &detached.work)?;
-        crate::chat_work_driver::bind_personal_route(&home, &profile_name, &work_id, &detached)?;
-        crate::chat_work_driver::personal_launcher(&home, profile_name, &workspace)(
-            &work_id,
-            WorkDriverLaunchPhase::Prepare,
-        )?;
+        let (detached, work_id, now, result) =
+            admit_fixture(&home, &workspace, &state, &record, &owner, &jobs, plan_only)?;
         let original = |_: &DeviceId| Ok(owner.clone());
-        assert!(ApprovedWorkDriver::read(&state, &record, &jobs, &work_id, original).is_err());
-        origin::link_job(&state, &detached.work, &work_id)?;
-        assert!(ApprovedWorkDriver::read(&state, &record, &jobs, &work_id, original).is_err());
-
-        let now = Timestamp::now();
-        let mut job = Job::new(
-            work_id.clone(),
-            JobKind::Custom(harw_ops::work_driver::WORK_DRIVER_JOB_KIND.to_owned()),
-            Budget::unbounded(),
-            RetryPolicy {
-                max_attempts: 1,
-                base_delay: SignedDuration::from_secs(1),
-                factor: 1.0,
-                max_delay: SignedDuration::from_secs(1),
-                jitter: 0.0,
-            },
-            now,
-        );
-        job.mark_ready(now)?;
-        let sandbox = harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui, &workspace)?;
-        let local = crate::runtime_entry::local_principal(IngressSurface::Tui);
-        let (input, result) = fixture_payload(&work_id, local.id(), plan_only);
-        jobs.admit(&StoredJob {
-            job,
-            scope: JobScope::new(
-                sandbox.workspace().tenant().clone(),
-                sandbox.workspace().workspace().clone(),
-                ApprovalActor::Operator {
-                    id: local.id().to_owned(),
-                },
-            ),
-            input,
-            submitted_at: now,
-            not_before: now,
-            lease: None,
-            lease_epoch: 0,
-            completion: None,
-            cancellation: None,
-            revision: 0,
-            trace: None,
-        })?;
         let recover = || ApprovedWorkDriver::read(&state, &record, &jobs, &work_id, original);
         let approved = recover()?;
         let request = approved.selector(NonZeroU64::MIN);

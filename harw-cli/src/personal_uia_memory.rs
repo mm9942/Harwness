@@ -242,6 +242,34 @@ pub(crate) fn publish_fixture(
 }
 
 pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
+    let Some(report) = run_report(global, args, std::env::current_dir)? else {
+        return Ok(());
+    };
+    let json = serde_json::to_value(&report).map_err(|_| STORAGE_ERROR)?;
+    Printer::new(global.output()).value(&report.text(), json)
+}
+
+#[cfg(test)]
+pub(crate) fn work_result_fixture(
+    global: &GlobalArgs,
+    args: MemoryArgs,
+    workspace: &Path,
+) -> Result<serde_json::Value, String> {
+    if !matches!(&args.action, MemoryAction::GrantWorkResult { .. }) {
+        return Err("expected grant-work-result".into());
+    }
+    let report = run_report(global, args, || Ok(workspace.to_owned()))?
+        .ok_or("missing WorkDriver disclosure report")?;
+    serde_json::to_value(report).map_err(|_| STORAGE_ERROR.into())
+}
+
+// Only the work-result command needs the approved local workspace. Resolve
+// it lazily so other memory commands remain independent of the current path.
+fn run_report(
+    global: &GlobalArgs,
+    args: MemoryArgs,
+    current_dir: impl FnOnce() -> io::Result<std::path::PathBuf>,
+) -> Result<Option<Report>, String> {
     let (fact_name, confirmation) = match &args.action {
         MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. }
         | MemoryAction::GrantWorkResult { grant, .. } => {
@@ -249,7 +277,7 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
         }
         MemoryAction::Correct { source, allow_canonical_readership, confirm } => {
             return correction::run(global, &args.device, args.instance.as_deref(), source,
-                *allow_canonical_readership, confirm.as_deref());
+                *allow_canonical_readership, confirm.as_deref()).map(|()| None);
         }
         MemoryAction::Revoke { fact, confirm } | MemoryAction::Forget { fact, confirm } => {
             (fact.as_str(), confirm.as_deref())
@@ -291,8 +319,9 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
             let (work, expires_at) = reviewed_result(grant, work)?;
             // A preview cannot authorize a different gateway incarnation.
             target.with_current_work_directory_at_live_epoch(|directory, _, catalog, epoch| {
+                let cwd = current_dir().map_err(|_| HostError::NotFound)?;
                 let body = crate::personal_uia_capabilities::activity::fact_body(
-                    &home, &target, directory, catalog, &work, epoch,
+                    &home, &cwd, &target, directory, catalog, &work, epoch,
                 )?;
                 let source = ResultSource::WorkDriver { work, coordinator_epoch: epoch };
                 let input = GrantInput::new(checked_result_body(body)?, expires_at, Some(source))?;
@@ -317,8 +346,7 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
         ),
         MemoryAction::Correct { .. } => return Err(INVALID_CONFIRMATION.into()),
     }.map_err(|error| error.to_string())?;
-    let json = serde_json::to_value(&report).map_err(|_| STORAGE_ERROR)?;
-    Printer::new(global.output()).value(&report.text(), json)
+    Ok(Some(report))
 }
 
 fn review(

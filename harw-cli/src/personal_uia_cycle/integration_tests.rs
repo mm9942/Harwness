@@ -81,10 +81,18 @@ const DEFAULT_MODEL: &str = "cycle-fixture-default-model";
 const PINNED_ENDPOINT: &str = "http://127.0.0.1:39101/v1";
 const REPLACEMENT_ENDPOINT: &str = "http://127.0.0.1:39102/v1";
 
-#[test]
-fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> TestResult {
-    let root = tempfile::tempdir()?;
-    let home = root.path().join("home");
+struct OwnerFixture {
+    home: PathBuf,
+    profile: PathBuf,
+    remote: PathBuf,
+    authhub: tokio::runtime::Runtime,
+    personal_provider_file: PathBuf,
+    registry: Arc<Registry>,
+    record: PersonalUiaRecord,
+}
+
+fn owner_fixture(root: &Path) -> TestResult<OwnerFixture> {
+    let home = root.join("home");
     let profile = harw_home::profile_dir(&home, &harw_home::active_profile_name(&home))?;
     let remote = profile.join(STATE_DIR_NAME).join("remote");
     let state = remote.join(STORE);
@@ -96,7 +104,7 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
     ] {
         DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     }
-    let socket = root.path().join("public-key.sock");
+    let socket = root.join("public-key.sock");
     let public_key = synthetic_key(30)?;
     let authhub = serve_public_key(&socket, public_key.clone())?;
     fs::write(
@@ -109,9 +117,34 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
     let personal_provider_file = configure_routes(&profile)?;
     let tenant = TenantId::try_from_str("cycle-fixture-tenant")?;
     let registry = enroll_fixture(&remote, &tenant)?;
+    let record = publish_catalog(&remote, &tenant, &public_key)?;
+    Ok(OwnerFixture {
+        home,
+        profile,
+        remote,
+        authhub,
+        personal_provider_file,
+        registry,
+        record,
+    })
+}
+
+#[test]
+fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home,
+        profile,
+        remote,
+        authhub,
+        personal_provider_file,
+        registry,
+        record,
+    } = owner_fixture(root.path())?;
+    let state = remote.join(STORE);
+    let tenant = record.instance.scope.tenant.clone();
     let origin = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
     let second = registry.owner_provisioning_membership(&DeviceId::try_from_str(OTHER_DEVICE)?)?;
-    let record = publish_catalog(&remote, &tenant, &public_key)?;
     let records = RecordStore::new(&remote.join("host"));
     let offline_target = authhub
         .block_on(Target::open(&home, &origin.device, Some(INSTANCE)))
@@ -561,6 +594,193 @@ fn commit_outbox_before_job(
             .map_err(as_host_error)?;
         Ok(())
     })?;
+    Ok(())
+}
+
+#[test]
+fn grant_work_result_requires_fresh_owner_review_after_coordinator_restart() -> TestResult {
+    use crate::personal_uia_capabilities::activity::complete_fixture;
+    use crate::personal_uia_memory::{RecallDirectory, work_result_fixture};
+    use crate::personal_uia_recall::ProcessorRoutePolicy;
+    use harw_runtime::personal_recall::processor_route_for_config;
+
+    const FACT: &str = "completed-work";
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home,
+        profile,
+        remote,
+        authhub,
+        record,
+        ..
+    } = owner_fixture(root.path())?;
+    let host = remote.join("host");
+    let epoch = RecordStore::new(&host).next_epoch()?;
+    let now = Timestamp::now();
+    let send_expiry = now.checked_add(SignedDuration::from_secs(3600))?;
+    let expiry = now.checked_add(SignedDuration::from_secs(1800))?;
+    let origin = DeviceId::try_from_str(ORIGIN)?;
+    let second = DeviceId::try_from_str(OTHER_DEVICE)?;
+    for device in [&origin, &second] {
+        let target = authhub.block_on(Target::open(&home, device, Some(INSTANCE)))?;
+        target.apply_fixture_grant(
+            send_expiry,
+            &[
+                AssistantCapability::Discover,
+                AssistantCapability::ReadConversation,
+                AssistantCapability::SendMessage,
+            ],
+        )?;
+    }
+    let workspace = root.path().join("project");
+    fs::create_dir(&workspace)?;
+    harw_home::trust::trust_project(&home, &workspace)?;
+    let owner = authhub.block_on(Target::open(&home, &origin, Some(INSTANCE)))?;
+    let work = complete_fixture(&home, &workspace, &owner)?;
+    let completed = JobStore::new(&profile).get(&work)?;
+    let directory = owner.instance_dir();
+    drop(owner);
+    let disclosures = RecallDirectory::new(directory.clone(), Arc::new(open_private(&directory)?));
+    let missing = |device: &DeviceId| {
+        matches!(
+            disclosures.with_current_disclosure(device, FACT, |_| Ok(())),
+            Err(HostError::NotFound)
+        )
+    };
+    let invoke = |cwd: &Path, device: &str, until: Timestamp, token: Option<&str>| {
+        let deadline = until.to_string();
+        let mut args = vec![
+            "harw",
+            "--home",
+            home.to_str().ok_or("fixture home is not UTF-8")?,
+            "uia",
+            "memory",
+            "--device",
+            device,
+            "--instance",
+            INSTANCE,
+            "grant-work-result",
+            "--work",
+            work.as_str(),
+            "--fact",
+            FACT,
+            "--expires-at",
+            &deadline,
+            "--allow-canonical-readership",
+        ];
+        if let Some(token) = token {
+            args.extend(["--confirm", token]);
+        }
+        let cli = Cli::try_parse_from(args).map_err(|error| error.to_string())?;
+        let Some(Command::Uia {
+            action: UiaAction::Memory(args),
+        }) = cli.command
+        else {
+            return Err("expected Personal UIA memory command".into());
+        };
+        work_result_fixture(&cli.global, args, cwd)
+    };
+
+    let first = invoke(&workspace, ORIGIN, expiry, None)?;
+    assert_eq!(first["state"], "preview");
+    assert_eq!(first["action"], "grant-work-result");
+    assert_eq!(
+        first["result_source"],
+        json!({"work": work, "coordinator_epoch": epoch})
+    );
+    let stale = first["confirmation"].as_str().ok_or("first confirmation")?;
+    assert!(missing(&origin));
+    assert!(invoke(&workspace, OTHER_DEVICE, expiry, None).is_err());
+    assert!(invoke(root.path(), ORIGIN, expiry, Some(stale)).is_err());
+    assert!(invoke(&workspace, ORIGIN, now, None).is_err());
+    let beyond = send_expiry.checked_add(SignedDuration::from_secs(1))?;
+    assert!(invoke(&workspace, ORIGIN, beyond, None).is_err());
+
+    // Reopen the host record exactly as coordinator startup does. Each CLI
+    // invocation also reopens the member, catalog, workspace and job store.
+    let successor = RecordStore::new(&host).next_epoch()?;
+    assert!(successor > epoch);
+    assert!(
+        invoke(&workspace, ORIGIN, expiry, Some(stale))
+            .unwrap_err()
+            .contains(INVALID_CONFIRMATION)
+    );
+    let preview = invoke(&workspace, ORIGIN, expiry, None)?;
+    assert_eq!(preview["result_source"]["coordinator_epoch"], successor);
+    assert_ne!(preview["fact_digest"], first["fact_digest"]);
+    let token = preview["confirmation"]
+        .as_str()
+        .ok_or("fresh confirmation")?;
+    assert_ne!(token, stale);
+    let changed = expiry.checked_sub(SignedDuration::from_secs(60))?;
+    assert!(invoke(&workspace, ORIGIN, changed, Some(token)).is_err());
+    assert!(missing(&origin) && missing(&second));
+
+    let applied = invoke(&workspace, ORIGIN, expiry, Some(token))?;
+    assert_eq!(applied["state"], "applied");
+    assert_eq!(applied["fact_digest"], preview["fact_digest"]);
+    assert_eq!(applied["revision"], 1);
+    assert_eq!(applied["expires_at"], json!(expiry));
+    assert!(applied.get("confirmation").is_none());
+    assert!(applied.get("result_preview").is_none());
+    assert!(missing(&second));
+    let disclosure = disclosures.with_current_disclosure(&origin, FACT, |_| Ok(()))?;
+    assert_eq!(disclosure.expires_at, expiry);
+    assert_eq!(json!(disclosure.fact_digest), preview["fact_digest"]);
+    let stored = disclosures
+        .open_facts(&disclosure)?
+        .read(FACT)?
+        .ok_or("approved fact")?;
+    let body = preview["result_preview"]
+        .as_str()
+        .ok_or("missing work receipt")?;
+    assert_eq!(stored.body, body);
+    assert!(body.starts_with("WorkDriver receipt "));
+    assert!(body.contains(&format!(
+        "Coordinator epoch at review {successor}, attempt 1, job revision {}.",
+        completed.revision,
+    )));
+    assert!(body.contains("does not establish verification, owner acceptance or publication."));
+    assert!(!body.contains("private"));
+    assert!(!body.contains(work.as_str()));
+    assert!(!body.contains(workspace.to_str().ok_or("workspace path")?));
+    assert_eq!(JobStore::new(&profile).get(&work)?, completed);
+
+    let reopened = authhub.block_on(Target::open(&home, &origin, Some(INSTANCE)))?;
+    let send = reopened.with_current_work_directory_at_live_epoch(|_, _, current, epoch| {
+        assert!(current == &record);
+        assert_eq!(epoch.get(), successor);
+        reopened.current_send_grant()
+    })?;
+    let route = record.model_route.as_ref().ok_or("fixture model route")?;
+    let processor = processor_route_for_config(
+        &ProcessorRoutePolicy::new(&home, &profile)?.load()?,
+        &route.provider,
+        &route.model,
+        record.config_revision,
+    )
+    .map_err(|_| "fixture processor route")?;
+    let permits = |catalog: &PersonalUiaRecord, at| {
+        disclosure.permits(
+            catalog,
+            reopened.member(),
+            send.revision,
+            send.expires_at,
+            &processor,
+            at,
+        )
+    };
+    assert!(permits(&record, Timestamp::now()));
+    assert!(!permits(&record, expiry));
+    let mut revised = record.clone();
+    revised.config_revision = record
+        .config_revision
+        .checked_add(1)
+        .ok_or("next revision")?;
+    PersonalUiaCatalog::open(&remote.join(STORE).join("catalog"))?
+        .compare_and_set(Some(record.config_revision), &revised)?;
+    assert!(!permits(&revised, Timestamp::now()));
+    assert!(invoke(&workspace, ORIGIN, expiry, None).is_err());
     Ok(())
 }
 
