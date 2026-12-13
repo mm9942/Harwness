@@ -116,7 +116,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     private val dodAuthorization = ApprovalAuthorization(this)
     private val stepUpAuthorization = StepUpAuthorization(this)
     private var themePref by mutableStateOf("system")
-    private var openUpdate by mutableStateOf(false)
+    private var updateRefresh by mutableStateOf(0L)
     private var assistantDev by mutableStateOf<LocalUiaDevSession?>(null)
     private var legacyLocalWorkHandoff by mutableStateOf<(() -> Unit)?>(null)
     private var startupPin by mutableStateOf<LocalUiaProfile?>(null)
@@ -345,7 +345,6 @@ internal open class MainActivity : HarwLocaleActivity() {
         else if (startupPin != null) deferredLink = intent
         else if (savedInstanceState == null) handleLink(intent)
         enableEdgeToEdge()
-        openUpdate = intent?.takeUnless { it.action == OpenDodAction }?.getBooleanExtra(ExtraOpenUpdate, false) == true
         themePref = readThemePref(this)
         getSharedPreferences(UI_PREFS, MODE_PRIVATE).registerOnSharedPreferenceChangeListener(themeListener)
         setContent {
@@ -411,7 +410,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         }
                         if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null && window.cloudFiles == null &&
                             window.operatorCommands == null && window.remoteTerminal == null
-                        ) UpdateHost(openRequested = openUpdate)
+                        ) UpdateHost(updateRefresh)
                     }
                 }
             }
@@ -427,7 +426,6 @@ internal open class MainActivity : HarwLocaleActivity() {
         setIntent(intent)
         if (startupPin != null && !startupAuthenticated) {
             deferredLink = intent
-            if (intent.getBooleanExtra(ExtraOpenUpdate, false)) openUpdate = true
             return
         }
         if (intent.action == HarwConnectionService.OpenSessionAlertAction ||
@@ -437,7 +435,8 @@ internal open class MainActivity : HarwLocaleActivity() {
             return
         }
         closeExternalSurfaces()
-        if (intent.getBooleanExtra(ExtraOpenUpdate, false)) openUpdate = true
+        // Cold starts and unlocks already check on entry. Every warm tap requests a new check.
+        if (intent.getBooleanExtra(ExtraOpenUpdate, false)) updateRefresh++
         handleLink(intent)
     }
 

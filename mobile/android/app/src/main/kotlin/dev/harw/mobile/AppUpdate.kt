@@ -45,7 +45,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -54,7 +53,6 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
-import kotlin.coroutines.coroutineContext
 
 /** Update-Dienst der App (upd.harw.dev): Manifest, SSE-Strom und APK-Download. */
 internal const val UpdateBase = "https://upd.harw.dev"
@@ -78,6 +76,32 @@ internal data class UpdateInfo(
     val size: Long,
     val channel: AppReleaseChannel = AppReleaseChannel.Stable,
 )
+
+/** GET and SSE can finish out of order. Published version codes increase within a channel. */
+internal fun newestUpdate(
+    release: AppReleaseChannel,
+    installed: Int,
+    current: UpdateInfo?,
+    received: UpdateInfo,
+): UpdateInfo? = listOfNotNull(received, current)
+    .filter { it.channel == release && it.versionCode > installed }
+    .maxByOrNull { it.versionCode }
+
+internal fun updateSnoozed(code: Int, deferredCode: Int, deferredAt: Long, now: Long): Boolean =
+    code == deferredCode && deferredAt > 0L && now >= deferredAt && now - deferredAt < 24 * 3600_000L
+
+internal fun consumeUpdateEvents(lines: Sequence<String>, active: () -> Boolean, onUpdate: (String) -> Unit) {
+    var event = ""
+    for (line in lines) {
+        // Check heartbeats too. They can otherwise keep a stopped Activity's reader alive indefinitely.
+        if (!active()) return
+        when {
+            line.startsWith("event:") -> event = line.removePrefix("event:").trim()
+            line.startsWith("data:") && event == "update" -> onUpdate(line.removePrefix("data:").trim())
+            line.isEmpty() -> event = ""
+        }
+    }
+}
 
 internal fun parseUpdate(json: String): UpdateInfo? = runCatching {
     val o = JSONObject(json)
@@ -108,7 +132,7 @@ internal object AppUpdates {
         prefs(context).edit().putString("channel", next.wire).apply()
         pending.value = null
         available.value = null
-        context.getSystemService(NotificationManager::class.java).cancel(UpdateJobId)
+        context.getSystemService(NotificationManager::class.java)?.cancel(UpdateJobId)
         selected.value = next
     }
 
@@ -141,22 +165,33 @@ internal object AppUpdates {
     @Synchronized
     fun consider(context: Context, info: UpdateInfo, force: Boolean = false) {
         if (info.channel != selected.value) return
-        if (info.versionCode <= installedCode(context)) { pending.value = null; available.value = null; return }
-        available.value = info
-        val p = prefs(context)
-        val snoozed = p.getInt("${info.channel.wire}_snooze_code", 0) == info.versionCode &&
-            System.currentTimeMillis() - p.getLong("${info.channel.wire}_snooze_at", 0) < 24 * 3600_000L
-        if (!snoozed || force) pending.value = info
+        val offer = newestUpdate(selected.value, installedCode(context), available.value, info)
+        available.value = offer
+        if (offer == null || force || !isSnoozed(context, offer)) pending.value = offer
     }
 
+    private fun isSnoozed(context: Context, info: UpdateInfo): Boolean {
+        val p = prefs(context)
+        return updateSnoozed(
+            info.versionCode, p.getInt("${info.channel.wire}_snooze_code", 0),
+            p.getLong("${info.channel.wire}_snooze_at", 0), System.currentTimeMillis(),
+        )
+    }
+
+    @Synchronized
     fun snooze(context: Context, info: UpdateInfo) {
-        prefs(context).edit().putInt("${info.channel.wire}_snooze_code", info.versionCode).putLong("${info.channel.wire}_snooze_at", System.currentTimeMillis()).apply()
+        if (info != pending.value) return
+        val p = prefs(context)
+        p.edit().putInt("${info.channel.wire}_snooze_code", info.versionCode)
+            .putLong("${info.channel.wire}_snooze_at", System.currentTimeMillis()).apply()
         pending.value = null
+        if (p.getInt("${info.channel.wire}_notified_code", 0) == info.versionCode) {
+            context.getSystemService(NotificationManager::class.java)?.cancel(UpdateJobId)
+        }
     }
 
     /** SSE: bleibt offen, bis die Coroutine endet; Verbindungsabbrüche werden mit Pause wiederholt. */
     suspend fun listen(context: Context, release: AppReleaseChannel) {
-        val job = coroutineContext.job
         withContext(Dispatchers.IO) {
             var wait = 3_000L
             while (isActive && selected.value == release) {
@@ -166,15 +201,11 @@ internal object AppUpdates {
                     conn.connectTimeout = 10_000
                     conn.readTimeout = 70_000
                     conn.setRequestProperty("Accept", "text/event-stream")
-                    val c = conn
-                    val cancelConnection = job.invokeOnCompletion { c.disconnect() }
-                    try {
-                        c.inputStream.bufferedReader().useLines { lines ->
-                            wait = 3_000L
-                            consumeUpdateEvents(context, release, lines)
+                    conn.inputStream.bufferedReader().useLines { lines ->
+                        wait = 3_000L
+                        consumeUpdateEvents(lines, { isActive && selected.value == release }) { raw ->
+                            parseUpdate(raw)?.takeIf { it.channel == release }?.let { consider(context, it) }
                         }
-                    } finally {
-                        cancelConnection.dispose()
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -183,19 +214,6 @@ internal object AppUpdates {
                 if (!isActive) break
                 delay(wait)
                 wait = (wait * 2).coerceAtMost(60_000L)
-            }
-        }
-    }
-
-    private fun consumeUpdateEvents(context: Context, release: AppReleaseChannel, lines: Sequence<String>) {
-        var event = ""
-        for (line in lines) {
-            if (selected.value != release) return
-            when {
-                line.startsWith("event:") -> event = line.removePrefix("event:").trim()
-                line.startsWith("data:") && event == "update" ->
-                    parseUpdate(line.removePrefix("data:").trim())?.let { consider(context, it) }
-                line.isEmpty() -> event = ""
             }
         }
     }
@@ -215,11 +233,15 @@ internal object AppUpdates {
     /** Benachrichtigung, wenn die App nicht offen ist; pro Version nur einmal. */
     @Synchronized
     fun notify(context: Context, info: UpdateInfo) {
-        if (info.channel != selected.value) return
+        if (info.channel != selected.value || isSnoozed(context, info)) return
+        if ((available.value?.versionCode ?: 0) > info.versionCode) return
         val p = prefs(context)
         if (p.getInt("${info.channel.wire}_notified_code", 0) >= info.versionCode) return
-        val nm = context.getSystemService(NotificationManager::class.java)
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
         nm.createNotificationChannel(NotificationChannel(UpdateChannel, "App-Updates", NotificationManager.IMPORTANCE_DEFAULT))
+        if (!nm.areNotificationsEnabled() ||
+            nm.getNotificationChannel(UpdateChannel)?.importance == NotificationManager.IMPORTANCE_NONE
+        ) return
         val open = PendingIntent.getActivity(
             context, 0,
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -302,15 +324,19 @@ internal class UpdateCheckJob : JobService() {
 
 /** Hält die Verbindung zum Update-Strom, solange die App sichtbar ist, und zeigt das Update-Fenster. */
 @Composable
-internal fun UpdateHost(openRequested: Boolean) {
+internal fun UpdateHost(refresh: Long) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val release by AppUpdates.channel.collectAsState()
+    // A previous blocking SSE read must never hold up a resume or notification tap.
+    LaunchedEffect(lifecycle, release, refresh) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val latest = withContext(Dispatchers.IO) { AppUpdates.fetchLatest(release) }
+            if (latest != null) AppUpdates.consider(context, latest)
+        }
+    }
     LaunchedEffect(lifecycle, release) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            launch(Dispatchers.IO) {
-                AppUpdates.fetchLatest(release)?.let { AppUpdates.consider(context, it, force = openRequested) }
-            }
             AppUpdates.listen(context, release)
         }
     }

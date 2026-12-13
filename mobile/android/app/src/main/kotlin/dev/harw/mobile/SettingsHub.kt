@@ -511,30 +511,28 @@ private fun AppUpdateHubRow(context: Context) {
         )
     }
 
-    var updateStatus by remember(channel) { mutableStateOf<String?>(null) }
-    val updateScope = rememberCoroutineScope()
-    val subtitle = availableUpdate?.let { "Version ${it.versionName} ist verfügbar. Tippen zum Installieren." }
-        ?: updateStatus
+    var updateStatus by remember(channel, availableUpdate) { mutableStateOf<String?>(null) }
+    var checking by remember(channel) { mutableStateOf(false) }
+    val subtitle = updateStatus
+        ?: availableUpdate?.let { "Version ${it.versionName} ist verfügbar. Tippen, um das aktuelle Angebot zu prüfen." }
         ?: "Installiert: ${AppUpdates.installedName(context)}. Tippen, um nach Updates zu suchen."
-    HubRow(stringResource(R.string.settings_hub_updates), subtitle, null) {
-        val known = availableUpdate
-        if (known != null) {
-            AppUpdates.consider(context, known, force = true)
-        } else {
-            updateStatus = "Suche nach Updates …"
-            updateScope.launch {
-                val latest = withContext(Dispatchers.IO) { AppUpdates.fetchLatest(channel) }
-                if (AppUpdates.channel.value != channel) return@launch
-                if (latest == null) {
-                    updateStatus = "Keine Verbindung zum Update-Dienst."
-                } else if (latest.versionCode > AppUpdates.installedCode(context)) {
-                    AppUpdates.consider(context, latest, force = true)
-                    updateStatus = null
-                } else {
-                    AppUpdates.consider(context, latest)
-                    updateStatus = "Du hast die neueste Version (${AppUpdates.installedName(context)})."
-                }
+    HubRow(stringResource(R.string.settings_hub_updates), subtitle, if (checking) "Suche läuft …" else null) {
+        checking = true
+    }
+    if (checking) LaunchedEffect(channel) {
+        val requested = channel
+        try {
+            val latest = withContext(Dispatchers.IO) { AppUpdates.fetchLatest(requested) }
+            if (AppUpdates.channel.value != requested) return@LaunchedEffect
+            if (latest == null) {
+                updateStatus = "Keine Verbindung zum Update-Dienst. Tippen zum Wiederholen."
+                return@LaunchedEffect
             }
+            AppUpdates.consider(context, latest, force = true)
+            updateStatus = if (AppUpdates.available.value != null) null
+            else "Keine neuere Version im Kanal $label (installiert: ${AppUpdates.installedName(context)})."
+        } finally {
+            checking = false
         }
     }
 }
