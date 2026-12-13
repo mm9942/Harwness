@@ -26,6 +26,8 @@ mod fleet;
 mod receipts;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod rollover;
+#[cfg(all(test, target_os = "linux", feature = "onion"))]
+pub(crate) use rollover::FixtureCheckpoint;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(super) use rollover::present as rollover_present;
 

@@ -19,6 +19,8 @@ use crate::onion_rollover::PrivateDirectory;
 use super::{Enrollment, PinnedSource, Route, selected_pin};
 
 mod checkpoint;
+#[cfg(test)]
+pub(crate) use checkpoint::FileCheckpointOwner as FixtureCheckpoint;
 use checkpoint::{FileCheckpointOwner, MountSetting, independent_layout};
 
 const CONFIG_DIR: &str = "onion-rollover-clients";

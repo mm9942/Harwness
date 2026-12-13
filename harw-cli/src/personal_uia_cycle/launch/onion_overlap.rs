@@ -107,13 +107,16 @@ pub(super) struct LiveHost {
     verifier: Arc<dyn NodeVerifier>,
 }
 
-impl LiveHost {
-    pub(super) async fn start(
-        root: &Path,
-        home: &Path,
-        profile: &Path,
-        remote: &Path,
-    ) -> TestResult<Self> {
+pub(super) struct FixtureHost {
+    pub(super) ingress: RemoteIngress,
+    pub(super) node: LocalNode,
+    pub(super) phone: LocalNode,
+    config: RemoteServeConfig,
+    verifier: Arc<dyn NodeVerifier>,
+}
+
+impl FixtureHost {
+    pub(super) async fn open(home: &Path, profile: &Path, remote: &Path) -> TestResult<Self> {
         let node = fixture_node(COORDINATOR, 30)?;
         let phone = fixture_node(ORIGIN, 31)?;
         let mut pins = PinnedPeers::new();
@@ -123,6 +126,65 @@ impl LiveHost {
         let peer_file = tokio::fs::read(remote.join(crate::session_listener::PEERS_FILE)).await?;
         config.peer_pins_digest = Some(*blake3::hash(&peer_file).as_bytes());
         let ingress = open_host(&config, &node, &verifier).await?;
+        Ok(Self {
+            ingress,
+            node,
+            phone,
+            config,
+            verifier,
+        })
+    }
+}
+
+pub(super) fn dialer(
+    root: &Path,
+    node: &LocalNode,
+    phone: LocalNode,
+    locator: &harw_onion::OnionLocator,
+) -> TestResult<(ConnectionProfile, OnionConnector)> {
+    let profile = ConnectionProfile::from_json(
+        &json!({
+            "version": 1, "label": "Personal UIA overlap",
+            "server_node_id": node.identity.node_id,
+            "server_public_key_hex": node.identity.public_key.iter()
+                .map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "onion": locator.to_string(),
+        })
+        .to_string(),
+    )?;
+    let mut server_pin = PinnedPeers::new();
+    server_pin.pin_identity(&node.identity)?;
+    let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
+        root.join("overlap-client-state"),
+        root.join("overlap-client-cache"),
+    ))?);
+    let connector = OnionConnector::with_client(
+        phone,
+        Arc::new(TranscriptWrappedVerifier::new(server_pin)),
+        client,
+    )
+    .with_budgets(OnionConnectBudgets {
+        bootstrap: TOR_BOOTSTRAP,
+        dial: TOR_STEP,
+        node_handshake: TOR_STEP,
+    });
+    Ok((profile, connector))
+}
+
+impl LiveHost {
+    pub(super) async fn start(
+        root: &Path,
+        home: &Path,
+        profile: &Path,
+        remote: &Path,
+    ) -> TestResult<Self> {
+        let FixtureHost {
+            ingress,
+            node,
+            phone,
+            config,
+            verifier,
+        } = FixtureHost::open(home, profile, remote).await?;
         let intake = Arc::new(Mutex::new(Some(ingress.intake())));
         let published = Arc::clone(&intake);
         let server = OnionServer::launch_verified(
@@ -145,32 +207,7 @@ impl LiveHost {
             server.stop_and_join().await;
             return Err("overlap fixture Onion never became reachable".into());
         }
-        let profile = ConnectionProfile::from_json(
-            &json!({
-                "version": 1, "label": "Personal UIA overlap",
-                "server_node_id": node.identity.node_id,
-                "server_public_key_hex": node.identity.public_key.iter()
-                    .map(|byte| format!("{byte:02x}")).collect::<String>(),
-                "onion": server.locator().to_string(),
-            })
-            .to_string(),
-        )?;
-        let mut server_pin = PinnedPeers::new();
-        server_pin.pin_identity(&node.identity)?;
-        let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
-            root.join("overlap-client-state"),
-            root.join("overlap-client-cache"),
-        ))?);
-        let connector = OnionConnector::with_client(
-            phone,
-            Arc::new(TranscriptWrappedVerifier::new(server_pin)),
-            client,
-        )
-        .with_budgets(OnionConnectBudgets {
-            bootstrap: TOR_BOOTSTRAP,
-            dial: TOR_STEP,
-            node_handshake: TOR_STEP,
-        });
+        let (profile, connector) = dialer(root, &node, phone, server.locator())?;
         Ok(Self {
             pending: None,
             connector,
@@ -422,7 +459,7 @@ impl LiveVisits {
     }
 }
 
-fn job_request(
+pub(super) fn job_request(
     instance: &AssistantInstanceRef,
     revision: NonZeroU64,
     work: &WorkId,

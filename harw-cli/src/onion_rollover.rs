@@ -32,6 +32,8 @@ mod store;
 #[cfg(feature = "onion-internal-probe")]
 pub(crate) mod internal;
 pub(crate) use runtime::{ConfiguredRollover, RunningRollover};
+#[cfg(test)]
+pub(crate) use runtime::signed_routes::SignedRoutes;
 use store::Journal;
 
 const KEY_FILE: &str = "locator-authority.pk8";

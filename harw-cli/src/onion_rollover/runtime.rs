@@ -27,6 +27,12 @@ use super::{
     *,
 };
 
+// Keep the live fixture inside the controller's privacy boundary. Its
+// barrier needs the same journal, receipt handler and physical inlet.
+#[cfg(test)]
+#[path = "../personal_uia_cycle/launch/signed_routes.rs"]
+pub(crate) mod signed_routes;
+
 pub(super) const CONFIG_ENV: &str = "HARW_ONION_ROLLOVER_CONFIG";
 const CONFIG_LIMIT: u64 = 128 * 1024;
 const CLIENT_PUBLICATION_CAPACITY: usize = 20;

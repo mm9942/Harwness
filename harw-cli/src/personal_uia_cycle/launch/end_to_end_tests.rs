@@ -64,6 +64,8 @@ use crate::{
 
 #[path = "onion_overlap.rs"]
 mod onion_overlap;
+#[path = "signed_cutover.rs"]
+mod signed_cutover;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -119,9 +121,22 @@ fn real_goal_worker_continues_through_parallel_personal_onion_chat() -> TestResu
     )
 }
 
+#[test]
+#[ignore = "requires live Tor, two Client publishers and HARW_DETACHED_TEST_BIN with onion"]
+fn real_detached_cycle_retains_its_lease_through_signed_client_cutover() -> TestResult {
+    let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
+        .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
+    run_overlap_fixture(
+        Some(&PathBuf::from(binary).canonicalize()?),
+        Some(LiveWork::CycleCutover),
+        WorkerEnding::Complete,
+    )
+}
+
 #[derive(Clone, Copy)]
 enum LiveWork {
     Cycle,
+    CycleCutover,
     Goal,
 }
 
@@ -145,7 +160,7 @@ fn run_overlap_fixture(
     live: Option<LiveWork>,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] worker_ending: WorkerEnding,
 ) -> TestResult {
-    let live_overlap = live.is_some();
+    let cycle_cutover = matches!(live, Some(LiveWork::CycleCutover));
     let goal_overlap = matches!(live, Some(LiveWork::Goal));
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
@@ -198,7 +213,7 @@ fn run_overlap_fixture(
             host_root.clone(),
             profile.clone(),
             first_reply_gate,
-            live_overlap,
+            live,
             Arc::clone(&foreground),
         )?;
         (address, Some(requests))
@@ -242,8 +257,15 @@ fn run_overlap_fixture(
     let origin = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
     let mut record = publish_catalog(&remote, &tenant, &public_key)?;
     let records = HostRecords::new(&host_root);
-    let mut overlap = if live_overlap {
+    if live.is_some() {
         onion_overlap::install_definition(&home, &profile, &state, &mut record)?;
+    }
+    let cutover_host = if cycle_cutover {
+        Some(authhub.block_on(onion_overlap::FixtureHost::open(&home, &profile, &remote))?)
+    } else {
+        None
+    };
+    let mut overlap = if matches!(live, Some(LiveWork::Cycle | LiveWork::Goal)) {
         Some(authhub.block_on(onion_overlap::LiveHost::start(
             root.path(),
             &home,
@@ -253,7 +275,7 @@ fn run_overlap_fixture(
     } else {
         None
     };
-    let epoch = if overlap.is_some() {
+    let epoch = if live.is_some() {
         records.durable_epoch()?
     } else {
         NonZeroU64::new(records.next_epoch()?).ok_or("fixture epoch must be nonzero")?
@@ -313,6 +335,9 @@ fn run_overlap_fixture(
     let visits = overlap
         .as_ref()
         .map(|live| authhub.block_on(live.prepare(&instance, record.config_revision)))
+        .transpose()?;
+    let mut cutover = cutover_host
+        .map(|host| signed_cutover::Cutover::start(&authhub, root.path(), &remote, &origin, host))
         .transpose()?;
     let spec = root.path().join("read-only-cycle.json");
     fs::write(
@@ -399,7 +424,8 @@ fn run_overlap_fixture(
         assert!(!attempt_worker_without_ticket(binary, &home, &workspace, &work)?.success());
         assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
         // output() has reaped the submit CLI before returning its receipt.
-        assert_eq!(cli(&confirmed)?["launch"], "requested");
+        let admitted = cli(&confirmed)?;
+        assert_eq!(admitted["launch"], "requested");
         seen.push(requests.recv_timeout(PROCESS_TIMEOUT)?);
         let running = jobs.get(&work)?;
         assert_eq!(running.job.state, JobState::Running);
@@ -416,6 +442,16 @@ fn run_overlap_fixture(
             return Ok(());
         }
         worker_proc = Some(detached_worker(&home, &work)?);
+        if let Some(live) = cutover.as_mut() {
+            let selector = serde_json::from_value(admitted["activity"].clone())?;
+            assert!(
+                selector == onion_overlap::job_request(&instance, record.config_revision, &work)
+            );
+            live.commit(selector, &jobs, &records, &running)?;
+            assert_eq!(records.durable_epoch()?, epoch);
+            assert_eq!(Some(detached_worker(&home, &work)?), worker_proc);
+            assert!(requests.try_recv().is_err());
+        }
         if let (Some(visits), Some(live)) = (visits, overlap.as_mut()) {
             let pending = authhub.block_on(visits.exercise(
                 &instance,
@@ -518,7 +554,8 @@ fn run_overlap_fixture(
         run_detached_in_scope(home.clone(), workspace.clone(), work.clone(), replacement)?;
         assert!(run_detached_in_scope(home, workspace.clone(), work.clone(), replacement).is_err());
     }
-    assert_eq!(records.durable_epoch()?.get(), epoch.get() + 1);
+    let expected_epoch = epoch.get() + u64::from(!cycle_cutover);
+    assert_eq!(records.durable_epoch()?.get(), expected_epoch);
     let completed = jobs.get(&work)?;
     // JobStore counts requeues in attempts and successful claims in the lease epoch.
     assert_eq!(completed.job.attempts, 0);
@@ -568,6 +605,13 @@ fn run_overlap_fixture(
     assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
     assert_eq!(fs::read_to_string(readme)?, README);
 
+    if let Some(live) = cutover {
+        live.complete(&completed, &observed)?;
+        assert_eq!(jobs.get(&work)?, completed);
+        assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
+        assert_eq!(records.durable_epoch()?, epoch);
+        assert_eq!(foreground.calls.load(Ordering::Acquire), 0);
+    }
     if let Some(live) = overlap {
         let fresh = crate::personal_uia_cycle::instance(&record, records.durable_epoch()?);
         authhub.block_on(live.complete(
@@ -629,7 +673,7 @@ fn serve_script(
     host_root: PathBuf,
     profile: PathBuf,
     first_reply_gate: Option<tokio::sync::oneshot::Receiver<()>>,
-    live_overlap: bool,
+    live: Option<LiveWork>,
     foreground: Arc<onion_overlap::ForegroundBarrier>,
 ) -> TestResult<(SocketAddr, Receiver<Value>)> {
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
@@ -643,7 +687,7 @@ fn serve_script(
             running_work,
             host_root,
             profile,
-            live_overlap,
+            live,
             foreground,
         });
         while let Ok((stream, _)) = listener.accept().await {
@@ -654,7 +698,7 @@ fn serve_script(
                     .serve_connection(TokioIo::new(stream), service)
                     .await;
             };
-            if live_overlap {
+            if live.is_some() {
                 tokio::spawn(connection);
             } else {
                 connection.await;
@@ -671,7 +715,7 @@ struct ModelScript {
     running_work: Arc<OnceLock<WorkId>>,
     host_root: PathBuf,
     profile: PathBuf,
-    live_overlap: bool,
+    live: Option<LiveWork>,
     foreground: Arc<onion_overlap::ForegroundBarrier>,
 }
 
@@ -697,7 +741,7 @@ async fn script_reply(
             .status(StatusCode::BAD_REQUEST)
             .body(Full::new(Bytes::new()))?);
     }
-    if script.live_overlap && onion_overlap::is_conversation(&value) {
+    if matches!(script.live, Some(LiveWork::Cycle)) && onion_overlap::is_conversation(&value) {
         if script.request_count.load(Ordering::Acquire) != 1
             || script.foreground.calls.fetch_add(1, Ordering::Relaxed) != 0
         {
@@ -712,14 +756,16 @@ async fn script_reply(
     let proposal = match request_index {
         0 => {
             if let Some(gate) = script.first_reply_gate.lock().await.take() {
-                let budget = if script.live_overlap {
+                let budget = if script.live.is_some() {
                     onion_overlap::BARRIER
                 } else {
                     PROCESS_TIMEOUT
                 };
                 tokio::time::timeout(budget, gate).await??;
             }
-            if script.live_overlap && script.foreground.calls.load(Ordering::Acquire) != 1 {
+            if matches!(script.live, Some(LiveWork::Cycle))
+                && script.foreground.calls.load(Ordering::Acquire) != 1
+            {
                 return Err("cycle released without one foreground response".into());
             }
             let work = script
@@ -729,7 +775,7 @@ async fn script_reply(
                 .clone();
             let profile = script.profile.clone();
             let host_root = script.host_root.clone();
-            let live_overlap = script.live_overlap;
+            let advance_synthetic_epoch = script.live.is_none();
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -743,7 +789,7 @@ async fn script_reply(
                     {
                         return Err("fixture request had no original live claim".into());
                     }
-                    if !live_overlap {
+                    if advance_synthetic_epoch {
                         HostRecords::new(&host_root)
                             .next_epoch()
                             .map_err(|error| error.to_string())?;
