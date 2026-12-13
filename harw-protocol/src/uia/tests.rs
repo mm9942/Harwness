@@ -150,6 +150,25 @@ fn verified_cycle_replay_retains_the_completed_attempt_after_reselection() -> Te
     assert!(replay.follows(&completed));
     replay.job_revision += 1;
     assert!(replay.follows(&completed));
+    let current = AssistantJobStatusRequest {
+        instance: replay.instance.clone(),
+        config_revision: replay.config_revision,
+        trigger_id: replay.trigger_id.clone(),
+        work_id: replay.work_id.clone(),
+    };
+    assert!(replay.validate_for(&current).is_ok());
+    let mut other = replay.clone();
+    other.instance.key.instance_id = AssistantInstanceId::parse("uia_76").map_err(ctx("other"))?;
+    assert!(other.validate_for(&current).is_err());
+    assert!(!other.follows(&completed));
+
+    // Individually valid counts cannot disagree for the same final checkpoint.
+    replay.result = Some(AssistantCycleResult {
+        verified_criteria: result.verified_criteria.saturating_add(1),
+        ..result
+    });
+    assert!(replay.validate_for(&current).is_ok());
+    assert!(!replay.follows(&completed));
     replay.result = Some(AssistantCycleResult {
         attempt_epoch: result.attempt_epoch.saturating_add(1),
         ..result

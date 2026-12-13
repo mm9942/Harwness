@@ -90,11 +90,9 @@ impl AssistantJobStatusReply {
         if previous.state == AssistantJobState::Completed && self.state != previous.state {
             return false;
         }
-        if let Some(verified) = previous.result
-            && self.result.is_none_or(|next| {
-                next.attempt_epoch != verified.attempt_epoch || next.sequence != verified.sequence
-            })
-        {
+        // A verified checkpoint also fixes the criteria count and review
+        // requirement shown to the observer after reauthorization.
+        if previous.result.is_some() && self.result != previous.result {
             return false;
         }
         let expired = previous.state == AssistantJobState::Running
