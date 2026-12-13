@@ -597,7 +597,11 @@ impl View {
                     .apply(&agent, parent.as_ref(), &role, &event);
                 app.absorb_child_stream_handles();
             }
-            SessionFrame::Session(SessionEvent::TurnCompleted { turn_id, usage, .. }) => {
+            SessionFrame::Session(SessionEvent::TurnCompleted {
+                session_id,
+                turn_id,
+                usage,
+            }) if &session_id == app.session_id() => {
                 self.usages
                     .record(&mut app.total_usage, turn_id, Some(usage));
             }
@@ -1695,6 +1699,47 @@ mod context_tests {
                 "{report}"
             );
         }
+    }
+
+    #[test]
+    fn foreign_session_usage_cannot_claim_a_turn_or_enter_the_inspector() {
+        let mut view = View::new("worker".into(), Visit::new());
+        let mut app = ChatApp::hosted(SessionId::new(), view.title());
+        let turn_id = TurnId::from_str("private-turn-label");
+        app.push_line(Role::User, "private-prompt-text");
+        view.frame(
+            &mut app,
+            SessionFrame::Session(SessionEvent::TurnCompleted {
+                session_id: SessionId::from_str("private-foreign-session"),
+                turn_id: turn_id.clone(),
+                usage: TokenUsage {
+                    input_tokens: 123_456,
+                    ..Default::default()
+                },
+            }),
+        );
+        assert!(view.usages.turns.is_empty());
+        assert!(usage_report(&view, &mut app).contains("Observed transcript usage unavailable."));
+
+        view.turn(
+            &mut app,
+            TurnEvent::TurnCompleted {
+                turn_id,
+                usage: Some(TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 7,
+                    cached_tokens: Some(90),
+                    cache_write_tokens: Some(5),
+                    cache_separate: true,
+                    reasoning_tokens: Some(0),
+                }),
+            },
+        );
+        let report = usage_report(&view, &mut app);
+        assert!(report.contains("Prompt: 105\nOutput: 7"));
+        assert!(report.contains("Cache read: 90\nCache write: 5\nReasoning: 0"));
+        assert!(!report.contains("private-"));
+        assert!(!report.contains("123456"));
     }
 
     #[test]

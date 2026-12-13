@@ -188,6 +188,25 @@ struct Collected {
     final_text: Option<String>,
     last_text: Option<String>,
     tool_calls: u32,
+    usage: Option<Usage>,
+}
+
+impl Collected {
+    // Nur der Abschluss des eigenen Turns kann einen fehlenden Zähler von
+    // einer gemeldeten Null unterscheiden. Die Sitzungssumme verliert das.
+    fn record_usage(&mut self, root: &harw_types::SessionId, event: &SessionEvent) {
+        if let SessionEvent::TurnCompleted {
+            session_id, usage, ..
+        } = event
+            && session_id == root
+        {
+            self.usage = Some(Usage::from_core(usage));
+        }
+    }
+
+    fn turn_usage(&self, before: &harw_types::TokenUsage, after: &harw_types::TokenUsage) -> Usage {
+        self.usage.unwrap_or_else(|| Usage::delta(before, after))
+    }
 }
 
 /// Eine Konversation mit der Wurzelsitzung.
@@ -383,11 +402,12 @@ impl Session {
         let (outcome, approvals) = driven?;
 
         let collected = self.drain();
+        let usage = collected.turn_usage(&usage_before, self.root.total_usage());
         Ok(TurnReport {
             session_id: self.id.clone(),
             status: TurnStatus::from_outcome(outcome),
             text: collected.final_text.or(collected.last_text),
-            usage: Usage::delta(&usage_before, self.root.total_usage()),
+            usage,
             tool_calls: collected.tool_calls,
             approvals,
             #[cfg(feature = "remote")]
@@ -438,6 +458,7 @@ impl Session {
             }
         }
         while let Ok(event) = self.session_rx.try_recv() {
+            collected.record_usage(self.root.id(), &event);
             if let SessionEvent::SessionError { message, .. } = event {
                 tracing::debug!(session_id = %self.id, %message, "sdk.session.error_event");
             }
@@ -596,6 +617,44 @@ async fn run_child(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_completion_preserves_missing_counters_after_cached_turns() {
+        use harw_types::{TokenUsage, TurnId};
+
+        let root = harw_types::SessionId::new();
+        let previous = TokenUsage {
+            input_tokens: 100,
+            cached_tokens: Some(90),
+            reasoning_tokens: Some(2),
+            ..Default::default()
+        };
+        for reported in [None, Some(0)] {
+            let current = TokenUsage {
+                input_tokens: 10,
+                cached_tokens: reported,
+                reasoning_tokens: reported,
+                ..Default::default()
+            };
+            let mut total = previous.clone();
+            total.add(&current);
+            let completion = |session_id| SessionEvent::TurnCompleted {
+                session_id,
+                turn_id: TurnId::from_str("private-turn-label"),
+                usage: current.clone(),
+            };
+            let mut collected = Collected::default();
+            collected.record_usage(&root, &completion(harw_types::SessionId::new()));
+            assert!(collected.usage.is_none());
+            assert_eq!(collected.turn_usage(&previous, &total).cached_tokens, None);
+            collected.record_usage(&root, &completion(root.clone()));
+            let usage = collected.turn_usage(&previous, &total);
+            assert_eq!(usage.prompt_tokens(), 10);
+            assert_eq!(usage.cached_tokens, reported);
+            assert_eq!(usage.reasoning_tokens, reported);
+            assert!(!format!("{usage:?}").contains("private-turn-label"));
+        }
+    }
 
     #[test]
     fn outcomes_map_to_stable_statuses() {
