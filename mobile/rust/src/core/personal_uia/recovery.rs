@@ -197,27 +197,7 @@ impl MobileCore {
             {
                 return Err(unavailable());
             }
-            let pending = checkpoint
-                .pending
-                .as_ref()
-                .map(|bytes| -> Result<_, MobileError> {
-                    let handle = visit
-                        .recovery_scope
-                        .restore(
-                            &checkpoint.instance,
-                            checkpoint.config_revision,
-                            bytes.as_bytes(),
-                        )
-                        .map_err(|_| unavailable())?;
-                    Ok(Arc::new(MobilePersonalUiaReceipt {
-                        profile: expected_profile.clone(),
-                        expected: checkpoint.instance.clone(),
-                        config_revision: checkpoint.config_revision,
-                        definition: checkpoint.definition.clone(),
-                        handle,
-                    }))
-                })
-                .transpose()?;
+            let pending = restore_pending(&expected_profile, &visit, checkpoint.pending.as_deref())?;
             Ok(MobilePersonalUiaRecovery { visit, pending })
         }
         #[cfg(not(feature = "onion"))]
@@ -227,13 +207,13 @@ impl MobileCore {
         }
     }
 
-    /// Explicit selection-only recovery when the same pinned coordinator has restarted.
-    /// A pending request from its previous epoch must never be resubmitted or rebound.
+    /// Explicitly reverify the same pinned instance after a coordinator restart.
+    /// Pending request identity is retained solely for an explicit status read.
     pub async fn reauthorize_personal_uia_recovery(
         &self,
         expected_profile: ServerProfile,
         document: Vec<u8>,
-    ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
+    ) -> Result<MobilePersonalUiaRecovery, MobileError> {
         #[cfg(feature = "onion")]
         {
             let checkpoint = Checkpoint::decode(
@@ -247,7 +227,7 @@ impl MobileCore {
                 return Err(unavailable());
             }
             let visit = self
-                .open_personal_uia_ref(expected_profile, expected)
+                .open_personal_uia_ref(expected_profile.clone(), expected)
                 .await?;
             if !visit.reader.current()
                 || !checkpoint.permits_epoch_reauthorization(&visit.reader.expected)
@@ -257,7 +237,8 @@ impl MobileCore {
             {
                 return Err(unavailable());
             }
-            Ok(visit)
+            let pending = restore_pending(&expected_profile, &visit, checkpoint.pending.as_deref())?;
+            Ok(MobilePersonalUiaRecovery { visit, pending })
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -265,6 +246,70 @@ impl MobileCore {
             Err(unavailable())
         }
     }
+
+    /// Retain the original in-memory receipt after an explicit selection
+    /// verification. The returned receipt is lookup-only and has no work export.
+    pub fn reauthorize_personal_uia_receipt(
+        &self,
+        expected_profile: ServerProfile,
+        visit: Arc<MobilePersonalUiaVisit>,
+        pending: Arc<MobilePersonalUiaReceipt>,
+    ) -> Result<Option<Arc<MobilePersonalUiaReceipt>>, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            let current = &visit.reader.expected;
+            if pending.expected == *current {
+                return Ok(None);
+            }
+            if !visit.reader.current()
+                || !pending.is_recoverable()
+                || pending.profile != expected_profile
+                || visit.reader.profile.profile != expected_profile
+                || pending.expected.key != current.key
+                || pending.expected.coordinator.node != current.coordinator.node
+                || pending.expected.coordinator.key_fingerprint != current.coordinator.key_fingerprint
+                || pending.expected.coordinator.epoch >= current.coordinator.epoch
+                || pending.config_revision != visit.config_revision
+                || pending.definition != visit.definition
+            {
+                return Err(unavailable());
+            }
+            let bytes = pending.handle.encode_recovery_checkpoint(
+                &pending.expected,
+                pending.config_revision,
+                visit.recovery_scope.binding_digest(),
+            ).map_err(|_| unavailable())?;
+            let checkpoint = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
+            restore_pending(&expected_profile, &visit, Some(checkpoint))
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected_profile, visit, pending);
+            Err(unavailable())
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+fn restore_pending(
+    profile: &ServerProfile,
+    visit: &MobilePersonalUiaVisit,
+    bytes: Option<&str>,
+) -> Result<Option<Arc<MobilePersonalUiaReceipt>>, MobileError> {
+    let Some(bytes) = bytes else { return Ok(None) };
+    let expected = &visit.reader.expected;
+    let revision = visit.config_revision;
+    let scope = &visit.recovery_scope;
+    let handle = scope.restore(expected, revision, bytes.as_bytes()).or_else(|_| {
+        scope.restore_after_reselection(expected, revision, bytes.as_bytes())
+    }).map_err(|_| unavailable())?;
+    Ok(Some(Arc::new(MobilePersonalUiaReceipt {
+        profile: profile.clone(),
+        expected: expected.clone(),
+        config_revision: revision,
+        definition: visit.definition.clone(),
+        handle,
+    })))
 }
 
 #[cfg(all(test, feature = "onion"))]

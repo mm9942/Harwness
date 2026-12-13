@@ -128,5 +128,5 @@
     <string name="personal_uia_receipt_forget">Olvidar el estado del mensaje</string>
     <string name="personal_uia_verify_again">Volver a verificar la selección</string>
     <string name="personal_uia_reauthorize_selection_action">Volver a autorizar el asistente guardado tras el reinicio</string>
-    <string name="personal_uia_reauthorize_selection_note">Si el coordinador se reinició, esta acción restaura la selección y descarta cualquier recibo pendiente de la conexión anterior.</string>
+    <string name="personal_uia_reauthorize_selection_note">Si el coordinador se reinició, vuelve a verificar la selección guardada. Después puedes consultar el estado de un mensaje pendiente sin reenviarlo.</string>
 </resources>

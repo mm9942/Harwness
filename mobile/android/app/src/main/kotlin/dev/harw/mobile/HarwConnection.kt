@@ -2226,8 +2226,12 @@ internal class HarwConnection(private val context: Context, private val localBac
         val document = personalUiaRecovery.read(owner, ticket) ?: return null
         val (visit, pending) = try {
             if (!current()) return null
-            if (reauthorizeSelectionOnly) native.reauthorizePersonalUiaRecovery(expected.profile, document) to null
-            else native.restorePersonalUiaRecovery(expected.profile, document).let { it.visit to it.pending }
+            val restored = if (reauthorizeSelectionOnly) {
+                native.reauthorizePersonalUiaRecovery(expected.profile, document)
+            } else {
+                native.restorePersonalUiaRecovery(expected.profile, document)
+            }
+            restored.visit to restored.pending
         } finally {
             document.fill(0)
         }
@@ -2444,7 +2448,17 @@ internal class HarwConnection(private val context: Context, private val localBac
             visit.retire()
             return null
         }
-        return PersonalUiaAccess(visit, ::current)
+        val original = personalUiaReceipts.value[entry.slot]
+        val historical = if (!activityOnly && original != null) {
+            runCatching { native.reauthorizePersonalUiaReceipt(expected.profile, visit, original.handle) }
+                .getOrNull()
+        } else null
+        if (!current() || (historical != null && personalUiaReceipts.value[entry.slot] !== original)) {
+            historical?.purge()
+            visit.retire()
+            return null
+        }
+        return PersonalUiaAccess(visit, ::current, historical)
     }
 
     /** Snapshot one explicit status read without changing the ordinary route or profile identity. */

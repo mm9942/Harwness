@@ -54,6 +54,8 @@ pub const ASSISTANT_PRESENTATION_FEATURE: &str = "assistant.presentation.v1";
 pub const ASSISTANT_HISTORY_FEATURE: &str = "assistant.history.v1";
 pub const ASSISTANT_SUBMIT_FEATURE: &str = "assistant.submit.v1";
 pub const ASSISTANT_SUBMIT_STATUS_FEATURE: &str = "assistant.submit-status.v1";
+/// Optional exact digest corroboration of a historical, lookup-only receipt.
+pub const ASSISTANT_HISTORICAL_RECEIPT_FEATURE: &str = "assistant.historical-receipt.v1";
 pub const ASSISTANT_ACTIVITY_FEATURE: &str = "assistant.activity-status.v1";
 pub const MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES: usize = 8 * 1024;
 

@@ -72,7 +72,8 @@ use harw_protocol::{
 };
 use harw_protocol::channel::{
     ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
-    ASSISTANT_SUBMIT_STATUS_FEATURE, AssistantPresentationRequest,
+    ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
+    AssistantPresentationRequest,
 };
 use harw_protocol::methods::{
     METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_JOB_STATUS, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
@@ -159,6 +160,10 @@ pub trait AssistantPresentationPort: Send + Sync {
         false
     }
 
+    fn historical_receipt_available(&self) -> bool {
+        false
+    }
+
     fn job_status_available(&self) -> bool {
         false
     }
@@ -211,6 +216,7 @@ struct AssistantFeatures {
     presentation: bool,
     history: bool,
     submit_status: bool,
+    historical_receipt: bool,
     job_status: bool,
     submit: bool,
 }
@@ -462,6 +468,7 @@ async fn dispatch_assistant(
                     job_status: requested(ASSISTANT_ACTIVITY_FEATURE)
                         && carrier.bind_gate.is_some()
                         && carrier.reader.job_status_available(),
+                    historical_receipt: false,
                     submit: false,
                 };
                 if (!features.presentation && !features.history && !features.submit_status && !features.job_status)
@@ -472,6 +479,9 @@ async fn dispatch_assistant(
                     && params.requested_caps.is_some_and(|caps| caps.observe && caps.steer)
                     && carrier.bind_gate.is_some() && carrier.reader.submit_available();
                 params.requested_caps = Some(if features.submit { ASSISTANT_SUBMIT_CAPS } else { ClientCaps::OBSERVE });
+                features.historical_receipt = features.submit_status
+                    && requested(ASSISTANT_HISTORICAL_RECEIPT_FEATURE)
+                    && carrier.reader.historical_receipt_available();
                 params.features.clear();
                 let mut ack = session.hello(params).await?;
                 if ack.granted != ClientCaps::OBSERVE && !(features.submit && ack.granted == ASSISTANT_SUBMIT_CAPS) {
@@ -485,6 +495,10 @@ async fn dispatch_assistant(
                     (features.presentation, ASSISTANT_PRESENTATION_FEATURE),
                     (features.history, ASSISTANT_HISTORY_FEATURE),
                     (features.submit_status, ASSISTANT_SUBMIT_STATUS_FEATURE),
+                    (
+                        features.historical_receipt,
+                        ASSISTANT_HISTORICAL_RECEIPT_FEATURE,
+                    ),
                     (features.job_status, ASSISTANT_ACTIVITY_FEATURE),
                     (features.submit, ASSISTANT_SUBMIT_FEATURE),
                 ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
@@ -595,7 +609,9 @@ async fn dispatch_assistant(
             let Ok(request) = serde_json::from_value::<AssistantSubmitStatusRequest>(params) else {
                 return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant status request");
             };
-            if request.validate().is_err() {
+            if request.validate().is_err()
+                || (request.historical.is_some() && !negotiated.historical_receipt)
+            {
                 return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant status request");
             }
             let expected = request.clone();
@@ -2044,6 +2060,7 @@ mod tests {
             instance: reader.snapshot.instance.clone(),
             config_revision: NonZeroU64::MIN,
             request_id: "original-user-request".into(),
+            historical: None,
         };
         let request_value = ctx(serde_json::to_value(&status_request), "encode receipt query")?;
         let reply = plain(dispatch_ports(

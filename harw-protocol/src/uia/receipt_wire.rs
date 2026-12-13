@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 
-use harw_types::ItemId;
+use harw_types::{ContentDigest, ItemId};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -18,12 +18,27 @@ pub struct AssistantSubmitStatusRequest {
     pub instance: AssistantInstanceRef,
     pub config_revision: NonZeroU64,
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical: Option<AssistantHistoricalReceiptWitness>,
+}
+
+/// Original local receipt provenance. This is correlated with the canonical
+/// row, and cannot authorize a request or assert the server's original epoch.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantHistoricalReceiptWitness {
+    pub original_epoch: NonZeroU64,
+    pub text_digest: ContentDigest,
 }
 
 impl AssistantSubmitStatusRequest {
     pub fn validate(&self) -> Result<(), UiaProtocolError> {
         self.instance.validate()?;
-        if !valid_request_id(&self.request_id) {
+        if !valid_request_id(&self.request_id)
+            || self.historical.is_some_and(|witness| {
+                witness.original_epoch >= self.instance.coordinator.epoch
+            })
+        {
             return Err(UiaProtocolError::Submit);
         }
         Ok(())
@@ -104,6 +119,19 @@ mod tests {
         let typed: AssistantSubmitStatusRequest =
             serde_json::from_value(request.clone()).map_err(ctx("decode status request"))?;
         typed.validate().map_err(ctx("validate status request"))?;
+        assert!(typed.historical.is_none());
+        let mut historical = request.clone();
+        historical["historical"] = json!({
+            "original_epoch": 1,
+            "text_digest": ContentDigest::of(b"original message"),
+        });
+        let invalid: AssistantSubmitStatusRequest =
+            serde_json::from_value(historical.clone()).map_err(ctx("historical request"))?;
+        assert!(invalid.validate().is_err());
+        historical["instance"]["coordinator"]["epoch"] = json!(2);
+        let historical: AssistantSubmitStatusRequest =
+            serde_json::from_value(historical).map_err(ctx("new epoch request"))?;
+        historical.validate().map_err(ctx("historical status"))?;
         request["text"] = json!("An explicit submit body is invalid here");
         assert!(serde_json::from_value::<AssistantSubmitStatusRequest>(request).is_err());
         let reply = AssistantSubmitStatusReply {

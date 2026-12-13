@@ -128,5 +128,5 @@
     <string name="personal_uia_receipt_forget">Forget message status</string>
     <string name="personal_uia_verify_again">Verify selection again</string>
     <string name="personal_uia_reauthorize_selection_action">Reauthorize saved assistant after restart</string>
-    <string name="personal_uia_reauthorize_selection_note">If the coordinator restarted, this restores the selection. It discards any pending receipt from the earlier connection.</string>
+    <string name="personal_uia_reauthorize_selection_note">If the coordinator restarted, verify the saved selection again. You can then check a pending message. Its text will never be sent again automatically.</string>
 </resources>

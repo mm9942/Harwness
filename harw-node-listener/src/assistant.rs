@@ -189,6 +189,10 @@ impl AssistantPresentationPort for Reader {
         self.history_available()
     }
 
+    fn historical_receipt_available(&self) -> bool {
+        self.submit_status_available()
+    }
+
     fn submit_status(
         &self,
         request: AssistantSubmitStatusRequest,

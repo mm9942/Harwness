@@ -8,7 +8,8 @@ use std::time::Duration;
 use harw_protocol::PortError;
 use harw_protocol::channel::{
     ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
-    ASSISTANT_SUBMIT_STATUS_FEATURE, AssistantPresentationRequest,
+    ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
+    AssistantPresentationRequest,
     MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
 use harw_protocol::methods::METHOD_ASSISTANT_PRESENTATION;
@@ -146,6 +147,14 @@ impl AssistantPresentationConnection {
         response
     }
 
+    pub(crate) fn has_feature(&self, feature: &str) -> bool {
+        self.connection
+            .hello_ack()
+            .features
+            .iter()
+            .any(|name| name == feature)
+    }
+
     pub(crate) fn require_target(&self, expected: &AssistantInstanceRef) -> Result<(), PortError> {
         require_target(
             expected,
@@ -229,6 +238,7 @@ pub(crate) fn read_connect_options(
 }
 
 pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
+    let mut status_extension = false;
     let required = match offered.features.as_slice() {
         [feature]
             if feature == ASSISTANT_PRESENTATION_FEATURE
@@ -236,6 +246,13 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
                 || feature == ASSISTANT_HISTORY_FEATURE
                 || feature == ASSISTANT_SUBMIT_STATUS_FEATURE =>
         {
+            ClientCaps::OBSERVE
+        }
+        [status, historical]
+            if status == ASSISTANT_SUBMIT_STATUS_FEATURE
+                && historical == ASSISTANT_HISTORICAL_RECEIPT_FEATURE =>
+        {
+            status_extension = true;
             ClientCaps::OBSERVE
         }
         [history, submit] if history == ASSISTANT_HISTORY_FEATURE && submit == ASSISTANT_SUBMIT_FEATURE => {
@@ -246,7 +263,9 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     ack.host_epoch != 0
         && offered.requested_caps == Some(required)
         && ack.granted == required
-        && ack.features == offered.features
+        && (ack.features == offered.features
+            || (status_extension
+                && matches!(ack.features.as_slice(), [name] if name == ASSISTANT_SUBMIT_STATUS_FEATURE)))
 }
 
 fn require_target(

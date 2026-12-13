@@ -21,6 +21,7 @@ pub(super) async fn read(
             &request.instance,
             request.config_revision,
             &request_id,
+            request.historical.map(|witness| witness.text_digest),
         )
         .await
         .map_err(super::assistant::read_error)?;

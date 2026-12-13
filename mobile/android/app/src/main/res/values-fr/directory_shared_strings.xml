@@ -128,5 +128,5 @@
     <string name="personal_uia_receipt_forget">Oublier l’état du message</string>
     <string name="personal_uia_verify_again">Vérifier à nouveau la sélection</string>
     <string name="personal_uia_reauthorize_selection_action">Réautoriser l’assistant enregistré après redémarrage</string>
-    <string name="personal_uia_reauthorize_selection_note">Si le coordinateur a redémarré, cette action restaure la sélection et efface tout reçu en attente de la connexion précédente.</string>
+    <string name="personal_uia_reauthorize_selection_note">Après un redémarrage du coordinateur, vérifiez de nouveau la sélection enregistrée. Vous pouvez ensuite vérifier le statut d’un message en attente sans le renvoyer.</string>
 </resources>

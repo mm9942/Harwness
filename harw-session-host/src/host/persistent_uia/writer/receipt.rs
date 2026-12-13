@@ -226,7 +226,7 @@ impl HostConnection {
         client_id: &ItemId,
     ) -> Result<AssistantSubmitStatus, HostError> {
         Ok(self
-            .authorized_submit_status(expected, config_revision, client_id)
+            .authorized_submit_status(expected, config_revision, client_id, None)
             .await?
             .status)
     }
@@ -242,13 +242,14 @@ impl HostConnection {
         expected: &AssistantInstanceRef,
         config_revision: NonZeroU64,
         client_id: &ItemId,
+        historical_digest: Option<ContentDigest>,
     ) -> Result<(AssistantSubmitStatus, AssistantDeliveryGuard), HostError> {
         let AuthorizedStatus {
             status,
             admission,
             binding,
         } = self
-            .authorized_submit_status(expected, config_revision, client_id)
+            .authorized_submit_status(expected, config_revision, client_id, historical_digest)
             .await?;
         let guard = self.persistent_uia_delivery_guard_for_read(admission, binding)?;
         Ok((status, guard))
@@ -259,6 +260,7 @@ impl HostConnection {
         expected: &AssistantInstanceRef,
         config_revision: NonZeroU64,
         client_id: &ItemId,
+        historical_digest: Option<ContentDigest>,
     ) -> Result<AuthorizedStatus, HostError> {
         let capability = AssistantCapability::ReadConversation;
         let admission = self
@@ -299,7 +301,10 @@ impl HostConnection {
                     {
                         return Err(not_current());
                     }
-                    status_from_inspection(inspection, user, config_revision)?
+                    match historical_digest {
+                        Some(digest) => historical_status(inspection, user, config_revision, digest)?,
+                        None => status_from_inspection(inspection, user, config_revision)?,
+                    }
                 }
                 Err(SessionStoreError::NotFound { .. }) => AssistantSubmitStatus::Unknown,
                 Err(error) => return Err(error.into()),
@@ -319,6 +324,25 @@ impl HostConnection {
             binding,
         })
     }
+}
+
+fn historical_status(
+    inspection: Inspection,
+    user: ItemId,
+    config_revision: NonZeroU64,
+    digest: ContentDigest,
+) -> Result<AssistantSubmitStatus, HostError> {
+    let Some(matched) = inspection.matched.as_ref() else {
+        return Ok(AssistantSubmitStatus::Unknown);
+    };
+    if matched.text_digest != digest {
+        return Err(HostError::NotFound);
+    }
+    // A standalone UserMessage does not attest the original configuration.
+    if matched.completion.is_none() {
+        return Ok(AssistantSubmitStatus::Unknown);
+    }
+    status_from_inspection(inspection, user, config_revision)
 }
 
 fn status_from_inspection(
@@ -554,6 +578,25 @@ mod tests {
                 assistant_message: reply.clone(),
             }
         );
+        let historical = |rows: &[TranscriptRecord], digest, revision| {
+            let inspection = inspect(&session, &user, rows.iter().cloned().map(Ok))?;
+            historical_status(inspection, user.clone(), revision, digest)
+        };
+        let revision = NonZeroU64::MIN;
+        assert_eq!(
+            historical(&rows, text_digest, revision)?,
+            AssistantSubmitStatus::Completed {
+                user_message: user.clone(),
+                assistant_message: reply.clone(),
+            }
+        );
+        assert_eq!(
+            historical(&rows[..2], text_digest, revision)?,
+            AssistantSubmitStatus::Unknown,
+        );
+        assert!(historical(&rows, ContentDigest::of(b"wrong submitted bytes"), revision).is_err());
+        assert!(historical(&rows, text_digest, revision.saturating_add(1)).is_err());
+
         let unrelated = item_id("user-2")?;
         assert_eq!(
             scan(&session, &unrelated, &rows)?,

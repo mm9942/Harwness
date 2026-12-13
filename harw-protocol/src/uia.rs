@@ -25,7 +25,8 @@ pub use history_wire::{
     MAX_ASSISTANT_HISTORY_TEXT_BYTES,
 };
 pub use receipt_wire::{
-    AssistantSubmitStatus, AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
+    AssistantHistoricalReceiptWitness, AssistantSubmitStatus, AssistantSubmitStatusReply,
+    AssistantSubmitStatusRequest,
 };
 pub use submit_wire::{
     AssistantSubmitOutcome, AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,

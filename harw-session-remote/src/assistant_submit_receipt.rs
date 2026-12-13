@@ -7,11 +7,13 @@ use harw_node_transport::NodeIdentity;
 use harw_onion::OnionLocator;
 use harw_protocol::PortError;
 use harw_protocol::channel::{
-    ASSISTANT_SUBMIT_STATUS_FEATURE, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+    ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
+    MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
 use harw_protocol::methods::METHOD_ASSISTANT_SUBMIT_STATUS;
 use harw_protocol::uia::{
-    AssistantInstanceRef, AssistantOwnerWorkReference, AssistantSubmitStatusReply,
+    AssistantHistoricalReceiptWitness, AssistantInstanceRef, AssistantOwnerWorkReference,
+    AssistantSubmitStatusReply,
     AssistantSubmitStatusRequest,
 };
 use harw_types::{ContentDigest, ItemId};
@@ -125,6 +127,28 @@ impl AssistantReceiptRecoveryScope {
         config_revision: NonZeroU64,
         bytes: &[u8],
     ) -> Result<AssistantSubmitReceiptHandle, PortError> {
+        self.restore_inner(expected, config_revision, bytes, false)
+    }
+
+    /// Convert a trusted local checkpoint into a lookup-only handle after the
+    /// caller independently verifies the same configuration at a newer epoch.
+    /// The original request identity and digest stay immutable.
+    pub fn restore_after_reselection(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        bytes: &[u8],
+    ) -> Result<AssistantSubmitReceiptHandle, PortError> {
+        self.restore_inner(expected, config_revision, bytes, true)
+    }
+
+    fn restore_inner(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        bytes: &[u8],
+        historical: bool,
+    ) -> Result<AssistantSubmitReceiptHandle, PortError> {
         if bytes.is_empty() || bytes.len() > MAX_RECOVERY_BYTES {
             return Err(invalid_receipt());
         }
@@ -134,9 +158,19 @@ impl AssistantReceiptRecoveryScope {
             .request
             .validate()
             .map_err(|_| invalid_receipt())?;
+        let original = &checkpoint.request.instance;
+        let selection_matches = if historical {
+            original.key == expected.key
+                && original.coordinator.node == expected.coordinator.node
+                && original.coordinator.key_fingerprint == expected.coordinator.key_fingerprint
+                && original.coordinator.epoch < expected.coordinator.epoch
+        } else {
+            original == expected
+        };
         if checkpoint.version != RECOVERY_VERSION
             || checkpoint.source != self.binding_digest()
-            || &checkpoint.request.instance != expected
+            || !selection_matches
+            || checkpoint.request.historical.is_some()
             || checkpoint.request.config_revision != config_revision
         {
             return Err(receipt_unavailable());
@@ -148,6 +182,7 @@ impl AssistantReceiptRecoveryScope {
                 text_digest: checkpoint.text_digest,
                 attempted: true,
                 lookup_only: true,
+                historical_target: historical.then(|| expected.clone()),
                 completion: None,
             })),
             retired: ConnectCancellation::new(),
@@ -161,7 +196,16 @@ struct ReceiptBinding {
     text_digest: ContentDigest,
     attempted: bool,
     lookup_only: bool,
+    historical_target: Option<AssistantInstanceRef>,
     completion: Option<(ItemId, ItemId)>,
+}
+
+impl ReceiptBinding {
+    fn lookup_target(&self) -> &AssistantInstanceRef {
+        self.historical_target
+            .as_ref()
+            .unwrap_or(&self.request.instance)
+    }
 }
 
 struct ReceiptState {
@@ -185,10 +229,16 @@ impl AssistantSubmitReceiptHandle {
         Self(Arc::new(ReceiptState {
             binding: Mutex::new(Some(ReceiptBinding {
                 source,
-                request: AssistantSubmitStatusRequest { instance, config_revision, request_id },
+                request: AssistantSubmitStatusRequest {
+                    instance,
+                    config_revision,
+                    request_id,
+                    historical: None,
+                },
                 text_digest,
                 attempted: false,
                 lookup_only: false,
+                historical_target: None,
                 completion: None,
             })),
             retired: ConnectCancellation::new(),
@@ -226,7 +276,7 @@ impl AssistantSubmitReceiptHandle {
         let binding = guard.as_ref().ok_or_else(receipt_unavailable)?;
         if self.0.retired.is_cancelled()
             || binding.source.recovery_digest() != source
-            || &binding.request.instance != expected
+            || binding.lookup_target() != expected
             || binding.request.config_revision != config_revision
         {
             return Err(receipt_unavailable());
@@ -338,7 +388,7 @@ impl AssistantSubmitReceiptHandle {
         let guard = self.0.binding.lock().map_err(|_| receipt_unavailable())?;
         let binding = guard.as_ref().ok_or_else(receipt_unavailable)?;
         if &binding.source != source
-            || &binding.request.instance != expected
+            || binding.lookup_target() != expected
             || binding.request.config_revision != config_revision
         {
             drop(guard);
@@ -348,7 +398,15 @@ impl AssistantSubmitReceiptHandle {
         if !binding.attempted || self.0.retired.is_cancelled() {
             return Err(receipt_unavailable());
         }
-        Ok(binding.request.clone())
+        let mut request = binding.request.clone();
+        if let Some(target) = &binding.historical_target {
+            request.historical = Some(AssistantHistoricalReceiptWitness {
+                original_epoch: request.instance.coordinator.epoch,
+                text_digest: binding.text_digest,
+            });
+            request.instance = target.clone();
+        }
+        Ok(request)
     }
 }
 
@@ -370,6 +428,10 @@ impl AssistantSubmitStatusConnection {
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantSubmitStatus, PortError> {
         let request = receipt.query(self.0.receipt_source(), expected, config_revision)?;
+        if request.historical.is_some() && !self.0.has_feature(ASSISTANT_HISTORICAL_RECEIPT_FEATURE)
+        {
+            return Err(receipt_unavailable());
+        }
         if let Err(error) = self.0.require_target(expected) {
             return retire_on_refusal(receipt, error);
         }
@@ -422,11 +484,15 @@ fn invalid_receipt() -> PortError {
 }
 
 pub(crate) fn connect_options() -> ConnectOptions {
-    assistant_presentation::read_connect_options(
+    let mut options = assistant_presentation::read_connect_options(
         "Harwness Assistant submit status",
         ASSISTANT_SUBMIT_STATUS_FEATURE,
         MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
-    )
+    );
+    options
+        .features
+        .push(ASSISTANT_HISTORICAL_RECEIPT_FEATURE.into());
+    options
 }
 
 #[cfg(test)]
@@ -513,6 +579,34 @@ mod tests {
                 .restore(&wrong_epoch, revision, &checkpoint)
                 .is_err()
         );
+        let historical = recovery.restore_after_reselection(&wrong_epoch, revision, &checkpoint)?;
+        assert!(!historical.begin_attempt());
+        let query = historical.query(&source, &wrong_epoch, revision)?;
+        assert!(query.instance == wrong_epoch);
+        assert_eq!(query.request_id, request_id);
+        let witness = query.historical.ok_or("missing historical witness")?;
+        assert_eq!(witness.original_epoch, expected.coordinator.epoch);
+        assert_eq!(witness.text_digest, digest);
+        let resealed = historical.encode_recovery_checkpoint(
+            &wrong_epoch,
+            revision,
+            recovery.binding_digest(),
+        )?;
+        assert_eq!(resealed, checkpoint);
+        historical.confirm_completion(
+            &ItemId::try_from_str("restored-user")?,
+            &ItemId::try_from_str("restored-assistant")?,
+        )?;
+        assert!(!historical.has_owner_work_reference());
+        assert!(historical.export_owner_work_reference().is_err());
+        let mut new_pin = wrong_epoch;
+        new_pin.coordinator.key_fingerprint = [3; 32];
+        assert!(
+            recovery
+                .restore_after_reselection(&new_pin, revision, &checkpoint)
+                .is_err()
+        );
+
         restored.purge();
         assert!(
             restored

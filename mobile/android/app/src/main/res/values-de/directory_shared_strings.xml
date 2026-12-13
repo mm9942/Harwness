@@ -128,5 +128,5 @@
     <string name="personal_uia_receipt_forget">Nachrichtenstatus verwerfen</string>
     <string name="personal_uia_verify_again">Auswahl erneut prüfen</string>
     <string name="personal_uia_reauthorize_selection_action">Gespeicherten Assistenten nach Neustart autorisieren</string>
-    <string name="personal_uia_reauthorize_selection_note">Nach einem Neustart des Koordinators wird die Auswahl wiederhergestellt. Ein ausstehender Beleg der früheren Verbindung wird dabei verworfen.</string>
+    <string name="personal_uia_reauthorize_selection_note">Prüfe nach einem Neustart des Koordinators die gespeicherte Auswahl erneut. Anschließend kannst du den Status einer ausstehenden Nachricht prüfen. Ihr Text wird dabei nicht erneut gesendet.</string>
 </resources>
