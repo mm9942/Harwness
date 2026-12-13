@@ -83,6 +83,16 @@ cargo check --locked --offline --keep-going -j2 --tests \
   --features harw-cli/linux-product,harw-cli/onion-agent-tools,harw-cli/onion-child-info-broker,harw-node-listener/live-onion-terminal-rollover,harw-node-listener/live-onion-internal
 ```
 
+### Integrated checkpoint 9ef55019
+
+The 20-package Linux check passed on [`9ef5501969e08cedef0e39b731bd0436f28b0dc4`](https://github.com/mm9942/Harwness/commit/9ef5501969e08cedef0e39b731bd0436f28b0dc4). Use the `fbb477ec` command above with `-j1` and an additional `-p harw-ops`. It includes test targets without executing them. The repository gates passed with 3,782 dependency edges, seven privilege checks, 55 Warden dependencies, 3,156 architecture checks, 2,436 spawn checks and 186 operator decisions. The inventory verified the recorded 20 decisions and all 29 acceptance links.
+
+[SonarCloud passed on this exact revision](https://github.com/mm9942/Harwness/runs/150943586745) at 05:16:21 UTC on 2026-12-13. The open issues returned for this PR were all maintainability findings, with 201 critical, 70 major and 46 minor. Total findings dropped from 328 to 317. The severity mix still merits review. No workflow runs were returned by GitHub Actions for this SHA when checked at 05:31 UTC. The hosted Sonar result covers only this revision.
+
+### Later integration evidence
+
+At `55ecd6dcb6cbd5fa6d60358914da0c409c7e4190` the local architecture gates passed, including 2,456 spawn checks. The Owner provisioning suite passed 14 tests and the mobile script suite passed 23 tests. All 132 Android values XML files parsed. All 15 shell snippets in the V0, Persona and WorkDriver instructions passed syntax checks. The script changes through `ccb7c77b` passed 25 release, 3 simulated notification, 15 Owner provisioning and 24 mobile script tests. These results cover the helper scripts and local fixtures only. Signed APK, real update delivery and device behavior each require separate evidence.
+
 ## Wave I3 — PR structure
 Separate commits for integration, regression fixes, identity/entry policy, model config, observation, durable orchestration, mobile settings, mobile Inbox, tests. Keep each runnable. Include migration ledger with PR/source SHA, code/tests and status. Re-evaluate current heads before merge; if source PRs continue, explicitly incorporate their newer commits or document exclusion with owner approval. Do not mark ready, merge dev, close PRs, publish OTA, or restart live services until actual acceptance and operator review.
 
