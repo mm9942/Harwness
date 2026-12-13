@@ -119,6 +119,10 @@ impl MemoryRecord {
         }
     }
 
+    pub(super) fn corrections_opted_in(&self) -> bool {
+        self.correction.is_some()
+    }
+
     pub(super) fn enable_corrections(&mut self, code: CorrectionCode) -> Result<(), HostError> {
         if self.revoked || !valid_fact_name(&self.fact_name) || self.correction.is_some() {
             return Err(HostError::Revoked);
@@ -320,6 +324,20 @@ impl RecallDirectory {
         name: &str,
         check: impl FnOnce(&MemoryRecord) -> Result<(), HostError>,
     ) -> Result<MemoryRecord, HostError> {
+        self.with_locked_disclosure(device, name, |_, record| {
+            check(&record)?;
+            Ok(record)
+        })
+    }
+
+    /// Keep a metadata projection on the same pinned directory and shared
+    /// lock as live recall. Recheck the directory before releasing the result.
+    pub(super) fn with_locked_disclosure<T>(
+        &self,
+        device: &DeviceId,
+        name: &str,
+        project: impl FnOnce(&File, MemoryRecord) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
         self.require_current()?;
         let directory = open_disclosures(&self.instance)?.ok_or(HostError::NotFound)?;
         let lock = open_beneath(directory.as_fd(), Path::new(LOCK), OpenMode::read_only())?;
@@ -331,9 +349,9 @@ impl RecallDirectory {
             return Err(HostError::Revoked);
         }
         let record = read_record(&directory, device, name)?.ok_or(HostError::NotFound)?;
-        check(&record)?;
+        let result = project(&directory, record)?;
         self.require_current_disclosures(&directory)?;
-        Ok(record)
+        Ok(result)
     }
 
     fn require_current_disclosures(&self, directory: &File) -> Result<(), HostError> {
@@ -563,6 +581,34 @@ fn write_record(directory: &File, next: &MemoryRecord) -> Result<(), HostError> 
 }
 
 fn remove_fact_copies(directory: &File, retired: &MemoryRecord) -> Result<(), HostError> {
+    visit_fact_artifacts(directory, retired, unlink_fact_artifacts)
+}
+
+/// Use the same slot and temporary file rules as forget. Inspect only names,
+/// including a leftover index or interrupted write, without opening any body.
+pub(super) fn has_fact_artifacts(
+    directory: &File,
+    record: &MemoryRecord,
+) -> Result<bool, HostError> {
+    let mut found = false;
+    visit_fact_artifacts(directory, record, |child, targets| {
+        if !found {
+            found = read_dir_names(child.as_fd())?.iter().any(|entry| {
+                entry
+                    .to_str()
+                    .is_some_and(|name| matches_artifact(name, targets))
+            });
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+fn visit_fact_artifacts(
+    directory: &File,
+    retired: &MemoryRecord,
+    mut visit: impl FnMut(&File, &[&str]) -> Result<(), HostError>,
+) -> Result<(), HostError> {
     let prefix = format!("{}-", retired.slot()?);
     let space = PersonalFactNamespace::from_instance(&retired.instance).space;
     let fact_file = format!("{}.md", retired.fact_name);
@@ -576,11 +622,11 @@ fn remove_fact_copies(directory: &File, retired: &MemoryRecord) -> Result<(), Ho
         let Some(generation) = optional_private_child(directory, name)? else { continue };
         let Some(root) = optional_private_child(&generation, &space)? else { continue };
         if let Some(facts) = optional_private_child(&root, "facts")? {
-            unlink_fact_artifacts(&facts, &[&fact_file])?;
+            visit(&facts, &[&fact_file])?;
         }
         // Each generation belongs to exactly one selected fact. The index
         // and usage metadata have no data from a different fact slot.
-        unlink_fact_artifacts(&root, &["MEMORY.md", "usage.json"])?;
+        visit(&root, &["MEMORY.md", "usage.json"])?;
     }
     Ok(())
 }
@@ -593,10 +639,16 @@ fn optional_private_child(parent: &File, name: &str) -> Result<Option<File>, Hos
     }
 }
 
+fn matches_artifact(name: &str, targets: &[&str]) -> bool {
+    targets
+        .iter()
+        .any(|target| name == *target || fact_write_temp(name, target))
+}
+
 fn unlink_fact_artifacts(directory: &File, targets: &[&str]) -> Result<(), HostError> {
     for entry in read_dir_names(directory.as_fd())? {
         let Some(name) = entry.to_str() else { continue };
-        if !targets.iter().any(|target| name == *target || fact_write_temp(name, target)) {
+        if !matches_artifact(name, targets) {
             continue;
         }
         let path = Path::new(name);
@@ -1193,6 +1245,98 @@ mod tests {
     }
 
     #[test]
+    fn inspect_checks_exact_namespace_and_never_renders_private_metadata() -> TestResult {
+        use super::super::{CommandReport, inspect};
+        use serde_json::json;
+
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = Arc::new(open_private(&path).map_err(ctx("private fixture directory"))?);
+        let directory = RecallDirectory::new(path.clone(), Arc::clone(&instance));
+        let (uia, member, send, now) = fixture().map_err(ctx("fixture authority"))?;
+        let fact = "calendar";
+        let binding = Some((send.revision, send.expires_at, "fixture-route"));
+        let read = |catalog: &PersonalUiaRecord, owner: &VerifiedUserMembership, name: &str| {
+            inspect::project(&directory, catalog, owner, name, binding, now)
+        };
+        assert!(matches!(
+            read(&uia, &member, fact),
+            Err(HostError::NotFound)
+        ));
+        assert!(!path.join(DIR).exists());
+
+        let body = "Fixture appointment.\n";
+        let mut row = test_fact_record(&uia, &member, &send, fact, body, NonZeroU64::MIN)?;
+        let code = CorrectionCode::generate().map_err(ctx("correction code"))?;
+        row.enable_corrections(code.clone())
+            .map_err(ctx("enable corrections"))?;
+        publish(&instance, &path, None, &row, Some(body)).map_err(ctx("publish fixture"))?;
+        // The metadata must still be inspectable when no readable body exists.
+        let file = open_fact_store(&path, &row)
+            .map_err(ctx("fixture store"))?
+            .path_for(fact)
+            .map_err(ctx("fixture file"))?;
+        std::fs::write(&file, [0xff_u8]).map_err(ctx("unreadable fact"))?;
+        let report = read(&uia, &member, fact).map_err(ctx("inspect active"))?;
+        assert_eq!(std::fs::read(&file).map_err(ctx("unchanged body"))?, [0xff]);
+        let text = report.text();
+        assert!(!text.contains(body.trim()));
+        assert!(!text.contains(code.as_str()));
+        assert!(!text.contains(&row.fact_digest.to_string()));
+        assert!(!text.contains("fixture-route"));
+        let value =
+            serde_json::to_value(CommandReport::Inspection(report)).map_err(ctx("report"))?;
+        assert_eq!(
+            value,
+            json!({
+                "version": 1, "action": "inspect", "instance": "fixture-personal-uia",
+                "device": "fixture-device", "fact": fact, "revision": 1,
+                "expires_at": send.expires_at, "authorization": "matches",
+                "corrections_opted_in": true, "local_artifacts": "present"
+            })
+        );
+
+        let mut other = member.clone();
+        other.device = DeviceId::try_from_str("device-b").map_err(ctx("other device"))?;
+        assert!(matches!(read(&uia, &other, fact), Err(HostError::NotFound)));
+        other = member.clone();
+        other.user_id = "other-owner".into();
+        assert!(matches!(read(&uia, &other, fact), Err(HostError::NotFound)));
+        let mut changed = uia.clone();
+        changed.canonical_session = SessionId::new();
+        assert!(matches!(
+            read(&changed, &member, fact),
+            Err(HostError::NotFound)
+        ));
+        for name in ["another", "../calendar", PERSONA_DISCLOSURE_SLOT] {
+            assert!(matches!(
+                read(&uia, &member, name),
+                Err(HostError::NotFound)
+            ));
+        }
+        changed = uia.clone();
+        changed.config_revision = some_or(uia.config_revision.checked_add(1), "changed config")?;
+        let stale = read(&changed, &member, fact).map_err(ctx("stale config"))?;
+        assert_eq!(json!(stale)["authorization"], "blocked");
+        let replaced = Some((send.revision, send.expires_at, "different-route"));
+        for (binding, at, expected) in [
+            (None, now, "blocked"),
+            (replaced, now, "blocked"),
+            (binding, row.expires_at, "expired"),
+        ] {
+            let result = inspect::project(&directory, &uia, &member, fact, binding, at)
+                .map_err(ctx("inspect unavailable grant"))?;
+            assert_eq!(json!(result)["authorization"], expected);
+        }
+        assert!(
+            load_at(&instance, &member.device, fact)
+                .map_err(ctx("unchanged record"))?
+                .is_some_and(|current| current == row)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn incomplete_forget_leaves_a_revoked_tombstone_and_can_be_retried() -> TestResult {
         use std::os::unix::fs::symlink;
 
@@ -1216,9 +1360,35 @@ mod tests {
             .is_some_and(|row| row == next));
         assert!(open_fact_store(&path, &record).is_err());
         assert_eq!(std::fs::read(&outside).map_err(ctx("unrelated body"))?, b"unrelated copy");
+        let inspect = || -> TestResult<serde_json::Value> {
+            let mounted = RecallDirectory::new(
+                path.clone(),
+                Arc::new(open_private(&path).map_err(ctx("reopen fixture"))?),
+            );
+            let report = super::super::inspect::project(
+                &mounted,
+                &uia,
+                &member,
+                &record.fact_name,
+                None,
+                Timestamp::now(),
+            )
+            .map_err(ctx("inspect revoked row"))?;
+            serde_json::to_value(report).map_err(ctx("inspect cleanup status"))
+        };
+        let interrupted = inspect()?;
+        assert_eq!(interrupted["authorization"], "revoked");
+        assert_eq!(interrupted["local_artifacts"], "present");
         std::fs::remove_file(&selected).map_err(ctx("clear alias"))?;
         let retry = next.revoke(some_or(next.revision.checked_add(1), "retry revision")?);
         forget(&instance, &path, &next, &retry).map_err(ctx("reconcile cleanup"))?;
+        let done = inspect()?;
+        assert_eq!(done["authorization"], "revoked");
+        assert_eq!(done["local_artifacts"], "none_found");
+        let facts = some_or(selected.parent(), "fact directory")?;
+        std::fs::remove_dir(facts).map_err(ctx("remove empty facts folder"))?;
+        std::fs::write(facts, b"wrong type").map_err(ctx("unreadable generation"))?;
+        assert_eq!(inspect()?["local_artifacts"], "unknown");
         assert_eq!(std::fs::read(&outside).map_err(ctx("unrelated body"))?, b"unrelated copy");
         Ok(())
     }

@@ -13,6 +13,19 @@ The coordinator saves a revoked revision before removing local fact generations,
 
 Previously delivered model requests, saved conversations, the original job result, copies authorized for other devices and backups have their own retention. This command removes the local fact and its lookup authority. It does not securely overwrite storage media.
 
+## Inspect one disclosure
+
+A local owner can check one fact without reading its contents or sending a model request.
+
+```sh
+harw uia memory --device DEVICE --instance UIA inspect --fact FACT
+```
+
+The device must still be enrolled for the selected owner. A missing or unrelated fact returns an error. The command accepts no confirmation and never lists other facts. It reports the selected device, instance, fact name, revision, expiry and stored correction opt-in. It omits the body, digest, correction code and original receipt.
+
+The `authorization` field is a snapshot. `matches` means the current send grant, membership, conversation, configuration and processor binding match. `blocked` means the required grant or binding is missing or has changed. `expired` and `revoked` describe the stored disclosure. A matching authorization does not guarantee that the stored content is readable. Each explicit recall still requires a fresh check.
+
+The separate `local_artifacts` field checks the file names covered by `forget`, including earlier generations, indexes and interrupted writes. `present` means matching entries remain, `none_found` means none were found in this device's fact slot, and `unknown` means the check could not finish. A revoked fact can still have local files. To remove them, request a new `forget` preview and confirm it. This check says nothing about saved conversations, backups or copies on other devices.
 
 ## Correct an explicitly selected fact
 

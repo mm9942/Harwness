@@ -1,6 +1,7 @@
 //! Owner-only opt-in for one exact Personal UIA fact disclosure.
 
 mod correction;
+mod inspect;
 mod persona;
 mod storage;
 
@@ -58,6 +59,11 @@ pub struct MemoryArgs {
 
 #[derive(Subcommand, Debug)]
 enum MemoryAction {
+    /// Zeigt Freigabe und lokale Dateispuren eines einzelnen Fakts ohne seinen Inhalt.
+    Inspect {
+        #[arg(long)]
+        fact: String,
+    },
     /// Einen benannten Fakt aus stdin zur ausdrücklichen Offenlegung freigeben.
     Grant(GrantArgs),
     /// Den verifizierten Bericht eines abgeschlossenen Intent Cycle freigeben.
@@ -243,6 +249,13 @@ pub(crate) fn publish_fixture(
     Ok(record)
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CommandReport {
+    Change(Box<Report>),
+    Inspection(inspect::Inspection),
+}
+
 pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
     let Some(report) = run_report(global, args, std::env::current_dir, || {
         read_fact_body(io::stdin().lock())
@@ -251,7 +264,11 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
         return Ok(());
     };
     let json = serde_json::to_value(&report).map_err(|_| STORAGE_ERROR)?;
-    Printer::new(global.output()).value(&report.text(), json)
+    let text = match report {
+        CommandReport::Change(report) => report.text(),
+        CommandReport::Inspection(report) => report.text(),
+    };
+    Printer::new(global.output()).value(&text, json)
 }
 
 #[cfg(test)]
@@ -294,8 +311,9 @@ fn run_report(
     args: MemoryArgs,
     current_dir: impl FnOnce() -> io::Result<std::path::PathBuf>,
     read_grant: impl FnOnce() -> Result<Zeroizing<String>, String>,
-) -> Result<Option<Report>, String> {
+) -> Result<Option<CommandReport>, String> {
     let (fact_name, confirmation) = match &args.action {
+        MemoryAction::Inspect { fact } => (fact.as_str(), None),
         MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. }
         | MemoryAction::GrantWorkResult { grant, .. } => {
             (grant.fact.as_str(), grant.confirm.as_deref())
@@ -340,6 +358,11 @@ fn run_report(
         review(&target, directory, catalog, &home, fact_name, grant, confirmation)
     };
     let report = match &args.action {
+        MemoryAction::Inspect { fact } => {
+            let inspection =
+                inspect::read(&home, &target, fact).map_err(|error| error.to_string())?;
+            return Ok(Some(CommandReport::Inspection(inspection)));
+        }
         MemoryAction::GrantWorkResult { work, grant } => {
             let (work, expires_at) = reviewed_result(grant, work)?;
             // A preview cannot authorize a different gateway incarnation.
@@ -371,7 +394,7 @@ fn run_report(
         ),
         MemoryAction::Correct { .. } => return Err(INVALID_CONFIRMATION.into()),
     }.map_err(|error| error.to_string())?;
-    Ok(Some(report))
+    Ok(Some(CommandReport::Change(Box::new(report))))
 }
 
 fn review(
@@ -745,6 +768,28 @@ mod tests {
     struct MemoryCommand {
         #[command(flatten)]
         args: MemoryArgs,
+    }
+
+    #[test]
+    fn inspect_requires_one_named_fact_without_confirmation() -> TestResult {
+        let base = [
+            "memory",
+            "--device",
+            "device-a",
+            "--instance",
+            "alice",
+            "inspect",
+        ];
+        let parse = |tail: &[&str]| MemoryCommand::try_parse_from([base.as_slice(), tail].concat());
+        let parsed = parse(&["--fact", "named-fact"]).map_err(ctx("inspect named fact"))?;
+        assert!(
+            matches!(parsed.args.action, MemoryAction::Inspect { fact } if fact == "named-fact")
+        );
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--fact", "first", "--fact", "second"]).is_err());
+        assert!(parse(&["--fact", "first", "--confirm", "unused"]).is_err());
+        assert!(parse(&["--fact", "first", "--allow-corrections"]).is_err());
+        Ok(())
     }
 
     #[test]
