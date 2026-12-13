@@ -469,6 +469,31 @@ impl Execution {
     }
 }
 
+/// A detached runner can publish only the execution verified by its own
+/// worker. The cell is empty until that worker finishes its last check.
+#[derive(Default)]
+pub(crate) struct SuccessGuard(std::sync::OnceLock<Arc<Execution>>);
+
+impl SuccessGuard {
+    pub(crate) fn bind(&self, execution: &Arc<Execution>) -> bool {
+        self.0.set(Arc::clone(execution)).is_ok()
+    }
+}
+
+impl harw_core::durable_job_runner::JobSuccessAuthority for SuccessGuard {
+    fn with_current(&self, token: &LeaseToken, publish: Box<dyn FnOnce(Timestamp) + '_>) {
+        let Some(execution) = self.0.get().filter(|value| &value.claim.token == token) else {
+            return;
+        };
+        // The runner takes the job lock inside publish. Taking a lease
+        // guard here would deadlock. A denied check never invokes publish.
+        let _ = execution.with_current(|| {
+            publish(execution.prepared.binding.grant_expiry);
+            Ok(())
+        });
+    }
+}
+
 // Hold the same epoch, membership, grant and catalog locks as request
 // admission around each driver transaction. The store acquires the job
 // lease inside that scope, then the cycle record lock. Never reacquire

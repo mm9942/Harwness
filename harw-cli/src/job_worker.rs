@@ -963,10 +963,11 @@ pub(crate) async fn run_admitted_personal_cycle(
     {
         return Err("The lease is not for the admitted Personal UIA cycle.".to_owned());
     }
-    let runner = DurableJobRunner::new(Arc::clone(&store), Arc::new(JobExecutionRegistry::new()));
+    let control = WorkerExecutionControl::new();
+    let runner = DurableJobRunner::new(Arc::clone(&store), Arc::new(JobExecutionRegistry::new()))
+        .with_success_authority(control.personal_success.clone());
     runner
         .run_existing_claim(token, ttl, move |claim, _| {
-            let control = WorkerExecutionControl::new();
             let task = ClaimTask {
                 claim,
                 input: record.input,
@@ -4827,6 +4828,8 @@ fn plan_node_summary(result: &serde_json::Value) -> String {
 
 /// Per-claim cancellation control registered under the exact fenced lease.
 struct WorkerExecutionControl {
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    personal_success: Arc<crate::personal_uia_cycle::execution::SuccessGuard>,
     cancelled: watch::Sender<bool>,
     cancellation: watch::Receiver<bool>,
     completed: watch::Sender<bool>,
@@ -4839,6 +4842,8 @@ impl WorkerExecutionControl {
         let (cancelled, cancellation) = watch::channel(false);
         let (completed, completion) = watch::channel(false);
         Arc::new(Self {
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            personal_success: Arc::default(),
             cancelled,
             cancellation,
             completed,

@@ -11,6 +11,7 @@ use std::{
 
 use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use clap::Parser as _;
+use harw_core::durable_job_runner::JobSuccessAuthority as _;
 use harw_fsutil::OpenMode;
 use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_node_transport::node_key_fingerprint;
@@ -521,11 +522,26 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
     ));
     assert_eq!(jobs.get(&work_id)?, running);
     write_provider(&personal_provider_file, PERSONAL_PROVIDER, PINNED_ENDPOINT)?;
-    execution.verify()?;
+    let execution = Arc::new(execution);
+    authhub.block_on(execution.verify_after_run())?;
+    let success = execution::SuccessGuard::default();
+    let mut admitted = 0;
+    success.with_current(&claim.token, Box::new(|_| admitted += 1));
+    assert_eq!(admitted, 0, "an unbound runner cannot publish");
+    assert!(success.bind(&execution));
+    success.with_current(&stale_token, Box::new(|_| admitted += 1));
+    assert_eq!(admitted, 0, "the exact verified lease is required");
+    success.with_current(&claim.token, Box::new(|_| admitted += 1));
+    assert_eq!(admitted, 1);
     // A successful verification renews the lease and increments the job revision.
     let renewed = jobs.get(&work_id)?;
     assert!(renewed.revision > running.revision);
     grants.revoke(&origin.device, original_grant)?;
+    success.with_current(&claim.token, Box::new(|_| admitted += 1));
+    assert_eq!(
+        admitted, 1,
+        "revocation after verification refuses publication"
+    );
     assert!(
         execution
             .with_driver_authority(Box::new(|| stale_step = true))

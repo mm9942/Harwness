@@ -145,6 +145,9 @@ pub enum SessionStoreError {
     #[msg("job '{work_id}' changed since its exact claim was authorized")]
     JobClaimChanged { work_id: WorkId },
 
+    #[msg("authority to publish the completion of job '{work_id}' is no longer current")]
+    JobCompletionRefused { work_id: WorkId },
+
     #[msg("job '{work_id}' cannot be cancelled from state {state:?}")]
     JobNotCancellable { work_id: WorkId, state: JobState },
 

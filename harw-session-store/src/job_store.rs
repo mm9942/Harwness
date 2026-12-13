@@ -723,20 +723,52 @@ impl JobStore {
         work_id: &WorkId,
         request: &CompleteRequest,
     ) -> SessionStoreResult<JobCompletion> {
+        self.complete_checked(work_id, request, |_| true)
+    }
+
+    /// Like [`Self::complete`], with an additional pre-rename check under the
+    /// job lock. The predicate receives the actual fenced lease deadline.
+    /// It must not take authority locks or call back into this store.
+    ///
+    /// # Errors
+    /// The errors of [`Self::complete`], or [`SessionStoreError::JobCompletionRefused`]
+    /// if the predicate rejects publication. A refusal emits no lifecycle event.
+    pub fn complete_checked(
+        &self,
+        work_id: &WorkId,
+        request: &CompleteRequest,
+        publish: impl FnOnce(Timestamp) -> bool,
+    ) -> SessionStoreResult<JobCompletion> {
         if request.token.work_id != *work_id {
             return Err(SessionStoreError::LeaseTokenMismatch {
                 work_id: work_id.clone(),
             });
         }
-        let (completion, revision) = self.with_locked(work_id, |record| {
-            let completion = mechanics::complete(
-                record,
-                &request.token,
-                request.completed_at,
-                request.outcome.clone(),
-            )?;
-            Ok((completion, record.revision))
-        })?;
+        let deadline = std::cell::Cell::new(Timestamp::MIN);
+        let (completion, revision) = self.store()?.update_locked_checked(
+            work_id.as_str(),
+            |record| {
+                // A successful completion consumes the lease.
+                if let Some(lease) = &record.lease {
+                    deadline.set(lease.expires_at);
+                }
+                let completion = mechanics::complete(
+                    record,
+                    &request.token,
+                    request.completed_at,
+                    request.outcome.clone(),
+                )?;
+                Ok((completion, record.revision))
+            },
+            || {
+                if !publish(deadline.get()) {
+                    return Err(SessionStoreError::JobCompletionRefused {
+                        work_id: work_id.clone(),
+                    });
+                }
+                Ok(())
+            },
+        )?;
         self.publish(JobLifecycleEvent {
             work_id: work_id.clone(),
             state: mechanics::outcome_state(&request.outcome),

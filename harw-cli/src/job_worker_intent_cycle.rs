@@ -493,7 +493,9 @@ pub(super) async fn execute_intent_cycle_claim(
     };
     #[cfg(all(target_os = "linux", feature = "onion"))]
     if let Some(execution) = &personal
-        && execution.verify_after_run().await.is_err()
+        && (execution.verify_after_run().await.is_err()
+            || (matches!(&outcome, JobOutcome::Succeeded { .. })
+                && !control.personal_success.bind(execution)))
     {
         return personal_authority_unavailable();
     }
