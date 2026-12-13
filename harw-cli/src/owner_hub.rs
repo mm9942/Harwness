@@ -42,6 +42,8 @@ use crate::session_listener::{HubSign, NODE_IDENTITY_NAMESPACE, PEERS_FILE, deco
 pub(crate) mod observer_floor;
 #[cfg(feature = "owner-placement-hub-onion")]
 mod managed_observer;
+#[cfg(all(test, feature = "owner-placement-hub-onion"))]
+pub(crate) mod managed_status_fixture;
 
 const CONFIG_MAX: u64 = 512 * 1024;
 const PEERS_MAX: u64 = 1024 * 1024;
@@ -538,7 +540,8 @@ pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), Str
         // Keep the exclusive independent floor leases for the lifetime of
         // this listener. The next incarnation builds a fresh proof cache.
         #[cfg(feature = "owner-placement-hub-onion")]
-        let mut _retained_floors = Vec::new();
+        let mut status_sources = std::collections::BTreeMap::<String, Arc<dyn
+            harw_cloud_gateway::owner_ingress::ManagedStatusSource>>::new();
         #[cfg(feature = "owner-placement-hub-onion")]
         let selection_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut links = Vec::with_capacity(prepared.len());
@@ -561,11 +564,14 @@ pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), Str
                         observe_directory: &config.observe_policy_directory,
                         deadline: selection_deadline,
                     };
+                    let owner_node = selected.identity.node_id.as_str().to_owned();
                     let mut observer = _owner.managed_observer.as_ref()
                         .ok_or("Owner Hub: missing independent observer enrollment")?
                         .select(&context, selected.identity, &selected.pin, &mut destinations).await?;
                     watched_inputs.append(&mut observer.watched);
-                    _retained_floors.push(observer.floor);
+                    if status_sources.insert(owner_node, observer.status).is_some() {
+                        return Err("Owner Hub: duplicate managed status enrollment".into());
+                    }
                     observer.link
                 }
                 #[cfg(not(feature = "owner-placement-hub-onion"))]
@@ -579,8 +585,11 @@ pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), Str
         }
         let links = OwnerDirectLinks::new(links).map_err(|error| error.to_string())?;
         let process_pins = OwnerProcessTrustSet::new(process_pins).map_err(|error| error.to_string())?;
-        let ingress = Arc::new(HubTransportIngress::with_pinned_netsec(directory, netsec, grants)
-            .with_owner_process_trust(process_pins).with_owner_direct_links(links));
+        let ingress = HubTransportIngress::with_pinned_netsec(directory, netsec, grants)
+            .with_owner_process_trust(process_pins).with_owner_direct_links(links);
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let ingress = ingress.with_managed_status_sources(status_sources);
+        let ingress = Arc::new(ingress);
 
         let server = NodeTransportServer::new(
             local.clone(), Arc::new(TranscriptWrappedVerifier::new(peers)), ServerOptions::default(),

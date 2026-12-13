@@ -1,0 +1,624 @@
+//! Ignored live acceptance. Deterministic authority and process keys are
+//! confined to the private fixture. Start from a completed signed Client row;
+//! the client's recovery proof and confirmation use the real Owner publisher.
+
+use super::*;
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use aws_lc_rs::signature::ML_DSA_87_SIGNING;
+use harw_cloud_gateway::{
+    owner_direct_link::OwnerDirectLinks,
+    owner_directory::{InitialOwner, OwnerDirectory},
+    owner_ingress::{GrantFuture, HubSessionGrants, HubTransportIngress, ManagedStatusSource},
+    owner_liveness::HubOwnerRoutes,
+    owner_placement_listener::serve_owner_placement_onion,
+    owner_process_proof::{DestinationProcessKeyPin, OwnerProcessTrustSet},
+    owner_proof_exchange::PinnedOwnerPlacementProofExchange,
+    route_admission::{AttachKind, CallerGrant},
+};
+use harw_node_listener::rollover::{
+    CommitReceiptAction, CommittedRoutes, RolloverAdmissionOwner, RolloverProbeOwner,
+};
+use harw_node_transport::{
+    AuthenticatedPeer, NodeTransportServer, ServerOptions, node_key_fingerprint,
+};
+use harw_onion::{
+    OnionAggregateLimits, OnionPlane, OnionServer, OnionServerConfig, OnionServiceId,
+    OnionServiceManager, OnionServiceSpec, rotation::LocatorGeneration,
+};
+use harw_protocol::{
+    channel::{CLIENT_ONION_SERVICE, ClientChannel},
+    onion_rollover::{
+        CommittedAck, DecisionKind, HandoverProgress, HandoverState, ML_DSA_87_SIGNATURE_BYTES,
+        RolloverPlane, RouteDecision, RouteOffer, RouteScope, RouteVersion, SignedDecision,
+        SignedOffer, VERSION, digest,
+        hub_observer::{HUB_OBSERVER_VERSION, HubObserverCheckpoint, HubObserverScope},
+    },
+    session_wire::{AttachParams, CreateParams, OwnerObservationStatus},
+};
+use harw_session_remote::{
+    ConnectCancellation, ConnectionProfile, OnionConnector, OwnerStatusDevice,
+    rollover::{
+        CheckpointOwner, LocatorAuthority, PinCheckpoint, PinMount, RecoveryBundle,
+        RolloverEnrollment, RolloverError,
+    },
+};
+
+const RPC: Duration = Duration::from_secs(30);
+const BUILD: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+struct FixtureClientFloor(Mutex<Option<PinCheckpoint>>);
+
+impl CheckpointOwner for FixtureClientFloor {
+    fn current(&self, _: &RouteScope) -> Result<Option<PinCheckpoint>, RolloverError> {
+        self.0
+            .lock()
+            .map(|floor| *floor)
+            .map_err(|_| RolloverError::Checkpoint)
+    }
+
+    fn compare_and_set(
+        &self,
+        _: &RouteScope,
+        expected: Option<PinCheckpoint>,
+        next: PinCheckpoint,
+    ) -> Result<(), RolloverError> {
+        let mut floor = self.0.lock().map_err(|_| RolloverError::Checkpoint)?;
+        if *floor != expected {
+            return Err(RolloverError::Checkpoint);
+        }
+        *floor = Some(next);
+        Ok(())
+    }
+}
+
+struct ExactGrant {
+    grant: CallerGrant,
+    fingerprint: [u8; 32],
+}
+
+impl HubSessionGrants for ExactGrant {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a AuthenticatedPeer,
+        _: &'a str,
+        _: AttachKind,
+    ) -> GrantFuture<'a> {
+        Box::pin(async { None })
+    }
+
+    fn resolve_direct_observe<'a>(
+        &'a self,
+        peer: &'a AuthenticatedPeer,
+        key: [u8; 32],
+        session: &'a str,
+    ) -> GrantFuture<'a> {
+        Box::pin(async move {
+            (peer.node_id.as_str() == self.grant.authenticated_node
+                && key == self.fingerprint
+                && session == self.grant.session_id)
+                .then(|| self.grant.clone())
+        })
+    }
+}
+
+fn signature(authority: &PqdsaKeyPair, transcript: &[u8]) -> TestResult<Vec<u8>> {
+    let mut signature = vec![0; ML_DSA_87_SIGNATURE_BYTES];
+    let len = authority.sign(transcript, &mut signature)?;
+    signature.truncate(len);
+    Ok(signature)
+}
+
+fn committed_fixture_row(
+    scope: &RouteScope,
+    prior: RouteVersion,
+    candidate: RouteVersion,
+    authority: &PqdsaKeyPair,
+) -> TestResult<(SignedOffer, SignedDecision)> {
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let root = prior.anchor(scope, digest(authority.public_key().as_ref()))?;
+    let offer = RouteOffer {
+        version: VERSION,
+        scope: scope.clone(),
+        prior,
+        prior_record: root,
+        prior_lineage: root,
+        prior_high_water: 1,
+        candidate,
+        rotation_id: [3; 16],
+        probe_nonce: [4; 32],
+        not_before_ms: now,
+        expires_at_ms: now + 30 * 60 * 1000,
+    };
+    let decision = RouteDecision {
+        version: VERSION,
+        offer_digest: offer.commitment()?,
+        rotation_id: offer.rotation_id,
+        candidate_generation: offer.candidate.generation,
+        decided_at_ms: now,
+        decision_epoch: 1,
+        kind: DecisionKind::Commit {
+            drain_until_ms: now + 120_000,
+        },
+    };
+    Ok((
+        SignedOffer {
+            signature: signature(authority, &offer.transcript()?)?,
+            offer,
+        },
+        SignedDecision {
+            signature: signature(authority, &decision.transcript()?)?,
+            decision,
+        },
+    ))
+}
+
+fn fingerprint(node: &TestNode) -> TestResult<[u8; 32]> {
+    node_key_fingerprint(&node.identity.public_key)
+        .ok_or_else(|| "fixture transport fingerprint".into())
+}
+
+pub(super) async fn exercise(root: &Path) -> TestResult {
+    let onion = FixtureOnion::provision(root)?;
+    let owner = wrapped_node("managed-fixture-owner", 1)?;
+    let phone = wrapped_node("managed-fixture-phone", 2)?;
+    let hub = wrapped_node("managed-fixture-hub", 3)?;
+    let process = node("managed-fixture-process", 31)?;
+    let tenant = TenantId::try_from_str("fixture-tenant")?;
+    let genesis_config =
+        OnionServerConfig::new(root.join("genesis/state"), root.join("genesis/cache"));
+    let genesis = OnionServer::provision_identity(&genesis_config)?;
+    assert_ne!(genesis.host(), onion.owner_locator.host());
+    assert_ne!(onion.hub_locator.host(), onion.owner_locator.host());
+    let client_authority = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &[11; 32])?;
+    let observer_authority = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &[12; 32])?;
+    let client_key = client_authority.public_key().as_ref();
+    let observer_key = observer_authority.public_key().as_ref();
+    let phone_key = fingerprint(&phone)?;
+    let scope = RouteScope {
+        deployment: "managed-status-fixture".into(),
+        service: CLIENT_ONION_SERVICE.into(),
+        plane: RolloverPlane::Client,
+        node: owner.id.to_string(),
+        transport_fingerprint: fingerprint(&owner)?,
+        tenant: tenant.to_string(),
+        recipient_node: phone.id.to_string(),
+        recipient_fingerprint: phone_key,
+        enrollment_revision: 1,
+        policy_revision: 1,
+        authority_id: "fixture-client".into(),
+        authority_version: 1,
+    };
+    let successor = LocatorGeneration::new(2)?;
+    let prior = RouteVersion {
+        generation: 1,
+        locator: genesis.to_string(),
+    };
+    let next = RouteVersion {
+        generation: successor.get(),
+        locator: onion.owner_locator.to_string(),
+    };
+    let (offer, decision) =
+        committed_fixture_row(&scope, prior.clone(), next.clone(), &client_authority)?;
+    let observer = HubObserverScope {
+        deployment: scope.deployment.clone(),
+        client_scope: scope.commitment()?,
+        client_authority_key: digest(client_key),
+        owner_node: owner.id.to_string(),
+        owner_transport_key: fingerprint(&owner)?,
+        owner_process_key: fingerprint(&process)?,
+        hub_node: hub.id.to_string(),
+        hub_transport_key: fingerprint(&hub)?,
+        hub_onion: onion.hub_locator.to_string(),
+        observer_authority_id: "fixture-observer".into(),
+        observer_authority_version: 1,
+        observer_authority_key: digest(observer_key),
+    };
+    let checkpoint = HubObserverCheckpoint {
+        version: HUB_OBSERVER_VERSION,
+        scope: observer.commitment()?,
+        prior: None,
+        owner_route: next.clone(),
+        client_record: decision.decision.commitment()?,
+    };
+    let signed = serde_json::to_vec(&serde_json::json!({
+        "signature": signature(&observer_authority, &checkpoint.transcript(&observer)?)?,
+        "checkpoint": &checkpoint,
+    }))?;
+    let history = serde_json::to_vec(&serde_json::json!({
+        "version": VERSION, "transitions": [{ "offer": &offer, "decision": &decision }],
+    }))?;
+
+    let mut config = RemoteServeConfig::new(&root.join("fixture-host"), root, root);
+    config.direct_owner_placement = true;
+    config.direct_owner_status_instance = Some(DirectOwnerStatusInstance("fixture-owner".into()));
+    config.owner_onion_ingress = true;
+    config.owner_observer_client_authority = Some(digest(client_key));
+    let remote = config.remote_dir();
+    private_dir(&remote)?;
+    enroll(&config, &phone, &tenant)?;
+    fixture_key(&remote.join("user-device-membership-v1.lock"), b"")?;
+    fixture_key(
+        &remote.join("user-device-membership-v1.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "revision": 1, "bindings": [{
+                "user": "u_10000000000000000000000000000000",
+                "device": {"device": "dev-test-1", "node": phone.id, "tenant": tenant, "fingerprint": phone_key},
+                "issued_revision": 1, "revoked_revision": null
+            }]
+        }))?,
+    )?;
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let peers = format!(
+        "{}|{}\n{}|{}\n",
+        phone.id,
+        hex(&phone.identity.public_key),
+        hub.id,
+        hex(&hub.identity.public_key)
+    );
+    fixture_key(
+        &remote.join(crate::session_listener::PEERS_FILE),
+        peers.as_bytes(),
+    )?;
+    config.peer_pins_digest = Some(digest(peers.as_bytes()));
+    let policy = format!(
+        "onion_locator = \"{}\"\nnode_id = \"{}\"\npublic_key_hex = \"{}\"\n\
+         owner_epoch = 1\nprocess_public_key_hex = \"{}\"\nmanaged_status = true\n\
+         [[report_assignments]]\ntenant = \"{}\"\nsession = \"fixture-session\"\ngeneration = 1\n",
+        onion.hub_locator,
+        hub.id,
+        hex(&hub.identity.public_key),
+        hex(&process.identity.public_key),
+        tenant,
+    );
+    fixture_key(&remote.join("owner-placement-hub.toml"), policy.as_bytes())?;
+    fixture_key(
+        &remote.join("owner-placement-observer.toml"),
+        toml::to_string(&serde_json::json!({
+            "observer_authority_public_key_hex": hex(observer_key), "scope": &observer,
+        }))?
+        .as_bytes(),
+    )?;
+    fixture_key(
+        &remote.join("owner-placement-observer-checkpoint.json"),
+        &signed,
+    )?;
+    let observer_artifact = root.join("observer-checkpoint.json");
+    let history_artifact = root.join("signed-client-history.json");
+    fixture_key(&observer_artifact, &signed)?;
+    fixture_key(&history_artifact, &history)?;
+    private_dir(&root.join("observer-runtime"))?;
+    private_dir(&root.join("observer-retention"))?;
+
+    let mut owner_pins = pinned(&phone.identity)?;
+    owner_pins.pin_identity(&hub.identity)?;
+    let ingress = start_remote_composed(
+        &config,
+        None,
+        Arc::new(NoopDriver),
+        None,
+        owner.local.clone(),
+        Arc::new(TranscriptWrappedVerifier::new(owner_pins)),
+        None,
+    )
+    .await?;
+    let anchor = prior.anchor(&scope, digest(client_key))?;
+    let (_probe, probe_route) =
+        RolloverProbeOwner::authorize(&scope, client_key, anchor, offer.clone())?;
+    let completed = HandoverState {
+        offer,
+        decision: Some(decision),
+        progress: HandoverProgress {
+            required: 1,
+            staged: 1,
+            committed: 0,
+        },
+    };
+    let (_routes, gate, mut receipts) = RolloverAdmissionOwner::from_durable_routes(
+        scope.clone(),
+        genesis.clone(),
+        CommittedRoutes {
+            active: next,
+            admit_mutations: true,
+            candidate: None,
+            draining: None,
+            handover: None,
+            completed: Arc::from([completed]),
+        },
+    )?;
+    let mut owner_config = onion.owner_config.clone();
+    owner_config.limits.max_streams = 12;
+    owner_config.limits.max_circuits = 6;
+    private_dir(&owner_config.state_dir)?;
+    private_dir(&owner_config.cache_dir)?;
+    let spec = OnionServiceSpec {
+        id: OnionServiceId::new(CLIENT_ONION_SERVICE)?,
+        plane: OnionPlane::Client,
+        locator_generation: successor,
+        config: owner_config,
+    };
+    let inventory = OnionServiceManager::new(
+        OnionAggregateLimits {
+            circuits: 8,
+            streams: 16,
+        },
+        [spec.clone()],
+    )?;
+    let intake = ingress.intake();
+    let published = inventory.start(
+        &spec.id,
+        |_| {},
+        move |stream| {
+            let (intake, gate, probe_route) = (intake.clone(), gate.clone(), probe_route.clone());
+            async move {
+                let _ = intake
+                    .serve_managed_rollover(stream, gate, Some(probe_route), RPC)
+                    .await;
+            }
+        },
+    )?;
+    let _publication = published
+        .wait_published(BUILD)
+        .await
+        .ok_or("managed Owner not published")?;
+    let receipt_writer = tokio::spawn(async move {
+        let mut confirmed: Option<CommittedAck> = None;
+        while let Some(request) = receipts.recv().await {
+            let (action, outcome) = request.into_parts();
+            let reply = match action {
+                CommitReceiptAction::Confirm(evidence) => match evidence.verify().await {
+                    Some(ack) => {
+                        confirmed = Some(ack.clone());
+                        Ok(Some(ack.clone()))
+                    }
+                    None => Err(()),
+                },
+                CommitReceiptAction::Read(id) => Ok(confirmed
+                    .clone()
+                    .filter(|ack| ack.commitment().ok() == Some(id))),
+            };
+            let _ = outcome.send(reply);
+        }
+    });
+
+    let profile = ConnectionProfile::from_json(&serde_json::json!({
+        "version": 1, "label": "Managed fixture", "server_node_id": owner.id,
+        "server_public_key_hex": hex(&owner.identity.public_key), "onion": genesis.to_string(),
+        "owner_status_hub": {
+            "node_id": hub.id, "public_key_hex": hex(&hub.identity.public_key), "onion": onion.hub_locator,
+        },
+    }).to_string())?;
+    let authority = LocatorAuthority::from_trusted_key(
+        scope.authority_id.clone(),
+        scope.authority_version,
+        client_key.to_vec(),
+    )?;
+    let enrollment = RolloverEnrollment::from_trusted_profile(
+        scope.clone(),
+        &profile,
+        &phone.identity,
+        authority,
+        LocatorGeneration::FIRST,
+    )?;
+    let connector = OnionConnector::with_client(
+        phone.local.clone(),
+        Arc::new(TranscriptWrappedVerifier::new(pinned(&owner.identity)?)),
+        Arc::clone(&onion.phone),
+    );
+    let client = Arc::new(connector.mount_rollover(
+        &root.join("phone-journal"),
+        enrollment,
+        Arc::new(FixtureClientFloor::default()),
+        PinMount::ProvisionIfAbsent,
+    )?);
+    let recovery = RecoveryBundle::from_json(&history)?;
+    drop(wait_for_fixture_onion(&onion.phone, &onion.owner_locator).await?);
+    let cancel = ConnectCancellation::new();
+    let observed = client
+        .recover_from_chain(recovery.transitions(), deadline(), &cancel)
+        .await?;
+    assert_eq!(observed.active_generation, successor);
+    assert!(observed.commit_confirmed);
+    let chat = client
+        .acquire_channel(
+            ClientChannel::Session,
+            b"fixture-open-chat",
+            ConnectOptions::new("managed fixture Chat"),
+            deadline(),
+            &cancel,
+        )
+        .await?;
+    let phone_port = RemotePort::from_rollover_session(Arc::clone(&chat), Arc::clone(&client));
+    let session = phone_port.create(CreateParams::default()).await?.session_id;
+    let (_, attachment) = phone_port
+        .attach(AttachParams {
+            session_id: session.clone(),
+            from: None,
+            profile: Default::default(),
+            tail_items: 1,
+        })
+        .await?;
+
+    let observers = |provision| {
+        serde_json::json!({
+            "scope": &observer,
+            "client_scope": &scope,
+            "client_genesis_onion": genesis.to_string(),
+            "client_authority_public_key_hex": hex(client_key),
+            "client_recipient_public_key_hex": hex(&phone.identity.public_key),
+            "observer_public_key_hex": hex(observer_key),
+            "client_history_file": &history_artifact,
+            "signed_checkpoint_file": &observer_artifact,
+            "runtime_directory": root.join("observer-runtime"),
+            "retention_directory": root.join("observer-retention"),
+            "provision_once": provision,
+        })
+    };
+    let directory_path = root.join("fixture-owners");
+    let directory = OwnerDirectory::provision(&directory_path)?;
+    let placement = directory.assign_initial(InitialOwner {
+        tenant: tenant.as_str(),
+        session_id: session.as_str(),
+        node_id: owner.id.as_str(),
+        host_instance: "fixture-owner",
+        owner_epoch: 1,
+    })?;
+    let reporter = ingress
+        .pending_owner_reporter
+        .as_ref()
+        .ok_or("managed Owner reporter was not composed")?;
+    let pin = || {
+        DestinationProcessKeyPin::new(
+            owner.id.as_str(),
+            "fixture-owner",
+            NonZeroU64::MIN,
+            &process.identity.public_key,
+            &owner.identity.public_key,
+        )
+    };
+    let start_hub = |link, source: Arc<dyn ManagedStatusSource>| {
+        let node = owner.id.to_string();
+        let routes =
+            HubOwnerRoutes::new(OwnerDirectory::open(&directory_path)?, move |peer: &str| {
+                (peer == node).then_some(NonZeroU64::MIN)
+            });
+        let grants = ExactGrant {
+            fingerprint: phone_key,
+            grant: CallerGrant {
+                tenant: tenant.to_string(),
+                device_id: "dev-test-1".into(),
+                authenticated_node: phone.id.to_string(),
+                policy_revision: 1,
+                session_id: session.to_string(),
+                may_observe: true,
+                may_control: false,
+            },
+        };
+        let ingress = Arc::new(
+            HubTransportIngress::new(routes, grants)
+                .with_owner_process_trust(OwnerProcessTrustSet::new(vec![pin()?])?)
+                .with_owner_direct_links(OwnerDirectLinks::new(vec![link])?)
+                .with_managed_status_sources(BTreeMap::from([(owner.id.to_string(), source)])),
+        );
+        let mut peers = pinned(&phone.identity)?;
+        peers.pin_identity(&owner.identity)?;
+        let transport = NodeTransportServer::new(
+            hub.local.clone(),
+            Arc::new(TranscriptWrappedVerifier::new(peers)),
+            ServerOptions::default(),
+        )?;
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let hub_config = onion.hub_config.clone();
+        let hub_locator = onion.hub_locator.clone();
+        let exchange = Arc::new(PinnedOwnerPlacementProofExchange::new_onion(
+            hub.local.clone(),
+            Arc::clone(&onion.proof),
+        ));
+        let task = tokio::spawn(async move {
+            serve_owner_placement_onion(
+                transport,
+                hub_config,
+                &hub_locator,
+                ingress,
+                exchange,
+                async {
+                    let _ = shutdown.await;
+                },
+            )
+            .await
+        });
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((stop, task))
+    };
+    for provision in [true, false] {
+        let process_pin = pin()?;
+        let (link, source) = crate::owner_hub::managed_status_fixture::FixtureSelection {
+            root,
+            config: observers(provision),
+            hub_locator: &onion.hub_locator,
+            hub: &hub.local,
+            tor: &onion.proof,
+            node: owner.identity.clone(),
+            process_pin: &process_pin,
+        }
+        .select()
+        .await?;
+        let (stop, task) = start_hub(link, source)?;
+        drop(wait_for_fixture_onion(&onion.phone, &onion.hub_locator).await?);
+        reporter
+            .fixture_client()
+            .publish_owner_report_once(&placement, || async { true })
+            .await?;
+        assert_eq!(
+            client
+                .read_managed_owner_status(&profile, session.clone(), deadline(), &cancel)
+                .await?,
+            OwnerObservationStatus::Idle,
+        );
+        assert!(
+            phone_port
+                .list()
+                .await?
+                .iter()
+                .any(|entry| entry.session_id == session)
+        );
+        if provision {
+            let old = OwnerStatusDevice::from_enrolled_node(&phone.local)?;
+            let io = wait_for_fixture_onion(&onion.phone, &onion.owner_locator).await?;
+            assert!(
+                old.connect_owner_over(
+                    io,
+                    &owner.id,
+                    &TranscriptWrappedVerifier::new(pinned(&owner.identity)?),
+                    ConnectOptions::new("legacy downgrade attempt"),
+                    &Default::default(),
+                )
+                .await
+                .is_err(),
+                "managed Owner must refuse the legacy status upgrade"
+            );
+
+            harw_fsutil::write_atomic(
+                &observer_artifact,
+                &signed,
+                harw_fsutil::AtomicWriteOptions::private(),
+            )?;
+            assert!(
+                client
+                    .read_managed_owner_status(&profile, session.clone(), deadline(), &cancel)
+                    .await
+                    .is_err(),
+                "the old Hub incarnation must reject a replaced observer artifact"
+            );
+            assert!(
+                phone_port
+                    .list()
+                    .await?
+                    .iter()
+                    .any(|entry| entry.session_id == session)
+            );
+            assert!(
+                !chat.route_retired(),
+                "Hub-only failure retired established Chat"
+            );
+        }
+        let _ = stop.send(());
+        task.await??;
+    }
+    drop(attachment);
+    drop(phone_port);
+    receipt_writer.abort();
+    let _ = receipt_writer.await;
+    published.stop_and_join().await;
+    ingress.shutdown().await;
+    Ok(())
+}
+
+fn deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + BUILD
+}

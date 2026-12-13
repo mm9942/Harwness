@@ -32,6 +32,7 @@ type Result<T> = std::result::Result<T, RolloverError>;
 #[cfg(feature = "operator-command")]
 mod dedicated;
 mod fenced_stream;
+mod managed_status;
 #[cfg(feature = "terminal")]
 mod terminal;
 

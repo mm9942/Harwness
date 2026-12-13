@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use harw_protocol::{
     HostedState,
+    onion_rollover::hub_observer::managed_status::ManagedStatusStamp,
     owner_placement::{
         FencedDirectOwnerStatus, OwnerObservationReservationId, OwnerPlacementLookupId,
         OwnerPlacementLookupPair, OwnerPlacementLookupPhase,
@@ -238,6 +239,25 @@ pub struct CurrentOwnerPlacement {
 /// if dropping the future cannot cancel an underlying lookup.
 pub trait DirectOwnerPlacementAuthority: Send + Sync {
     fn lookup(&self, id: OwnerPlacementLookupId) -> PortFuture<'_, CurrentOwnerPlacement>;
+
+    fn supports_managed_status(&self) -> bool {
+        false
+    }
+
+    fn lookup_managed(
+        &self,
+        _id: OwnerPlacementLookupId,
+    ) -> PortFuture<'_, (CurrentOwnerPlacement, ManagedStatusStamp)> {
+        Box::pin(async { Err(unavailable().into()) })
+    }
+}
+
+/// Trusted listener lifetime check for one accepted, committed Client
+/// publication launch. Share the same allocation with its accepted proof
+/// requests and do not mint new witnesses per request. The listener must also
+/// fence its outgoing delivery task.
+pub trait ManagedOwnerStatusPublication: Send + Sync {
+    fn is_current(&self) -> bool;
 }
 
 /// The separately negotiated WebSocket task owns the only task-liveness sender.
@@ -247,13 +267,28 @@ pub(super) struct DirectOwnerStatus {
     listener_closed: watch::Receiver<bool>,
     connection: OnceLock<Weak<HostConnection>>,
     admission: Option<crate::listeners::ListenerAdmission>,
+    managed: Option<(ManagedStatusStamp, Arc<dyn ManagedOwnerStatusPublication>)>,
 }
 
 impl DirectOwnerStatus {
     pub(super) fn is_live(&self) -> bool {
         self.admission.as_ref().is_none_or(crate::listeners::ListenerAdmission::enabled)
+            && self.managed.as_ref().is_none_or(|(_, publication)| publication.is_current())
             && self.task_closed.has_changed().is_ok() && !*self.task_closed.borrow()
             && self.listener_closed.has_changed().is_ok() && !*self.listener_closed.borrow()
+    }
+
+    pub(super) fn managed_stamp(&self) -> Option<ManagedStatusStamp> {
+        self.managed.as_ref().map(|(stamp, _)| *stamp)
+    }
+
+    fn accepts_managed_publication(
+        &self,
+        expected: &Arc<dyn ManagedOwnerStatusPublication>,
+    ) -> bool {
+        self.managed
+            .as_ref()
+            .is_some_and(|(_, original)| Arc::ptr_eq(original, expected) && expected.is_current())
     }
 
     pub(super) fn reservable(&self) -> bool {
@@ -284,6 +319,55 @@ impl HostConnection {
         listener_closed: watch::Receiver<bool>,
         admission: Option<crate::listeners::ListenerAdmission>,
     ) {
+        self.bind_owner_status_lane(pin, task_closed, listener_closed, admission, None);
+    }
+
+    /// Bind an already authenticated, purpose-specific managed status task.
+    /// The caller obtains the exact stamp from trusted local observer policy
+    /// and the matching signed Client publication, never from client input.
+    #[doc(hidden)]
+    pub fn bind_managed_owner_status(
+        &mut self,
+        pin: Arc<OwnerProcessPin>,
+        task_closed: watch::Receiver<bool>,
+        listener_closed: watch::Receiver<bool>,
+        admission: crate::listeners::ListenerAdmission,
+        stamp: ManagedStatusStamp,
+        publication: Arc<dyn ManagedOwnerStatusPublication>,
+    ) -> Result<(), HostError> {
+        if self.direct_owner_status.is_some()
+            || stamp.canonical_bytes().is_err()
+            || !self
+                .host
+                .direct_owner_placement
+                .get()
+                .is_some_and(|authority| authority.supports_managed_status())
+        {
+            return Err(unavailable());
+        }
+        self.bind_owner_status_lane(
+            pin,
+            task_closed,
+            listener_closed,
+            Some(admission),
+            Some((stamp, publication)),
+        );
+        self.direct_owner_status
+            .as_ref()
+            .and_then(DirectOwnerStatus::managed_stamp)
+            .filter(|actual| *actual == stamp)
+            .map(|_| ())
+            .ok_or_else(unavailable)
+    }
+
+    fn bind_owner_status_lane(
+        &mut self,
+        pin: Arc<OwnerProcessPin>,
+        task_closed: watch::Receiver<bool>,
+        listener_closed: watch::Receiver<bool>,
+        admission: Option<crate::listeners::ListenerAdmission>,
+        managed: Option<(ManagedStatusStamp, Arc<dyn ManagedOwnerStatusPublication>)>,
+    ) {
         if self.direct_owner_status.is_some() || self.wire_minor.load(std::sync::atomic::Ordering::Acquire) != 0
             || !pin.owner.upgrade().is_some_and(|owner| Arc::ptr_eq(&owner, &self.host))
             || self.identity.zone != TrustZone::Remote
@@ -298,7 +382,12 @@ impl HostConnection {
             return;
         }
         let binding = DirectOwnerStatus {
-            pin, task_closed, listener_closed, connection: OnceLock::new(), admission,
+            pin,
+            task_closed,
+            listener_closed,
+            connection: OnceLock::new(),
+            admission,
+            managed,
         };
         if binding.is_live() {
             self.direct_owner_status = Some(binding);
@@ -412,24 +501,40 @@ impl HostConnection {
                 && row.reservation_id == reservation_id
                 && row.phase == phase
         };
+        let expected_stamp = binding.managed_stamp();
+        let lookup = |id| async move {
+            if let Some(expected) = expected_stamp {
+                let (row, actual) = authority
+                    .lookup_managed(id)
+                    .await
+                    .map_err(|_| unavailable())?;
+                require_status_stamp(Some(expected), Some(actual))?;
+                Ok(row)
+            } else {
+                authority.lookup(id).await.map_err(|_| unavailable())
+            }
+        };
         let (before_id, after_id) = tickets.into_ids();
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
             // Reject an ineligible or revoked local device/session before
             // redeeming any remote selector; no local status leaves preflight.
             binding.pin.authorize(self, selection).await?;
             connection_is_current()?;
-            let before = authority.lookup(before_id).await.map_err(|_| unavailable())?;
+            let before = lookup(before_id).await?;
             if !matches(&before, OwnerPlacementLookupPhase::Before) {
                 return Err(unavailable());
             }
             connection_is_current()?;
             let status = binding.pin.observe_status(self, selection).await?;
-            let after = authority.lookup(after_id).await.map_err(|_| unavailable())?;
+            let after = lookup(after_id).await?;
             if !matches(&after, OwnerPlacementLookupPhase::After)
                 || after.read_correlation != before.read_correlation
                 || after.activation_epoch != before.activation_epoch
             {
                 return Err(unavailable());
+            }
+            if expected_stamp.is_some() {
+                binding.pin.authorize(self, selection).await?;
             }
             connection_is_current()?;
             if Instant::now() >= deadline {
@@ -437,6 +542,97 @@ impl HostConnection {
             }
             Ok(status)
         }).await.map_err(|_| unavailable())?
+    }
+}
+
+fn require_status_stamp(
+    expected: Option<ManagedStatusStamp>,
+    actual: Option<ManagedStatusStamp>,
+) -> Result<(), HostError> {
+    if expected != actual {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod managed_status_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn stamp(
+        scope: u8,
+        generation: u64,
+        commit: u8,
+        observer_scope: u8,
+        checkpoint: u8,
+    ) -> ManagedStatusStamp {
+        let bytes = |byte| vec![byte; 32];
+        serde_json::from_value(json!({
+            "client": {
+                "scope": bytes(scope),
+                "locator_generation": generation,
+                "commit": bytes(commit)
+            },
+            "observer_scope": bytes(observer_scope),
+            "observer_checkpoint": bytes(checkpoint)
+        }))
+        .expect("valid managed status test stamp")
+    }
+
+    struct TestPublication(std::sync::atomic::AtomicBool);
+
+    impl ManagedOwnerStatusPublication for TestPublication {
+        fn is_current(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn managed_proof_requires_the_original_live_publication_launch() {
+        let original = Arc::new(TestPublication(true.into()));
+        let same_launch: Arc<dyn ManagedOwnerStatusPublication> = original.clone();
+        let other_launch: Arc<dyn ManagedOwnerStatusPublication> =
+            Arc::new(TestPublication(true.into()));
+        let (_task, task_closed) = watch::channel(false);
+        let (_listener, listener_closed) = watch::channel(false);
+        let status = DirectOwnerStatus {
+            pin: Arc::new(OwnerProcessPin { owner: Weak::new() }),
+            task_closed,
+            listener_closed,
+            connection: OnceLock::new(),
+            admission: None,
+            managed: Some((stamp(1, 2, 3, 4, 5), Arc::clone(&same_launch))),
+        };
+
+        assert!(status.is_live());
+        assert!(status.accepts_managed_publication(&same_launch));
+        assert!(!status.accepts_managed_publication(&other_launch));
+        original
+            .0
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(!status.accepts_managed_publication(&same_launch));
+        assert!(!status.is_live());
+    }
+
+    #[test]
+    fn managed_status_rejects_peer_lane_crossing_and_any_changed_stamp_field() {
+        let current = stamp(1, 2, 3, 4, 5);
+        assert!(require_status_stamp(None, None).is_ok());
+        assert!(require_status_stamp(Some(current), Some(current)).is_ok());
+        assert!(require_status_stamp(Some(current), None).is_err());
+        assert!(require_status_stamp(None, Some(current)).is_err());
+
+        for changed in [
+            stamp(2, 2, 3, 4, 5),
+            stamp(1, 3, 3, 4, 5),
+            stamp(1, 2, 2, 4, 5),
+            stamp(1, 2, 3, 3, 5),
+            stamp(1, 2, 3, 4, 4),
+        ] {
+            assert!(require_status_stamp(Some(current), Some(changed)).is_err());
+        }
     }
 }
 

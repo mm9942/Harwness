@@ -61,6 +61,16 @@ pub trait OwnerPlacementProofLink: Send {
         reservation: [u8; 32],
         presign: [u8; 32],
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, HubIngressError>> + Send + 'a>>;
+
+    #[cfg(feature = "hub-owner-onion")]
+    fn sign_managed_observe<'a>(
+        &'a mut self,
+        _transcript: &'a [u8],
+        _reservation: [u8; 32],
+        _presign: [u8; 32],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, HubIngressError>> + Send + 'a>> {
+        Box::pin(async { Err(HubIngressError::Forbidden) })
+    }
 }
 
 #[derive(Deserialize)]
@@ -116,7 +126,13 @@ where
 {
     let live = Arc::new(AtomicBool::new(true));
     let _lifetime = ListenerLifetime(Arc::clone(&live));
-    let service = OwnerPlacementService { ingress, exchange, live };
+    let service = OwnerPlacementService {
+        ingress,
+        exchange,
+        live,
+        #[cfg(feature = "hub-owner-onion")]
+        managed_onion: false,
+    };
     transport.serve_with_shutdown(listener, service, shutdown).await
 }
 
@@ -152,7 +168,12 @@ where
     config.expected_locator = Some(expected.clone());
     let live = Arc::new(AtomicBool::new(false));
     let lifetime = ListenerLifetime(Arc::clone(&live));
-    let service = OwnerPlacementService { ingress, exchange: Some(exchange), live: Arc::clone(&live) };
+    let service = OwnerPlacementService {
+        ingress,
+        exchange: Some(exchange),
+        live: Arc::clone(&live),
+        managed_onion: true,
+    };
     let accept = move |stream: AcceptedOnionStream| {
         let service = service.clone();
         let transport = transport.clone();
@@ -221,11 +242,19 @@ struct OwnerPlacementService<L, A> {
     ingress: Arc<HubTransportIngress<L, A>>,
     exchange: Option<Arc<dyn OwnerPlacementProofExchange>>,
     live: Arc<AtomicBool>,
+    #[cfg(feature = "hub-owner-onion")]
+    managed_onion: bool,
 }
 
 impl<L, A> Clone for OwnerPlacementService<L, A> {
     fn clone(&self) -> Self {
-        Self { ingress: Arc::clone(&self.ingress), exchange: self.exchange.clone(), live: Arc::clone(&self.live) }
+        Self {
+            ingress: Arc::clone(&self.ingress),
+            exchange: self.exchange.clone(),
+            live: Arc::clone(&self.live),
+            #[cfg(feature = "hub-owner-onion")]
+            managed_onion: self.managed_onion,
+        }
     }
 }
 
@@ -248,6 +277,8 @@ where
         let ingress = Arc::clone(&self.ingress);
         let exchange = self.exchange.clone();
         let live = Arc::clone(&self.live);
+        #[cfg(feature = "hub-owner-onion")]
+        let managed_onion = self.managed_onion;
         Box::pin(async move {
             if !live.load(Ordering::Acquire) {
                 return Ok(refusal());
@@ -267,6 +298,15 @@ where
                     }
                     response
                 }
+                #[cfg(feature = "hub-owner-onion")]
+                harw_protocol::onion_rollover::hub_observer::managed_status::MANAGED_OWNER_STATUS_PAIR_PATH if managed_onion => match exchange {
+                    Some(exchange) => ingress.managed_owner_placement_pair_response(request, exchange.as_ref()).await,
+                    None => refusal(),
+                },
+                #[cfg(feature = "hub-owner-onion")]
+                crate::owner_placement::MANAGED_OWNER_PLACEMENT_PATH if managed_onion => ingress.managed_owner_placement_response(request).await,
+                #[cfg(feature = "hub-owner-onion")]
+                crate::owner_proof_exchange::MANAGED_OWNER_PRESIGN_PATH if managed_onion => ingress.managed_owner_presign_response(request).await,
                 OWNER_PLACEMENT_PATH => ingress.owner_placement_response(request).await,
                 crate::owner_proof_exchange::OWNER_PRESIGN_PATH => ingress.owner_presign_response(request).await,
                 DIRECT_OWNER_PAIR_PATH => match exchange {

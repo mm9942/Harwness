@@ -44,9 +44,9 @@ mod server;
 
 #[cfg(all(feature = "vpn-client", unix))]
 pub use client::vpn::{ProtectedOnionClient, RelaySocketProtector};
-#[cfg(all(unix, feature = "vpn-client"))]
+#[cfg(feature = "stream-retirement")]
 mod relay_stream;
-#[cfg(all(unix, feature = "vpn-client"))]
+#[cfg(feature = "stream-retirement")]
 pub use relay_stream::scope_onion_stream;
 #[cfg(feature = "client")]
 pub use client::{OnionClient, OnionClientConfig};

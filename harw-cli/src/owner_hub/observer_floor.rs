@@ -123,10 +123,18 @@ impl HubObserverFloor {
     /// Read the existing committed route only against that exact independent
     /// Client history. A newer Client head fences this route until CAS.
     pub(crate) fn current(&self, history: &VerifiedHubClientHistory) -> Result<HubObserverCheckpoint> {
+        self.current_signed(history).map(|(record, _)| record.checkpoint)
+    }
+
+    pub(super) fn current_signed(
+        &self,
+        history: &VerifiedHubClientHistory,
+    ) -> Result<(SignedHubObserverCheckpoint, Digest)> {
         let active = self.active.lock().map_err(|_| STORAGE)?;
-        let record = self.load_exact(active.ok_or(STORAGE)?)?;
+        let id = active.ok_or(STORAGE)?;
+        let record = self.load_exact(id)?;
         history.matches_latest(&self.scope, &record.checkpoint).map_err(|_| STALE)?;
-        Ok(record.checkpoint)
+        Ok((record, id))
     }
 
     /// Advance the generation and active route in one atomic independent file.

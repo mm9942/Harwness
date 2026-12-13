@@ -538,6 +538,20 @@ impl StreamIntake {
         let mut service = self.service.clone();
         service.onion = Some(Arc::new(ingress));
         service.rollover = Some(controlled);
+        if service.managed_owner_status.is_some() {
+            let carrier = crate::managed_status::Carrier::new();
+            service.managed_status_carrier = Some(carrier.clone());
+            let guard = carrier.clone();
+            let io = crate::managed_status::FencedIo::new(io, move |write: &mut dyn FnMut()| guard.write(write));
+            return tokio::select! {
+                biased;
+                () = listener.retired() => Ok(()),
+                () = publication.retired() => Ok(()),
+                () = carrier.retired() => Ok(()),
+                result = self.server.serve_upgradable_io(io, service, handshake_timeout) =>
+                    result.map_err(map_upgrade_error),
+            };
+        }
         let on_publication = publication.clone();
         tokio::select! {
             biased;

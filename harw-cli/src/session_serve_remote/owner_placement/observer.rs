@@ -34,6 +34,9 @@ use serde::Deserialize;
 use super::{ConfiguredOwnerProof, ProofGate, pin_read, unavailable};
 use crate::onion_rollover::PrivateDirectory;
 
+mod managed_status;
+pub(super) use managed_status::{confirm_managed_snapshot, read_managed_snapshot};
+
 const ENROLLMENT_FILE: &str = "owner-placement-observer.toml";
 const CHECKPOINT_FILE: &str = "owner-placement-observer-checkpoint.json";
 const ENROLLMENT_LIMIT: u64 = 16 * 1024;
@@ -66,8 +69,10 @@ pub(super) struct ObserverPins<'a> {
 pub(super) struct ConfiguredObserver {
     directory: PrivateDirectory,
     enrollment_digest: Digest,
+    managed_enrollment: ArtifactVersion,
     scope: HubObserverScope,
     authority: ParsedPublicKey,
+    raw_authority: Vec<u8>,
     client_authority: Digest,
     withdrawn: AtomicBool,
 }
@@ -75,7 +80,9 @@ pub(super) struct ConfiguredObserver {
 impl ConfiguredObserver {
     pub(super) fn open(path: &Path, pins: ObserverPins<'_>) -> Result<Option<Self>, PortError> {
         let directory = PrivateDirectory::open(path).map_err(|_| unavailable())?;
-        let Some(bytes) = read_private(&directory, ENROLLMENT_FILE, ENROLLMENT_LIMIT)? else {
+        let Some((bytes, version)) =
+            read_private_version(&directory, ENROLLMENT_FILE, ENROLLMENT_LIMIT)?
+        else {
             return Ok(None);
         };
         let enrollment: EnrollmentFile =
@@ -106,9 +113,11 @@ impl ConfiguredObserver {
         let authority = ParsedPublicKey::new(&ML_DSA_87, &key).map_err(|_| unavailable())?;
         Ok(Some(Self {
             directory,
-            enrollment_digest: digest(&bytes),
+            enrollment_digest: version.digest,
+            managed_enrollment: version,
             scope,
             authority,
+            raw_authority: key,
             client_authority,
             withdrawn: AtomicBool::new(false),
         }))
@@ -165,32 +174,69 @@ fn verify_candidate(
     authority.verify_sig(&transcript, &signed.signature).map_err(|_| unavailable())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArtifactVersion {
+    metadata: ArtifactMetadata,
+    digest: Digest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArtifactMetadata {
+    device: u64,
+    inode: u64,
+    length: u64,
+    ctime: i64,
+    ctime_ns: i64,
+}
+
+impl From<std::fs::Metadata> for ArtifactMetadata {
+    fn from(metadata: std::fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            ctime: metadata.ctime(),
+            ctime_ns: metadata.ctime_nsec(),
+        }
+    }
+}
+
 fn read_private(
     directory: &PrivateDirectory,
     name: &str,
     limit: u64,
 ) -> Result<Option<Vec<u8>>, PortError> {
+    read_private_version(directory, name, limit).map(|artifact| artifact.map(|(bytes, _)| bytes))
+}
+
+fn read_private_version(
+    directory: &PrivateDirectory,
+    name: &str,
+    limit: u64,
+) -> Result<Option<(Vec<u8>, ArtifactVersion)>, PortError> {
     directory.still_owned().map_err(|_| unavailable())?;
     let Some(file) = directory.file(name).map_err(|_| unavailable())? else {
         return Ok(None);
     };
-    let before = file.metadata().map_err(|_| unavailable())?;
-    if before.len() == 0 || before.len() > limit {
+    let before = ArtifactMetadata::from(file.metadata().map_err(|_| unavailable())?);
+    if before.length == 0 || before.length > limit {
         return Err(unavailable());
     }
     let mut bytes = Vec::new();
     (&file).take(limit + 1).read_to_end(&mut bytes).map_err(|_| unavailable())?;
-    let after = file.metadata().map_err(|_| unavailable())?;
+    let after = ArtifactMetadata::from(file.metadata().map_err(|_| unavailable())?);
     directory.require_file(&file).map_err(|_| unavailable())?;
-    if bytes.len() as u64 != before.len()
-        || (before.len(), before.ctime(), before.ctime_nsec())
-            != (after.len(), after.ctime(), after.ctime_nsec())
+    if bytes.len() as u64 != before.length || before != after
         || !directory.same_file(name, &file).map_err(|_| unavailable())?
     {
         return Err(unavailable());
     }
     directory.still_owned().map_err(|_| unavailable())?;
-    Ok(Some(bytes))
+    let version = ArtifactVersion {
+        metadata: after,
+        digest: digest(&bytes),
+    };
+    Ok(Some((bytes, version)))
 }
 
 impl HubSuccessorProofHandler for ConfiguredOwnerProof {

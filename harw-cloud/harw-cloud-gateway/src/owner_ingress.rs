@@ -44,6 +44,26 @@ use crate::route_admission::{AttachKind, CallerGrant, OwnerFence, RouteRefusal};
 
 pub use crate::owner_report::OWNER_REPORT_PATH;
 
+#[cfg(feature = "hub-owner-onion")]
+mod managed_status;
+#[cfg(feature = "hub-owner-onion")]
+pub use managed_status::{ManagedStatusEvidence, ManagedStatusSource};
+
+#[cfg(feature = "hub-owner-process-proof")]
+#[derive(Clone, Copy)]
+enum PlacementBinding {
+    Static,
+    #[cfg(feature = "hub-owner-onion")]
+    Managed(harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp),
+}
+
+#[cfg(feature = "hub-owner-process-proof")]
+impl PlacementBinding {
+    fn is_managed(self) -> bool {
+        !matches!(self, Self::Static)
+    }
+}
+
 const MAX_IN_FLIGHT: usize = 32;
 const OBSERVATION_PREFLIGHT: Duration = Duration::from_secs(5);
 #[cfg(feature = "hub-owner-process-proof")]
@@ -214,6 +234,7 @@ pub struct PendingOwnerPlacementProof {
 
 #[cfg(feature = "hub-owner-placement-listener")]
 struct PresignEntry {
+    binding: PlacementBinding,
     policy: OwnerPresignPolicy,
     fence: OwnerFence,
     grant: CallerGrant,
@@ -239,6 +260,7 @@ impl PendingOwnerPlacementProof {
 
 #[cfg(feature = "hub-owner-process-proof")]
 struct PlacementEntry {
+    binding: PlacementBinding,
     plan: DirectOwnerStatusPlan,
     proof_channel: OwnerProcessChannelBinding,
     correlation: [u8; 32],
@@ -318,6 +340,8 @@ pub struct HubTransportIngress<L, A> {
     placement_expiries: Arc<Semaphore>,
     #[cfg(feature = "hub-owner-placement-listener")]
     presign: Mutex<BTreeMap<[u8; 32], PresignEntry>>,
+    #[cfg(feature = "hub-owner-onion")]
+    managed_status: BTreeMap<String, Arc<dyn ManagedStatusSource>>,
 }
 
 impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress<L, A> {
@@ -339,6 +363,8 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
             placement_expiries: Arc::new(Semaphore::new(MAX_PLACEMENT_LOOKUP_IDS / 2)),
             #[cfg(feature = "hub-owner-placement-listener")]
             presign: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "hub-owner-onion")]
+            managed_status: BTreeMap::new(),
         }
     }
 
@@ -961,6 +987,10 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         if !Arc::ptr_eq(&self.issuer, &plan.authority.issuer) {
             return Err(HubIngressError::Forbidden);
         }
+        #[cfg(feature = "hub-owner-onion")]
+        if self.managed_status.contains_key(plan.owner_node()) {
+            return Err(HubIngressError::Forbidden);
+        }
         let (fence, grant) = plan.authority.decision.observation_context()
             .ok_or(HubIngressError::Forbidden)?;
         let pin = self.process_trust.select(fence).map_err(process_proof_refusal)?;
@@ -1029,6 +1059,22 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
             return Err(HubIngressError::Unauthenticated);
         }
 
+        self.mint_placement_lookup_pair(plan, issued, reservation, PlacementBinding::Static,
+            #[cfg(feature = "hub-owner-placement-listener")]
+            proof_link,
+        )
+    }
+
+    #[cfg(feature = "hub-owner-process-proof")]
+    fn mint_placement_lookup_pair(
+        &self,
+        plan: DirectOwnerStatusPlan,
+        issued: OwnerProcessChannelBinding,
+        reservation: Option<[u8; 32]>,
+        binding: PlacementBinding,
+        #[cfg(feature = "hub-owner-placement-listener")]
+        proof_link: Option<Box<dyn OwnerPlacementProofLink>>,
+    ) -> Result<OwnerPlacementLookupPair, HubIngressError> {
         #[cfg(feature = "hub-owner-onion")]
         let plan = if reservation.is_some() && proof_link.is_some()
             && matches!(plan.endpoint(), crate::owner_direct_link::OwnerProofEndpoint::Onion(_))
@@ -1061,7 +1107,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
             return Err(HubIngressError::Busy);
         }
         entries.insert(before, PlacementLookupState::Before(Box::new(PlacementEntry {
-            plan, proof_channel: issued, correlation, reservation,
+            plan, proof_channel: issued, correlation, reservation, binding,
             #[cfg(feature = "hub-owner-placement-listener")]
             proof_link,
         }), after));
@@ -1095,28 +1141,44 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         proof: &PendingOwnerPlacementProof,
         reservation: [u8; 32],
     ) -> Result<[u8; 32], HubIngressError> {
-        ensure_before(proof.expires_at())?;
         if proof.reservation != Some(reservation) {
             return Err(HubIngressError::Forbidden);
         }
-        let (fence, grant) = proof.plan.authority.decision.observation_context()
+        self.register_presign(
+            &proof.plan, &proof.channel, reservation, proof.transcript(),
+            PlacementBinding::Static, Arc::clone(&proof.presign_checked),
+        )
+    }
+
+    #[cfg(feature = "hub-owner-placement-listener")]
+    fn register_presign(
+        &self,
+        plan: &DirectOwnerStatusPlan,
+        channel: &OwnerProcessChannelBinding,
+        reservation: [u8; 32],
+        transcript: &[u8],
+        binding: PlacementBinding,
+        checked: Arc<AtomicBool>,
+    ) -> Result<[u8; 32], HubIngressError> {
+        ensure_before(plan.expires_at())?;
+        let (fence, grant) = plan.authority.decision.observation_context()
             .ok_or(HubIngressError::Forbidden)?;
         let selector = placement_nonce()?;
         let entry = PresignEntry {
+            binding,
             policy: OwnerPresignPolicy {
                 version: 1, node: fence.node_id.clone(), instance: fence.host_instance.clone(),
                 tenant: fence.tenant.clone(), session: fence.session_id.clone(),
                 generation: fence.generation,
                 epoch: std::num::NonZeroU64::new(fence.owner_epoch).ok_or(HubIngressError::Forbidden)?,
-                activation: proof.plan.authority.decision.active_epoch(),
+                activation: plan.authority.decision.active_epoch(),
                 caller_node: grant.authenticated_node.clone(), caller_device: grant.device_id.clone(),
-                caller_key: proof.plan.authority.caller_key, policy_revision: grant.policy_revision,
-                reservation, transcript_digest: owner_proof_exchange::transcript_digest(proof.transcript()),
+                caller_key: plan.authority.caller_key, policy_revision: grant.policy_revision,
+                reservation, transcript_digest: owner_proof_exchange::transcript_digest(transcript),
             },
-            fence: fence.clone(), grant: grant.clone(), caller: proof.plan.authority.caller.clone(),
-            caller_channel: proof.plan.authority.caller_channel.clone(),
-            proof_channel: proof.channel.clone(), expires_at: proof.expires_at(),
-            checked: Arc::clone(&proof.presign_checked),
+            fence: fence.clone(), grant: grant.clone(), caller: plan.authority.caller.clone(),
+            caller_channel: plan.authority.caller_channel.clone(),
+            proof_channel: channel.clone(), expires_at: plan.expires_at(), checked,
         };
         let mut entries = self.presign.try_lock().map_err(|_| HubIngressError::Busy)?;
         entries.retain(|_, entry| Instant::now() < entry.expires_at);
@@ -1128,7 +1190,15 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
     }
 
     #[cfg(feature = "hub-owner-placement-listener")]
-    pub(crate) async fn owner_presign_response<B>(&self, mut request: Request<B>)
+    pub(crate) async fn owner_presign_response<B>(&self, request: Request<B>)
+        -> Response<harw_node_transport::NodeBody>
+    where B: BodyExt + Unpin + Send, B::Data: AsRef<[u8]> + Send,
+    {
+        self.placement_presign_response(request, owner_proof_exchange::OWNER_PRESIGN_PATH, false).await
+    }
+
+    #[cfg(feature = "hub-owner-placement-listener")]
+    async fn placement_presign_response<B>(&self, mut request: Request<B>, path: &'static str, managed: bool)
         -> Response<harw_node_transport::NodeBody>
     where B: BodyExt + Unpin + Send, B::Data: AsRef<[u8]> + Send,
     {
@@ -1141,7 +1211,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
             if channel.verified_peer_key_fingerprint() != Some(expected) {
                 return Err(HubIngressError::Unauthenticated);
             }
-            let len = owner_report::request_len(&request, owner_proof_exchange::OWNER_PRESIGN_PATH,
+            let len = owner_report::request_len(&request, path,
                 owner_proof_exchange::PRESIGN_LIMIT)?;
             let permit = self.try_permit()?;
             let payload = owner_report::read_json(request.body_mut(), len, owner_proof_exchange::PRESIGN_LIMIT).await?;
@@ -1151,7 +1221,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
                 let mut lookup = self.presign.try_lock().map_err(|_| HubIngressError::Busy)?;
                 let entry = lookup.get(&query.presign).ok_or(HubIngressError::Forbidden)?;
                 ensure_before(entry.expires_at)?;
-                if channel.peer().node_id.as_str() != entry.policy.node {
+                if channel.peer().node_id.as_str() != entry.policy.node || entry.binding.is_managed() != managed {
                     return Err(HubIngressError::Forbidden);
                 }
                 lookup.remove(&query.presign).ok_or(HubIngressError::Forbidden)?
@@ -1170,6 +1240,8 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
                 }
                 Ok(())
             };
+            #[cfg(feature = "hub-owner-onion")]
+            self.confirm_managed_binding(&entry.fence, entry.binding, entry.expires_at).await?;
             recheck_grant().await?;
             let pin = self.process_trust.select(&entry.fence).map_err(process_proof_refusal)?;
             if selected_owner_channel(&entry.proof_channel, &entry.fence.node_id, pin.enrolled_key_fingerprint()).is_err() {
@@ -1193,7 +1265,22 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
                 return Err(HubIngressError::Unauthenticated);
             }
             pin.ensure_live().map_err(process_proof_refusal)?;
-            let bytes = serde_json::to_vec(&entry.policy).map_err(|_| HubIngressError::Unavailable)?;
+            #[cfg(feature = "hub-owner-onion")]
+            self.confirm_managed_binding(&entry.fence, entry.binding, entry.expires_at).await?;
+            ensure_before(entry.expires_at)?;
+            if channel.verified_peer_key_fingerprint() != Some(expected)
+                || entry.caller_channel.verified_peer_key_fingerprint() != Some(entry.policy.caller_key)
+                || !entry.proof_channel.is_live()
+            {
+                return Err(HubIngressError::Unauthenticated);
+            }
+            let bytes = match entry.binding {
+                PlacementBinding::Static => serde_json::to_vec(&entry.policy),
+                #[cfg(feature = "hub-owner-onion")]
+                PlacementBinding::Managed(stamp) => serde_json::to_vec(&owner_proof_exchange::ManagedPresignReply {
+                    policy: entry.policy, stamp,
+                }),
+            }.map_err(|_| HubIngressError::Unavailable)?;
             if bytes.len() > owner_proof_exchange::POLICY_LIMIT { return Err(HubIngressError::BodyLimit); }
             entry.checked.store(true, Ordering::Release);
             Ok(bytes)
@@ -1254,6 +1341,10 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         drop(permit);
 
         let plan = self.choose_direct_owner_status(self.prepare_reserved_direct(source, &session).await?).await?;
+        #[cfg(feature = "hub-owner-onion")]
+        if self.managed_status.contains_key(plan.owner_node()) {
+            return Err(HubIngressError::Forbidden);
+        }
         let (instance, generation, owner_epoch) = plan.expected_process();
         let instance = instance.to_owned();
         let node = plan.owner_node().to_owned();
@@ -1319,8 +1410,8 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         B: BodyExt + Unpin + Send,
         B::Data: AsRef<[u8]> + Send,
     {
-        let result = self.dispatch_owner_placement(request).await
-            .and_then(|result| serde_json::to_vec(&result).map_err(|_| HubIngressError::Unavailable));
+        let result = self.dispatch_owner_placement(request, owner_placement::OWNER_PLACEMENT_PATH, false).await
+            .and_then(|(result, _)| serde_json::to_vec(&result).map_err(|_| HubIngressError::Unavailable));
         let mut response = Response::new(harw_node_transport::empty_body());
         *response.status_mut() = StatusCode::FORBIDDEN;
         if let Ok(body) = result {
@@ -1339,7 +1430,9 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
     }
 
     #[cfg(feature = "hub-owner-process-proof")]
-    async fn dispatch_owner_placement<B>(&self, mut request: Request<B>) -> Result<OwnerPlacementLookup, HubIngressError>
+    async fn dispatch_owner_placement<B>(
+        &self, mut request: Request<B>, path: &'static str, managed: bool,
+    ) -> Result<(OwnerPlacementLookup, PlacementBinding), HubIngressError>
     where
         B: BodyExt + Unpin + Send,
         B::Data: AsRef<[u8]> + Send,
@@ -1353,7 +1446,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         if channel.verified_peer_key_fingerprint() != Some(expected) {
             return Err(HubIngressError::Unauthenticated);
         }
-        let len = owner_report::request_len(&request, owner_placement::OWNER_PLACEMENT_PATH, owner_placement::REQUEST_LIMIT)?;
+        let len = owner_report::request_len(&request, path, owner_placement::REQUEST_LIMIT)?;
         let permit = self.try_permit()?;
         let bytes = tokio::time::timeout(
             owner_placement::BODY_DEADLINE,
@@ -1371,6 +1464,9 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
                 _ => return Err(HubIngressError::Forbidden),
             };
             self.check_owner_fence_channel(&entry.plan, &channel)?;
+            if entry.binding.is_managed() != managed {
+                return Err(HubIngressError::Forbidden);
+            }
             match entries.remove(key) {
                 Some(PlacementLookupState::Before(entry, next)) => (entry, Some(next), OwnerPlacementLookupPhase::Before),
                 Some(PlacementLookupState::After(entry)) => (entry, None, OwnerPlacementLookupPhase::After),
@@ -1379,7 +1475,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         };
         drop(permit);
         let PlacementEntry {
-            plan, proof_channel, correlation, reservation,
+            plan, proof_channel, correlation, reservation, binding,
             #[cfg(feature = "hub-owner-placement-listener")]
             proof_link,
         } = *entry;
@@ -1394,6 +1490,13 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         }
         let (fence, grant) = plan.authority.decision.observation_context()
             .ok_or(HubIngressError::Forbidden)?;
+        #[cfg(feature = "hub-owner-onion")]
+        self.confirm_managed_binding(fence, binding, plan.expires_at()).await?;
+        ensure_before(plan.expires_at())?;
+        self.check_owner_fence_channel(&plan, &channel)?;
+        if !proof_channel.is_live() {
+            return Err(HubIngressError::Unauthenticated);
+        }
         let response = OwnerPlacementLookup::from_fence(
             fence, plan.authority.decision.active_epoch(), phase, correlation, reservation,
             &grant.authenticated_node, &grant.device_id, plan.authority.caller_key,
@@ -1407,12 +1510,12 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
                 return Err(HubIngressError::Forbidden);
             }
             entries.insert(next, PlacementLookupState::After(Box::new(PlacementEntry {
-                plan, proof_channel, correlation, reservation,
+                plan, proof_channel, correlation, reservation, binding,
                 #[cfg(feature = "hub-owner-placement-listener")]
                 proof_link,
             })));
         }
-        Ok(response)
+        Ok((response, binding))
     }
 
     /// Create a short-lived, offline proof challenge on an actual

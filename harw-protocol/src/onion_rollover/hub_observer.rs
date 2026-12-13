@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use super::{Digest, RolloverPlane, RouteScope, RouteVersion, ShapeError, append_text, digest};
 use crate::channel::CLIENT_ONION_SERVICE;
 
+pub mod managed_status;
+
 pub const HUB_OBSERVER_VERSION: u16 = 1;
 
 /// Fresh Owner-process proof on the exact committed managed Client publication.

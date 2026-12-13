@@ -8,12 +8,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp;
 use harw_protocol::owner_placement::{
     OwnerObservationReservationId, OwnerObservationReservationReceipt,
 };
 use harw_types::{DeviceId, NodeId, SessionId, TenantId};
 
-use super::{HostConnection, HostError, OwnerObservationScope, OwnerProcessPin, SessionHost, unavailable};
+use super::{
+    HostConnection, HostError, ManagedOwnerStatusPublication, OwnerObservationScope,
+    OwnerProcessPin, SessionHost, require_status_stamp, unavailable,
+};
 
 const MAX_RESERVATIONS: usize = 128;
 const MAX_PER_CONNECTION: usize = 4;
@@ -59,6 +63,7 @@ struct Reservation {
     scope: ReservedScope,
     expires_at: Instant,
     phase: Phase,
+    managed_stamp: Option<ManagedStatusStamp>,
 }
 
 #[derive(Default)]
@@ -135,6 +140,7 @@ impl HostConnection {
         self.require_reservation_connection()?;
         entries.insert(bytes, Reservation {
             connection: original.clone(), scope, expires_at, phase: Phase::Reserved,
+            managed_stamp: binding.managed_stamp(),
         });
         Ok(OwnerObservationReservationReceipt::new(id))
     }
@@ -154,6 +160,8 @@ impl HostConnection {
         {
             return Err(unavailable());
         }
+        let binding = self.direct_owner_status.as_ref().ok_or_else(unavailable)?;
+        require_status_stamp(row.managed_stamp, binding.managed_stamp())?;
         let expiry = row.expires_at;
         entries.remove(&bytes);
         Ok((bytes, expiry))
@@ -169,6 +177,7 @@ pub struct ClaimedOwnerObservation {
     scope: ReservedScope,
     expires_at: Instant,
     signed: bool,
+    managed_stamp: Option<ManagedStatusStamp>,
 }
 
 impl ClaimedOwnerObservation {
@@ -196,7 +205,13 @@ impl ClaimedOwnerObservation {
         if Instant::now() >= self.expires_at {
             return Err(unavailable());
         }
-        self.connection.require_reservation_connection()
+        self.connection.require_reservation_connection()?;
+        let binding = self
+            .connection
+            .direct_owner_status
+            .as_ref()
+            .ok_or_else(unavailable)?;
+        require_status_stamp(self.managed_stamp, binding.managed_stamp())
     }
 
     /// Verify actual WebSocket liveness and current local authorization.
@@ -209,9 +224,30 @@ impl ClaimedOwnerObservation {
         self.require_current()
     }
 
+    /// Revalidate only a claim issued for the exact managed stamp.
+    pub async fn revalidate_managed(&self, stamp: ManagedStatusStamp) -> Result<(), HostError> {
+        require_status_stamp(self.managed_stamp, Some(stamp))?;
+        self.revalidate().await
+    }
+
     /// Trusted custody calls this only after successful exact proof signing.
     /// The reservation then becomes usable once, on the same device socket.
-    pub fn mark_signed(mut self) -> Result<(), HostError> {
+    pub fn mark_signed(self) -> Result<(), HostError> {
+        require_status_stamp(self.managed_stamp, None)?;
+        self.mark_signed_if(|| true)
+    }
+
+    /// Managed signing checks the proof carrier again under the claim lock.
+    pub fn mark_managed_signed(
+        self,
+        stamp: ManagedStatusStamp,
+        proof_current: impl FnOnce() -> bool,
+    ) -> Result<(), HostError> {
+        require_status_stamp(self.managed_stamp, Some(stamp))?;
+        self.mark_signed_if(proof_current)
+    }
+
+    fn mark_signed_if(mut self, proof_current: impl FnOnce() -> bool) -> Result<(), HostError> {
         self.require_current()?;
         {
             let mut entries = self.connection.host.owner_observation_reservations.0.try_lock()
@@ -220,10 +256,14 @@ impl ClaimedOwnerObservation {
             if row.phase != Phase::Signing
                 || !std::ptr::eq(row.connection.as_ptr(), self.connection.as_ref())
                 || row.expires_at != self.expires_at
+                || row.managed_stamp != self.managed_stamp
             {
                 return Err(unavailable());
             }
             self.require_current()?;
+            if !proof_current() {
+                return Err(unavailable());
+            }
             row.phase = Phase::Signed;
         }
         self.signed = true;
@@ -252,6 +292,28 @@ impl SessionHost {
         id: OwnerObservationReservationId,
         expected: OwnerObservationScope<'_>,
     ) -> Result<ClaimedOwnerObservation, HostError> {
+        self.claim_reservation(id, expected, None)
+    }
+
+    /// Managed signing has a distinct claim domain even on the same host.
+    pub fn claim_managed_owner_observation_reservation(
+        &self,
+        id: OwnerObservationReservationId,
+        expected: OwnerObservationScope<'_>,
+        stamp: ManagedStatusStamp,
+        publication: &Arc<dyn ManagedOwnerStatusPublication>,
+    ) -> Result<ClaimedOwnerObservation, HostError> {
+        stamp.canonical_bytes().map_err(|_| unavailable())?;
+        self.claim_reservation(id, expected, Some((stamp, publication)))
+    }
+
+    fn claim_reservation(
+        &self,
+        id: OwnerObservationReservationId,
+        expected: OwnerObservationScope<'_>,
+        managed: Option<(ManagedStatusStamp, &Arc<dyn ManagedOwnerStatusPublication>)>,
+    ) -> Result<ClaimedOwnerObservation, HostError> {
+        let stamp = managed.map(|(stamp, _)| stamp);
         let key = *id.as_bytes();
         let mut entries = self.inner.owner_observation_reservations.0.try_lock()
             .map_err(|_| unavailable())?;
@@ -261,9 +323,19 @@ impl SessionHost {
         {
             return Err(unavailable());
         }
+        require_status_stamp(stamp, row.managed_stamp)?;
         let connection = row.connection.upgrade().ok_or_else(unavailable)?;
         connection.require_reservation_connection()?;
-        let pin = Arc::clone(&connection.direct_owner_status.as_ref().ok_or_else(unavailable)?.pin);
+        let binding = connection
+            .direct_owner_status
+            .as_ref()
+            .ok_or_else(unavailable)?;
+        require_status_stamp(stamp, binding.managed_stamp())?;
+        if managed.is_some_and(|(_, publication)| !binding.accepts_managed_publication(publication))
+        {
+            return Err(unavailable());
+        }
+        let pin = Arc::clone(&binding.pin);
         if !Arc::ptr_eq(&connection.host, &self.inner) {
             return Err(unavailable());
         }
@@ -275,6 +347,7 @@ impl SessionHost {
             scope: row.scope.clone(),
             expires_at: row.expires_at,
             signed: false,
+            managed_stamp: stamp,
         })
     }
 }

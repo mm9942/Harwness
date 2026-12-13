@@ -135,6 +135,7 @@ impl HostConfig {
 /// Features this host implements.
 const HOST_FEATURES: &[&str] = &[
     harw_protocol::fleet_turn::FEATURE,
+    harw_protocol::onion_rollover::hub_observer::managed_status::MANAGED_OWNER_STATUS_FEATURE,
     features::CLOUD_ASSISTANT_V1,
     features::CLOUD_ASSISTANT_RECALL_V1,
     features::CLOUD_ASSISTANT_MODELS_V1,
@@ -2541,7 +2542,17 @@ impl HostConnection {
                 "session.hello already completed".into(),
             ));
         }
-        let ceiling = self.identity.caps;
+        use harw_protocol::onion_rollover::hub_observer::managed_status::MANAGED_OWNER_STATUS_FEATURE;
+
+        let managed_status = self
+            .direct_owner_status
+            .as_ref()
+            .is_some_and(|binding| binding.managed_stamp().is_some());
+        let ceiling = if managed_status {
+            self.identity.caps.intersect(ClientCaps::OBSERVE)
+        } else {
+            self.identity.caps
+        };
         let wire_minor = params.wire_minor.min(SESSION_WIRE_MINOR);
         // Below minor 2 the R18 caps are masked: an older client never
         // receives a caps field it cannot decode (R18 §2.3).
@@ -2568,6 +2579,7 @@ impl HostConnection {
             .features
             .iter()
             .filter(|feature| HOST_FEATURES.contains(&feature.as_str()))
+            .filter(|feature| !managed_status || feature.as_str() == MANAGED_OWNER_STATUS_FEATURE)
             .filter(|feature| {
                 match feature.as_str() {
                     harw_protocol::fleet_turn::FEATURE => caps.observe && caps.steer
@@ -2629,6 +2641,12 @@ impl HostConnection {
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
                         && self.host.share_for(self.identity.tenant.as_ref())
                             .is_some_and(|share| share.settings.mode == ShareMode::Continue),
+                    MANAGED_OWNER_STATUS_FEATURE => managed_status
+                        && wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
+                        && caps.observe
+                        && self.host.direct_owner_placement.get().is_some_and(|authority| authority.supports_managed_status())
+                        && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::reservable)
+                        && self.host.user_memberships.get().is_some(),
                     features::DIRECT_OWNER_STATUS_FENCED_V1 =>
                         wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
                         && caps.observe && self.host.direct_owner_placement.get().is_some()
@@ -2750,7 +2768,10 @@ impl HostConnection {
         self.exact_rewind.store(granted_features.iter()
             .any(|feature| feature == features::EXACT_REWIND_V1), Ordering::SeqCst);
         self.fenced_direct_owner_status_negotiated.store(
-            granted_features.iter().any(|feature| feature == features::DIRECT_OWNER_STATUS_FENCED_V1),
+            granted_features.iter().any(|feature| {
+                feature == features::DIRECT_OWNER_STATUS_FENCED_V1
+                    || feature == MANAGED_OWNER_STATUS_FEATURE
+            }),
             Ordering::Release,
         );
         self.direct_owner_status_negotiated.store(
@@ -5846,7 +5867,7 @@ pub use persistent_uia::{
 pub use fleet_turn::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
 pub use owner_relay::{
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, OwnerObservationScope,
-    OwnerObservationStatus, OwnerProcessPin,
+    ManagedOwnerStatusPublication, OwnerObservationStatus, OwnerProcessPin,
 };
 mod archived_import;
 mod auto_title;

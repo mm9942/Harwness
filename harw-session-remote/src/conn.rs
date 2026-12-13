@@ -1287,6 +1287,19 @@ pub(crate) async fn open_node_socket_for(
     let (path, subprotocol) = channel.session_wire_route().ok_or_else(|| {
         NodeUpgradeError::Wire(RemoteError::Protocol("unsupported client channel".into()))
     })?;
+    let publication = (channel != ClientChannel::Session
+        || expected_locator_generation != harw_onion::rotation::LocatorGeneration::FIRST)
+        .then_some(expected_locator_generation);
+    open_node_socket_for_route(client, options, path, subprotocol, publication).await
+}
+
+pub(crate) async fn open_node_socket_for_route(
+    client: NodeTransportClient,
+    options: &ConnectOptions,
+    path: &str,
+    subprotocol: &str,
+    publication: Option<harw_onion::rotation::LocatorGeneration>,
+) -> Result<(WebSocketStream<UpgradedIo>, NodeId), NodeUpgradeError> {
     let (request, key) =
         upgrade::client_request_for("localhost", path, subprotocol).map_err(|error| {
             NodeUpgradeError::Wire(RemoteError::Connect(format!("upgrade request: {error}")))
@@ -1303,12 +1316,10 @@ pub(crate) async fn open_node_socket_for(
             )))
         },
     )?;
-    if channel != ClientChannel::Session
-        || expected_locator_generation != harw_onion::rotation::LocatorGeneration::FIRST
+    if publication
+        .is_some_and(|expected| !matches_publication(upgraded.response.headers(), expected))
     {
-        if !matches_publication(upgraded.response.headers(), expected_locator_generation) {
-            return Err(NodeUpgradeError::Wire(RemoteError::SourceIdentity));
-        }
+        return Err(NodeUpgradeError::Wire(RemoteError::SourceIdentity));
     }
     let authenticated_node = upgraded.peer.node_id;
     let ws = WebSocketStream::from_raw_socket(

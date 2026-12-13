@@ -12,6 +12,7 @@ use std::{
 
 use harw_cloud_gateway::{
     owner_direct_link::ConfiguredOwnerDirectLink,
+    owner_ingress::{HubIngressError, ManagedStatusEvidence, ManagedStatusSource},
     owner_process_proof::{DestinationProcessKeyPin, hub_observer::prove_hub_successor},
 };
 use harw_fsutil::{OpenMode, ensure_private_regular, open_beneath, same_file_at};
@@ -67,8 +68,42 @@ pub(super) struct LinkContext<'a> {
 
 pub(super) struct SelectedObserver {
     pub(super) link: ConfiguredOwnerDirectLink,
-    pub(super) floor: HubObserverFloor,
-    pub(super) watched: Vec<WatchInput>,
+    pub(super) status: Arc<ObserverStatusSource>,
+    pub(super) watched: Vec<Arc<WatchInput>>,
+}
+
+pub(super) struct ObserverStatusSource {
+    floor: HubObserverFloor,
+    history: VerifiedHubClientHistory,
+    scope: HubObserverScope,
+    client_scope: RouteScope,
+    observer_key: Arc<[u8]>,
+    watched: Vec<Arc<WatchInput>>,
+}
+
+impl ManagedStatusSource for ObserverStatusSource {
+    fn current(&self) -> Result<ManagedStatusEvidence, HubIngressError> {
+        let check_inputs = || self.watched.iter().all(|input| input.is_current());
+        if !check_inputs() {
+            return Err(HubIngressError::Forbidden);
+        }
+        let (signed, checkpoint_id) = self
+            .floor
+            .current_signed(&self.history)
+            .map_err(|_| HubIngressError::Forbidden)?;
+        if !check_inputs() {
+            return Err(HubIngressError::Forbidden);
+        }
+        Ok(ManagedStatusEvidence {
+            scope: self.scope.clone(),
+            client_scope: self.client_scope.clone(),
+            client_authority: self.scope.client_authority_key,
+            checkpoint: signed.checkpoint,
+            checkpoint_id,
+            observer_key: Arc::clone(&self.observer_key),
+            observer_signature: signed.signature,
+        })
+    }
 }
 
 enum FloorTransition {
@@ -142,7 +177,20 @@ impl ConfiguredObserver {
         }
         let locator: OnionLocator = current.owner_route.locator.parse().map_err(|_| INVALID)?;
         let link = ConfiguredOwnerDirectLink::new_onion(locator, identity).map_err(|_| INVALID)?;
-        Ok(SelectedObserver { link, floor, watched })
+        let watched: Vec<_> = watched.into_iter().map(Arc::new).collect();
+        let status = Arc::new(ObserverStatusSource {
+            floor,
+            history,
+            scope: self.scope.clone(),
+            client_scope: self.client_scope.clone(),
+            observer_key: observer_key.into(),
+            watched: watched.clone(),
+        });
+        Ok(SelectedObserver {
+            link,
+            status,
+            watched,
+        })
     }
 
     fn check_enrollment(&self, context: &LinkContext<'_>, identity: &NodeIdentity) -> Result<(), String> {
@@ -294,15 +342,16 @@ fn open_input(path: &Path) -> Result<(File, File, FileStamp), &'static str> {
     Ok((parent, file, FileStamp::from(metadata)))
 }
 
-pub(super) async fn wait_for_change(inputs: Vec<WatchInput>) {
+pub(super) async fn wait_for_change(inputs: Vec<Arc<WatchInput>>) {
     if inputs.is_empty() {
         std::future::pending::<()>().await;
     }
-    let inputs: Arc<[WatchInput]> = inputs.into();
+    let inputs: Arc<[Arc<WatchInput>]> = inputs.into();
     loop {
         let snapshot = Arc::clone(&inputs);
         if !matches!(
-            tokio::task::spawn_blocking(move || snapshot.iter().all(WatchInput::is_current)).await,
+            tokio::task::spawn_blocking(move || snapshot.iter().all(|input| input.is_current()))
+                .await,
             Ok(true)
         ) {
             return;

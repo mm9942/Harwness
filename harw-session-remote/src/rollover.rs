@@ -138,6 +138,15 @@ pub struct RolloverEnrollment {
 }
 
 impl RolloverEnrollment {
+    #[cfg(feature = "onion")]
+    pub(crate) fn matches_trusted_profile(&self, profile: &ConnectionProfile) -> bool {
+        profile.node_id() == &self.peer
+            && profile.public_key() == self.remote_key.as_slice()
+            && profile
+                .onion()
+                .is_some_and(|onion| onion.to_string() == self.root.locator)
+    }
+
     pub fn from_trusted_profile(
         scope: RouteScope,
         profile: &ConnectionProfile,

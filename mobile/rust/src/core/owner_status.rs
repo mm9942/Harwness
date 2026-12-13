@@ -18,20 +18,23 @@ impl MobileCore {
             let Ok(session) = parse_session_id(session_id) else {
                 return false;
             };
-            let profile = {
+            let (profile, managed_chat) = {
                 let state = self.shared.state();
                 let Some(profile) = state.profile.as_ref().filter(|profile| profile.profile == expected) else {
                     return false;
                 };
+                let Ok(link) = state.active() else {
+                    return false;
+                };
                 if profile.onion.is_none()
                     || profile.owner_status_hub.is_none()
-                    || !state.active().is_ok_and(|link| current(&state, &link, profile, &session))
+                    || !current(&state, &link, profile, &session)
                 {
                     return false;
                 }
-                profile.clone()
+                (profile.clone(), link.backend.managed_rollover())
             };
-            if self.require_static_owner_status(&profile).is_err() {
+            if self.status_route(&profile, managed_chat).is_err() {
                 return false;
             }
             #[cfg(all(unix, feature = "android-vpn"))]
@@ -58,7 +61,6 @@ impl MobileCore {
         #[cfg(feature = "onion")]
         {
             let profile = ValidatedProfile::new(expected)?;
-            self.require_static_owner_status(&profile)?;
             let session = parse_session_id(session_id)?;
             let hub = profile.owner_status_hub.clone().ok_or_else(not_configured)?;
             let owner = profile.onion.as_ref().ok_or_else(not_configured)?.clone();
@@ -84,11 +86,34 @@ impl MobileCore {
                 let worker = view.worker.as_ref().ok_or_else(unopened)?;
                 (link, scope, worker.task.id(), worker.stop.clone(), view_scope)
             };
-            let status_route = self
-                .shared
-                .dialer
-                .auxiliary_onion_route(&profile)
-                .map_err(|_| unavailable())?;
+            let route = self.status_route(&profile, link.backend.managed_rollover())?;
+            let transport = match route {
+                OwnerStatusRoute::Static => PreparedOwnerStatusRoute::Static(
+                    self.shared
+                        .dialer
+                        .auxiliary_onion_route(&profile)
+                        .map_err(|_| unavailable())?,
+                ),
+                #[cfg(all(unix, feature = "android-vpn"))]
+                OwnerStatusRoute::Managed => {
+                    let managed = self
+                        .shared
+                        .dialer
+                        .managed_for(&profile, &self.local)
+                        .ok_or_else(unavailable)?;
+                    let (pinned, lifetime) = self
+                        .shared
+                        .dialer
+                        .managed_owner_status_route(&profile, &managed)
+                        .map_err(|_| unavailable())?;
+                    PreparedOwnerStatusRoute::Managed {
+                        managed,
+                        pinned,
+                        lifetime,
+                    }
+                }
+            };
+            let route_lifetime = transport.lifetime().clone();
             // Only one explicit status request per mobile core at a time.
             let slot = self.shared.owner_status_active
                 .get_or_init(|| Arc::new(Semaphore::new(1))).clone()
@@ -98,67 +123,126 @@ impl MobileCore {
             let local = self.local.clone();
             let shared = Arc::clone(&self.shared);
             let stop = link.stop.clone();
+            let visit = CancellationToken::new();
             let runtime = self.runtime.as_ref().ok_or_else(|| internal("Runtime stopped"))?;
+            let task_profile = profile.clone();
+            let task_session = session.clone();
+            let stops = [
+                stop.clone(),
+                scope.clone(),
+                attachment_stop.clone(),
+                view_scope.clone(),
+            ];
+            let still_current = move || {
+                let state = shared.state();
+                !route_lifetime.is_retired()
+                    && [&stop, &scope, &attachment_stop, &view_scope]
+                        .iter()
+                        .all(|stop| !stop.is_cancelled())
+                    && current(&state, &link, &profile, &session)
+                    && state
+                        .session(&session)
+                        .ok()
+                        .and_then(|view| view.worker.as_ref())
+                        .is_some_and(|worker| worker.task.id() == attachment)
+            };
+            let worker_current = still_current.clone();
+            let task_shared = Arc::clone(&self.shared);
+            let task_visit = visit.clone();
             let work = runtime.spawn(async move {
                 let _permit = slot;
-                let still_current = || {
-                    let state = shared.state();
-                    !status_route.lifetime.is_retired()
-                        && !scope.is_cancelled() && !attachment_stop.is_cancelled() && !view_scope.is_cancelled()
-                        && current(&state, &link, &profile, &session)
-                        && state.session(&session).ok().and_then(|view| view.worker.as_ref())
-                            .is_some_and(|worker| worker.task.id() == attachment)
-                };
-                let visit = CancellationToken::new();
-                on_owner_status_route(
-                    &status_route.lifetime,
-                    [&stop, &scope, &attachment_stop, &view_scope],
-                    &visit,
-                    async {
-                        if !still_current() {
-                            return Err(MobileError::Disconnected);
+                on_owner_status_route(transport.lifetime(), stops.each_ref(), &task_visit, async {
+                    if !worker_current() {
+                        return Err(MobileError::Disconnected);
+                    }
+                    let status = match &transport {
+                        #[cfg(all(unix, feature = "android-vpn"))]
+                        PreparedOwnerStatusRoute::Managed {
+                            managed, pinned, ..
+                        } => {
+                            let deadline = tokio::time::Instant::now()
+                                + route::ONION_DIAL_TIMEOUT
+                                + route::ONION_HELLO_TIMEOUT;
+                            managed
+                                .owner
+                                .read_managed_owner_status(
+                                    pinned,
+                                    task_session.clone(),
+                                    deadline,
+                                    &task_visit,
+                                )
+                                .await
+                                .map_err(|_| unavailable())?
                         }
-                        let device = harw_session_remote::OwnerStatusDevice::from_enrolled_node(&local)
+                        PreparedOwnerStatusRoute::Static(status_route) => {
+                            let device =
+                                harw_session_remote::OwnerStatusDevice::from_enrolled_node(&local)
+                                    .map_err(|_| unavailable())?;
+                            let (owner_io, hub_io) = task_shared
+                                .dialer
+                                .dial_owner_status_pair(status_route, &owner, &hub.onion)
+                                .await?;
+                            let owner_io = harw_onion::scope_onion_stream(owner_io, &task_visit);
+                            let hub_io = harw_onion::scope_onion_stream(hub_io, &task_visit);
+                            if !worker_current() {
+                                return Err(MobileError::Disconnected);
+                            }
+                            let transport = route::onion_transport_options();
+                            let mut options = ConnectOptions::new("Harw Android owner status");
+                            options.limits.hello_timeout =
+                                options.limits.hello_timeout.max(route::ONION_HELLO_TIMEOUT);
+                            let (mut owner_link, mut hub_link) = tokio::try_join!(
+                                device.connect_owner_over(
+                                    owner_io,
+                                    &task_profile.expected_node,
+                                    &task_profile.verifier,
+                                    options,
+                                    &transport,
+                                ),
+                                device.connect_hub_over(
+                                    hub_io,
+                                    &hub.node,
+                                    &hub.verifier,
+                                    &transport
+                                ),
+                            )
                             .map_err(|_| unavailable())?;
-                        let (owner_io, hub_io) = shared.dialer
-                            .dial_owner_status_pair(&status_route, &owner, &hub.onion).await?;
-                        let owner_io = harw_onion::scope_onion_stream(owner_io, &visit);
-                        let hub_io = harw_onion::scope_onion_stream(hub_io, &visit);
-                        if !still_current() {
-                            return Err(MobileError::Disconnected);
+                            if !worker_current() {
+                                return Err(MobileError::Disconnected);
+                            }
+                            let reservation = owner_link
+                                .reserve(task_session)
+                                .await
+                                .map_err(|_| unavailable())?;
+                            if !worker_current() {
+                                return Err(MobileError::Disconnected);
+                            }
+                            reservation
+                                .read(&mut hub_link)
+                                .await
+                                .map_err(|_| unavailable())?
                         }
-                        let transport = route::onion_transport_options();
-                        let mut options = ConnectOptions::new("Harw Android owner status");
-                        options.limits.hello_timeout = options.limits.hello_timeout.max(route::ONION_HELLO_TIMEOUT);
-                        let (mut owner_link, mut hub_link) = tokio::try_join!(
-                            device.connect_owner_over(owner_io, &profile.expected_node, &profile.verifier, options, &transport),
-                            device.connect_hub_over(hub_io, &hub.node, &hub.verifier, &transport),
-                        ).map_err(|_| unavailable())?;
-                        if !still_current() {
-                            return Err(MobileError::Disconnected);
-                        }
-                        // Neither bootstrap nor the independent handshakes spend the
-                        // short owner reservation, which is negotiated only once here.
-                        let reservation = owner_link.reserve(session.clone()).await.map_err(|_| unavailable())?;
-                        if !still_current() {
-                            return Err(MobileError::Disconnected);
-                        }
-                        let status = reservation.read(&mut hub_link).await.map_err(|_| unavailable())?;
-                        if !still_current() {
-                            return Err(MobileError::Disconnected);
-                        }
-                        use harw_protocol::session_wire::OwnerObservationStatus as Wire;
-                        Ok(match status {
-                            Wire::Idle => MobileOwnerStatus::Idle,
-                            Wire::Active => MobileOwnerStatus::Active,
-                            Wire::Interrupted => MobileOwnerStatus::Interrupted,
-                            Wire::Failed => MobileOwnerStatus::Failed,
-                        })
-                    },
-                ).await
+                    };
+                    if !worker_current() {
+                        return Err(MobileError::Disconnected);
+                    }
+                    use harw_protocol::session_wire::OwnerObservationStatus as Wire;
+                    Ok(match status {
+                        Wire::Idle => MobileOwnerStatus::Idle,
+                        Wire::Active => MobileOwnerStatus::Active,
+                        Wire::Interrupted => MobileOwnerStatus::Interrupted,
+                        Wire::Failed => MobileOwnerStatus::Failed,
+                    })
+                })
+                .await
             });
-            tokio_util::task::AbortOnDropHandle::new(work).await
-                .map_err(|_| internal("Owner status task stopped"))?
+            let status = tokio_util::task::AbortOnDropHandle::new(work)
+                .await
+                .map_err(|_| internal("Owner status task stopped"))??;
+            if !still_current() {
+                return Err(MobileError::Disconnected);
+            }
+            Ok(status)
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -193,19 +277,67 @@ async fn on_owner_status_route<T>(
 }
 
 #[cfg(feature = "onion")]
-impl MobileCore {
-    fn require_static_owner_status(&self, profile: &ValidatedProfile) -> Result<(), MobileError> {
-        #[cfg(all(unix, feature = "android-vpn"))]
-        {
-            if self.shared.dialer.managed_for(profile, &self.local).is_some() {
-                return Err(MobileError::Denied {
-                    detail: "Owner status is unavailable on the managed client route".into(),
-                });
-            }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerStatusRoute {
+    Static,
+    #[cfg(all(unix, feature = "android-vpn"))]
+    Managed,
+}
+
+#[cfg(feature = "onion")]
+enum PreparedOwnerStatusRoute {
+    Static(route::OptionalOnionRoute),
+    #[cfg(all(unix, feature = "android-vpn"))]
+    Managed {
+        managed: Arc<route::managed::ProfileRollover>,
+        pinned: harw_session_remote::ConnectionProfile,
+        lifetime: ChannelLiveness,
+    },
+}
+
+#[cfg(feature = "onion")]
+impl PreparedOwnerStatusRoute {
+    fn lifetime(&self) -> &ChannelLiveness {
+        match self {
+            Self::Static(route) => &route.lifetime,
+            #[cfg(all(unix, feature = "android-vpn"))]
+            Self::Managed { lifetime, .. } => lifetime,
         }
+    }
+}
+
+#[cfg(feature = "onion")]
+fn select_status_route(
+    managed_chat: bool,
+    mounted_role: bool,
+) -> Result<OwnerStatusRoute, MobileError> {
+    match (managed_chat, mounted_role) {
+        (false, false) => Ok(OwnerStatusRoute::Static),
+        #[cfg(all(unix, feature = "android-vpn"))]
+        (true, true) => Ok(OwnerStatusRoute::Managed),
+        _ => Err(unavailable()),
+    }
+}
+
+#[cfg(feature = "onion")]
+impl MobileCore {
+    fn status_route(
+        &self,
+        profile: &ValidatedProfile,
+        managed_chat: bool,
+    ) -> Result<OwnerStatusRoute, MobileError> {
+        #[cfg(all(unix, feature = "android-vpn"))]
+        let mounted = self
+            .shared
+            .dialer
+            .managed_for(profile, &self.local)
+            .is_some();
         #[cfg(not(all(unix, feature = "android-vpn")))]
-        let _ = profile;
-        Ok(())
+        let mounted = {
+            let _ = profile;
+            false
+        };
+        select_status_route(managed_chat, mounted)
     }
 }
 
@@ -236,6 +368,40 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt as _;
     use tokio::sync::Notify;
+
+    #[test]
+    fn managed_status_never_uses_static_on_role_or_chat_mismatch() {
+        assert!(matches!(
+            select_status_route(false, false),
+            Ok(OwnerStatusRoute::Static)
+        ));
+        assert!(select_status_route(true, false).is_err());
+        assert!(select_status_route(false, true).is_err());
+        #[cfg(all(unix, feature = "android-vpn"))]
+        assert!(matches!(
+            select_status_route(true, true),
+            Ok(OwnerStatusRoute::Managed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn owner_status_suppresses_reply_after_view_retirement_without_stopping_chat() {
+        let network = CancellationToken::new();
+        let lifetime = ChannelLiveness::new(network.clone(), None);
+        let chat = CancellationToken::new();
+        let view = CancellationToken::new();
+        let visit = CancellationToken::new();
+        let result =
+            on_owner_status_route(&lifetime, [&chat, &chat, &chat, &view], &visit, async {
+                view.cancel();
+                Ok(MobileOwnerStatus::Idle)
+            })
+            .await;
+        assert!(matches!(result, Err(MobileError::Disconnected)));
+        assert!(visit.is_cancelled());
+        assert!(!network.is_cancelled());
+        assert!(!chat.is_cancelled());
+    }
 
     #[tokio::test]
     async fn owner_status_failure_closes_both_visit_streams_without_stopping_chat() {

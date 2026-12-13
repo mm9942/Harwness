@@ -14,7 +14,9 @@ description = "Tor onion transport for the harw node listener and the phone: emb
 default = []
 # Onion dialer only (phone and clients). No key storage, no service side.
 client = ["dep:arti-client", "dep:tor-rtcompat", "dep:rustls", "dep:futures"]
-vpn-client = ["client", "dep:async-trait", "dep:tokio-util", "tokio-util/rt", "tokio/net"]
+# Cancellation for a logical stream, independent of client/VPN/service composition.
+stream-retirement = ["dep:tokio-util", "tokio-util/rt"]
+vpn-client = ["client", "stream-retirement", "dep:async-trait", "tokio/net"]
 # Ordinary service transport. Mobile publishers use the protected entry point.
 service = ["client", "tokio/rt-multi-thread", "arti-client/onion-service-service", "arti-client/keymgr", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto", "dep:safelog"]
 

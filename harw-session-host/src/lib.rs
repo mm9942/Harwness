@@ -82,7 +82,7 @@ pub use host::{
     AssistantHistoryRole, AssistantSubmitHorizon, AssistantSubmitStatus,
     MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, HostConfig, HostConnection,
-    OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin, SessionHost,
+    ManagedOwnerStatusPublication, OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin, SessionHost,
     FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner,
 };
 pub use identity::{

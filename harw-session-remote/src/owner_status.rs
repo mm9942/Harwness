@@ -35,6 +35,9 @@ use tokio::time::Instant;
 use crate::conn::{Effect, bounded, upgrade_node};
 use crate::{ConnectOptions, NodeEndpoint, RemoteConnection};
 
+#[cfg(feature = "onion")]
+mod managed;
+
 const HUB_PAIR_PATH: &str = "/v1/hub/direct-owner-placement-pair";
 const MAX_HUB_REQUEST: usize = 512;
 const MAX_HUB_RESPONSE: usize = 2 * 1024;
@@ -231,11 +234,27 @@ impl OwnerStatusDevice {
         connection: RemoteConnection,
         owner_node: NodeId,
     ) -> Result<FencedOwnerStatusLink, PortError> {
+        self.owner_link_with_feature(
+            connection,
+            owner_node,
+            features::DIRECT_OWNER_STATUS_FENCED_V1,
+        )
+    }
+
+    fn owner_link_with_feature(
+        &self,
+        connection: RemoteConnection,
+        owner_node: NodeId,
+        expected_feature: &str,
+    ) -> Result<FencedOwnerStatusLink, PortError> {
         let ack = connection.hello_ack();
         if ack.wire_minor < DIRECT_OWNER_STATUS_WIRE_MINOR
             || ack.host_epoch == 0
             || ack.granted != ClientCaps::OBSERVE
-            || !ack.features.iter().any(|feature| feature == features::DIRECT_OWNER_STATUS_FENCED_V1)
+            || !ack
+                .features
+                .iter()
+                .any(|feature| feature == expected_feature)
         {
             return Err(unavailable());
         }
@@ -303,7 +322,10 @@ fn valid_hub_id(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-fn response_json_length(headers: &http::HeaderMap) -> Result<usize, PortError> {
+fn response_json_length(
+    headers: &http::HeaderMap,
+    max_response: usize,
+) -> Result<usize, PortError> {
     let types = headers.get_all(header::CONTENT_TYPE);
     let mut types = types.iter();
     if !types.next().is_some_and(|value| value.as_bytes() == b"application/json")
@@ -321,7 +343,7 @@ fn response_json_length(headers: &http::HeaderMap) -> Result<usize, PortError> {
         return Err(invalid_response());
     }
     raw.parse::<usize>().ok()
-        .filter(|length| (1..=MAX_HUB_RESPONSE).contains(length))
+        .filter(|length| (1..=max_response).contains(length))
         .ok_or_else(invalid_response)
 }
 
@@ -343,10 +365,32 @@ impl OwnerStatusHubLink {
             session,
             reservation: reservation.as_bytes(),
         }).map_err(|_| invalid_response())?;
-        if body.len() > MAX_HUB_REQUEST {
+        let response: HubPairResponse = self.exchange_pair(
+            HUB_PAIR_PATH, body, MAX_HUB_REQUEST, MAX_HUB_RESPONSE, deadline,
+        ).await?;
+        if response.schema != "harw.owner-placement-pair" || response.version != 2
+            || &response.reservation != reservation.as_bytes()
+            || &response.session != session
+            || !valid_hub_id(response.node.as_str())
+        {
+            return Err(invalid_response());
+        }
+        Ok(response)
+    }
+
+    async fn exchange_pair<T: serde::de::DeserializeOwned>(
+        &mut self,
+        path: &'static str,
+        body: Vec<u8>,
+        max_request: usize,
+        max_response: usize,
+        deadline: Instant,
+    ) -> Result<T, PortError> {
+        if !self.usable || Instant::now() >= deadline || body.len() > max_request {
             return Err(unavailable());
         }
-        let request = Request::post(HUB_PAIR_PATH)
+        self.require_live()?;
+        let request = Request::post(path)
             .header(header::HOST, "localhost")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_LENGTH, body.len().to_string())
@@ -361,7 +405,7 @@ impl OwnerStatusHubLink {
             if response.status() != StatusCode::OK {
                 return Err(unavailable());
             }
-            let length = response_json_length(response.headers())?;
+            let length = response_json_length(response.headers(), max_response)?;
 
             let mut body = response.into_body();
             let mut bytes = Vec::with_capacity(length);
@@ -376,16 +420,9 @@ impl OwnerStatusHubLink {
             if bytes.len() != length {
                 return Err(invalid_response());
             }
-            serde_json::from_slice::<HubPairResponse>(&bytes).map_err(|_| invalid_response())
+            serde_json::from_slice::<T>(&bytes).map_err(|_| invalid_response())
         }).await.map_err(|_| transport_error())??;
         self.require_live()?;
-
-        if response.schema != "harw.owner-placement-pair" || response.version != 2
-            || &response.reservation != reservation.as_bytes()
-            || &response.session != session || !valid_hub_id(response.node.as_str())
-        {
-            return Err(invalid_response());
-        }
         Ok(response)
     }
 
@@ -501,13 +538,25 @@ impl ReservedOwnerStatus<'_> {
         let after = OwnerPlacementLookupId::from_bytes(response.after)
             .ok_or_else(invalid_response)?;
         let pair = OwnerPlacementLookupPair::new(before, after).ok_or_else(invalid_response)?;
-        let wire = FencedDirectOwnerStatus::new(DirectOwnerStatusExpectation {
+        let expected = DirectOwnerStatusExpectation {
             session_id: session,
             owner_instance: response.instance,
             placement_generation: response.generation,
             owner_epoch: response.owner_epoch,
-        }, pair, reservation).ok_or_else(invalid_response)?;
+        };
+        Self::finish(owner, hub, expected, pair, reservation, deadline).await
+    }
 
+    async fn finish(
+        owner: &mut FencedOwnerStatusLink,
+        hub: &mut OwnerStatusHubLink,
+        expected: DirectOwnerStatusExpectation,
+        pair: OwnerPlacementLookupPair,
+        reservation: OwnerObservationReservationId,
+        deadline: Instant,
+    ) -> Result<OwnerObservationStatus, PortError> {
+        let wire = FencedDirectOwnerStatus::new(expected, pair, reservation)
+            .ok_or_else(invalid_response)?;
         let result = tokio::time::timeout_at(
             deadline.min(Instant::now() + OWNER_DEADLINE),
             owner.connection.call::<_, OwnerObservationStatus>(

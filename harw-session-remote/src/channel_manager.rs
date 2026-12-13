@@ -326,26 +326,17 @@ struct State<T: ReusableChannel> {
     network_fence: ConnectCancellation,
     #[cfg(feature = "onion")]
     optional_route: CarrierFence,
-    #[cfg(all(
-        feature = "onion",
-        any(feature = "terminal", feature = "operator-command")
-    ))]
+    #[cfg(feature = "onion")]
     dedicated: usize,
 }
 
-#[cfg(all(
-    feature = "onion",
-    any(feature = "terminal", feature = "operator-command")
-))]
+#[cfg(feature = "onion")]
 pub(crate) struct DedicatedChannel<T: ReusableChannel> {
     manager: Arc<Manager<T>>,
     pub(crate) lifetime: crate::ChannelLiveness,
 }
 
-#[cfg(all(
-    feature = "onion",
-    any(feature = "terminal", feature = "operator-command")
-))]
+#[cfg(feature = "onion")]
 impl<T: ReusableChannel> Drop for DedicatedChannel<T> {
     fn drop(&mut self) {
         self.manager.lock().dedicated -= 1;
@@ -355,10 +346,7 @@ impl<T: ReusableChannel> Drop for DedicatedChannel<T> {
 impl<T: ReusableChannel> State<T> {
     fn channel_count(&self) -> usize {
         let count = self.entries.len();
-        #[cfg(all(
-            feature = "onion",
-            any(feature = "terminal", feature = "operator-command")
-        ))]
+        #[cfg(feature = "onion")]
         let count = count + self.dedicated;
         count
     }
@@ -468,10 +456,7 @@ impl<T: ReusableChannel> ChannelManager<T> {
                 network_fence: ConnectCancellation::new(),
                 #[cfg(feature = "onion")]
                 optional_route: CarrierFence::default(),
-                #[cfg(all(
-                    feature = "onion",
-                    any(feature = "terminal", feature = "operator-command")
-                ))]
+                #[cfg(feature = "onion")]
                 dedicated: 0,
             }),
             slots: DialSlots {
@@ -579,10 +564,7 @@ impl<T: ReusableChannel> ChannelManager<T> {
         }
     }
 
-    #[cfg(all(
-        feature = "onion",
-        any(feature = "terminal", feature = "operator-command")
-    ))]
+    #[cfg(feature = "onion")]
     pub(crate) async fn reserve_dedicated(
         &self,
         carrier: &CarrierFence,
@@ -1026,10 +1008,7 @@ mod tests {
             )
             .await;
         assert!(matches!(dod, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
-        #[cfg(all(
-            feature = "onion",
-            any(feature = "terminal", feature = "operator-command")
-        ))]
+        #[cfg(feature = "onion")]
         {
             let carrier = CarrierFence::default();
             let dedicated = manager
@@ -1120,10 +1099,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(
-        feature = "onion",
-        any(feature = "terminal", feature = "operator-command")
-    ))]
+    #[cfg(feature = "onion")]
     #[tokio::test]
     async fn managed_dedicated_capacity_and_retirement_leave_the_sibling_live() -> TestResult {
         let manager = ChannelManager::<TestConnection>::new(

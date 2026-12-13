@@ -25,7 +25,7 @@ required-features = ["bindgen"]
 [features]
 # Embedded Tor (arti) onion dialer; the Android build uses the default features.
 default = ["onion", "fleet-hub-custody"]
-onion = ["harw-onion/client", "harw-session-remote/onion-files", "dep:harwness-sdk", "dep:harw-fsutil", "dep:vt100"]
+onion = ["harw-onion/client", "harw-onion/stream-retirement", "harw-session-remote/onion-files", "dep:harwness-sdk", "dep:harw-fsutil", "dep:vt100"]
 # Runs the ignored host test against an isolated live Tor service.
 live-onion-approvals = ["onion", "harw-onion/service", "harw-node-listener/onion-files"]
 # Key custody only. Inbound publication remains a separate feature and service.

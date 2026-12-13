@@ -1472,6 +1472,8 @@ async fn start_remote_composed(
             }
             if let Some(proof) = authority.compose_proof(&host, custody)? {
                 let selected_ingress = authority.ingress();
+                #[cfg(all(target_os = "linux", feature = "onion"))]
+                let managed_status = authority.managed_status_selected();
                 pending_owner_reporter = authority.reporter(Arc::clone(&pin));
                 host.install_direct_owner_placement_authority(Arc::new(authority))
                     .map_err(|_| "could not mount the pinned direct owner placement authority".to_owned())?;
@@ -1481,9 +1483,19 @@ async fn start_remote_composed(
                 } else {
                     node_listener
                 };
-                node_listener
+                #[cfg(all(target_os = "linux", feature = "onion"))]
+                let node_listener = if managed_status {
+                    node_listener.with_managed_owner_status(pin, proof)
+                } else {
+                    node_listener
+                        .with_owner_observe_proof(proof, selected_ingress)
+                        .with_direct_owner_status(pin)
+                };
+                #[cfg(not(all(target_os = "linux", feature = "onion")))]
+                let node_listener = node_listener
                     .with_owner_observe_proof(proof, selected_ingress)
-                    .with_direct_owner_status(pin)
+                    .with_direct_owner_status(pin);
+                node_listener
             } else {
                 // Stale fenced status must not fall through to direct V1.
                 node_listener
@@ -1674,6 +1686,8 @@ fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+    mod managed_status_live;
     #[cfg(all(target_os = "linux", feature = "onion"))]
     mod recall_tests;
 
@@ -1839,6 +1853,7 @@ mod tests {
         run_owner_hub_test(
             "stale_owner_hub_keeps_chat_without_granting_status_or_hub_access",
             false,
+            false,
         )
     }
 
@@ -1846,11 +1861,26 @@ mod tests {
     #[test]
     #[ignore = "needs the live Tor network"]
     fn live_onion_owner_hub_returns_authorized_status() -> TestResult {
-        run_owner_hub_test("live_onion_owner_hub_returns_authorized_status", true)
+        run_owner_hub_test(
+            "live_onion_owner_hub_returns_authorized_status",
+            true,
+            false,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+    #[test]
+    #[ignore = "needs independent live Tor publishers"]
+    fn live_managed_owner_status_checks_signed_floors_without_reconnecting_chat() -> TestResult {
+        run_owner_hub_test(
+            "live_managed_owner_status_checks_signed_floors_without_reconnecting_chat",
+            true,
+            true,
+        )
     }
 
     #[cfg(all(unix, feature = "direct-owner-placement"))]
-    fn run_owner_hub_test(test_name: &str, live: bool) -> TestResult {
+    fn run_owner_hub_test(test_name: &str, live: bool, managed: bool) -> TestResult {
         use std::{os::unix::fs::PermissionsExt as _, process::Command};
 
         const CHILD_ROOT: &str = "HARW_TEST_STALE_OWNER_HUB_ROOT";
@@ -1864,7 +1894,14 @@ mod tests {
                 .block_on(async {
                     tokio::time::timeout(
                         Duration::from_secs(if live { 420 } else { 30 }),
-                        run_stale_owner_hub_fixture(Path::new(&root), live),
+                        async {
+                            #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+                            if managed {
+                                return managed_status_live::exercise(Path::new(&root)).await;
+                            }
+                            let _ = managed;
+                            run_stale_owner_hub_fixture(Path::new(&root), live).await
+                        },
                     )
                     .await?
                 })?;

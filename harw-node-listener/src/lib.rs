@@ -37,6 +37,10 @@ pub mod internal_probe;
 mod hub_successor;
 #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
 pub use hub_successor::{HubSuccessorProofHandler, HubSuccessorPublication};
+#[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+mod managed_status;
+#[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+pub use managed_status::{ManagedOwnerStatusHandler, ManagedStatusPublication};
 
 #[cfg(feature = "onion-internal")]
 pub mod agent_tools;
@@ -822,6 +826,10 @@ pub struct ListenerService {
     owner_observe_proof: Option<(OwnerProofIngress, Arc<dyn OwnerObserveProofHandler>)>,
     #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
     hub_successor_proof: Option<Arc<dyn HubSuccessorProofHandler>>,
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    managed_owner_status: Option<Arc<managed_status::Mount>>,
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    managed_status_carrier: Option<managed_status::Carrier>,
     proof_configured: bool,
     admission: Arc<OnceLock<ListenerAdmission>>,
     handler: Arc<UpgradeHandler>,
@@ -872,6 +880,28 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
                 )))
             });
         };
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        if let Some(selected) = managed_status::RequestKind::for_path(request.uri().path()) {
+            let mount = self.managed_owner_status.clone();
+            let carrier = self.managed_status_carrier.clone();
+            let route = self.rollover.clone();
+            let onion = self.onion.clone();
+            let handler = Arc::clone(&self.handler);
+            return Box::pin(async move {
+                Ok(managed_status::serve(
+                    request, selected, mount, carrier, route, onion, admission, handler,
+                )
+                .await)
+            });
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        if self
+            .managed_status_carrier
+            .as_ref()
+            .is_some_and(|carrier| !carrier.select_other())
+        {
+            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
+        }
         if request.uri().path() == HUB_SUCCESSOR_PROOF_PATH {
             #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
             {
@@ -1103,6 +1133,8 @@ pub struct NodeListener {
     owner_observe_proof: Option<(OwnerProofIngress, Arc<dyn OwnerObserveProofHandler>)>,
     #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
     hub_successor_proof: Option<Arc<dyn HubSuccessorProofHandler>>,
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    managed_owner_status: Option<Arc<managed_status::Mount>>,
     admission: Arc<OnceLock<ListenerAdmission>>,
     server: NodeTransportServer,
     handler: Arc<UpgradeHandler>,
@@ -1129,6 +1161,8 @@ impl NodeListener {
             owner_observe_proof: None,
             #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
             hub_successor_proof: None,
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            managed_owner_status: None,
             admission: Arc::new(OnceLock::new()),
             handler: Arc::new(UpgradeHandler::new(host, mapper, limits)),
         }
@@ -1214,12 +1248,30 @@ impl NodeListener {
         self
     }
 
+    /// Opt in to separately authenticated Status and proof visits on a
+    /// committed managed Client publication. This mode disables static
+    /// direct Owner Status and static proofs on this listener.
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    #[must_use]
+    pub fn with_managed_owner_status(
+        mut self,
+        pin: Arc<OwnerProcessPin>,
+        handler: Arc<dyn ManagedOwnerStatusHandler>,
+    ) -> Self {
+        self.managed_owner_status = Some(Arc::new(managed_status::Mount::new(pin, handler)));
+        self
+    }
+
     fn owner_lane(&self, established: bool) -> ListenerService {
+        #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+        let managed_status = self.managed_owner_status.is_some();
+        #[cfg(not(all(target_os = "linux", feature = "onion-rollover")))]
+        let managed_status = false;
         let signed = self
             .owner_observe_proof
             .as_ref()
             .filter(|(selected, _)| {
-                established != (*selected == OwnerProofIngress::LoopbackLabOnly)
+                !managed_status && established != (*selected == OwnerProofIngress::LoopbackLabOnly)
             })
             .cloned();
         ListenerService {
@@ -1231,10 +1283,14 @@ impl NodeListener {
             operator_command: established.then(|| self.operator_command.clone()).flatten(),
             onion: None,
             provider_link: self.provider_link.clone(),
-            direct_owner_status: self.direct_owner_status.clone(),
+            direct_owner_status: self.direct_owner_status.clone().filter(|_| !managed_status),
             owner_observe_proof: signed,
             #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
             hub_successor_proof: if established { self.hub_successor_proof.clone() } else { None },
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            managed_owner_status: self.managed_owner_status.clone().filter(|_| established),
+            #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+            managed_status_carrier: None,
             proof_configured: self.owner_observe_proof.is_some(),
             admission: self.admission.clone(),
             handler: self.handler.clone(),

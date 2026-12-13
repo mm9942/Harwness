@@ -760,6 +760,28 @@ impl MountedRollover {
         .await
     }
 
+    /// Read one session on the independently imported Hub and confirmed Client
+    /// publication. This does not poll a new rollover or retry an uncertain read.
+    /// The caller must supply the original trust profile selected by Chat.
+    pub async fn read_managed_owner_status(
+        &self,
+        profile: &crate::ConnectionProfile,
+        session: harw_types::SessionId,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_protocol::session_wire::OwnerObservationStatus> {
+        let outcome = self
+            .acquire_verified(
+                deadline,
+                cancellation,
+                self.carrier
+                    .read_managed_owner_status(profile, session, deadline, cancellation),
+            )
+            .await?;
+        self.carrier
+            .finish_managed_owner_status(outcome, cancellation)
+    }
+
     async fn acquire_verified<T>(
         &self,
         deadline: Instant,

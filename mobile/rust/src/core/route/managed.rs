@@ -479,6 +479,30 @@ impl Dialer {
         Ok(lifetime)
     }
 
+    /// Reuse only the binding held by established managed Chat. An explicit
+    /// status request must not start Arti, rebind VPN, or advance Chat's epoch.
+    pub(in crate::core) fn managed_owner_status_route(
+        &self,
+        anchor: &ValidatedProfile,
+        managed: &ProfileRollover,
+    ) -> Result<(ConnectionProfile, ChannelLiveness), ConnectFailure> {
+        let pinned = serde_json::to_string(&anchor.profile)
+            .ok()
+            .and_then(|json| ConnectionProfile::from_json(&json).ok())
+            .filter(|profile| profile.owner_status_hub().is_some() && managed.owner.matches_profile(profile))
+            .ok_or_else(|| {
+                ConnectFailure::new(ConnectStage::RolloverProbe, ConnectFailureKind::PinMismatch)
+            })?;
+        let epoch = lock(&self.inner.managed_network);
+        let vpn = crate::android_vpn_jni::hub_route(anchor).map_err(|_| route_retired())?;
+        let owner = epoch.owner.clone().ok_or_else(route_retired)?;
+        let lifetime = ChannelLiveness::new(epoch.network.clone(), Some(owner));
+        if lifetime.is_retired() || vpn.lifetime.is_cancelled() {
+            return Err(route_retired());
+        }
+        Ok((pinned, lifetime))
+    }
+
     fn advance_managed_network(&self, epoch: &mut ManagedNetwork) {
         epoch.network.cancel();
         if let Some(next) = self.inner.managed_channels.network_generation().checked_add(1)
