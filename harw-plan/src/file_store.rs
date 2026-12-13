@@ -519,8 +519,37 @@ struct LockedInner<'a> {
 /// Explicit unlock matters when another thread forks while this descriptor
 /// is open: merely closing the parent descriptor can leave its inherited
 /// open-file-description lock alive in the child until exec.
-struct RootLock {
+pub(crate) struct RootLock {
     file: std::fs::File,
+}
+
+impl RootLock {
+    pub(crate) fn acquire(path: &Path) -> PlanResult<Self> {
+        Self::open(path, false)
+    }
+
+    pub(crate) fn acquire_shared(path: &Path) -> PlanResult<Self> {
+        Self::open(path, true)
+    }
+
+    fn open(path: &Path, shared: bool) -> PlanResult<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let lock = if shared {
+            FileExt::try_lock_shared(&file)
+        } else {
+            FileExt::try_lock(&file)
+        };
+        match lock {
+            Ok(()) => Ok(Self { file }),
+            Err(fs4::TryLockError::WouldBlock) => Err(PlanError::StoreContended),
+            Err(fs4::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
 }
 
 impl Drop for RootLock {
@@ -1372,17 +1401,7 @@ impl FilePlanStore {
     }
 
     fn lock_root(root: &Path) -> PlanResult<RootLock> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join(".plan-store.lock"))?;
-        match FileExt::try_lock(&file) {
-            Ok(()) => Ok(RootLock { file }),
-            Err(fs4::TryLockError::WouldBlock) => Err(PlanError::StoreContended),
-            Err(fs4::TryLockError::Error(error)) => Err(error.into()),
-        }
+        RootLock::acquire(&root.join(".plan-store.lock"))
     }
 
     fn read_inner(&self) -> PlanResult<LockedInner<'_>> {

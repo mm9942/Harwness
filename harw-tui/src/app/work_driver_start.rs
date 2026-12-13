@@ -366,18 +366,14 @@ impl StartState {
         }
         let Some(executor) = find_executor(session, &call.name) else { return };
         let Some(launcher) = self.launcher.clone() else { return };
-        let frozen = if call.arguments.get("frozen_scope").is_some_and(|scope| !scope.is_null()) {
-            let Some(runtime) = local_runtime(app) else { return };
-            let review = runtime.op_context(
-                ServiceSurface::ModelTool,
-                ctx.session_id().clone(),
-                ctx.turn_id().clone(),
-                ctx.sandbox().clone(),
-            );
-            Some((review, call.arguments.clone()))
-        } else {
-            None
-        };
+        let Some(runtime) = local_runtime(app) else { return };
+        let review = runtime.op_context(
+            ServiceSurface::ModelTool,
+            ctx.session_id().clone(),
+            ctx.turn_id().clone(),
+            ctx.sandbox().clone(),
+        );
+        let arguments = call.arguments.clone();
         let scoped_launch = app.work_driver_activity_filter.is_some();
         let (send, receive) = oneshot::channel();
         self.result = Some(receive);
@@ -385,11 +381,10 @@ impl StartState {
             let prepare = Arc::clone(&launcher);
             let id = pending.proposal_id.clone();
             let result = tokio::task::spawn_blocking(move || {
-                if let Some((review, arguments)) = frozen
-                    && !frozen_start_is_current(&review, &id, &arguments)
-                {
+                if !frozen_start_is_current(&review, &id, &arguments) {
                     return Err(
-                        "The approved plan is unavailable or changed. Review it again.".into(),
+                        "The approved goal or plan changed or is unavailable. Review it again."
+                            .into(),
                     );
                 }
                 prepare(&id, WorkDriverLaunchPhase::Prepare)

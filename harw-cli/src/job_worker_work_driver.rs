@@ -135,10 +135,10 @@ use harw_ops::work_driver::{
     WORK_DRIVER_INPUT_SCHEMA_VERSION, WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverJobInput,
     WorkDriverPlanJobInput, WorkDriverRunInput, WorkDriverState, WorkDriverUsage, WorkerReportSlot,
     WorkerReportToolProvider,
-    read_claimed_state_sidecar, write_state_sidecar,
+    has_admitted_launch, prepared_goal_is_current, read_claimed_state_sidecar, write_state_sidecar,
 };
 use harw_plan::admission::{MutationContract, PathRule, RepoRevision, UnifiedDiff, validate_patch};
-use harw_plan::goal::{GoalReport, evaluate_goal};
+use harw_plan::goal::evaluate_goal_with_evidence as goal_report;
 use harw_plan::parent_progress::{CollectSourcesProgress, ParentAdmission, ParentProgressView};
 use harw_plan::tenant_scope::{ScopedGoalStore, ScopedPlanStore};
 use harw_plan::{
@@ -189,12 +189,6 @@ const MAX_OUTCOME_REASON_CHARS: usize = 600;
 
 /// Höchstlänge einer Worker-Antwort in der Zusammenfassung.
 const WORKER_TEXT_CLIP_CHARS: usize = 2_000;
-
-/// Kennung des synthetischen Knotens, der Goal-Evidenz in `evaluate_goal` trägt.
-const GOAL_EVIDENCE_NODE: &str = "work-driver-goal-evidence";
-
-/// Plan-Id des leeren Auswertungsplans, wenn das Goal an keinen Plan gebunden ist.
-const EVALUATION_PLAN_ID: &str = "work-driver";
 
 /// Basis-Revision der Schreibbereichsprüfung (nur Vorher/Nachher derselben Welle).
 const SCOPE_GUARD_REVISION: &str = "work-driver-wave";
@@ -1190,10 +1184,7 @@ pub(super) async fn drive_round(
         }
         None
     };
-    let report = match goal_report(&goal, plan.as_ref()) {
-        Ok(report) => report,
-        Err(reason) => return RoundEnd::Finish(JobOutcome::Failed { reason }),
-    };
+    let report = goal_report(&goal, plan.as_ref());
 
     match memory.record_round(report.criteria_met.len()) {
         Some(true) => state.usage.iterations_without_progress = 0,
@@ -1355,6 +1346,7 @@ async fn execute_steps(
                         "source": "work-driver",
                         "job_id": state.work_id.as_str(),
                         "goal_id": input.goal_id,
+                        "goal_revision": goal.revision,
                         "iteration": state.iteration,
                         "proposal": {
                             "status": "achieved",
@@ -2041,58 +2033,6 @@ pub(super) fn verification_steps(spec: &WorkDriverSpec, goal: &Goal) -> Vec<Veri
     steps
 }
 
-/// `evaluate_goal` über den Plan **und** die direkt am Goal hängende Evidenz.
-///
-/// # Description
-/// `evaluate_goal` liest nur Evidenz abgeschlossener Plan-Knoten; die
-/// Verifikationsnachweise des Treibers hängen am Goal. Sie werden deshalb als
-/// synthetischer, abgeschlossener Knoten in eine Kopie des Plans (oder einen
-/// leeren Auswertungsplan mit dem Mandanten des Goals) gelegt — die
-/// Zuordnungsregeln bleiben exakt die von `evaluate_goal`.
-///
-/// # Errors
-/// Nur, wenn der leere Auswertungsplan nicht gebaut werden kann.
-pub(super) fn goal_report(goal: &Goal, plan: Option<&Plan>) -> Result<GoalReport, String> {
-    let mut evaluated = match plan {
-        Some(plan) => plan.clone(),
-        None => Plan {
-            id: PlanId::parse(EVALUATION_PLAN_ID).map_err(|error| error.to_string())?,
-            revision: RevisionId::new(0),
-            parent_revision: None,
-            goal_statement: goal.statement.clone(),
-            goal_id: Some(goal.id.as_str().to_owned()),
-            nodes: Vec::new(),
-            created_at: goal.created_at,
-            updated_at: goal.updated_at,
-            tenant: goal.tenant.clone(),
-        },
-    };
-    if !goal.evidence.is_empty() {
-        let stamp = evaluated.updated_at;
-        evaluated.nodes.push(PlanNode {
-            id: TaskId::new(GOAL_EVIDENCE_NODE),
-            objective: "Evidenz direkt am Goal".to_owned(),
-            dependencies: Vec::new(),
-            input_contracts: Vec::new(),
-            output_contracts: Vec::new(),
-            read_scope: Vec::new(),
-            write_scope: Vec::new(),
-            forbidden_scope: Vec::new(),
-            acceptance_criteria: Vec::new(),
-            invalidation_conditions: Vec::new(),
-            status: PlanNodeStatus::Completed,
-            evidence: goal.evidence.clone(),
-            kind: PlanNodeKind::default(),
-            wave: None,
-            assignment: None,
-            parent: None,
-            created_at: stamp,
-            updated_at: stamp,
-        });
-    }
-    Ok(evaluate_goal(goal, &evaluated))
-}
-
 // ──────────────────────────────────────────────────────────────────────────────
 // Texte und Parser
 // ──────────────────────────────────────────────────────────────────────────────
@@ -2583,7 +2523,7 @@ pub(super) async fn execute_work_driver_claim(
                 tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver input rejected");
                 return JobOutcome::Failed { reason };
             }
-            let goals = match open_goal_store(&runtime_root.cwd, &input.goal_id) {
+            let goals = match open_goal_store(&runtime_root.cwd, &input.goal_id, &record) {
                 Ok(goals) => goals,
                 Err(reason) => {
                     tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "work-driver goal store unavailable");
@@ -2984,23 +2924,37 @@ fn project_goals_directory(cwd: &Path) -> Result<PathBuf, String> {
     Ok(harw_home::project::ProjectHome::at(&project).goals_dir())
 }
 
-/// Öffnet den Goal-Store des Projekts unter `cwd`: `goals/<goal_id>`, falls
-/// vorhanden, sonst der Standardbereich (`goals/default`).
-fn open_goal_store(cwd: &Path, goal_id: &str) -> Result<Arc<dyn GoalStore>, String> {
-    let goals_dir = project_goals_directory(cwd)?;
+fn open_goal_store(
+    cwd: &Path,
+    goal_id: &str,
+    record: &harw_job_runtime::StoredJob,
+) -> Result<Arc<dyn GoalStore>, String> {
+    let prepared = has_admitted_launch(record);
+    let root = worker_goal_root(&project_goals_directory(cwd)?, goal_id, prepared);
+    let store =
+        FileGoalStore::new(&root).map_err(|error| format!("goal store unusable: {error}"))?;
+    if prepared && !prepared_goal_is_current(record, &store) {
+        return Err(
+            "The approved goal changed or is unavailable. Stop and review it again.".into(),
+        );
+    }
+    Ok(Arc::new(store))
+}
+
+fn worker_goal_root(goals_dir: &Path, goal_id: &str, prepared: bool) -> PathBuf {
+    // The local TUI always uses the default Goal space. A same-ID dedicated
+    // store must never replace it between approval and claim. Direct and
+    // legacy jobs keep their original dedicated-store lookup.
     let safe_id = !goal_id.is_empty()
         && goal_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
     let dedicated = goals_dir.join(goal_id);
-    let root = if safe_id && dedicated.is_dir() {
+    if !prepared && safe_id && dedicated.is_dir() {
         dedicated
     } else {
         goals_dir.join(crate::DEFAULT_GOAL_SPACE)
-    };
-    let store =
-        FileGoalStore::new(&root).map_err(|error| format!("goal store unusable: {error}"))?;
-    Ok(Arc::new(store))
+    }
 }
 
 enum GoalStoreSource {
@@ -6845,6 +6799,20 @@ mod tests {
     }
 
     #[test]
+    fn prepared_goal_cannot_be_shadowed_by_a_same_id_store() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("goal spaces"))?;
+        let root = temp.path();
+        let shadow = root.join("g-1");
+        std::fs::create_dir(&shadow).map_err(ctx("dedicated goal"))?;
+        assert_eq!(worker_goal_root(root, "g-1", false), shadow);
+        assert_eq!(
+            worker_goal_root(root, "g-1", true),
+            root.join(crate::DEFAULT_GOAL_SPACE)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn plan_only_guard_rereads_a_new_active_goal_binding() -> TestResult {
         let temp = tempfile::tempdir().map_err(ctx("goal store directory"))?;
         let root = temp.path().join("goals");
@@ -7027,15 +6995,14 @@ mod tests {
     }
 
     #[test]
-    fn test_goal_report_counts_evidence_attached_to_the_goal() -> TestResult {
+    fn test_goal_report_counts_evidence_attached_to_the_goal() {
         let cmd = "cargo test -p parser";
         let mut goal = goal(vec![command_criterion("a", cmd)]);
-        let open = goal_report(&goal, None).map_err(TestError::Unexpected)?;
+        let open = goal_report(&goal, None);
         assert_eq!(open.criteria_open, vec![0]);
         goal.evidence.push(evidence(cmd));
-        let met = goal_report(&goal, None).map_err(TestError::Unexpected)?;
+        let met = goal_report(&goal, None);
         assert_eq!(met.criteria_met, vec![0]);
-        Ok(())
     }
 
     #[test]
@@ -7131,13 +7098,13 @@ mod tests {
     /// Review #132: ein verorteter Compilerfehler setzt nur den Besitzer
     /// seines Pfads fort, nicht jeden `Done`-Worker der Welle.
     #[test]
-    fn test_a_located_compile_error_continues_only_its_owner() -> TestResult {
+    fn test_a_located_compile_error_continues_only_its_owner() {
         let cmd = "cargo test --workspace";
         let stderr = "error[E0308]: mismatched types\n  --> src/a/lib.rs:3:5\n\n\
                       error: could not compile `a` (lib) due to 1 previous error\n";
         let report = report_from_run(&failed_command_run(cmd, "", stderr));
         let goal = goal(vec![command_criterion("tests pass", cmd)]);
-        let goal_report = goal_report(&goal, None).map_err(TestError::Unexpected)?;
+        let goal_report = goal_report(&goal, None);
         let done = |id: &str, path: &str| {
             let mut worker = worker_state(id, vec![path.to_owned()]);
             worker.last_result = Some(WorkerResultSummary {
@@ -7182,7 +7149,6 @@ mod tests {
             })
             .collect();
         assert_eq!(driven, vec!["wa"], "{:?}", plan.rationale);
-        Ok(())
     }
 
     #[test]
@@ -7476,7 +7442,7 @@ mod tests {
     }
 
     #[test]
-    fn test_report_from_run_maps_artifact_evidence_the_way_evaluate_goal_reads_it() -> TestResult {
+    fn test_report_from_run_maps_artifact_evidence_the_way_evaluate_goal_reads_it() {
         use harw_plan_bridge::verify_exec::StepReport;
         let mut found = evidence("x");
         found.kind = EvidenceKind::Other;
@@ -7497,9 +7463,8 @@ mod tests {
         assert_eq!(report.failed_steps, 0);
         let mut goal = goal(vec![artifact_criterion("a", "src/a.rs")]);
         goal.evidence = report.evidence;
-        let evaluated = goal_report(&goal, None).map_err(TestError::Unexpected)?;
+        let evaluated = goal_report(&goal, None);
         assert_eq!(evaluated.criteria_met, vec![0]);
-        Ok(())
     }
 
     #[tokio::test]

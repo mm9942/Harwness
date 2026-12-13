@@ -736,7 +736,7 @@ fn resolve_plan_services(
                     detail: format!("cannot open persistent goal store: {error}"),
                 }
             })?;
-        (Arc::new(plan), Arc::new(goal))
+        (Arc::new(plan), Arc::new(goal.with_live_reads()))
     } else {
         (
             Arc::new(InMemoryPlanStore::new()),

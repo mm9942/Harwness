@@ -2865,7 +2865,7 @@ pub(crate) fn build_plan_services(
                 goal_root.display()
             )
         })?;
-        (Arc::new(plan_store), Arc::new(goal_store))
+        (Arc::new(plan_store), Arc::new(goal_store.with_live_reads()))
     } else {
         (
             Arc::new(InMemoryPlanStore::new()),
@@ -3060,7 +3060,8 @@ fn seed_startup_goal(
     let plan_id = plan.id.clone();
     let revision = plan.revision;
     let bind_event = goal_store
-        .apply(
+        .apply_at_revision(
+            Some(set_event.revision),
             GoalAction::BindPlan {
                 plan_id: plan_id.clone(),
                 revision,

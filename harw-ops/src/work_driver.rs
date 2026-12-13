@@ -185,6 +185,13 @@ fn host_owns_launch(ctx: &OpContext, jobs: &JobStore, record: &StoredJob) -> boo
         .is_some_and(|scope| scope.admits(ctx, jobs, record))
 }
 
+/// Only host-prepared records carry a launch pin. Its presence selects
+/// the stricter claim checks and never grants launch authority.
+#[must_use]
+pub fn has_admitted_launch(record: &StoredJob) -> bool {
+    record.input.get(ADMITTED_LAUNCH).is_some()
+}
+
 /// An additional restriction on a previously admitted launch. A match never
 /// grants access by itself. Older jobs still require the normal sidecar checks.
 #[must_use]
@@ -199,7 +206,7 @@ pub fn admitted_launch_matches(record: &StoredJob, current: Option<ContentDigest
 }
 
 fn launch_pin_current(jobs: &JobStore, record: &StoredJob) -> bool {
-    record.input.get(ADMITTED_LAUNCH).is_none()
+    !has_admitted_launch(record)
         || jobs
             .work_driver_launch_digest(&record.job.id)
             .is_ok_and(|digest| admitted_launch_matches(record, digest))
@@ -1920,6 +1927,7 @@ fn proposed_goal_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDr
         Err(error) => return Err(OpError::Execution(error.to_string())),
     }
     if active_run_for_goal(ctx, jobs, goal.id.as_str())?.is_some()
+        || completed_goal_evidence(ctx, jobs, &goals, &goal, plan)?
         || selected
             .as_ref()
             .is_some_and(|plan| !can_pin_graph(ctx, &id, plan))
@@ -1939,6 +1947,149 @@ fn proposed_goal_start(ctx: &OpContext, jobs: &JobStore) -> Result<Option<WorkDr
             "frozen_scope": frozen_scope,
         }),
     }))
+}
+
+// Yield preceding revisions only as long as every history entry agrees
+// with its corresponding piece of evidence in the sealed snapshot.
+fn prior_driver_revisions<'a>(
+    goal: &'a harw_plan::Goal,
+    history: &'a [harw_plan::goal::GoalEvent],
+) -> impl Iterator<Item = u64> + 'a {
+    const DRIVER: &str = "runtime:work-driver";
+    let mut revision = goal.revision;
+    history
+        .iter()
+        .rev()
+        .zip(goal.evidence.iter().rev())
+        .map_while(move |(event, item)| {
+            let harw_plan::goal::GoalAction::AttachEvidence { evidence } = &event.action else {
+                return None;
+            };
+            if event.revision != revision
+                || revision <= 1
+                || event.actor != DRIVER
+                || evidence.actor != DRIVER
+                || item.kind != evidence.kind
+                || item.locator != evidence.locator
+                || item.actor != evidence.actor
+                || item.digest != evidence.digest
+                || item.attached_at != evidence.attached_at
+            {
+                return None;
+            }
+            revision -= 1;
+            Some(revision)
+        })
+}
+
+/// Recheck the approved TUI Goal against the worker's pinned store before
+/// the first effect. The deterministic job ID includes the scope, Goal
+/// revision and Plan binding. Only a resumed claim can already have
+/// attached evidence. The host still checks launch ownership separately.
+#[must_use]
+pub fn prepared_goal_is_current(record: &StoredJob, store: &dyn GoalStore) -> bool {
+    if !has_admitted_launch(record) {
+        return false;
+    }
+    let Ok(input) = WorkDriverJobInput::from_job(record) else {
+        return false;
+    };
+    let goals = ScopedGoalStore::new(store, input.tenant.clone());
+    let Ok(goal) = goals.current() else {
+        return false;
+    };
+    if goal.status != GoalStatus::Active
+        || goal.id.as_str() != input.goal_id
+        || goal
+            .tenant
+            .as_ref()
+            .is_some_and(|tenant| tenant != record.scope.tenant())
+        || goal.plan_id.as_ref().map(|plan| plan.as_str()) != input.plan_id.as_deref()
+        || goal.plan_revision.map(|revision| revision.value()) != input.plan_revision
+    {
+        return false;
+    }
+    let matches = |revision| {
+        scoped_proposal_id(
+            record.scope.tenant(),
+            record.scope.workspace(),
+            &input.goal_id,
+            revision,
+            input.plan_id.as_deref().zip(input.plan_revision),
+        )
+        .is_ok_and(|id| id == record.job.id)
+    };
+    matches(goal.revision)
+        || (record.lease_epoch > 1
+            && goals
+                .history(None)
+                .is_ok_and(|history| prior_driver_revisions(&goal, &history).any(matches)))
+}
+
+// Verification can advance an active Goal by several revisions. Only an
+// exact, successful proposal for that evidence suffix suppresses discovery.
+// The user still decides achievement. Explicit enqueue is unchanged.
+fn completed_goal_evidence(
+    ctx: &OpContext,
+    jobs: &JobStore,
+    goals: &dyn GoalStore,
+    goal: &harw_plan::goal::Goal,
+    plan: Option<(&str, u64)>,
+) -> Result<bool, OpError> {
+    const DRIVER: &str = "runtime:work-driver";
+    if !goal
+        .evidence
+        .last()
+        .is_some_and(|item| item.actor == DRIVER)
+    {
+        return Ok(false);
+    }
+    let history = goals
+        .history(None)
+        .map_err(|error| OpError::Execution(error.to_string()))?;
+    let mut revisions = prior_driver_revisions(goal, &history);
+    let id = loop {
+        let Some(revision) = revisions.next() else {
+            return Ok(false);
+        };
+        let id = proposal_id(ctx.sandbox().workspace(), goal.id.as_str(), revision, plan)?;
+        // Stop at the nearest admission, even if a different attempt before
+        // it also wrote evidence. Never skip past a failure or a foreign job.
+        match jobs.get(&id) {
+            Ok(_) => break id,
+            Err(SessionStoreError::JobNotFound { .. }) => {}
+            Err(error) => return Err(OpError::Execution(error.to_string())),
+        }
+    };
+    let Ok(record) = load_driver_job(ctx, jobs, Some(id.as_str())) else {
+        return Ok(false);
+    };
+    let Some(JobOutcome::Succeeded { result }) = record
+        .completion
+        .as_ref()
+        .map(|completion| &completion.outcome)
+    else {
+        return Ok(false);
+    };
+    let Ok(input) = WorkDriverJobInput::from_job(&record) else {
+        return Ok(false);
+    };
+    let principal = crate::plan::require_principal(ctx)?;
+    Ok(record.job.state == JobState::Completed
+        && matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == principal.id())
+        && input.requested_by == principal.id()
+        && input.tenant.as_ref() == ctx.tenant()
+        && input.goal_id == goal.id.as_str()
+        && input.plan_id.as_deref() == plan.map(|(id, _)| id)
+        && input.plan_revision == plan.map(|(_, revision)| revision)
+        && result["source"] == "work-driver"
+        && result["job_id"] == id.as_str()
+        && result["goal_id"] == goal.id.as_str()
+        && result["goal_revision"] == goal.revision
+        && result
+            .pointer("/proposal/status")
+            .and_then(serde_json::Value::as_str)
+            == Some("achieved"))
 }
 
 fn proposed_plan_start(
@@ -2012,11 +2163,8 @@ pub fn frozen_start_is_current(
     let Ok(args) = serde_json::from_value::<WorkDriverEnqueueArgs>(arguments.clone()) else {
         return false;
     };
-    let Some(scope) = args.frozen_scope else {
-        return false;
-    };
     if let Some(digest) = args.reviewed_plan_digest {
-        let Some(target) = args.plan_target else {
+        let (Some(scope), Some(target)) = (args.frozen_scope, args.plan_target) else {
             return false;
         };
         return target.plan_revision == scope.plan_revision
@@ -2025,6 +2173,8 @@ pub fn frozen_start_is_current(
                 .flatten()
                 .is_some_and(|review| &review.work_id == work_id && review.graph_digest == digest);
     }
+    // An unbound Goal has no frozen graph. Its exact revision and arguments
+    // must still match a proposal the operator can start right now.
     proposed_starts(ctx).is_ok_and(|starts| {
         starts
             .iter()
@@ -2116,12 +2266,25 @@ fn proposal_id(
     revision: u64,
     plan: Option<(&str, u64)>,
 ) -> Result<WorkId, OpError> {
-    let mut bytes = b"harw/work-driver/approved-proposal/v1\0".to_vec();
-    serde_json::to_writer(
-        &mut bytes,
-        &(workspace.tenant(), workspace.workspace(), goal_id, revision, plan),
+    scoped_proposal_id(
+        workspace.tenant(),
+        workspace.workspace(),
+        goal_id,
+        revision,
+        plan,
     )
-    .map_err(|error| OpError::Execution(error.to_string()))?;
+}
+
+fn scoped_proposal_id(
+    tenant: &TenantId,
+    workspace: &harw_types::WorkspaceId,
+    goal_id: &str,
+    revision: u64,
+    plan: Option<(&str, u64)>,
+) -> Result<WorkId, OpError> {
+    let mut bytes = b"harw/work-driver/approved-proposal/v1\0".to_vec();
+    serde_json::to_writer(&mut bytes, &(tenant, workspace, goal_id, revision, plan))
+        .map_err(|error| OpError::Execution(error.to_string()))?;
     Ok(WorkId::from_str(format!(
         "work-driver-{}",
         harw_types::ContentDigest::of(&bytes),
@@ -3303,6 +3466,194 @@ judge_role = "critic"
             expected_baseline
         );
         assert!(!record.input.to_string().contains("private objective"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_exact_success_suppresses_evidence_only_goal_reproposals() -> TestResult {
+        use harw_plan::{Criterion, EvidenceKind, EvidenceRef, FileGoalStore};
+        use harw_session_store::{ClaimRequest, CompleteRequest};
+
+        for (success, reported_revision) in [(true, 3_u64), (false, 3), (true, 2)] {
+            let fx = fixture(true, GoalStatus::Active)?;
+            let root = tempfile::tempdir().map_err(ctx("goals"))?;
+            let open = || -> TestResult<OpContext> {
+                let store = FileGoalStore::new(root.path()).map_err(ctx("goal store"))?;
+                let goals: Arc<dyn GoalStore> = Arc::new(store.with_live_reads());
+                let mut services = ServiceMap::new();
+                services.insert(goals);
+                let plans: Arc<dyn PlanStore> = Arc::new(harw_plan::InMemoryPlanStore::new());
+                services.insert(plans);
+                services.insert(Arc::clone(&fx.jobs));
+                services.insert(PlanToolConfig::enabled_defaults());
+                services.insert(Principal::trusted_ingress(
+                    PrincipalKind::Human,
+                    "human:owner",
+                    IngressSurface::Tui,
+                    PermissionTier::Operator,
+                ));
+                services.insert(Arc::new(WorkDriverCaller {
+                    role: "driver".into(),
+                    spec: spec(),
+                }));
+                Ok(OpContext::new(
+                    SessionId::new(),
+                    TurnId::new(),
+                    fx.ctx.sandbox().clone(),
+                    services,
+                ))
+            };
+            let session = open()?;
+            let mut active = goal(GoalStatus::Active);
+            active.acceptance_criteria.push(Criterion {
+                description: "Proof".into(),
+                verification: vec![VerificationStep::Artifact {
+                    path: "proof.txt".into(),
+                }],
+            });
+            let writer = FileGoalStore::new(root.path()).map_err(ctx("writer"))?;
+            writer
+                .apply(GoalAction::Set { goal: active }, "human:owner")
+                .map_err(ctx("set"))?;
+            let start = proposed_starts(&session)
+                .map_err(ctx("discover"))?
+                .pop()
+                .ok_or(TestError::Missing("goal proposal"))?;
+            assert!(start.arguments["frozen_scope"].is_null());
+            assert!(frozen_start_is_current(
+                &session,
+                &start.id,
+                &start.arguments
+            ));
+            let id = start.id;
+            let output = run_model(&WorkDriverEnqueueOperation, &session, start.arguments)
+                .await
+                .map_err(ctx("admit"))?;
+            assert_eq!(job_id_of(&output)?, id);
+            let claim = fx
+                .jobs
+                .claim(
+                    &id,
+                    &ClaimRequest {
+                        worker_id: "driver".into(),
+                        lease_ttl: SignedDuration::from_secs(60),
+                        now: Timestamp::now(),
+                    },
+                )
+                .map_err(ctx("claim"))?;
+            let mut prepared = fx.jobs.get(&id).map_err(ctx("claimed"))?;
+            assert!(!has_admitted_launch(&prepared));
+            prepared.input[ADMITTED_LAUNCH] = serde_json::json!(ContentDigest::of(b"prepared"));
+            assert!(prepared_goal_is_current(&prepared, &writer));
+            let original_scope = prepared.scope.clone();
+            prepared.scope = JobScope::new(
+                original_scope.tenant().clone(),
+                WorkspaceId::from_str("other-workspace"),
+                original_scope.submitter().clone(),
+            );
+            assert!(!prepared_goal_is_current(&prepared, &writer));
+            prepared.scope = original_scope;
+            for locator in ["proof.txt", "result.txt"] {
+                writer
+                    .apply(
+                        GoalAction::AttachEvidence {
+                            evidence: EvidenceRef {
+                                kind: EvidenceKind::Diff,
+                                locator: locator.into(),
+                                attached_at: OffsetDateTime::UNIX_EPOCH,
+                                actor: "runtime:work-driver".into(),
+                                digest: None,
+                            },
+                        },
+                        "runtime:work-driver",
+                    )
+                    .map_err(ctx("worker evidence"))?;
+            }
+            assert!(
+                proposed_starts(&session)
+                    .map_err(ctx("running"))?
+                    .is_empty()
+            );
+            // The first claim must match exactly. A later claim can recover
+            // from its own evidence writes without a second approval.
+            assert!(!prepared_goal_is_current(&prepared, &writer));
+            prepared.lease_epoch = 2;
+            assert!(prepared_goal_is_current(&prepared, &writer));
+            let outcome = if success {
+                JobOutcome::Succeeded {
+                    result: serde_json::json!({
+                        "source": "work-driver", "job_id": id.as_str(), "goal_id": GOAL,
+                        "goal_revision": reported_revision, "proposal": {"status": "achieved"},
+                    }),
+                }
+            } else {
+                JobOutcome::Failed {
+                    reason: "verification failed".into(),
+                }
+            };
+            fx.jobs
+                .complete(
+                    &id,
+                    &CompleteRequest {
+                        token: claim.token,
+                        completed_at: Timestamp::now(),
+                        outcome,
+                    },
+                )
+                .map_err(ctx("complete"))?;
+            let reopened = open()?;
+            for reader in [&session, &reopened] {
+                let offers = proposed_starts(reader).map_err(ctx("after completion"))?;
+                assert_eq!(offers.is_empty(), success && reported_revision == 3);
+                for command in ["show", "check"] {
+                    let output = crate::goal::GoalOperation
+                        .run(reader, OpInput::command("/goal", vec![command.to_owned()]))
+                        .await
+                        .map_err(ctx("goal command"))?;
+                    let text = output.text;
+                    assert!(text.contains("g-1 [active]"), "{text}");
+                    assert!(text.contains("Revision 3"), "{text}");
+                    assert!(
+                        text.contains("Coverage: 100 % (1 von 1 Kriterien belegt)"),
+                        "{text}"
+                    );
+                }
+            }
+            writer
+                .apply(
+                    GoalAction::Refine {
+                        patch: harw_plan::goal::GoalPatch {
+                            statement: Some("review a different result".into()),
+                            ..Default::default()
+                        },
+                    },
+                    "human:owner",
+                )
+                .map_err(ctx("edit"))?;
+            assert!(!prepared_goal_is_current(&prepared, &writer));
+            let revised = proposed_starts(&session)
+                .map_err(ctx("revised"))?
+                .pop()
+                .ok_or(TestError::Missing("revised goal"))?;
+            assert_ne!(revised.id, id);
+            assert_eq!(revised.arguments["expected_goal_revision"], 4);
+            writer
+                .apply(
+                    GoalAction::AddCriterion {
+                        criterion: Criterion {
+                            description: "Additional requirement".into(),
+                            verification: Vec::new(),
+                        },
+                    },
+                    "human:owner",
+                )
+                .map_err(ctx("edited during approval"))?;
+            assert!(!frozen_start_is_current(
+                &session,
+                &revised.id,
+                &revised.arguments,
+            ));
+        }
         Ok(())
     }
 

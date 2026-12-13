@@ -3,7 +3,7 @@
 //! # Verantwortung
 //! Solange ein Goal aktiv ist, steht in der Statuszeile eine feste, farbig
 //! hervorgehobene Marke „◎ Goal: <Titel> · 2/5“ (Fortschritt aus dem
-//! gebundenen Plan, ohne Plan nur der Titel). Ist ein Schritt blockiert,
+//! gebundenen Plan, sonst belegte Zielkriterien). Ist ein Schritt blockiert,
 //! erscheint sie in Warnfarbe mit „⚠ blockiert“. Bei schmalem Terminal wird
 //! der Titel gekürzt.
 //!
@@ -14,7 +14,7 @@
 //! # Aktualisierung
 //! Die `ChatApp` ruft [`GoalTracker::poll`] im Spinner- bzw. Leerlauf-Takt
 //! (`drain_agent_events`); höchstens einmal je [`GOAL_POLL_INTERVAL`] werden
-//! Goal- und Plan-Store gelesen (beides RAM-Caches der Stores). Damit folgt
+//! Goal- und Plan-Store gelesen. Damit folgt
 //! die Marke jeder Änderung — auch aus `/goal`, `/plan`, dem `plan`-Werkzeug
 //! oder Jobs — ohne eigenes Ereignis und ohne Neuaufbau.
 //!
@@ -43,7 +43,7 @@ const TITLE_MAX_COLUMNS: usize = 40;
 pub(crate) struct GoalMarker {
     /// Kurzer Titel (Goal-Statement, sonst ID).
     pub(crate) title: String,
-    /// `(erledigt, gesamt)` des gebundenen Plans, falls vorhanden.
+    /// Plan steps or directly evidenced criteria for a planless goal.
     pub(crate) progress: Option<(usize, usize)>,
     /// Mindestens ein Schritt blockiert.
     pub(crate) blocked: bool,
@@ -75,6 +75,8 @@ pub(crate) struct GoalSnapshot {
     pub(crate) steps: Vec<StepState>,
     /// `(erledigt, gesamt)`, falls ein Plan gebunden ist.
     pub(crate) progress: Option<(usize, usize)>,
+    /// Separate from plan steps so verification cannot emit a step or achievement event.
+    direct_coverage: Option<(usize, usize)>,
     /// Mindestens ein Schritt blockiert.
     pub(crate) blocked: bool,
 }
@@ -111,6 +113,13 @@ impl GoalSnapshot {
             status: goal.status,
             steps,
             progress: plan.map(plan_progress),
+            direct_coverage: (goal.plan_id.is_none()
+                && !goal.evidence.is_empty()
+                && !goal.acceptance_criteria.is_empty())
+            .then(|| {
+                let report = harw_plan::goal::evaluate_goal_with_evidence(goal, None);
+                (report.criteria_met.len(), goal.acceptance_criteria.len())
+            }),
             blocked: plan.is_some_and(has_blocked_step),
         }
     }
@@ -150,7 +159,7 @@ impl GoalSnapshot {
     fn marker(&self) -> Option<GoalMarker> {
         self.is_open().then(|| GoalMarker {
             title: self.title(),
-            progress: self.progress,
+            progress: self.progress.or(self.direct_coverage),
             blocked: self.blocked || self.status == GoalStatus::Blocked,
         })
     }
@@ -535,6 +544,63 @@ mod tests {
             achieved,
             vec!["◎ Goal achieved: Secret-Key 0600".to_owned()]
         );
+    }
+
+    #[test]
+    fn detached_evidence_refreshes_planless_marker_without_implying_achievement()
+    -> crate::test_support::TestResult {
+        use crate::test_support::ctx;
+        use harw_plan::goal::GoalAction;
+        use harw_plan::{
+            Criterion, EvidenceKind, EvidenceRef, FileGoalStore, InMemoryPlanStore,
+            VerificationStep,
+        };
+        let dir = tempfile::tempdir().map_err(ctx("goals"))?;
+        let writer = FileGoalStore::new(dir.path()).map_err(ctx("writer"))?;
+        let mut active = goal(GoalStatus::Active);
+        active.plan_id = None;
+        active.acceptance_criteria.push(Criterion {
+            description: "Proof".into(),
+            verification: vec![VerificationStep::Artifact {
+                path: "proof.txt".into(),
+            }],
+        });
+        writer
+            .apply(GoalAction::Set { goal: active }, "human:owner")
+            .map_err(ctx("set"))?;
+        let session = FileGoalStore::new(dir.path())
+            .map_err(ctx("reader"))?
+            .with_live_reads();
+        let plans = InMemoryPlanStore::new();
+        let now = Instant::now();
+        let mut tracker = GoalTracker::default();
+        assert_eq!(tracker.poll(&plans, &session, now), Some(Vec::new()));
+        writer
+            .apply(
+                GoalAction::AttachEvidence {
+                    evidence: EvidenceRef {
+                        kind: EvidenceKind::Diff,
+                        locator: "proof.txt".into(),
+                        attached_at: OffsetDateTime::UNIX_EPOCH,
+                        actor: "runtime:work-driver".into(),
+                        digest: None,
+                    },
+                },
+                "runtime:work-driver",
+            )
+            .map_err(ctx("evidence"))?;
+        assert_eq!(
+            tracker.poll(&plans, &session, now + GOAL_POLL_INTERVAL),
+            Some(Vec::new())
+        );
+        assert!(text(&status_spans(tracker.marker(), Theme::Dark, 120)).contains("1/1"));
+        let reopened = FileGoalStore::new(dir.path())
+            .map_err(ctx("reopen"))?
+            .with_live_reads();
+        let mut fresh = GoalTracker::default();
+        assert_eq!(fresh.poll(&plans, &reopened, now), Some(Vec::new()));
+        assert_eq!(fresh.marker(), tracker.marker());
+        Ok(())
     }
 
     #[test]
