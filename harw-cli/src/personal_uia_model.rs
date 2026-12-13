@@ -16,6 +16,14 @@ use crate::{
     personal_uia_provision::{INVALID_CONFIRMATION, STORAGE_ERROR},
 };
 
+const HISTORY_NOTICE: &str = concat!(
+    "Das Speichern der Modellroute überträgt keinen Gesprächsverlauf. ",
+    "Bei späteren Nachrichten kann der ausgewählte Anbieter Teile des bisherigen Gesprächs ",
+    "erhalten. Dazu gehören frühere Antworten, die Fakten oder Ergebnisberichte wiedergeben, ",
+    "auch nach Widerruf der Freigabe. Für /recall auf der neuen Modellroute ist eine neue ",
+    "Freigabe erforderlich.",
+);
+
 /// Preview or persist the exact model metadata for the provisioned UIA.
 pub(crate) fn run(
     global: &GlobalArgs,
@@ -44,7 +52,8 @@ pub(crate) fn run(
     let target = runtime.block_on(Target::open(&home, &device, instance))?;
     let current = target.record();
     let next = next_record(current, &desired).map_err(|error| error.to_string())?;
-    let token = confirmation(&target, &desired)?;
+    let history_notice = next.is_some().then_some(HISTORY_NOTICE);
+    let token = confirmation(&target, &desired, history_notice)?;
     let state = match confirm {
         Some(confirmed) if confirmed == token.as_str() => {
             target
@@ -81,6 +90,7 @@ pub(crate) fn run(
         previous_route: current.model_route.as_ref(),
         selected_route: &desired,
         runtime_verified: false,
+        history_notice,
         confirmation: confirm.is_none().then_some(token.as_str()),
     };
     let json = serde_json::to_value(&report)
@@ -114,10 +124,14 @@ fn next_record(
     Ok(Some(next))
 }
 
-fn confirmation(target: &Target, route: &PersonalUiaModelRoute) -> Result<String, String> {
+fn confirmation(
+    target: &Target,
+    route: &PersonalUiaModelRoute,
+    history_notice: Option<&str>,
+) -> Result<String, String> {
     let member = target.member();
     let exact = serde_json::to_vec(&(
-        "harw.personal-uia.configure-model/v1",
+        "harw.personal-uia.configure-model/v2",
         target.profile_name(),
         target.directory_identity().map_err(|_| STORAGE_ERROR)?,
         &member.device,
@@ -126,6 +140,7 @@ fn confirmation(target: &Target, route: &PersonalUiaModelRoute) -> Result<String
         member.issued_revision,
         target.record(),
         route,
+        history_notice,
     ))
     .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
     Ok(ContentDigest::of(&exact).to_string())
@@ -148,6 +163,8 @@ struct Report<'a> {
     selected_route: &'a PersonalUiaModelRoute,
     runtime_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    history_notice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     confirmation: Option<&'a str>,
 }
 
@@ -163,6 +180,9 @@ impl Report<'_> {
                 )
             },
         );
+        let notice = self
+            .history_notice
+            .map_or_else(String::new, |text| format!("{text}\n"));
         let action = match self.confirmation {
             Some(token) => format!("Bestätigung für --confirm: {token}"),
             None if self.state == "applied" => {
@@ -172,7 +192,7 @@ impl Report<'_> {
             None => "Modellroute bereits gespeichert.".to_owned(),
         };
         format!(
-            "Personal UIA · Modellroute\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {}\nDefinition: {} (Revision {}, {})\nKonfigurationsrevision: {} → {}\nBisher: {old}\nAuswahl: {} / {}\n{action}\nVerfügbarkeit und Berechtigungen prüft der Laufzeitdienst.",
+            "Personal UIA · Modellroute\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {}\nDefinition: {} (Revision {}, {})\nKonfigurationsrevision: {} → {}\nBisher: {old}\nAuswahl: {} / {}\n{notice}{action}\nVerfügbarkeit und Berechtigungen prüft der Laufzeitdienst.",
             self.profile.escape_default(),
             self.coordinator.escape_default(),
             self.instance_id.escape_default(),
@@ -206,6 +226,39 @@ mod tests {
         assert!(model_route(" my-provider", "Model").is_err());
         assert!(model_route("my-provider", "Model\u{202e}").is_err());
         assert!(model_route("my-provider", &"m".repeat(257)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn model_change_preview_explains_prior_replies_before_confirmation() -> TestResult {
+        let old = model_route("original-provider", "first").map_err(ctx("old route"))?;
+        let new = model_route("selected-provider", "second").map_err(ctx("new route"))?;
+        let report = Report {
+            version: 1,
+            state: "preview",
+            profile: "profile",
+            coordinator: "coordinator",
+            instance_id: "assistant",
+            owner_device: "phone",
+            definition_id: "fixture.agent.personal@1",
+            definition_revision: NonZeroU64::MIN,
+            definition_digest: ContentDigest::of(b"fixture definition"),
+            expected_config_revision: NonZeroU64::MIN,
+            resulting_config_revision: some_or(NonZeroU64::new(2), "next revision")?,
+            previous_route: Some(&old),
+            selected_route: &new,
+            runtime_verified: false,
+            history_notice: Some(HISTORY_NOTICE),
+            confirmation: Some("review-token"),
+        };
+        let text = report.text();
+        let (preview, _) = some_or(text.split_once("Bestätigung für --confirm"), "preview")?;
+        assert!(preview.contains("überträgt keinen Gesprächsverlauf"));
+        assert!(preview.contains("frühere Antworten, die Fakten oder Ergebnisberichte"));
+        assert!(preview.contains("auch nach Widerruf der Freigabe"));
+        assert!(preview.contains("/recall auf der neuen Modellroute ist eine neue Freigabe"));
+        let json = serde_json::to_value(&report).map_err(ctx("review report"))?;
+        assert_eq!(json["history_notice"], HISTORY_NOTICE);
         Ok(())
     }
 
