@@ -4,7 +4,7 @@ Use this procedure on a disposable Linux gateway and tenant with synthetic data.
 
 ## Prerequisites
 
-- Use the same Linux Harw build with Onion support for owner commands, Gateway and worker. Use two Android builds with Personal UIA selection, work reference export and activity import. Both devices connect to the same pinned Client Onion in the staging profile.
+- Use the same Linux Harw build with Onion support for owner commands, Gateway and worker. Use builds that support Personal UIA discovery on the gateway and both Android devices. The Android builds also need work reference export and activity import. Both devices connect to the same pinned Client Onion in the staging profile.
 - Run the owner commands as the account that owns the private gateway state. Set `STAGE_HOME` to the absolute path of the dedicated, already configured Harw home. Use the same active profile in both shells and the detached child. Clear an unrelated `HARW_PROFILE` override before starting. The global configuration needs `[session_listener]` with `enabled = true`, `onion = true`, `onion_only = true` and the staging `node_id`. The staging AuthHub must already serve that exact node's identity. The active profile needs an installed UIA definition with a valid display name. Provisioning also expects the existing, private gateway state and enrollment registry. On a fresh staging profile complete gateway and device enrollment before this walkthrough. Set `DEFINITION`, `PROVIDER` and `MODEL` to exact installed IDs. Use a configured HTTP inference route supported by Personal UIA recall and an existing staging provider credential through the configured secret resolver. Both the gateway and the detached worker must be able to resolve the same approved provider, model, destination and staging credential under that profile.
 - Enroll and verify both device pins independently. Set `PHONE_A` to the originating Android device ID and `PHONE_B` to the second device ID. Inspect each using `harw --home "$STAGE_HOME" admin membership inspect --device "$PHONE_A"` and the corresponding command for B. Issue both bindings in the disposable tenant using the first binding's opaque `--user` on the second. A needs the gateway's underlying steering permission as well as a Personal UIA SendMessage grant. Keep B read-only with a separate activity grant. Follow the [membership procedure](../../setup/cloud-device-membership.md).
 - Use the ordinary local writer root under the active profile. A private writer marker denies this staging workflow. The confirmed submit invokes one detached child of the same installed binary. The gateway and a generic service worker never infer permission from a matching job name. No additional MCP listener is required.
@@ -36,41 +36,79 @@ review_from() {
     h "$@" --confirm "$confirmation" < "$input"
 }
 review() { review_from /dev/null "$@"; }
+```
 
+### Select an installed definition
+
+```bash
 h uia list
 harw --home "$STAGE_HOME" provider list
 harw --home "$STAGE_HOME" model list
+```
+
+Check the [CLI inventory](../../cli.md#personal-uia-harw-uia) for the gateway's Harw home and active profile. Set `DEFINITION` to the exact `definition_id` of a row with a valid `display_name`. A project-only definition is outside this inventory. `selected_for_profile` marks the local default, and any eligible installed UIA can be provisioned. No definition file goes to either phone.
+
+For this fresh staging run, review the owner, tenant, coordinator, device, definition and digest in the preview. Provisioning creates a new canonical conversation and no device grants. Save the returned instance ID. For an existing instance, set `INSTANCE` to its ID and skip the next block. A gateway profile supports up to eight instances for the same issuer, tenant and user. Use `--instance` to distinguish them even if names match.
+
+```bash
 review uia provision-personal --device "$PHONE_A" --definition "$DEFINITION" > "$RUN/instance.json"
-INSTANCE=$(jq -er 'select(.state == "provisioned") | .instance_id | strings | select(length > 0)' "$RUN/instance.json")
+INSTANCE=$(jq -er 'select(.state == "provisioned" and .device_grant_created == false) | .instance_id | strings | select(length > 0)' "$RUN/instance.json")
+```
+
+Review the exact route before confirming. The model command stores metadata with `runtime_verified: false`.
+
+```bash
 review uia configure-personal-model --device "$PHONE_A" --instance "$INSTANCE" \
     --provider-id "$PROVIDER" --model-id "$MODEL"
 ```
 
-In a second terminal, set the same `STAGE_HOME` and use the same active profile. If the staging gateway was already running during provisioning, stop it before starting this command.
+In a second terminal, set the same `STAGE_HOME` and active profile. If the staging gateway was already running, stop it before starting this command so it mounts the current instance and route.
 
 ```bash
 harw --home "$STAGE_HOME" gateway
 ```
 
-Wait for the intended Client Onion listener and Personal UIA mount. The grant operations below require the profile's durable coordinator epoch. Check the pinned connections first. Provisioning creates no device grants. Open the authorized views only after confirming the two grants below and exporting their references.
+### Verify device access independently
+
+Wait for the intended Client Onion listener and Personal UIA mount. The history, send and activity grants below require the profile's durable coordinator epoch. Check both pinned connections. On each phone open **Personal UIA** (**Persönliche UIA**) from either home tab. Before granting access, verify that the newly provisioned instance is absent from the live list under **On the server** (**Auf dem Server**).
 
 ```bash
 SEND_EXPIRES=$(date -u -d '2 hours' +%FT%TZ)
 review uia grant-personal --device "$PHONE_A" --instance "$INSTANCE" \
     --expires-at "$SEND_EXPIRES" --read-conversation --send-messages
+```
+
+Reopen the chooser on both devices. Only A should see the new instance. Next review the independent grant for B. Each grant includes `Discover` and replaces the previous permission set for that device and instance.
+
+```bash
 review uia grant-personal --device "$PHONE_B" --instance "$INSTANCE" \
     --expires-at "$SEND_EXPIRES" --read-conversation --observe-activity
 h uia capabilities --device "$PHONE_A" --instance "$INSTANCE" --purpose converse
 ```
 
-Provisioning allocates a fresh instance and canonical session. The model command stores the approved route. Keep the staging gateway running through the Android export and submission so its epoch stays current. `uia list` inventories installed definitions. `uia capabilities --purpose converse` describes the configured conversation surface. Neither command enumerates authorized remote instances or verifies that the provider answered.
+### Choose on Android without importing a file
+
+Exercise **Personal UIA** from both home tabs. If a saved message receipt needs verification, recover its status before changing server selections. Keep the staging gateway running through the later work reference export and submission so its epoch stays current.
+
+- **On this device** (**Auf diesem Gerät**) lists definitions installed on this phone. With no chat or draft open, tap a local definition. Verify that a new, unsent local draft has that UIA selected, even when starting from the server tab. Check that no message was sent. Leave the draft and return to the chooser.
+- **On the server** (**Auf dem Server**) lists mounted personal instances available to this device. On each phone tap the intended row to verify it again with the pinned gateway. Verify the same approved name and conversation on both devices. Each device authenticates independently. The issuer, tenant, user, instance, coordinator pin and epoch determine the selected scope.
+- On A choose **Open conversation for writing** and send a plain test message. If the outcome is uncertain, use **Check message status** before sending anything again. Use **Read latest messages** on both devices to confirm the same user message and reply. Verify that B cannot write.
+
+### Diagnose a missing server choice
+
+| Observation | Operator check |
+|---|---|
+| The definition appears only in `uia list` | Confirm the owner provisioned an instance for this definition and the gateway mounted it. For a single matching instance, `h uia capabilities --device "$PHONE_A" --purpose converse` reports `.instance.instance_id`. For several, pass `--instance` with the saved provisioning ID. |
+| Server choices are unavailable | Check that the selected profile is online over the pinned Client Onion, both builds support `assistant.discovery.v1` and the gateway started with Personal UIA mounted. An unavailable lookup gives no evidence that the authorized list is empty. |
+| A fresh lookup succeeds but the expected row is missing | Recheck the device's current membership, tenant, user and pin, the exact instance, grant expiry and revocation. Check that the mounted definition still matches the approved digest and has a safe display name. A renewed grant needs a fresh review with all intended permissions. |
+| A row appears offline or cannot open for writing | Check `configured_conversation` in the capabilities output, the approved route, provider credentials and the current gateway mount. A visible row proves discovery only. Check history and send grants and the device's gateway permissions separately. |
+
+For optional diagnostics or a legacy SDK selector, the owner can verify a current discovery grant against the exact device binding and export the reference privately. An export cannot verify the phone’s live connection or a provider response. Skip both exports for the Android picker. Work and job references in the following sections serve separate purposes.
 
 ```bash
 h uia export-personal-reference --device "$PHONE_A" --instance "$INSTANCE" > "$RUN/uia-a.json"
 h uia export-personal-reference --device "$PHONE_B" --instance "$INSTANCE" > "$RUN/uia-b.json"
 ```
-
-On each Android device open the **Personal UIA** shortcut on the pinned Onion profile and use **Choose personal UIA reference** with its reference file. Verify the same installed name and conversation on both devices. A uses **Open conversation for writing** and sends a plain test message. Use **Read latest messages** to confirm the reply on both devices. If A sees an uncertain outcome, use **Check message status** before sending anything again. B has no send authority. Reference files are selectors. Each client must authenticate and present its own current grant. The issuer, tenant, user, instance, coordinator pin and epoch determine the selected scope.
 
 ## Recall one fact and export a work origin
 
@@ -231,7 +269,7 @@ Expect `.state == "pending_admission"`, `.pending.work_id` equal to the preview 
 - Record the planned and admitted Work IDs, the unchanged workspace fixture, the recovered status revision and final attempt/checkpoint, B's authenticated status projection, and the explicit result disclosure revision. Keep the provider assertions for ordinary chat, named recall and approved result disclosure with the same run. Keep released APK or live deployment evidence separate.
 - Use a copy of the spec with a different objective, an untrusted workspace, a stale confirmation or a source from another device or instance. Submit must refuse the changed request and leave the original occurrence unchanged. A missing or mismatched trigger/Work ID pair must yield no observation or result disclosure.
 - B's activity observation is independent of send rights. An ungranted device or selection must fail even with a copy of the reference. Try a synthetically unknown fact before testing revocation. Confirm the recall refusal without provider dispatch. A previously recorded answer may still be read under existing conversation rights.
-- After checking the result, run `review uia memory --device "$PHONE_A" --instance "$INSTANCE" revoke --fact staging-result`, then repeat that explicit recall on A. Check that B can still read A's previously committed reply with its current conversation grant. Run `review uia revoke-personal --device "$PHONE_B" --instance "$INSTANCE"` to verify B's later status lookup is denied. Expiration also ends the relevant grant. Neither revocation rolls back replies already committed to the conversation. Restart the gateway again and freshly verify the same pinned selection on A. Repeat the revoked recall on A and attempt to check the original work on B. Both must still fail.
+- After checking the result, run `review uia memory --device "$PHONE_A" --instance "$INSTANCE" revoke --fact staging-result`, then repeat that explicit recall on A. Check that B can still read A's previously committed reply with its current conversation grant. Run `review uia revoke-personal --device "$PHONE_B" --instance "$INSTANCE"` and verify B's later status lookup is denied. Reopen the chooser on each phone. A fresh server list must omit the revoked instance on B while A can still select it under its own current grant. Expiration also ends the relevant grant. Neither revocation rolls back replies already committed to the conversation. Restart the gateway again and freshly verify the same pinned selection on A. Repeat the revoked recall on A and attempt to check the original work on B. Both must still fail.
 
 ## Source fixtures and evidence limits
 
@@ -243,7 +281,7 @@ cargo test --locked --offline -p harw-cli --lib --features onion detached_person
 env -u HARW_PROFILE cargo test --locked --offline -p harw-cli --lib --features onion personal_recall_rechecks_the_exact_fact_before_model_dispatch_without_tor
 ```
 
-These fixtures cover the exact admission ledger, one-use worker ticket and loopback provider bytes. The first worker fixture substitutes a launch function. In `fc9e073f` the [live cycle overlap fixture](../../../harw-cli/src/personal_uia_cycle/launch/end_to_end_tests.rs) exports the SDK receipt of a real conversation turn. It adds CLI disclosure approval after worker completion, an explicit post-restart recall, provider byte checks and a separate read-only history comparison. The [recall fixture](../../../harw-cli/src/session_serve_remote/tests/recall_tests.rs) also exercises separate devices. Both require their own recorded runs and handset acceptance. For Plan or Goal work follow [the separate WorkDriver receipt procedure](../../design/personal-uia-workdriver-observation.md#discuss-a-completion-receipt-after-explicit-review). For an actual detached process, set `HARW_BIN` to the absolute path of the matching Linux CLI built with `onion`. The four ignored Onion fixtures use temporary real Tor publishers and require Tor reachability even when Cargo resolves dependencies offline.
+These fixtures cover the exact admission ledger, one-use worker ticket and loopback provider bytes. The first worker fixture substitutes a launch function. In `fc9e073f` the [live cycle overlap fixture](../../../harw-cli/src/personal_uia_cycle/launch/end_to_end_tests.rs) exports the SDK receipt of a real conversation turn. It adds CLI disclosure approval after worker completion, an explicit post-restart recall, provider byte checks and a separate read-only history comparison. The [recall fixture](../../../harw-cli/src/session_serve_remote/tests/recall_tests.rs) also checks discovery and exact selection on separate devices, an ungranted member and a coordinator restart. Both require their own recorded runs and handset acceptance. For Plan or Goal work follow [the separate WorkDriver receipt procedure](../../design/personal-uia-workdriver-observation.md#discuss-a-completion-receipt-after-explicit-review). For an actual detached process, set `HARW_BIN` to the absolute path of the matching Linux CLI built with `onion`. The four ignored Onion fixtures use temporary real Tor publishers and require Tor reachability even when Cargo resolves dependencies offline.
 
 ```bash
 HARW_DETACHED_TEST_BIN="$HARW_BIN" cargo test --locked --offline -p harw-cli --lib --features onion real_detached_cli_survives_submit_process_exit -- --ignored

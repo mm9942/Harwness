@@ -40,6 +40,10 @@ Configuration
 
 Agents and knowledge
   agent uia-new | list [QUERY] | skills [ARGS…] | plugins [ARGS…]
+  uia list                                      Installed UIA definitions
+  uia provision-personal | configure-personal-model | grant-personal
+      | revoke-personal | export-personal-reference | capabilities
+      | work | memory | persona | cycle-personal | team  (Linux with Onion)
   knowledge index [build [--source docs|knowledge] [--force] | status]
             | memory [ARGS…] | proposals [ARGS…]
             | diary today | diary show … | diary search … | diary agents | diary note
@@ -143,6 +147,36 @@ retain their original language. User/model messages, historical transcript text,
 code, paths, command tokens, provider/model IDs and tool payloads are preserved.
 A language change redraws implemented live interface labels and affects future
 notices; it does not translate completed historical content.
+
+## Personal UIA (`harw uia`)
+
+Run `harw --json uia list` on the server under the gateway account with its
+normal Harw home (`~/.harw` by default) and active profile. Match any `--home`
+and `HARW_PROFILE` overrides. The command reads installed `user-interface`
+definitions from the home and profile layers. Use
+`.definitions[].definition_id` to identify a definition with a safe display
+name. `selected_for_profile` marks the local default. It grants no phone
+access.
+
+The following operations require a Linux build with `onion` and the account
+that owns the gateway state. First verify the [device membership](setup/cloud-device-membership.md).
+Use its device ID for `A` and the provisioned instance ID for `I`.
+Preview each change without `--confirm`, review the exact target and repeat
+the same arguments with `--confirm TOKEN` from that preview. For a grant, keep the
+same absolute expiry when confirming.
+
+| Command after `harw uia` | Effect |
+|---|---|
+| `provision-personal --device A --definition ID` | Create a fresh instance and canonical conversation for that membership. Keep the returned `instance_id` for subsequent commands. Skip this step for an existing instance. |
+| `configure-personal-model --device A --instance I --provider-id P --model-id M` | Record the approved route. Start or restart the gateway to mount the instance and route. |
+| `grant-personal --device A --instance I --expires-at TIME` | Grant discovery to this device until an absolute RFC 3339 timestamp within 24 hours. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
+| `revoke-personal --device A --instance I` | Revoke this device's grant on the selected instance. |
+| `capabilities --device A --instance I --purpose converse` | Read the configured conversation surface. `configured_conversation` reports stored model metadata only. |
+| `export-personal-reference --device A --instance I` | Optionally obtain an exact selector for diagnostics or an SDK client with a current grant. The selector conveys no authority. |
+
+Android discovers authorized instances over the pinned Client Onion connection
+without importing a file. See the [two-device walkthrough](planning/pr180-persistent-uia/v0-walkthrough.md#provision-and-grant-access)
+for the commands, picker checks and [diagnostics](planning/pr180-persistent-uia/v0-walkthrough.md#diagnose-a-missing-server-choice).
 
 ## Provider (`harw provider`)
 
