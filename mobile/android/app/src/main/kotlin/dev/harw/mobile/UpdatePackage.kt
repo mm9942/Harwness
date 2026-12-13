@@ -1,8 +1,10 @@
 package dev.harw.mobile
 
+import java.io.Closeable
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
 import java.security.MessageDigest
 
 private val updateFileName = Regex("[A-Za-z0-9._-]{1,80}\\.apk")
@@ -22,7 +24,9 @@ private fun clearObsoletePackages(directory: File, installed: Int) {
     directory.listFiles()?.forEach { file ->
         val code = cachedPackage.matchEntire(file.name)?.groupValues?.get(1)?.toIntOrNull()
         val partial = file.name.startsWith("harw-") && file.extension == "part"
-        if (file.isFile && (partial || (code != null && code <= installed))) file.delete()
+        if (file.isFile && (partial || (code != null && code <= installed))) {
+            Files.deleteIfExists(file.toPath())
+        }
     }
 }
 
@@ -50,7 +54,10 @@ internal fun verifiedUpdatePackage(
         if (!apk.delete()) return null
     }
     val staging = File.createTempFile("harw-", ".part", directory)
-    try {
+    // A rename or cache eviction can already have removed the temporary path.
+    // Keep an earlier download failure as the primary exception if cleanup also fails.
+    val cleanup = Closeable { Files.deleteIfExists(staging.toPath()) }
+    cleanup.use {
         val matches = open().use { input ->
             staging.outputStream().use { output ->
                 verifyUpdateStream(input, output, info, active, progress)
@@ -58,8 +65,6 @@ internal fun verifiedUpdatePackage(
         }
         if (!matches || !active() || !staging.renameTo(apk)) return null
         return apk
-    } finally {
-        staging.delete()
     }
 }
 

@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import java.io.IOException
+import java.nio.file.Files
 import java.security.MessageDigest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -68,6 +69,33 @@ class UpdatePackageTest {
         var active = true
         assertNull(verifiedUpdatePackage(dir, offer, { active }, { active = false }, installed = 74) { bytes.inputStream() })
         assertTrue(dir.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun cacheEvictionDuringDownloadCannotPublishAnEmptyApk() {
+        val dir = folder.newFolder()
+        val result = verifiedUpdatePackage(dir, offer, { true }, { progress ->
+            if (progress == 1f) Files.delete(dir.listFiles()!!.single().toPath())
+        }, installed = 74) { bytes.inputStream() }
+        assertNull(result)
+        assertTrue(dir.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun cleanupFailureIsReportedWithoutHidingTheDownloadError() {
+        val dir = folder.newFolder()
+        val error = assertThrows(IOException::class.java) {
+            verifiedUpdatePackage(dir, offer, { true }, {}, installed = 74) {
+                val temporary = dir.listFiles()!!.single().toPath()
+                Files.delete(temporary)
+                Files.createDirectory(temporary)
+                Files.createFile(temporary.resolve("unrelated"))
+                throw IOException("offline")
+            }
+        }
+        assertEquals("offline", error.message)
+        assertTrue(error.suppressed.single() is IOException)
+        assertTrue(dir.listFiles()!!.single().resolve("unrelated").isFile)
     }
 
     @Test
