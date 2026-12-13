@@ -246,13 +246,18 @@ internal fun DodScreen(
         connection.dodAnswers.reconcile(scope, actor, receipt)
     }
 
+    fun answerLabel(choice: MobileDodAnswer) = context.getString(dodAnswerLabel(choice))
+
     fun submit(question: MobileDodQuestion, choice: MobileDodAnswer) {
         if (scope == null || actor == null || !current() || !questionCurrent(ready, question.ticket) ||
             !answer.mayAnswer(question.ticket) || checkingAnswer || authorization.busy) return
         val node = state.profile?.serverNodeId ?: return
         val request = MobileDodAnswerRequest(java.util.UUID.randomUUID().toString(), question.ticket, choice)
         confirmationError = null
-        authorization.confirm("$node · ${answerLabel(choice)} · ${question.ticket.findingId}", title = "Confirm DoD triage answer") { error ->
+        authorization.confirm(
+            "$node · ${answerLabel(choice)} · ${question.ticket.findingId}",
+            title = context.getString(dodAnswerConfirmationTitle(choice)),
+        ) { error ->
             if (!current()) return@confirm
             if (error != null) {
                 confirmationError = error
@@ -305,6 +310,7 @@ internal fun DodScreen(
                     filter = inboxFilter,
                     onFilter = { inboxFilter = it },
                     onCheck = { requestId -> preferredReceipt = requestId; refresh++ },
+                    answerLabel = ::answerLabel,
                     onAnswer = ::submit,
                 )
             }
@@ -633,7 +639,7 @@ private fun LazyListScope.operatorInbox(
     confirmationError: String?, receiptRequested: String?, ready: Boolean, after: MobileDodQuestionCursor?,
     onPage: (MobileDodQuestionCursor?) -> Unit, search: String, onSearch: (String) -> Unit,
     filter: DodInboxFilter, onFilter: (DodInboxFilter) -> Unit, onCheck: (String) -> Unit,
-    onAnswer: (MobileDodQuestion, MobileDodAnswer) -> Unit,
+    answerLabel: (MobileDodAnswer) -> String, onAnswer: (MobileDodQuestion, MobileDodAnswer) -> Unit,
 ) {
     val terms = search.split(' ', '\t', '\n').filter(String::isNotBlank)
     fun matches(kind: DodInboxFilter, vararg fields: String?): Boolean =
@@ -667,7 +673,6 @@ private fun LazyListScope.operatorInbox(
             }
         }
         if (!answerSupported) Text("Read only. An independent answer grant is required.")
-        Text("Answers affect triage for this occurrence.")
         confirmationError?.let { Text(it) }
         answer.message?.let { Text(it) }
         answer.receipt?.let { Text(receiptDescription(it)) }
@@ -804,10 +809,15 @@ private fun DodFindingCard(finding: MobileDodFinding) {
 private fun dodTime(unix: Long): String =
     runCatching { java.time.Instant.ofEpochSecond(unix).toString() }.getOrDefault("Unknown")
 
-private fun answerLabel(answer: MobileDodAnswer): String = when (answer) {
-    MobileDodAnswer.ALLOW_CURRENT -> "Allow this occurrence"
-    MobileDodAnswer.TREAT_AS_LOW -> "Treat as low"
-    MobileDodAnswer.TREAT_NORMALLY -> "Triage normally"
+internal fun dodAnswerLabel(answer: MobileDodAnswer): Int = when (answer) {
+    MobileDodAnswer.ALLOW_CURRENT -> R.string.dod_answer_allow
+    MobileDodAnswer.TREAT_AS_LOW -> R.string.dod_answer_low
+    MobileDodAnswer.TREAT_NORMALLY -> R.string.dod_answer_normal
+}
+
+internal fun dodAnswerConfirmationTitle(answer: MobileDodAnswer): Int = when (answer) {
+    MobileDodAnswer.ALLOW_CURRENT, MobileDodAnswer.TREAT_AS_LOW -> R.string.dod_answer_confirm_skip
+    MobileDodAnswer.TREAT_NORMALLY -> R.string.dod_answer_confirm_normal
 }
 
 private fun receiptDescription(receipt: MobileDodAnswerReceipt): String = when (receipt.disposition) {
@@ -825,8 +835,16 @@ private fun DodQuestionCard(question: MobileDodQuestion, enabled: Boolean, onAns
         Text("Finding: ${question.ticket.findingId}")
         Text("Record: ${question.ticket.recordDigest}", style = MaterialTheme.typography.bodySmall)
         Text("Asked: ${dodTime(question.askedUnix)} · expires: ${dodTime(question.expiresUnix)}", style = MaterialTheme.typography.bodySmall)
+        Text(
+            stringResource(
+                R.string.dod_answer_skip_effect,
+                stringResource(dodAnswerLabel(MobileDodAnswer.ALLOW_CURRENT)),
+                stringResource(dodAnswerLabel(MobileDodAnswer.TREAT_AS_LOW)),
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+        )
         MobileDodAnswer.entries.forEach { answer ->
-            TextButton(onClick = { onAnswer(answer) }, enabled = enabled) { Text(answerLabel(answer)) }
+            TextButton(onClick = { onAnswer(answer) }, enabled = enabled) { Text(stringResource(dodAnswerLabel(answer))) }
         }
     }
 }
@@ -835,7 +853,7 @@ private fun DodQuestionCard(question: MobileDodQuestion, enabled: Boolean, onAns
 private fun DodReceiptCard(receipt: MobileDodAnswerReceipt) {
     DodCard {
         Text(receiptDescription(receipt), style = MaterialTheme.typography.titleMedium)
-        Text(answerLabel(receipt.request.answer))
+        Text(stringResource(dodAnswerLabel(receipt.request.answer)))
         Text("Finding: ${receipt.request.ticket.findingId}", style = MaterialTheme.typography.bodySmall)
         Text(dodTime(receipt.acceptedUnix), style = MaterialTheme.typography.bodySmall)
     }

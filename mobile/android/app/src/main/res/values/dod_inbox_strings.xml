@@ -11,4 +11,10 @@
     <string name="dod_inbox_filter_unconfirmed">Unconfirmed</string>
     <string name="dod_inbox_filter_answered">Answered</string>
     <string name="dod_inbox_no_matches">No matching items on this page.</string>
+    <string name="dod_answer_allow">Allow this occurrence</string>
+    <string name="dod_answer_low">Treat as low</string>
+    <string name="dod_answer_normal">Triage normally</string>
+    <string name="dod_answer_confirm_skip">Skip DoD triage for this occurrence?</string>
+    <string name="dod_answer_confirm_normal">Request normal DoD triage?</string>
+    <string name="dod_answer_skip_effect">“%1$s” and “%2$s” skip triage for this occurrence. DoD may skip repeat questions while it recognizes the same unchanged finding. The original finding and its severity stay intact. Neither choice grants network access or creates a permanent exception.</string>
 </resources>

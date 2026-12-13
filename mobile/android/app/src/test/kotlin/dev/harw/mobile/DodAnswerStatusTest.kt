@@ -16,6 +16,16 @@ class DodAnswerStatusTest {
     private val pending = DodAnswerStatus(loaded = true, unresolved = listOf(request), recipient = "actor-a")
 
     @Test
+    fun confirmationShowsDistinctAnswersAndTheActualTriageEffect() {
+        assertEquals(R.string.dod_answer_allow, dodAnswerLabel(MobileDodAnswer.ALLOW_CURRENT))
+        assertEquals(R.string.dod_answer_low, dodAnswerLabel(MobileDodAnswer.TREAT_AS_LOW))
+        assertEquals(R.string.dod_answer_normal, dodAnswerLabel(MobileDodAnswer.TREAT_NORMALLY))
+        assertEquals(R.string.dod_answer_confirm_skip, dodAnswerConfirmationTitle(MobileDodAnswer.ALLOW_CURRENT))
+        assertEquals(R.string.dod_answer_confirm_skip, dodAnswerConfirmationTitle(MobileDodAnswer.TREAT_AS_LOW))
+        assertEquals(R.string.dod_answer_confirm_normal, dodAnswerConfirmationTitle(MobileDodAnswer.TREAT_NORMALLY))
+    }
+
+    @Test
     fun foreignOrUnverifiedActorCannotGetLookupId() {
         assertNull(pending.receiptLookup(null))
         assertNull(pending.receiptLookup("actor-b"))
