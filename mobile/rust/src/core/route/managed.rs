@@ -575,6 +575,11 @@ impl Dialer {
         cancellation: &ConnectCancellation,
         lease: Option<&mut super::DodChannelLease>,
     ) -> Result<Arc<RemoteConnection>, ConnectFailure> {
+        let optional = if channel == ClientChannel::Session {
+            None
+        } else {
+            Some(self.auxiliary_onion_route(anchor)?.lifetime)
+        };
         let lifetime = self.bind_managed(anchor, managed)?;
         let deadline = Instant::now() + budget;
         let operation = async {
@@ -591,7 +596,20 @@ impl Dialer {
                 ).await,
             }
         };
-        on_bound_route(&lifetime, cancellation, deadline, operation).await
+        let acquisition = on_bound_route(&lifetime, cancellation, deadline, operation);
+        let Some(optional) = optional else {
+            return acquisition.await;
+        };
+        tokio::select! {
+            biased;
+            () = optional.retired() => Err(route_retired()),
+            result = acquisition => {
+                if optional.is_retired() {
+                    return Err(route_retired());
+                }
+                result
+            }
+        }
     }
 
 }

@@ -577,7 +577,7 @@ impl MobileCore {
     /// The primary link's reconnect policy is independent of this fence.
     pub fn network_route_changed(&self) {
         #[cfg(feature = "onion")]
-        self.shared.dialer.retire_network_channels();
+        self.shared.dialer.retire_platform_optional_routes();
     }
 
     /// Signals that the platform reports a usable network again.

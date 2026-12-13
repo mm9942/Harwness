@@ -502,6 +502,7 @@ impl ManagedOnionRollover {
         let scope = &enrollment.scope;
         let network = self.connector.network_generation();
         let key = self.channel_key(channel, purpose, &options, &locator, &fence, network)?;
+        let lifetime = key.managed_liveness(&fence);
         if let Some(lease) = lease
             && lease.as_ref().is_none_or(|lease| lease.key() != &key)
         {
@@ -525,7 +526,7 @@ impl ManagedOnionRollover {
                 let node = node.clone();
                 let locator = locator.clone();
                 let options = options.clone();
-                let lifetime = fence.liveness();
+                let lifetime = lifetime.clone();
                 async move {
                     let io = Box::pin(connector.dial_isolated(
                         locator.locator(),
@@ -580,7 +581,7 @@ impl ManagedOnionRollover {
     ) -> Result<ChannelKey> {
         let enrollment = self.store.enrollment();
         let scope = &enrollment.scope;
-        Ok(ChannelKey::client(
+        let key = ChannelKey::client(
             scope.recipient_fingerprint,
             enrollment.peer.clone(),
             scope.transport_fingerprint,
@@ -596,7 +597,11 @@ impl ManagedOnionRollover {
             options,
         )
         .map_err(|_| RolloverError::Invalid)?
-        .for_carrier(fence.clone()))
+        .for_carrier(fence.clone());
+        if channel == ClientChannel::Session {
+            return Ok(key);
+        }
+        Ok(key.with_optional_route(self.connector.channels.optional_route()))
     }
 
     pub(crate) fn retire_visit(

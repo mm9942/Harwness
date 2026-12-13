@@ -167,6 +167,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn platform_optional_retirement_closes_dedicated_io_and_keeps_control_live()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let manager = ChannelManager::<RemoteConnection>::default();
+        let carrier = CarrierFence::default();
+        let cancellation = ConnectCancellation::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let control = manager
+            .network_liveness(manager.network_generation())
+            .ok_or("missing control lifetime")?;
+        let (lease, permit) = manager
+            .reserve_dedicated(&carrier, &cancellation, deadline)
+            .await?;
+        drop(permit);
+        let (transport, mut peer) = tokio::io::duplex(16);
+        let mut transport = FencedStream::new(Box::pin(transport), lease.lifetime.clone(), lease);
+
+        manager.retire_managed_optional_routes();
+
+        let mut input = [0; 1];
+        assert_eq!(timeout_at(deadline, peer.read(&mut input)).await??, 0);
+        assert_eq!(
+            transport.write_all(b"late").await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert!(!control.is_retired());
+        assert!(!carrier.liveness().is_retired());
+        let (next, _permit) = manager
+            .reserve_dedicated(&carrier, &cancellation, deadline)
+            .await?;
+        assert!(!next.lifetime.is_retired());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn network_advance_closes_unregistered_control_io()
     -> Result<(), Box<dyn std::error::Error>> {
         let manager = ChannelManager::<RemoteConnection>::default();

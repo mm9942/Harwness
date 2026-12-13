@@ -41,6 +41,8 @@ pub struct ChannelKey {
     network_generation: NonZeroU64,
     #[cfg(feature = "onion")]
     carrier: Option<CarrierFence>,
+    #[cfg(feature = "onion")]
+    optional_route: Option<CarrierFence>,
 }
 
 /// Trusted application scope for one physical client channel.
@@ -135,6 +137,8 @@ impl ChannelKey {
             network_generation,
             #[cfg(feature = "onion")]
             carrier: None,
+            #[cfg(feature = "onion")]
+            optional_route: None,
         })
     }
 
@@ -144,12 +148,29 @@ impl ChannelKey {
         self
     }
 
+    #[cfg(feature = "onion")]
+    pub(crate) fn with_optional_route(mut self, optional_route: CarrierFence) -> Self {
+        self.optional_route = Some(optional_route);
+        self
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn managed_liveness(&self, carrier: &CarrierFence) -> crate::ChannelLiveness {
+        crate::ChannelLiveness::new(
+            carrier.0.as_ref().clone(),
+            self.optional_route
+                .as_ref()
+                .map(|route| route.0.as_ref().clone()),
+        )
+    }
+
     fn retired(&self) -> bool {
         #[cfg(feature = "onion")]
         if self
             .carrier
-            .as_ref()
-            .is_some_and(|carrier| carrier.0.is_cancelled())
+            .iter()
+            .chain(&self.optional_route)
+            .any(|fence| fence.0.is_cancelled())
         {
             return true;
         }
@@ -303,6 +324,8 @@ struct State<T: ReusableChannel> {
     entries: HashMap<ChannelKey, Entry<T>>,
     #[cfg(feature = "onion")]
     network_fence: ConnectCancellation,
+    #[cfg(feature = "onion")]
+    optional_route: CarrierFence,
     #[cfg(all(
         feature = "onion",
         any(feature = "terminal", feature = "operator-command")
@@ -443,6 +466,8 @@ impl<T: ReusableChannel> ChannelManager<T> {
                 entries: HashMap::new(),
                 #[cfg(feature = "onion")]
                 network_fence: ConnectCancellation::new(),
+                #[cfg(feature = "onion")]
+                optional_route: CarrierFence::default(),
                 #[cfg(all(
                     feature = "onion",
                     any(feature = "terminal", feature = "operator-command")
@@ -482,13 +507,39 @@ impl<T: ReusableChannel> ChannelManager<T> {
             }
             state.network = generation;
             #[cfg(feature = "onion")]
-            std::mem::replace(&mut state.network_fence, ConnectCancellation::new()).cancel();
+            {
+                std::mem::replace(&mut state.network_fence, ConnectCancellation::new()).cancel();
+                std::mem::take(&mut state.optional_route).0.cancel();
+            }
             std::mem::take(&mut state.entries)
         };
         for entry in entries.into_values() {
             entry.retire();
         }
         Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn optional_route(&self) -> CarrierFence {
+        self.0.lock().optional_route.clone()
+    }
+
+    /// Retire managed optional I/O after a platform route change. The Session
+    /// socket and signed rollover control retain their own live route.
+    #[cfg(feature = "onion")]
+    pub fn retire_managed_optional_routes(&self) {
+        let entries = {
+            let mut state = self.0.lock();
+            std::mem::take(&mut state.optional_route).0.cancel();
+            state
+                .entries
+                .extract_if(|key, _| key.optional_route.is_some())
+                .map(|(_, entry)| entry)
+                .collect::<Vec<_>>()
+        };
+        for entry in entries {
+            entry.retire();
+        }
     }
 
     /// Own a key whose purpose cannot be owned by another concurrent caller.
@@ -543,7 +594,7 @@ impl<T: ReusableChannel> ChannelManager<T> {
             (
                 state.network,
                 crate::ChannelLiveness::new(
-                    state.network_fence.clone(),
+                    state.optional_route.0.as_ref().clone(),
                     Some(carrier.0.as_ref().clone()),
                 ),
             )
@@ -1456,6 +1507,80 @@ mod tests {
         assert!(Arc::ptr_eq(&untouched, &again));
         assert!(untouched.ended().is_none());
         assert_eq!(manager.network_generation(), network);
+        Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    #[tokio::test]
+    async fn platform_change_retires_managed_optional_io_and_keeps_chat() -> TestResult {
+        let manager = ChannelManager::<TestConnection>::default();
+        let network = manager.network_generation();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let cancellation = ConnectCancellation::new();
+        let carrier = CarrierFence::default();
+        let before = manager.optional_route();
+        let chat = key(ClientChannel::Session, network)?.for_carrier(carrier.clone());
+        let files = key(ClientChannel::Files, network)?.for_carrier(carrier.clone());
+        let old_files = files.clone().with_optional_route(before.clone());
+        let dod = key(ClientChannel::Dod, network)?
+            .for_carrier(carrier.clone())
+            .with_optional_route(before);
+        let open = |_| async { Ok(TestConnection::default()) };
+        let primary = manager
+            .acquire(chat.clone(), deadline, &cancellation, open)
+            .await?;
+        let held = manager
+            .acquire(old_files.clone(), deadline, &cancellation, open)
+            .await?;
+        let lifetime = old_files.managed_liveness(&carrier);
+        let started = Arc::new(Notify::new());
+
+        let acquiring = manager.acquire(dod, deadline, &cancellation, {
+            let started = Arc::clone(&started);
+            move |_| {
+                started.notify_one();
+                std::future::pending()
+            }
+        });
+        let (pending, changed) = tokio::join!(acquiring, async {
+            tokio::time::timeout_at(deadline, started.notified()).await?;
+            manager.retire_managed_optional_routes();
+            Ok::<_, tokio::time::error::Elapsed>(())
+        });
+        changed?;
+        assert_eq!(pending.unwrap_err().kind(), ConnectFailureKind::Cancelled);
+        assert!(lifetime.is_retired());
+        assert!(held.ended().is_some());
+        assert!(!carrier.liveness().is_retired());
+        assert_eq!(manager.network_generation(), network);
+        assert!(
+            manager
+                .network_liveness(network)
+                .is_some_and(|route| !route.is_retired())
+        );
+
+        let same_chat = manager
+            .acquire(chat, deadline, &cancellation, |_| async {
+                panic!("a platform switch must leave primary Chat alive")
+            })
+            .await?;
+        assert!(Arc::ptr_eq(&primary, &same_chat));
+        let refused = manager
+            .acquire(old_files, deadline, &cancellation, |_| async {
+                panic!("the retired optional generation must not dial again")
+            })
+            .await;
+        assert_eq!(refused.unwrap_err().kind(), ConnectFailureKind::Cancelled);
+        let fresh = files.with_optional_route(manager.optional_route());
+        let fresh_lifetime = fresh.managed_liveness(&carrier);
+        let next = manager
+            .acquire(fresh, deadline, &cancellation, open)
+            .await?;
+        assert!(!Arc::ptr_eq(&held, &next));
+        assert!(!fresh_lifetime.is_retired());
+        manager.retire_carrier(&carrier);
+        assert!(fresh_lifetime.is_retired());
+        assert!(primary.ended().is_some());
         Ok(())
     }
 }

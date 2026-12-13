@@ -75,6 +75,16 @@ import uniffi.harw_mobile_ffi.validateFleetWorkerSessionProfile
 
 internal enum class NetworkSignal { None, Nudge, Restart }
 
+internal class DefaultNetworkTracker<T : Any> {
+    private var current: T? = null
+
+    fun changed(network: T): Boolean {
+        val previous = current
+        current = network
+        return previous != null && previous != network
+    }
+}
+
 internal fun networkSignal(phase: ConnectionPhase, stopping: Boolean, forgetting: Boolean, hasProfile: Boolean): NetworkSignal {
     if (stopping || forgetting || !hasProfile) return NetworkSignal.None
     return when (phase) {
@@ -3398,11 +3408,13 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (networkCallback != null) return
         val manager = connectivity ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
+            private val networks = DefaultNetworkTracker<Network>()
+
             override fun onAvailable(network: Network) {
                 val owner = this
                 scope.launch {
                     if (networkCallback !== owner) return@launch
-                    core?.networkRouteChanged()
+                    if (networks.changed(network)) core?.networkRouteChanged()
                     networkAvailable()
                 }
             }

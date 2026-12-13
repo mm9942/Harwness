@@ -169,6 +169,13 @@ impl Dialer {
     }
 
     #[cfg(feature = "onion")]
+    pub(super) fn retire_platform_optional_routes(&self) {
+        self.retire_network_channels();
+        #[cfg(all(unix, feature = "android-vpn"))]
+        self.inner.managed_channels.retire_managed_optional_routes();
+    }
+
+    #[cfg(feature = "onion")]
     fn advance_network(&self, epoch: &mut ChannelEpoch) {
         epoch.network.cancel();
         if let Some(next) = self.inner.channels.network_generation().checked_add(1)
