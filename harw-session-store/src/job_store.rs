@@ -383,6 +383,36 @@ impl JobStore {
                 .is_some())
     }
 
+    /// Commit to the launcher's immutable workspace binding, which also
+    /// covers the exact Personal UIA origin when present. The host must still
+    /// verify both sidecars and its current authority. A fresh direct enqueue
+    /// may precede creation of the store.
+    ///
+    /// # Errors
+    /// Unsafe IDs, unreadable metadata or a partial Personal UIA preparation.
+    pub fn work_driver_launch_digest(
+        &self,
+        work_id: &WorkId,
+    ) -> SessionStoreResult<Option<ContentDigest>> {
+        let id = validate_id(work_id.as_str())?;
+        let Some(store) = self.existing_store()? else {
+            return Ok(None);
+        };
+        if let Some(binding) = store.read_sidecar(WORK_DRIVER_LAUNCHES, id)? {
+            return Ok(Some(ContentDigest::of(&binding)));
+        }
+        if store
+            .read_sidecar(WORK_DRIVER_PERSONAL_ROUTES, id)?
+            .is_some()
+        {
+            return Err(SessionStoreError::CorruptJob {
+                work_id: work_id.clone(),
+                detail: "WorkDriver personal origin lacks a launch binding".into(),
+            });
+        }
+        Ok(None)
+    }
+
     /// Reads a WorkDriver checkpoint for observation, without claiming it.
     /// This snapshot never grants authority to resume execution.
     ///

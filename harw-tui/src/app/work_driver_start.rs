@@ -12,6 +12,7 @@ use harw_extension_api::ApprovalDecision;
 use harw_operations::OpContext;
 use harw_ops::work_driver::{
     WorkDriverProposal, frozen_start_is_current, is_work_driver_job, proposed_starts,
+    require_prepared_launch,
 };
 use harw_runtime::ServiceSurface;
 use harw_session_store::JobStore;
@@ -377,6 +378,7 @@ impl StartState {
         } else {
             None
         };
+        let scoped_launch = app.work_driver_activity_filter.is_some();
         let (send, receive) = oneshot::channel();
         self.result = Some(receive);
         tokio::spawn(async move {
@@ -398,7 +400,13 @@ impl StartState {
                 let _ = send.send(crate::sanitize::sanitize_inline(&text));
                 return;
             }
-            let (mut text, admitted) = match executor.traced_execute_placed(&ctx, &call).await.output {
+            let admission = executor.traced_execute_placed(&ctx, &call);
+            let result = if scoped_launch {
+                require_prepared_launch(pending.proposal_id.clone(), admission).await
+            } else {
+                admission.await
+            };
+            let (mut text, admitted) = match result.output {
                 Ok(ToolOutput::Text { content }) => (content, true),
                 Ok(ToolOutput::Json { .. }) => ("WorkDriver job submitted.".to_owned(), true),
                 Ok(ToolOutput::Error { message }) => (message, false),

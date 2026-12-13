@@ -10,6 +10,7 @@ use harw_core::ModelProvider;
 use harw_job_runtime::detached::spawn_local_work_driver;
 use harw_job_runtime::{JobState, StoredJob};
 use harw_job_store::{RecordLock, RecordStore, StoreError};
+use harw_ops::work_driver::admitted_launch_matches;
 use harw_runtime::EntryKind;
 use harw_session_store::job_store::{
     WORK_DRIVER_LAUNCHES as LAUNCHES, WORK_DRIVER_PERSONAL_ROUTES as PERSONAL_ROUTES,
@@ -191,9 +192,9 @@ fn recover_ready_matching(
         .map_err(|error| error.to_string())?;
     for record in records {
         let id = &record.job.id;
-        if check_local_record(&record, cwd).is_ok()
-            && require_launch_binding(&metadata, cwd, id)
-                .is_ok_and(|bytes| eligible(id, bytes.as_deref()))
+        if let Ok(route) = require_launch_binding(&metadata, cwd, id)
+            && check_local_record(&record, cwd, route.as_deref()).is_ok()
+            && eligible(id, route.as_deref())
             && let Err(error) = start(id)
         {
             tracing::warn!(%id, %error, "could not recover a local WorkDriver launch");
@@ -248,11 +249,12 @@ fn launch(
     personal: bool,
 ) -> Result<(), String> {
     let metadata = launch_store(jobs)?;
-    if require_launch_binding(&metadata, cwd, work_id)?.is_some() != personal {
+    let route = require_launch_binding(&metadata, cwd, work_id)?;
+    if route.is_some() != personal {
         return Err("WorkDriver approval belongs to a different launch authority.".into());
     }
     let record = jobs.get(work_id).map_err(|error| error.to_string())?;
-    check_local_record(&record, cwd)?;
+    check_local_record(&record, cwd, route.as_deref())?;
     if record.job.state != JobState::Ready {
         return Ok(());
     }
@@ -316,7 +318,7 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
     let personal_route = require_launch_binding(&metadata, &cwd, &work_id)?;
     let (record, profile_owner) = loop {
         let record = jobs.get(&work_id).map_err(|error| error.to_string())?;
-        check_local_record(&record, &cwd)?;
+        check_local_record(&record, &cwd, personal_route.as_deref())?;
         if record.job.state != JobState::Ready {
             return Ok(());
         }
@@ -449,9 +451,18 @@ pub(crate) fn serve_can_claim(jobs: &JobStore, cwd: Option<&Path>, work_id: &Wor
         {
             return Err("catalog-bound work requires its exact detached personal launcher".into());
         }
-        store
+        let binding = store
             .read_sidecar(LAUNCHES, work_id.as_str())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .load(work_id.as_str())
+            .map_err(|error| error.to_string())?;
+        if record.job.id != *work_id
+            || !admitted_launch_matches(&record, binding.as_deref().map(ContentDigest::of))
+        {
+            return Err("WorkDriver launch binding is missing or changed".into());
+        }
+        Ok(binding)
     });
     match result {
         Ok(None) => true,
@@ -542,12 +553,17 @@ fn workspace_digest(cwd: &Path) -> ContentDigest {
     ContentDigest::of(&bytes)
 }
 
-pub(crate) fn check_local_record(record: &StoredJob, cwd: &Path) -> Result<(), String> {
+pub(crate) fn check_local_record(
+    record: &StoredJob,
+    cwd: &Path,
+    route: Option<&[u8]>,
+) -> Result<(), String> {
     let sandbox =
         harw_runtime::root_sandbox(EntryKind::Tui, cwd).map_err(|error| error.to_string())?;
     let workspace = sandbox.workspace();
     let local = crate::runtime_entry::local_principal(IngressSurface::Tui);
     if !harw_ops::work_driver::is_work_driver_job(record)
+        || !admitted_launch_matches(record, Some(ContentDigest::of(&launch_binding(cwd, route))))
         || record.scope.tenant() != workspace.tenant()
         || record.scope.workspace() != workspace.workspace()
         || !matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == local.id())
@@ -817,6 +833,198 @@ mod tests {
                 jobs.get(work).map_err(ctx("stopped"))?.job.state,
                 super::JobState::Cancelled
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn approved_goal_and_plan_keep_their_launch_after_sidecar_loss() -> TestResult {
+        use harw_operations::{OpContext, OpError, OpInput, Operation, ServiceMap};
+        use harw_ops::work_driver::{
+            WorkDriverCaller, WorkDriverEnqueueOperation, WorkDriverLaunchScope,
+            WorkDriverRunInput, WorkDriverStatusOperation, WorkDriverStopOperation,
+            proposed_starts, require_prepared_launch,
+        };
+        use harw_plan::{
+            Criterion, FilePlanStore, Goal, GoalAction, GoalId, GoalStatus, GoalStore,
+            InMemoryGoalStore, PlanAction, PlanId, PlanNodeStatus, PlanStore, PlanToolConfig,
+            TaskId, VerificationStep,
+        };
+        use harw_types::{SessionId, TurnId};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().map_err(ctx("profile"))?;
+        let root = temp.path().canonicalize().map_err(ctx("workspace"))?;
+        let jobs = JobStore::new(&root);
+        let goals: Arc<dyn GoalStore> = Arc::new(InMemoryGoalStore::default());
+        let goal = Goal {
+            id: GoalId::new("approved-goal"),
+            revision: 0,
+            statement: "Produce the fixture".into(),
+            non_goals: vec![],
+            invariants: vec![],
+            acceptance_criteria: vec![Criterion {
+                description: "The fixture exists".into(),
+                verification: vec![VerificationStep::Artifact {
+                    path: "proof".into(),
+                }],
+            }],
+            constraints: vec![],
+            open_questions: vec![],
+            status: GoalStatus::Active,
+            plan_id: None,
+            plan_revision: None,
+            evidence: vec![],
+            created_at: harw_plan::testing::fixture_time(),
+            updated_at: harw_plan::testing::fixture_time(),
+            tenant: None,
+        };
+        goals
+            .apply(GoalAction::Set { goal }, "test")
+            .map_err(ctx("goal"))?;
+        let plans: Arc<dyn PlanStore> = Arc::new(FilePlanStore::new(&root).map_err(ctx("plans"))?);
+        for action in [
+            PlanAction::Create {
+                plan_id: PlanId::new("approved-plan"),
+                goal: "Independent fixture".into(),
+            },
+            PlanAction::AddNode {
+                node: harw_plan::testing::base_node("writer"),
+            },
+            PlanAction::SetStatus {
+                id: TaskId::new("writer"),
+                status: PlanNodeStatus::Ready,
+                reason: None,
+            },
+        ] {
+            plans.apply(action, "test").map_err(ctx("plan"))?;
+        }
+        let viewer = |personal: Option<bool>| -> TestResult<OpContext> {
+            let sandbox = harw_runtime::root_sandbox(EntryKind::Tui, &root).map_err(ctx("root"))?;
+            let mut services = ServiceMap::new();
+            services.insert(Arc::new(JobStore::new(&root)));
+            services.insert(crate::runtime_entry::local_principal(IngressSurface::Tui));
+            services.insert(Arc::clone(&goals));
+            services.insert(Arc::clone(&plans));
+            services.insert(PlanToolConfig::enabled_defaults());
+            services.insert(Arc::new(WorkDriverCaller::for_uia(None)));
+            if let Some(personal) = personal {
+                let path = root.clone();
+                services.insert(Arc::new(WorkDriverLaunchScope::new(
+                    sandbox.workspace().clone(),
+                    Arc::new(move |jobs, id| {
+                        super::launch_store(jobs)
+                            .and_then(|store| super::require_launch_binding(&store, &path, id))
+                            .is_ok_and(|route| route.is_some() == personal)
+                    }),
+                )));
+            }
+            Ok(OpContext::new(
+                SessionId::new(),
+                TurnId::new(),
+                sandbox,
+                services,
+            ))
+        };
+        let proposals = proposed_starts(&viewer(Some(false))?).map_err(ctx("proposals"))?;
+        assert_eq!(proposals.len(), 2);
+        // Provision the sidecar store independently of proposal discovery order.
+        super::RecordStore::<StoredJob>::create_ambient(jobs.root()).map_err(ctx("store"))?;
+        for proposal in proposals {
+            let id = &proposal.id;
+            let personal = proposal.arguments.get("plan_target").is_some();
+            let submit = || OpInput::model_tool(proposal.arguments.clone());
+            let owner = viewer(Some(personal))?;
+            let result = require_prepared_launch(
+                id.clone(),
+                WorkDriverEnqueueOperation.run(&owner, submit()),
+            )
+            .await;
+            assert!(matches!(result, Err(OpError::NotAvailable(_))));
+            if personal {
+                super::launch_store(&jobs)
+                    .map_err(TestError::Unexpected)?
+                    .write_sidecar(super::PERSONAL_ROUTES, id.as_str(), b"fixture origin")
+                    .map_err(ctx("origin"))?;
+            }
+            prepare(&jobs, &root, id, personal).map_err(TestError::Unexpected)?;
+            let unbound = viewer(None)?;
+            assert!(
+                WorkDriverEnqueueOperation
+                    .run(&unbound, submit())
+                    .await
+                    .is_err()
+            );
+            let mut forged = proposal.arguments.clone();
+            forged["admitted_launch_digest"] = serde_json::json!(ContentDigest::of(b"forged"));
+            assert!(
+                WorkDriverEnqueueOperation
+                    .run(&owner, OpInput::model_tool(forged))
+                    .await
+                    .is_err()
+            );
+            let result = require_prepared_launch(
+                id.clone(),
+                WorkDriverEnqueueOperation.run(&owner, submit()),
+            )
+            .await
+            .map_err(ctx("admission"))?;
+            let before = jobs.get(id).map_err(ctx("admitted"))?;
+            assert!(WorkDriverRunInput::from_job(&before).is_ok());
+            let pin = jobs.work_driver_launch_digest(id).map_err(ctx("pin"))?;
+            assert!(pin.is_some());
+            assert_eq!(
+                before.input["admitted_launch_digest"],
+                serde_json::json!(pin)
+            );
+            let query = || OpInput::model_tool(serde_json::json!({"job_id":id.as_str()}));
+            let status = WorkDriverStatusOperation
+                .run(&owner, query())
+                .await
+                .map_err(ctx("status"))?;
+            for reply in [result, status] {
+                let data = some_or(reply.data, "reply data")?;
+                assert!(data["input"].get("admitted_launch_digest").is_none());
+            }
+            assert_eq!(super::serve_can_claim(&jobs, Some(&root), id), !personal);
+            for kind in [super::LAUNCHES, super::PERSONAL_ROUTES] {
+                if kind == super::LAUNCHES || personal {
+                    std::fs::remove_file(jobs.root().join(kind).join(format!("{id}.json")))
+                        .map_err(ctx("lose sidecar"))?;
+                }
+            }
+            let operations: [&dyn Operation; 2] =
+                [&WorkDriverStatusOperation, &WorkDriverStopOperation];
+            for replaced in [false, true] {
+                if replaced {
+                    // A valid binding for the other lane must also be refused.
+                    let metadata = super::launch_store(&jobs).map_err(TestError::Unexpected)?;
+                    let route = (!personal).then_some(b"other origin".as_slice());
+                    if let Some(origin) = route {
+                        metadata
+                            .write_sidecar(super::PERSONAL_ROUTES, id.as_str(), origin)
+                            .map_err(ctx("replacement origin"))?;
+                    }
+                    metadata
+                        .write_sidecar(
+                            super::LAUNCHES,
+                            id.as_str(),
+                            &super::launch_binding(&root, route),
+                        )
+                        .map_err(ctx("replacement binding"))?;
+                    assert!(super::require_launch_binding(&metadata, &root, id).is_ok());
+                }
+                for scope in [None, Some(false), Some(true)] {
+                    let reopened = viewer(scope)?;
+                    for operation in operations {
+                        let outcome = operation.run(&reopened, query()).await;
+                        assert!(matches!(outcome, Err(OpError::InvalidArguments(message))
+                            if message == format!("unknown work_driver job `{id}`")));
+                    }
+                }
+                assert!(!super::serve_can_claim(&jobs, Some(&root), id));
+                assert_eq!(jobs.get(id).map_err(ctx("preserved"))?, before);
+            }
         }
         Ok(())
     }

@@ -105,7 +105,7 @@ use harw_plan::tenant_scope::{ScopedGoalStore, ScopedPlanStore};
 use harw_plan::{PathOrSymbol, Plan, PlanNode, PlanNodeKind, PlanNodeStatus, TaskId, VerificationStep};
 use harw_plan_bridge::{JudgeVerdict, OpContextPlanExt, VerificationState, WorkerState};
 use harw_session_store::{CancelRequest, JobListQuery, JobStore, SessionStoreError};
-use harw_types::{ApprovalActor, Principal, PrincipalKind, TenantId};
+use harw_types::{ApprovalActor, ContentDigest, Principal, PrincipalKind, TenantId};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -165,16 +165,94 @@ impl WorkDriverLaunchScope {
     }
 }
 
-// Direct jobs can also have deterministic proposal IDs. Only the durable
-// launch sidecars distinguish these from jobs prepared by a local host.
+// Host metadata lives only in the immutable stored input. It is absent from
+// enqueue arguments, operation results and both typed worker payloads.
+const ADMITTED_LAUNCH: &str = "admitted_launch_digest";
+
+tokio::task_local! {
+    static REQUIRED_LAUNCH: WorkId;
+}
+
+/// Constrain the TUI enqueue future to the prepared ID. This can only narrow
+/// admission. If preparation disappears before the operation reads it, the
+/// approved call cannot fall back to a direct enqueue.
+pub async fn require_prepared_launch<F: Future>(id: WorkId, admission: F) -> F::Output {
+    REQUIRED_LAUNCH.scope(id, admission).await
+}
+
+fn host_owns_launch(ctx: &OpContext, jobs: &JobStore, record: &StoredJob) -> bool {
+    ctx.service::<Arc<WorkDriverLaunchScope>>()
+        .is_some_and(|scope| scope.admits(ctx, jobs, record))
+}
+
+/// An additional restriction on a previously admitted launch. A match never
+/// grants access by itself. Older jobs still require the normal sidecar checks.
+#[must_use]
+pub fn admitted_launch_matches(record: &StoredJob, current: Option<ContentDigest>) -> bool {
+    let Some(pin) = record.input.get(ADMITTED_LAUNCH) else {
+        return true;
+    };
+    current.is_some_and(|actual| {
+        serde_json::from_value::<ContentDigest>(pin.clone())
+            .is_ok_and(|expected| actual == expected)
+    })
+}
+
+fn launch_pin_current(jobs: &JobStore, record: &StoredJob) -> bool {
+    record.input.get(ADMITTED_LAUNCH).is_none()
+        || jobs
+            .work_driver_launch_digest(&record.job.id)
+            .is_ok_and(|digest| admitted_launch_matches(record, digest))
+}
+
 fn launch_visible(ctx: &OpContext, jobs: &JobStore, record: &StoredJob) -> bool {
-    match jobs.has_work_driver_launch_metadata(&record.job.id) {
-        Ok(false) => true,
-        Ok(true) => ctx
-            .service::<Arc<WorkDriverLaunchScope>>()
-            .is_some_and(|scope| scope.admits(ctx, jobs, record)),
-        Err(_) => false,
+    let Ok(current) = jobs.work_driver_launch_digest(&record.job.id) else {
+        return false;
+    };
+    // A deterministic proposal ID alone cannot distinguish a direct job.
+    admitted_launch_matches(record, current)
+        && (current.is_none() || host_owns_launch(ctx, jobs, record))
+}
+
+// Both approved targets use their final proposal ID here, after the last
+// snapshot check. Persist the pin in the same no-clobber write as the job.
+fn admit_driver_job(
+    ctx: &OpContext,
+    jobs: &JobStore,
+    mut record: StoredJob,
+) -> Result<(), OpError> {
+    let unavailable = || OpError::NotAvailable("WorkDriver launch is unavailable".to_owned());
+    let digest = jobs
+        .work_driver_launch_digest(&record.job.id)
+        .map_err(|_| unavailable())?;
+    if REQUIRED_LAUNCH
+        .try_with(|id| id != &record.job.id || digest.is_none())
+        .unwrap_or(false)
+    {
+        return Err(unavailable());
     }
+    if let Some(digest) = digest {
+        if !host_owns_launch(ctx, jobs, &record) {
+            return Err(unavailable());
+        }
+        record.input[ADMITTED_LAUNCH] = serde_json::json!(digest);
+    }
+    jobs.admit(&record).map_err(|error| {
+        OpError::Execution(format!("could not admit the work_driver job: {error}"))
+    })
+}
+
+// Strip only the typed host field. The worker's deny_unknown_fields and
+// prerequisite checks continue to apply to every other field.
+fn driver_payload(record: &StoredJob) -> io::Result<serde_json::Value> {
+    let mut payload = record.input.clone();
+    if let Some(fields) = payload.as_object_mut()
+        && let Some(pin) = fields.remove(ADMITTED_LAUNCH)
+    {
+        serde_json::from_value::<ContentDigest>(pin)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    }
+    Ok(payload)
 }
 
 // ── Caller service ───────────────────────────────────────────────────────────
@@ -587,7 +665,7 @@ impl WorkDriverRunInput {
                 "not a WorkDriver job",
             ));
         }
-        let input: WorkDriverPlanJobInput = serde_json::from_value(record.input.clone())
+        let input: WorkDriverPlanJobInput = serde_json::from_value(driver_payload(record)?)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         input.validate_descriptor()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -728,6 +806,7 @@ pub fn owned_frozen_plan_for_review(
     let jobs = ctx.service::<Arc<JobStore>>()?;
     let record = crate::job_tenant::get_bound_workspace_job(ctx, jobs, work_id).ok()?;
     if &record.job.id != work_id
+        || !launch_pin_current(jobs, &record)
         || !matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == principal.id())
         || !matches_launch(work_id)
     {
@@ -805,7 +884,7 @@ impl WorkDriverJobInput {
                 format!("job {} is not a {WORK_DRIVER_JOB_KIND} job", record.job.id),
             ));
         }
-        let input: Self = serde_json::from_value(record.input.clone())
+        let input: Self = serde_json::from_value(driver_payload(record)?)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         input
             .validate_prerequisites_binding()
@@ -1580,9 +1659,7 @@ async fn work_driver_enqueue(
         }
     }
     let work_id = record.job.id.clone();
-    jobs.admit(&record).map_err(|error| {
-        OpError::Execution(format!("could not admit the work_driver job: {error}"))
-    })?;
+    admit_driver_job(ctx, jobs, record)?;
 
     Ok(OpOutput {
         text: format!(
@@ -1677,9 +1754,7 @@ fn admit_plan_only(
             "plan was bound to a goal before admission".to_owned(),
         ));
     }
-    jobs.admit(&record).map_err(|error| {
-        OpError::Execution(format!("could not admit the work_driver job: {error}"))
-    })?;
+    admit_driver_job(ctx, jobs, record)?;
     Ok(OpOutput {
         text: format!(
             "WorkDriver job {id} admitted for plan `{}` revision {}. Observe it with work_driver.status.",
@@ -2265,7 +2340,9 @@ pub fn latest_owned_activity_matching(
             }
             if selected.as_ref().is_none_or(|current| {
                 activity_sort_key(&record) > activity_sort_key(current)
-            }) && matches_launch(&record.job.id) {
+            }) && matches_launch(&record.job.id)
+                && launch_pin_current(jobs, &record)
+            {
                 selected = Some(record);
             }
         }

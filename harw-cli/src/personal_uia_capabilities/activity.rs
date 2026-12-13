@@ -65,6 +65,10 @@ impl ApprovedWorkDriver {
         let local = crate::runtime_entry::local_principal(IngressSurface::Tui);
         if job.job.id != *work_id
             || !harw_ops::work_driver::is_work_driver_job(&job)
+            || !harw_ops::work_driver::admitted_launch_matches(
+                &job,
+                Some(ContentDigest::of(&launch)),
+            )
             || !matches!(job.scope.submitter(), ApprovalActor::Operator { id } if id == local.id())
             || job.job.retry.max_attempts != 1
             || job.job.attempts > 1
@@ -134,7 +138,7 @@ impl ApprovedWorkDriver {
             .ok_or_else(unavailable)?;
         if ContentDigest::of(&route) != self.origin_digest
             || !self.origin.work.require_workspace(home, cwd)
-            || crate::chat_work_driver::check_local_record(&self.job, cwd).is_err()
+            || crate::chat_work_driver::check_local_record(&self.job, cwd, Some(&route)).is_err()
         {
             return Err(unavailable());
         }
