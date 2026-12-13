@@ -16,6 +16,107 @@ Changing the active policy cancels retained dials/reconnects. This controls the
 Harw-to-Gateway path, not the Android browser's separate setup traffic or the
 network traffic necessary to reach Tor relays.
 
+## Enroll and verify a separate Android Status Hub
+
+Chat connects to the Owner. A status check also authenticates a separate Hub.
+The [phone host provisioner](phone-owner-profile.md) configures terminal,
+command and DoD access. It cannot grant Hub Observe.
+
+### Prepare one authorized chat
+
+1. Use the original enrolled phone, its existing Keystore identity and a hosted
+   session it created. [Check membership](cloud-device-membership.md) for that
+   exact device, node, tenant and full key fingerprint on the Gateway profile.
+2. Follow the [Linux placement listener setup](../planning/99-cloud-hub-mtls-tor/owner-placement-listener.md)
+   with `owner-placement-hub-onion` and separate Hub identity and storage.
+   For initial assignment, stop and fence the Owner during maintenance.
+   Align NetSec to the next Owner epoch and use
+   `harw gateway owner-hub-prepare-session --config /absolute/private/session-selection.toml`.
+   Keep the output private. Install its report assignment at the Owner and
+   Observe grant at the Hub. Pin the policy revision and SHA-256. Reconcile
+   existing assignments separately before changing epochs.
+3. On the Owner, enable the Onion listener, set `HARW_DIRECT_OWNER_STATUS_INSTANCE`
+   to the assigned instance and `HARW_DIRECT_OWNER_PLACEMENT=1`. Pin the Hub
+   in the transport peer file and in `session-host/remote/owner-placement-hub.toml`.
+   Keep the Hub out of the device registry. Match the epoch and independent
+   process public key on both sides. Supply the Owner's matching systemd
+   credential `harw-owner-observe-ml-dsa-65`.
+4. For static Chat, set `proof_onion` on the Hub's Owner row to the verified
+   Chat locator. Start the configured Owner and run the separate Hub with
+   `harw gateway owner-placement-hub --config /absolute/private/owner-hub.toml`.
+   Require a fresh report for this assignment.
+
+### Import the private profile
+
+Add `owner_status_hub` to the trusted Chat profile. Replace all placeholders
+in this Onion-only example with independently verified details.
+
+```json
+{
+  "version": 1,
+  "label": "Owner Chat",
+  "server_node_id": "<owner-node>",
+  "server_public_key_hex": "<owner-transport-public-key>",
+  "onion": "<chat-v3-host>.onion:443",
+  "owner_status_hub": {
+    "node_id": "<hub-node>",
+    "public_key_hex": "<hub-transport-public-key>",
+    "onion": "<hub-v3-host>.onion:443"
+  }
+}
+```
+
+Use distinct v3 hosts and the actual virtual ports. Device, Owner and Hub need
+distinct node IDs and keys. Use full raw ML-DSA-65 transport public keys
+(3,904 hex digits). Omit fingerprints, process keys and secrets.
+
+1. While disconnected, import the trusted UTF-8 JSON file (up to 128 KiB)
+   with **Profil importieren** or **Profil ersetzen**. QR pairing, online
+   enrollment and `mobile/scripts/public_profile.py` cannot supply this Hub pin.
+2. In connection settings, visually compare **Saved chat Onion address** and
+   **Saved Status Hub Onion address** with the trusted records. Both appear
+   as non-selectable text without a copy action. Avoid screenshots. Expect
+   **Configured · not independently verified**. Without a Hub pin, Chat
+   remains available and the status action is absent.
+3. If using a managed successor, complete the opt-in below before connecting.
+   Select **Onion only**. Adding the Hub alone can preserve a previous direct
+   route preference. Connect and confirm **Live · Onion**.
+
+### Verify on the original phone
+
+Open the assigned chat and select **Chat settings → Verify owner status**.
+Keep the sheet open until the result arrives. If the action is missing,
+check the profile, live Onion attachment and any VPN binding to that route.
+
+A verified status can be `idle`, `active`, `interrupted` or `failed`.
+**Owner status could not be verified** means the check itself failed.
+After success, connection settings show
+**Last check on this connection succeeded**. Settings start no check.
+Repeat after reconnecting or changing profiles.
+
+In an isolated acceptance setup, withdraw only the Hub. A fresh check must
+fail and clear the success indicator while Chat stays usable. Restore the same
+Hub, wait for a fresh Owner report and repeat. Record build, route and outcomes
+without identifiers. A CLI check cannot establish the phone result.
+
+### Opt in separately for a managed Client successor
+
+On the disconnected non-Worker profile choose **Import Onion rollover role**.
+Use the separately issued version 1 JSON role (up to 16 KiB) with
+`genesis_locator`, `scope` and `authority_public_key_hex`.
+Compare the Client scope, original recipient, revisions, genesis locator and
+authority fingerprint against independent enrollment records before confirming.
+The role requires Onion. Keep the saved Chat address at genesis and the
+independently pinned Hub unchanged.
+
+Follow [Managed Owner Status commissioning](../design/managed-owner-status.md).
+Require a confirmed signed Client Commit above generation one, Owner
+`managed_status = true` and the Hub's `[owners.managed_observer]` with the
+verified Client history, independent signed checkpoint and retained floor.
+Omit static proof endpoints on this row. Repeat the phone check on the
+committed successor. If proof is unavailable, preserve the floor and pins
+and investigate the failed check without reverting to a predecessor or TCP.
+
 ## CLI host aliases
 
 `harw attach --host <alias>` and `harw gateway control --host <alias>` accept the
