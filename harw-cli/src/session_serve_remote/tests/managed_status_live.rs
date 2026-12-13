@@ -222,7 +222,7 @@ impl OwnerTasks {
 
 pub(super) async fn exercise(root: &Path) -> TestResult {
     let mut tasks = OwnerTasks::default();
-    let outcome = run_fixture(root, &mut tasks).await;
+    let outcome = Box::pin(run_fixture(root, &mut tasks)).await;
     tasks.finish(outcome).await
 }
 
@@ -619,6 +619,11 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         });
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((stop, task))
     };
+    // Each call must use a fresh deadline and read the current floor. Pin
+    // the network future separately from the already large fixture.
+    let read_status = || {
+        Box::pin(client.read_managed_owner_status(&profile, session.clone(), deadline(), &cancel))
+    };
     for provision in [true, false] {
         let process_pin = pin()?;
         let (link, source) = crate::owner_hub::managed_status_fixture::FixtureSelection {
@@ -677,9 +682,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             )
         })?;
         assert_eq!(
-            client
-                .read_managed_owner_status(&profile, session.clone(), deadline(), &cancel)
-                .await?,
+            read_status().await?,
             OwnerObservationStatus::Idle,
         );
         assert!(
@@ -726,9 +729,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
                 "the Hub must observe the withdrawn floor during the report"
             );
             assert!(
-                client
-                    .read_managed_owner_status(&profile, session.clone(), deadline(), &cancel)
-                    .await
+                read_status().await
                     .is_err(),
                 "the old Hub incarnation must reject a replaced observer artifact"
             );

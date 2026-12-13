@@ -1879,6 +1879,22 @@ mod tests {
         )
     }
 
+    // Keep the large live-network state machines out of the libtest
+    // thread's nested runtime and timeout frames in unoptimized builds.
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    fn owner_hub_fixture(
+        root: &Path,
+        live: bool,
+        managed: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TestResult> + '_>> {
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        if managed {
+            return Box::pin(managed_status_live::exercise(root));
+        }
+        let _ = managed;
+        Box::pin(run_stale_owner_hub_fixture(root, live))
+    }
+
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     fn run_owner_hub_test(test_name: &str, live: bool, managed: bool) -> TestResult {
         use std::{os::unix::fs::PermissionsExt as _, process::Command};
@@ -1899,23 +1915,13 @@ mod tests {
                 (false, true) => 420,
                 (false, false) => 30,
             };
+            let fixture = owner_hub_fixture(root, live, managed);
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()?
                 .block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(wall_seconds),
-                        async {
-                            #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
-                            if managed {
-                                return managed_status_live::exercise(root).await;
-                            }
-                            let _ = managed;
-                            run_stale_owner_hub_fixture(root, live).await
-                        },
-                    )
-                    .await?
+                    tokio::time::timeout(Duration::from_secs(wall_seconds), fixture).await?
                 })?;
             println!("{DONE}");
             return Ok(());
