@@ -526,6 +526,75 @@ impl WorkerServices {
         }
     }
 
+    fn execution(
+        self,
+        claim: JobClaim,
+        input: serde_json::Value,
+        kanban: Option<kanban_card::KanbanGate>,
+    ) -> (Arc<dyn ExecutionControl>, ClaimFuture) {
+        let control = WorkerExecutionControl::new();
+        let task = ClaimTask {
+            claim,
+            input,
+            provider: self.provider,
+            job_store: self.store,
+            plan_services: self.plan_services,
+            control: Arc::clone(&control),
+            context: self.context,
+            kanban,
+            driver_model_route: self.driver_model_route,
+        };
+        (control, (self.executor)(task))
+    }
+
+    // Recheck the approved launch after acquiring the lane. The store
+    // compares the exact reviewed row under the lock that creates its lease.
+    async fn run_ready_driver(
+        &self,
+        record: harw_job_runtime::StoredJob,
+        detached: Option<crate::chat_work_driver::DetachedLaunch>,
+    ) -> bool {
+        let store = Arc::clone(&self.store);
+        let context = Arc::clone(&self.context);
+        let ttl = SignedDuration::from_secs(LEASE_TTL_SECONDS);
+        let checked = tokio::task::spawn_blocking(move || {
+            let cwd = context.runtime_root.as_ref().map(|root| root.cwd.as_path());
+            if let Some(launch) = detached {
+                launch.check(&store, cwd.ok_or("WorkDriver workspace unavailable")?, &record)?;
+            } else if !crate::chat_work_driver::serve_can_claim(&store, cwd, &record.job.id) {
+                return Err("WorkDriver launch no longer belongs to this worker".to_owned());
+            }
+            let request = ClaimRequest {
+                worker_id: WORKER_ID.to_owned(),
+                lease_ttl: ttl,
+                now: Timestamp::now(),
+            };
+            let claim = store.claim_exact(&record, &request).map_err(|error| error.to_string())?;
+            Ok::<_, String>((claim.token, record.input))
+        }).await;
+        let (token, input) = match checked {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "WorkDriver claim refused");
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "WorkDriver claim check failed");
+                return false;
+            }
+        };
+        let runner = DurableJobRunner::new(Arc::clone(&self.store), Arc::clone(&self.executions));
+        let services = self.clone();
+        let result = runner
+            .run_existing_claim(token, ttl, move |claim, _| services.execution(claim, input, None))
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "WorkDriver execution failed");
+            return false;
+        }
+        true
+    }
+
     // Claims `work_id` and drives it to its durable commit under
     // `DurableJobRunner` (claim, registration under the fenced lease, lease
     // heartbeat, commit). True once an outcome was committed.
@@ -545,24 +614,7 @@ impl WorkerServices {
                     lease_ttl: SignedDuration::from_secs(LEASE_TTL_SECONDS),
                     now: Timestamp::now(),
                 },
-                move |claim| {
-                    let control = WorkerExecutionControl::new();
-                    let task = ClaimTask {
-                        claim,
-                        input,
-                        provider: services.provider,
-                        job_store: services.store,
-                        plan_services: services.plan_services,
-                        control: Arc::clone(&control),
-                        context: services.context,
-                        kanban,
-                        driver_model_route: services.driver_model_route,
-                    };
-                    (
-                        control as Arc<dyn ExecutionControl>,
-                        (services.executor)(task),
-                    )
-                },
+                move |claim| services.execution(claim, input, kanban),
             )
             .await;
         match result {
@@ -846,7 +898,6 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
         {
             let run_services = services.clone();
             let work_id = record.job.id.clone();
-            let input = record.input.clone();
             let lane_name = if memory_job::is_memory_kind(&record.job.kind)
                 || retention_job::is_retention_kind(&record.job.kind)
                 || learning_job::is_learning_kind(&record.job.kind)
@@ -867,9 +918,13 @@ async fn poll_ready_jobs(services: &WorkerServices, lane: &mut WorkDriverLane) -
             } else {
                 None
             };
-            lane.try_spawn(&record.job.id, lane_name, async move {
+            lane.try_spawn(&work_id, lane_name, async move {
                 let _driver_owner = driver_owner;
-                run_services.run_one(work_id, input, None).await
+                if work_driver_job::is_work_driver_kind(&record.job.kind) {
+                    run_services.run_ready_driver(record, None).await
+                } else {
+                    run_services.run_one(record.job.id, record.input, None).await
+                }
             });
             continue;
         }
@@ -954,12 +1009,12 @@ pub(crate) async fn run_admitted_work_driver(
     record: harw_job_runtime::StoredJob,
     options: JobWorkerOptions,
     _owner: harw_job_store::RecordLock,
-    driver_model_route: WorkDriverModelRoute,
+    launch: crate::chat_work_driver::DetachedLaunch,
 ) -> Result<(), String> {
     if !work_driver_job::is_work_driver_kind(&record.job.kind) || record.job.state != JobState::Ready {
         return Err("only an admitted Ready WorkDriver job can be launched".to_owned());
     }
-    let work_id = record.job.id;
+    let work_id = record.job.id.clone();
     let mut services = WorkerServices::new(
         Arc::clone(&store),
         Arc::new(JobExecutionRegistry::new()),
@@ -967,7 +1022,7 @@ pub(crate) async fn run_admitted_work_driver(
         plan_services,
         context,
     );
-    services.driver_model_route = driver_model_route;
+    services.driver_model_route = launch.model_route;
     let root = store.root().to_path_buf();
     let prepare_root = root.clone();
     let (lanes, permit) = tokio::task::spawn_blocking(move || {
@@ -986,7 +1041,7 @@ pub(crate) async fn run_admitted_work_driver(
         lanes.publish_status(&prepare_root).map_err(|error| error.to_string())?;
         Ok::<_, String>((lanes, permit))
     }).await.map_err(|error| error.to_string())??;
-    let committed = services.run_one(work_id.clone(), record.input, None).await;
+    let committed = services.run_ready_driver(record, Some(launch)).await;
     drop(permit);
     match tokio::task::spawn_blocking(move || lanes.publish_status(&root)).await {
         Ok(Ok(())) => {}
@@ -6926,6 +6981,34 @@ mod tests {
                     release,
                 },
             )
+        }
+
+        #[tokio::test]
+        async fn work_driver_claim_requires_the_observed_input_and_live_launch() -> TestResult {
+            let temp = temp_dir()?;
+            let store = Arc::new(JobStore::new(temp.path()));
+            let executions = Arc::new(JobExecutionRegistry::new());
+            let (services, drivers) =
+                gated_services(&store, &executions, job_context(temp.path())?);
+            drivers.release.send_replace(true);
+
+            let mut observed = driver_record("old-row")?;
+            admit(&store, &observed)?;
+            observed.input["goal_id"] = serde_json::json!("different-goal");
+            assert!(!services.run_ready_driver(observed, None).await);
+            assert_eq!(state_of(&store, "old-row")?, JobState::Ready);
+
+            let id = format!("work-driver-{}", harw_types::ContentDigest::of(b"prepared"));
+            let mut missing = driver_record(&id)?;
+            missing.input["admitted_launch_digest"] =
+                serde_json::json!(harw_types::ContentDigest::of(b"lost launch"));
+            admit(&store, &missing)?;
+            assert!(!services.run_ready_driver(missing.clone(), None).await);
+            let unchanged = store.get(&missing.job.id).map_err(ctx("job after refusal"))?;
+            assert_eq!(unchanged.lease_epoch, 0);
+            assert_eq!(unchanged.job.state, JobState::Ready);
+            assert_eq!(drivers.started.load(Ordering::SeqCst), 0);
+            Ok(())
         }
 
         #[tokio::test]

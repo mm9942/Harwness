@@ -316,6 +316,7 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         Err(error) => return Err(error.to_string()),
     };
     let personal_route = require_launch_binding(&metadata, &cwd, &work_id)?;
+    let launch = DetachedLaunch::capture(&work_id, &cwd, personal_route.as_deref());
     let (record, profile_owner) = loop {
         let record = jobs.get(&work_id).map_err(|error| error.to_string())?;
         check_local_record(&record, &cwd, personal_route.as_deref())?;
@@ -325,6 +326,9 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         if record.not_before <= jiff::Timestamp::now()
             && let Some(owner) = try_worker_owner(&jobs)?
         {
+            // The profile can be occupied for much longer than a local
+            // configuration change. Do not mount a provider from a stale route.
+            launch.check(&jobs, &cwd, &record)?;
             break (record, owner);
         }
         // Wait for this exact job without reserving or claiming anything else.
@@ -353,11 +357,6 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         return Err("the configured project root changed since the WorkDriver approval".to_owned());
     }
     let plans = crate::build_plan_worker_services(&plan_config, &project, &cwd)?;
-    let route = if personal_route.is_some() {
-        WorkDriverModelRoute::PersonalCatalog
-    } else {
-        WorkDriverModelRoute::Configured
-    };
     let provider: Arc<dyn ModelProvider> = match personal_route {
         None => {
             let resolver = crate::runtime_entry::configured_secret_resolver(&home, &config)?;
@@ -405,7 +404,7 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         record,
         options,
         profile_owner,
-        route,
+        launch,
     ))
 }
 
@@ -541,6 +540,44 @@ fn launch_binding(cwd: &Path, route: Option<&[u8]>) -> Vec<u8> {
         binding.extend_from_slice(ContentDigest::of(route).as_bytes());
     }
     binding
+}
+
+/// Binds the provider selected before lane setup to the launch that must
+/// still be present immediately before the exact job claim.
+pub(crate) struct DetachedLaunch {
+    work: WorkId,
+    binding: ContentDigest,
+    pub(crate) model_route: WorkDriverModelRoute,
+}
+
+impl DetachedLaunch {
+    fn capture(work: &WorkId, cwd: &Path, route: Option<&[u8]>) -> Self {
+        Self {
+            work: work.clone(),
+            binding: ContentDigest::of(&launch_binding(cwd, route)),
+            model_route: if route.is_some() {
+                WorkDriverModelRoute::PersonalCatalog
+            } else {
+                WorkDriverModelRoute::Configured
+            },
+        }
+    }
+
+    pub(crate) fn check(
+        &self,
+        jobs: &JobStore,
+        cwd: &Path,
+        expected: &StoredJob,
+    ) -> Result<(), String> {
+        let metadata = launch_store(jobs)?;
+        let route = require_launch_binding(&metadata, cwd, &self.work)?;
+        if self.work != expected.job.id
+            || self.binding != ContentDigest::of(&launch_binding(cwd, route.as_deref()))
+        {
+            return Err("WorkDriver launch changed while waiting".into());
+        }
+        check_local_record(expected, cwd, route.as_deref())
+    }
 }
 
 fn launch_lock_id(work_id: &WorkId) -> String {
@@ -987,6 +1024,14 @@ mod tests {
                 assert!(data["input"].get("admitted_launch_digest").is_none());
             }
             assert_eq!(super::serve_can_claim(&jobs, Some(&root), id), !personal);
+            let waiting = super::DetachedLaunch::capture(
+                id,
+                &root,
+                personal.then_some(b"fixture origin".as_slice()),
+            );
+            waiting
+                .check(&jobs, &root, &before)
+                .map_err(TestError::Unexpected)?;
             for kind in [super::LAUNCHES, super::PERSONAL_ROUTES] {
                 if kind == super::LAUNCHES || personal {
                     std::fs::remove_file(jobs.root().join(kind).join(format!("{id}.json")))
@@ -1023,6 +1068,7 @@ mod tests {
                     }
                 }
                 assert!(!super::serve_can_claim(&jobs, Some(&root), id));
+                assert!(waiting.check(&jobs, &root, &before).is_err());
                 assert_eq!(jobs.get(id).map_err(ctx("preserved"))?, before);
             }
         }
