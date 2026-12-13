@@ -109,6 +109,40 @@ class TerminalZoomTest : TestCase() {
         }
     }
 
+    fun testCompactActionsDoNotRequireATapOnAnEmptyTerminal() {
+        val covered = terminalControlsLayout(80, 24, 48, 4, hasKeys = true)
+        assertEquals(56, covered.keyHeight)
+        assertEquals(TerminalControlsPlacement.WithKeys, covered.placement)
+        assertTrue(covered.needsRoom)
+        for (hasKeys in listOf(false, true)) {
+            val reserved = 24 + if (hasKeys) 56 else 0
+            assertTrue(terminalControlsLayout(reserved + 47, 24, 48, 4, hasKeys).needsRoom)
+            assertFalse(terminalControlsLayout(reserved + 48, 24, 48, 4, hasKeys).needsRoom)
+        }
+        assertFalse(terminalControlsLayout(80, 24, 48, 4, hasKeys = false).needsRoom)
+    }
+
+    fun testReceiptRequiresEveryTextFieldAndTheWholeContainer() {
+        val visible = TerminalReceiptField.entries.associateWith { true }
+        assertTrue(terminalReceiptVisible(true, visible))
+        assertFalse(terminalReceiptVisible(false, visible))
+        assertFalse(terminalReceiptVisible(null, visible))
+        for (field in TerminalReceiptField.entries) {
+            assertFalse(terminalReceiptVisible(true, visible - field))
+            assertFalse(terminalReceiptVisible(true, visible + (field to false)))
+        }
+    }
+
+    fun testReceiptWaitsForEveryScreenRowAndTheReplayBoundary() {
+        assertFalse(terminalReplayReady(null, 24u, 70uL, 70uL))
+        assertFalse(terminalReplayReady(0, 0u, 70uL, 70uL))
+        assertFalse(terminalReplayReady(23, 24u, 70uL, 70uL))
+        assertFalse(terminalReplayReady(25, 24u, 70uL, 70uL))
+        assertFalse(terminalReplayReady(24, 24u, 69uL, 70uL))
+        assertTrue(terminalReplayReady(24, 24u, 70uL, 70uL))
+        assertTrue(terminalReplayReady(24, 24u, 71uL, 70uL))
+    }
+
     fun testSideControlsKeepPointerCellsInTheOtherHalfInBothDirections() {
         val window = TerminalScrollViewport(7uL, TerminalGrid(4u, 57u), 411, 80, 20, 7.15f)
         val layout = terminalControlsLayout(window.height + 24, 24, 48, 4, hasKeys = false)

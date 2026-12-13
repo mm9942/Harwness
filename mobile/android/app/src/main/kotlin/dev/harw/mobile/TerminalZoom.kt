@@ -25,6 +25,7 @@ internal data class TerminalControlsLayout(
     val placement: TerminalControlsPlacement,
     val keyHeight: Int,
     val insetLimit: Int,
+    val needsRoom: Boolean,
 )
 
 // Each padding edge and button is rounded separately by Compose. Reserve the
@@ -37,14 +38,24 @@ internal fun terminalControlsLayout(
     hasKeys: Boolean,
 ): TerminalControlsLayout {
     val keys = if (hasKeys) minOf(height, button + 2 * padding) else 0
-    val half = (height - keys - badge).coerceAtLeast(0) / 2
+    val viewport = (height - keys - badge).coerceAtLeast(0)
+    val half = viewport / 2
     val placement = when {
         half >= button -> TerminalControlsPlacement.Above
         hasKeys -> TerminalControlsPlacement.WithKeys
         else -> TerminalControlsPlacement.Beside
     }
-    return TerminalControlsLayout(placement, keys, if (half >= button) half else 0)
+    // A compact row must remain reachable even if the PTY has no usable tap target.
+    return TerminalControlsLayout(placement, keys, if (half >= button) half else 0, viewport < button)
 }
+
+internal enum class TerminalReceiptField { Target, Request, Writer, Size }
+
+internal fun terminalReceiptVisible(boundsVisible: Boolean?, fields: Map<TerminalReceiptField, Boolean>): Boolean =
+    boundsVisible == true && TerminalReceiptField.entries.all { fields[it] == true }
+
+internal fun terminalReplayReady(screenRows: Int?, expectedRows: UShort, received: ULong, through: ULong): Boolean =
+    expectedRows.toInt() > 0 && screenRows == expectedRows.toInt() && received >= through
 
 internal fun terminalControlPadding(height: Int, button: Int, preferred: Int): Int =
     ((height - button) / 2).coerceIn(0, preferred)

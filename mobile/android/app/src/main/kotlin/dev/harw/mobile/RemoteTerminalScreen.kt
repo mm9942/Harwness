@@ -315,15 +315,33 @@ private fun TerminalSourceChoice(visit: RemoteTerminalVisit, current: () -> Bool
 }
 
 @Composable
-private fun TerminalReceipt(status: MobileTerminalStatus, modifier: Modifier = Modifier) {
+private fun TerminalReceipt(
+    status: MobileTerminalStatus,
+    modifier: Modifier = Modifier,
+    onFieldLayout: (TerminalReceiptField, TextLayoutResult) -> Unit = { _, _ -> },
+) {
     Column(modifier) {
-        Text("${status.nodeId} · ${visibleOperatorCommandArgument(status.account)} · ${status.profile}", style = MaterialTheme.typography.titleSmall)
-        Text("Open receipt: ${status.requestId}", style = MaterialTheme.typography.bodySmall)
-        Text("Terminal: ${status.terminalId}\nWriter epoch: ${status.writerEpoch}", style = MaterialTheme.typography.bodySmall)
+        Text(
+            "${status.nodeId} · ${visibleOperatorCommandArgument(status.account)} · ${status.profile}",
+            style = MaterialTheme.typography.titleSmall,
+            onTextLayout = { onFieldLayout(TerminalReceiptField.Target, it) },
+        )
+        Text(
+            "Open receipt: ${status.requestId}", style = MaterialTheme.typography.bodySmall,
+            onTextLayout = { onFieldLayout(TerminalReceiptField.Request, it) },
+        )
+        Text(
+            "Terminal: ${status.terminalId}\nWriter epoch: ${status.writerEpoch}",
+            style = MaterialTheme.typography.bodySmall,
+            onTextLayout = { onFieldLayout(TerminalReceiptField.Writer, it) },
+        )
         val name = status.phase.name.lowercase().replaceFirstChar { it.uppercase() }
         val exit = status.exitCode?.let { " · exit $it" }.orEmpty()
         val signal = status.signal?.let { " · signal $it" }.orEmpty()
-        Text("$name · ${status.rows} × ${status.cols}$exit$signal")
+        Text(
+            "$name · ${status.rows} × ${status.cols}$exit$signal",
+            onTextLayout = { onFieldLayout(TerminalReceiptField.Size, it) },
+        )
     }
 }
 
@@ -463,12 +481,19 @@ private fun TerminalWindow(
         Text("Onion", Modifier.padding(horizontal = 3.dp), color = MaterialTheme.colorScheme.tertiary,
             style = MaterialTheme.typography.labelMedium, maxLines = 1)
     }
-    val compactActions: @Composable (Modifier) -> Unit = { row ->
+    val compactActions: @Composable (Modifier, Boolean) -> Unit = { row, offerHideKeyboard ->
         Row(
             row.horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) { actions(true) }
+        ) {
+            if (offerHideKeyboard) {
+                TerminalControl(stringResource(R.string.remote_terminal_hide_keyboard)) {
+                    if (writerCanFocus()) ime?.closeKeyboard()
+                }
+            }
+            actions(true)
+        }
     }
     BoxWithConstraints(modifier.fillMaxWidth().background(TerminalBackground)) {
         val hasKeys = ticket != null && visit.inputReady && keyboardVisible
@@ -478,8 +503,8 @@ private fun TerminalWindow(
             constraints.maxHeight, with(density) { targetBand.roundToPx() }, button, pad, hasKeys,
         )
         // With no IME row to share, put the controls beside the entire PTY.
-        val beside = controls && layout.placement == TerminalControlsPlacement.Beside
-        val withKeys = controls && layout.placement == TerminalControlsPlacement.WithKeys
+        val beside = (controls || layout.needsRoom) && layout.placement == TerminalControlsPlacement.Beside
+        val withKeys = (controls || layout.needsRoom) && layout.placement == TerminalControlsPlacement.WithKeys
         val sideWidth = if (beside) with(density) { (constraints.maxWidth / 2).toDp() } else 0.dp
         val pivotX = terminalControlsPivotX(beside, LocalLayoutDirection.current == LayoutDirection.Rtl)
         val keys = with(density) { layout.keyHeight.toDp() }
@@ -573,7 +598,7 @@ private fun TerminalWindow(
             // Never expose a cropped action or hit target during the reveal.
             val insetPixels = with(density) { inset.roundToPx() }
             if (beside) {
-                compactActions(Modifier.align(Alignment.CenterStart).widthIn(max = sideWidth))
+                compactActions(Modifier.align(Alignment.CenterStart).widthIn(max = sideWidth), false)
             } else if (insetPixels >= button) {
                 val padding = with(density) { terminalControlPadding(insetPixels, button, pad).toDp() }
                 Row(
@@ -587,7 +612,9 @@ private fun TerminalWindow(
             val padding = with(density) { terminalControlPadding(layout.keyHeight, button, pad).toDp() }
             // Independent scrollers keep special keys reachable even with many tabs.
             Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(keys).padding(vertical = padding)) {
-                if (withKeys) compactActions(Modifier.weight(1f))
+                if (withKeys) key(layout.needsRoom) {
+                    compactActions(Modifier.weight(1f), layout.needsRoom)
+                }
                 TerminalAccessoryBar(
                     modifier = Modifier.weight(1f),
                     keys = modifiers, onModifiers = { modifiers = it },
@@ -639,29 +666,56 @@ private fun TerminalWindow(
 
 @Composable
 private fun TerminalAttachReceipt(visit: RemoteTerminalVisit, current: () -> Boolean, ticket: RemoteTerminalInputGate.Ticket<RemoteTerminalVisit.Tab>) {
-    val status = ticket.window.status
-    var receiptLaidOut by remember(ticket, status.requestId, status.writerEpoch) { mutableStateOf(false) }
-    val replayShown = ticket.window.screen != null && status.outputEnd >= ticket.window.replayThrough
-    val canAcknowledge = receiptLaidOut && replayShown
-    LaunchedEffect(ticket, status.requestId, status.writerEpoch, canAcknowledge) {
-        if (canAcknowledge) {
-            withFrameNanos {}
-            withFrameNanos {}
-            if (current()) visit.displayed(ticket, status)
+    val tab = ticket.window
+    val status = tab.status
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        // A new writer, grid or viewport needs fresh layout results. Live
+        // output can continue while the receipt is on screen.
+        key(ticket, status.requestId, status.writerEpoch, status.rows, status.cols, constraints, LocalDensity.current) {
+            var boundsVisible by remember { mutableStateOf<Boolean?>(null) }
+            var fields by remember { mutableStateOf(emptyMap<TerminalReceiptField, Boolean>()) }
+            fun receiptReady() = terminalReceiptVisible(boundsVisible, fields)
+            fun replayReady() = terminalReplayReady(
+                tab.screen?.rows?.size, status.rows, status.outputEnd, tab.replayThrough,
+            )
+            val ready = receiptReady() && replayReady()
+            LaunchedEffect(ready) {
+                if (!ready) return@LaunchedEffect
+                withFrameNanos {}
+                withFrameNanos {}
+                if (current() && receiptReady() && replayReady() &&
+                    tab.status.rows == status.rows && tab.status.cols == status.cols
+                ) visit.displayed(ticket, status)
+            }
+            Column {
+                TerminalReceipt(status, Modifier.padding(12.dp).onGloballyPositioned {
+                    val clipped = it.boundsInWindow()
+                    boundsVisible = it.size.height > 0 && it.size.width > 0 &&
+                        clipped.height + 0.5f >= it.size.height && clipped.width + 0.5f >= it.size.width
+                }) { field, result ->
+                    // A constrained Column can fit while one of its Text children is entirely clipped.
+                    val visible = result.size.width > 0 && result.size.height > 0 && !result.hasVisualOverflow
+                    if (fields[field] != visible) fields = fields + (field to visible)
+                }
+                if (!replayReady()) {
+                    Text(
+                        "Restoring terminal output…",
+                        Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        color = TerminalForeground,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+            if (boundsVisible != null && !receiptReady()) {
+                Text(
+                    stringResource(R.string.remote_terminal_receipt_needs_room),
+                    Modifier.matchParentSize().background(TerminalBackground).padding(6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    color = TerminalForeground,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
         }
-    }
-    TerminalReceipt(status, Modifier.padding(12.dp).onGloballyPositioned {
-        val clipped = it.boundsInWindow()
-        receiptLaidOut = it.size.height > 0 && it.size.width > 0 &&
-            clipped.height + 0.5f >= it.size.height && clipped.width + 0.5f >= it.size.width
-    })
-    if (!replayShown) {
-        Text(
-            "Restoring terminal output…",
-            Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-            color = TerminalForeground,
-            style = MaterialTheme.typography.labelSmall,
-        )
     }
 }
 

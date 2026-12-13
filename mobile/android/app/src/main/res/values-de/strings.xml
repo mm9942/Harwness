@@ -25,6 +25,8 @@
     <string name="remote_terminal_zoom_out">Terminalansicht verkleinern</string>
     <string name="remote_terminal_zoom_reset">Terminalzoom zurücksetzen</string>
     <string name="remote_terminal_zoom_retry">Terminalzoom erneut versuchen</string>
+    <string name="remote_terminal_hide_keyboard">Tastatur ausblenden</string>
+    <string name="remote_terminal_receipt_needs_room">Eingabe pausiert. Leiste ausblenden oder Fenster vergrößern.</string>
     <string name="remote_terminal_measuring_size">Terminalgröße wird ermittelt…</string>
     <string name="remote_terminal_ime_composition_rejected">Der Tastaturentwurf war zu lang und wurde verworfen. Gib einen kürzeren Entwurf ein.</string>
     <string name="remote_terminal_current">Aktuelle Terminals</string>

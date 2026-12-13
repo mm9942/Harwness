@@ -25,6 +25,8 @@
     <string name="remote_terminal_zoom_out">Decrease terminal zoom</string>
     <string name="remote_terminal_zoom_reset">Reset terminal zoom</string>
     <string name="remote_terminal_zoom_retry">Retry terminal zoom</string>
+    <string name="remote_terminal_hide_keyboard">Hide keyboard</string>
+    <string name="remote_terminal_receipt_needs_room">Input paused. Hide controls or enlarge the window.</string>
     <string name="remote_terminal_measuring_size">Measuring terminal size…</string>
     <string name="remote_terminal_ime_composition_rejected">The keyboard draft is too long and was discarded. Enter a shorter draft.</string>
     <string name="remote_terminal_current">Current terminals</string>
