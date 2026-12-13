@@ -1228,7 +1228,14 @@ mod tests {
             let _ = tx.send(line.to_owned());
         }
         let mut out = Vec::new();
-        attach_loop_inner(port, Some(SessionId::from_str("hosted")), rx, &mut out, Some(workspace))
+        let input = AttachInput {
+            lines: rx,
+            advance: None,
+            reconnect: None,
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        attach_loop_inner(port, Some(SessionId::from_str("hosted")), input, &mut out, Some(workspace))
             .await?;
         let output = String::from_utf8_lossy(&out);
         assert!(output.contains("/command profiles ALIAS"));
@@ -1252,7 +1259,14 @@ mod tests {
             let _ = tx.send(line.to_owned());
         }
         let mut out = Vec::new();
-        attach_loop_inner(port, Some(SessionId::from_str("hosted")), rx, &mut out, Some(workspace))
+        let input = AttachInput {
+            lines: rx,
+            advance: None,
+            reconnect: None,
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        attach_loop_inner(port, Some(SessionId::from_str("hosted")), input, &mut out, Some(workspace))
             .await?;
         let output = String::from_utf8_lossy(&out);
         assert!(output.lines().any(|line| line.starts_with("Untrusted operator command output from lab")
@@ -1323,7 +1337,14 @@ mod tests {
         };
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            attach_loop_inner(predecessor.clone(), Some(session.clone()), input, &mut out),
+            attach_loop_inner(
+                predecessor.clone(),
+                Some(session.clone()),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                None,
+            ),
         ).await??;
         let attaches = successor.attaches.lock().map_err(|_| "attach lock")?;
         assert_eq!(attaches.len(), 1);
@@ -1366,7 +1387,14 @@ mod tests {
         };
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            attach_loop_inner(predecessor.clone(), Some(SessionId::from_str("s1")), input, &mut out),
+            attach_loop_inner(
+                predecessor.clone(),
+                Some(SessionId::from_str("s1")),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                None,
+            ),
         ).await??;
         let submits = predecessor.submits.lock().map_err(|_| "submit lock")?;
         assert_eq!(submits.len(), 1);
@@ -1394,13 +1422,22 @@ mod tests {
             });
             let (_tx, rx) = mpsc::unbounded_channel();
             let mut out = Vec::new();
-            let result = attach_loop_inner(predecessor, Some(SessionId::from_str("s1")), AttachInput {
+            let input = AttachInput {
                 lines: rx,
                 advance: None,
                 reconnect: Some(reconnect),
                 #[cfg(feature = "onion-dod")]
                 dod: None,
-            }, &mut out).await;
+            };
+            let result = attach_loop_inner(
+                predecessor,
+                Some(SessionId::from_str("s1")),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                None,
+            )
+            .await;
             if revoked {
                 assert!(matches!(result, Err(AttachError::Revoked)));
                 assert!(successor.attaches.lock().map_err(|_| "attach lock")?.is_empty());
@@ -1511,6 +1548,10 @@ mod tests {
             can_approve: true,
             pending: VecDeque::new(),
             counter: 0,
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            commands: None,
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            command_cursor: LineCursor::default(),
             out: &mut out,
         };
         let request = ApprovalRequest {

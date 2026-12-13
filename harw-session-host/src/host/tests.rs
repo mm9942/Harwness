@@ -2078,7 +2078,8 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     };
     use crate::{
         AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider, AssistantTrust,
-        AssistantDeliveryScope, AssistantHistoryRequest, AssistantHistoryRole, AssistantTurnTarget,
+        AssistantDeliveryScope, AssistantHistoryRequest, AssistantHistoryRole, AssistantSubmitStatus,
+        AssistantTurnTarget, canonical_persistent_uia_user_message_id,
     };
     use crate::membership::{UserMembershipResolver, VerifiedUserMembership};
 
