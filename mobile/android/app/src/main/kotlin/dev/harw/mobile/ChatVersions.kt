@@ -358,16 +358,26 @@ internal class VersionsUi(
     val onEdit: (entry: TranscriptEntry, anchor: String, text: String) -> Unit,
 )
 
-/** Zeigt, falls eine ältere Fassung gewählt ist, deren Verlauf statt des aktuellen ab dieser Nachricht. Liefert (Liste, ab welchem Index nur Ansicht). */
-internal fun applyViewing(entries: List<TranscriptEntry>, ui: VersionsUi): Pair<List<TranscriptEntry>, Int> {
+private fun selectedVersion(entries: List<TranscriptEntry>, ui: VersionsUi): Pair<Int, ChatVersion>? {
+    if (ui.viewing.isEmpty()) return null
     for ((i, entry) in entries.withIndex()) {
         if (entry.kind != TranscriptKind.USER) continue
         val anchor = ChatVersions.anchorOf(entries, i)
         val old = ui.viewing[anchor] ?: continue
         val version = ui.versions[anchor]?.getOrNull(old) ?: continue
-        return (entries.take(i) + version.tail) to i
+        return i to version
     }
-    return entries to Int.MAX_VALUE
+    return null
+}
+
+/** A send callback can outlive the displayed branch while a Library item loads. */
+internal fun VersionsUi.canSendNewMessage(entries: List<TranscriptEntry>, selection: Map<String, Int>): Boolean =
+    selection == viewing && selectedVersion(entries, this) == null
+
+/** Zeigt, falls eine ältere Fassung gewählt ist, deren Verlauf statt des aktuellen ab dieser Nachricht. Liefert (Liste, ab welchem Index nur Ansicht). */
+internal fun applyViewing(entries: List<TranscriptEntry>, ui: VersionsUi): Pair<List<TranscriptEntry>, Int> {
+    val (index, version) = selectedVersion(entries, ui) ?: return entries to Int.MAX_VALUE
+    return (entries.take(index) + version.tail) to index
 }
 
 /** Merge only adjacent replays of the same item; identical prompts can be distinct fork boundaries. */

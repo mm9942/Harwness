@@ -1012,6 +1012,12 @@ internal fun SessionConversation(
                 onEdit = { entry, _, text -> resend(entry.id, text) },
             )
             val displayedEntries = remember(snapshot?.transcript) { dedupeUserRuns(snapshot?.transcript.orEmpty()) }
+            fun currentChatVisible() = versionsUi.canSendNewMessage(displayedEntries, viewing)
+            val viewingHistory = remember(displayedEntries, versionsUi.versions, viewing) { !currentChatVisible() }
+            val showCurrentChat: () -> Unit = {
+                viewing = emptyMap()
+                transcriptJump++
+            }
             val exportDocument = rememberChatTranscriptExporter()
             val exportTranscript: () -> Unit = export@{
                 fun notice(message: Int) = android.widget.Toast.makeText(ctx, message, android.widget.Toast.LENGTH_LONG).show()
@@ -1203,7 +1209,7 @@ internal fun SessionConversation(
             val sendEnabled = sendHead != null
             val queuedFirst = window.firstMessage(fileSlot)
             LaunchedEffect(fileSlot, queuedFirst, sendEnabled, generation) {
-                if (queuedFirst != null && generation != null && sendHead != null) {
+                if (queuedFirst != null && generation != null && sendHead != null && currentChatVisible()) {
                     window.takeFirstMessage(fileSlot) ?: return@LaunchedEffect
                     window.submit(connection, fileSlot, generation, sendHead)
                 }
@@ -1347,7 +1353,14 @@ internal fun SessionConversation(
             PromptComposer(
                 files = fileComposer,
                 draft = draft,
-                beforeInput = { if (showQuickPickers) ChatQuickPickerRow(archiveMenu.quickPickers, state.local) },
+                beforeInput = {
+                    if (showQuickPickers) ChatQuickPickerRow(archiveMenu.quickPickers, state.local)
+                    if (viewingHistory && !draft.uncertain) {
+                        TextButton(onClick = showCurrentChat) {
+                            Text(stringResource(R.string.chat_history_return_current))
+                        }
+                    }
+                },
                 showStop = active && (turnId != null || sendPending || draft.sending || interruptPending),
                 onInterrupt = interrupt,
                 onAttachImage = if (imagesSupported) ({ image ->
@@ -1359,15 +1372,15 @@ internal fun SessionConversation(
                 onDetachImage = { index -> window.detachImage(fileSlot, index) },
                 onImageError = { message -> window.failImage(fileSlot, message) },
                 enabled = composerEnabled,
-                canSend = sendEnabled && !resolvingLibrarySend &&
+                canSend = sendEnabled && !viewingHistory && !resolvingLibrarySend &&
                     (selectedCloudImage == null || selectedCloudImage.target == cloudLibraryReady),
                 busy = sendPending || resolvingLibrarySend,
                 hasDeferredAttachment = selectedCloudImage != null,
                 onEdit = { window.edit(fileSlot, it) },
-                onReview = { transcriptJump++ },
+                onReview = showCurrentChat,
                 onDiscard = { window.discardUncertainDraft(fileSlot) },
                 onSend = {
-                    if (generation != null && head != null) {
+                    if (generation != null && head != null && currentChatVisible()) {
                         val picked = cloudLibraryItem
                         if (picked == null) {
                             if (!resolvingLibrarySend) window.submit(connection, fileSlot, generation, head)
@@ -1390,7 +1403,8 @@ internal fun SessionConversation(
                                         currentCoroutineContext().ensureActive()
                                         val finalScope = connection.cloudLibraryScope()
                                         val current = connection.state.value.windows[sessionId]?.snapshot?.head
-                                        if (fileComposer.files != originalFiles || payload.assetId != picked.assetId ||
+                                        if (!currentChatVisible() || fileComposer.files != originalFiles ||
+                                            payload.assetId != picked.assetId ||
                                             !libraryTargetCurrent(picked.target, finalScope) ||
                                             !sameCloudLibrarySend(picked, cloudLibraryItem, originalDraft, window.draft(fileSlot), head, current) ||
                                             !window.submitCloudLibraryImage(connection, picked.target, finalScope, originalDraft, head, payload.jpeg)
