@@ -474,12 +474,22 @@ pub(crate) fn effective_session_persona(home: &AppHome, session_id: Option<&str>
     let store = UiaStore { home: home.clone(), lock: Mutex::new(()) };
     let found = store.scan();
     let read = |id: &str| -> Option<String> {
-        let path = found.iter().find(|(_, existing, _)| existing == id)?.0.join("system.md");
+        let (directory, _, _) = found.iter().find(|(_, existing, _)| existing == id)?;
+        let path = directory.join("system.md");
         if std::fs::metadata(&path).ok()?.len() > MAX_DEFINITION_BYTES {
             return None;
         }
         let text = std::fs::read_to_string(path).ok()?;
-        Some(with_persona_anchor(&text).unwrap_or(text))
+        // A failed on-disk migration can leave the old template readable.
+        // Match the same exact boilerplate before sending this turn.
+        let upgraded = directory
+            .file_name()
+            .and_then(|name| upgrade_phone_template(name, &text));
+        Some(
+            upgraded
+                .or_else(|| with_persona_anchor(&text))
+                .unwrap_or(text),
+        )
     };
     assigned.as_deref().and_then(read).or_else(|| active.as_deref().and_then(read))
 }
@@ -620,6 +630,33 @@ mod phone_length_tests {
         AppHome::open(root.path())?;
         assert_eq!(fs::read_to_string(&path)?, installed);
         assert!(upgrade_phone_template(OsStr::new(PHONE_UIA_DIR), &installed).is_none());
+        Ok(())
+    }
+
+    #[cfg(feature = "local-host")]
+    #[test]
+    fn chat_uses_the_current_template_when_migration_cannot_write()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let root = tempfile::tempdir()?;
+        let home = AppHome::open(root.path())?;
+        let dir = home.profile_dir().join("agents").join(PHONE_UIA_DIR);
+        let path = dir.join("system.md");
+        let old = legacy(TEMPLATE_SYSTEM);
+        fs::write(&path, &old)?;
+        // Block the temporary file regardless of the account's permissions.
+        let blocked = dir.join("system.md.tmp");
+        fs::create_dir(&blocked)?;
+        let reopened = AppHome::open(root.path())?;
+        assert_eq!(
+            effective_session_persona(&reopened, Some("chat")).as_deref(),
+            Some(TEMPLATE_SYSTEM)
+        );
+        assert_eq!(fs::read_to_string(&path)?, old);
+
+        let edited = old.replace("## Context", "## My context");
+        fs::write(&path, &edited)?;
+        assert_eq!(effective_session_persona(&reopened, None), Some(edited));
+        fs::remove_dir(blocked)?;
         Ok(())
     }
 

@@ -1246,11 +1246,11 @@ pub(crate) struct ChatRoute {
 
 #[cfg(feature = "local-host")]
 fn provider_sized_replies(id: &str, api: &str, base_url: &str) -> bool {
+    let endpoint = base_url.trim_end_matches('/');
     matches!(api, API_OPENAI_CHAT | API_OPENAI_RESPONSES)
         && (id.eq_ignore_ascii_case("xai")
-            || base_url
-                .trim_end_matches('/')
-                .eq_ignore_ascii_case("https://api.x.ai/v1"))
+            || endpoint.eq_ignore_ascii_case("https://api.x.ai/v1")
+            || endpoint.eq_ignore_ascii_case("https://api.x.ai:443/v1"))
 }
 
 /// Build against an in-memory route selection, never by rewriting config.toml.
@@ -1325,6 +1325,16 @@ fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
             "personal",
             api,
             "https://api.x.ai/v1/"
+        ));
+        assert!(provider_sized_replies(
+            "personal",
+            api,
+            "https://api.x.ai:443/v1/"
+        ));
+        assert!(!provider_sized_replies(
+            "personal",
+            api,
+            "https://api.x.ai:8443/v1"
         ));
         assert!(!provider_sized_replies(
             "personal",
