@@ -163,6 +163,7 @@ internal data class WorkspaceState(
     val creating: Boolean = false,
     val generation: Long? = null,
     val dodLinkGeneration: ULong? = null,
+    val ownerStatusHubVerification: OwnerStatusHubVerification? = null,
     val windows: Map<String, WindowState> = emptyMap(),
     val pendingActions: Set<SessionAction> = emptySet(),
     val sessionResetEpoch: Long = 0L,
@@ -223,6 +224,7 @@ internal data class WorkspaceState(
         creating = false,
         generation = null,
         dodLinkGeneration = null,
+        ownerStatusHubVerification = null,
         activeRoute = null,
         windows = emptyMap(),
         pendingActions = emptySet(),
@@ -263,9 +265,17 @@ internal data class WorkspaceState(
     }
 
     fun connectionStatus(phase: ConnectionPhase, detail: String?, canCreate: Boolean, generation: Long?) =
-        copy(phase = phase, detail = detail, canCreate = canCreate, generation = generation)
+        copy(
+            phase = phase, detail = detail, canCreate = canCreate, generation = generation,
+            ownerStatusHubVerification = ownerStatusHubVerification?.takeIf {
+                phase == ConnectionPhase.CONNECTED && it.generation == generation
+            },
+        )
 
-    fun routeStatus(route: ConnectionRoute?, tor: TorBootstrap?) = copy(activeRoute = route, tor = tor)
+    fun routeStatus(route: ConnectionRoute?, tor: TorBootstrap?) = copy(
+        activeRoute = route, tor = tor,
+        ownerStatusHubVerification = ownerStatusHubVerification.takeIf { route == ConnectionRoute.ONION },
+    )
 
     fun cleanupCheckFailed() = copy(
         setupPending = false,
@@ -2191,10 +2201,16 @@ internal class HarwConnection(private val context: Context, private val localBac
         val native = core ?: return null
         if (!ownerStatusTargetCurrent(target) || !ownerStatusRead.tryLock()) return null
         return try {
+            change { it.copy(ownerStatusHubVerification = null) }
             val observed = withContext(Dispatchers.IO) {
                 native.fencedOwnerStatus(target.profile, target.sessionId)
             }
-            observed.takeIf { core === native && ownerStatusTargetCurrent(target) }
+            if (core !== native || !ownerStatusTargetCurrent(target)) return null
+            val verification = OwnerStatusHubVerification(target.profile, target.generation, target.resetEpoch)
+            change { current ->
+                current.copy(ownerStatusHubVerification = verification.takeIf { it.currentFor(current) })
+            }
+            observed
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             // Do not surface transport details, profile pins or session IDs.

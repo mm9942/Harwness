@@ -8,6 +8,8 @@
     <string name="harw_route_onion_address">Chat onion</string>
     <string name="harw_route_status_hub_address">Onion status hub</string>
     <string name="harw_route_status_hub_unconfigured">Onion status hub is not configured</string>
+    <string name="harw_route_status_hub_unverified">Configured · not independently verified</string>
+    <string name="harw_route_status_hub_verified">Last check on this connection succeeded</string>
     <string name="harw_route_hint_onion_only">Onion-only profile. There is no saved direct IP and Harw never falls back to a direct connection.</string>
     <string name="harw_route_hint_no_onion">This profile has no Onion address. Harw will not connect until you import an Onion address or explicitly allow Direct IP for this profile.</string>
     <string name="harw_route_hint_onion">Onion only. Harw will not use the saved direct IP, even if Tor cannot connect.</string>

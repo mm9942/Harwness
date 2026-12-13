@@ -252,7 +252,14 @@ internal fun ConnectionScreen(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     } else {
-                                        StoredOnionAddress(R.string.harw_route_status_hub_address, statusHub.onion)
+                                        val hubStatus = if (state.ownerStatusHubVerification?.currentFor(state) == true) {
+                                            R.string.harw_route_status_hub_verified
+                                        } else R.string.harw_route_status_hub_unverified
+                                        StoredOnionAddress(
+                                            R.string.harw_route_status_hub_address,
+                                            statusHub.onion,
+                                            detail = stringResource(hubStatus),
+                                        )
                                     }
                                 }
                             }
@@ -656,7 +663,7 @@ private fun SetupCard(icon: ImageVector, title: String, content: @Composable () 
 }
 
 @Composable
-private fun StoredOnionAddress(label: Int, address: String) {
+private fun StoredOnionAddress(label: Int, address: String, detail: String? = null) {
     Column {
         Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
         Text(
@@ -665,6 +672,9 @@ private fun StoredOnionAddress(label: Int, address: String) {
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (detail != null) {
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 

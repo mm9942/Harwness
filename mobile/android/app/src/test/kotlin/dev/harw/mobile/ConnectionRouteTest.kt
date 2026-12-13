@@ -9,6 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.ConnectionRoute
+import uniffi.harw_mobile_ffi.OwnerStatusHubPin
 import uniffi.harw_mobile_ffi.RoutePreference
 import uniffi.harw_mobile_ffi.ServerProfile
 import uniffi.harw_mobile_ffi.TorBootstrap
@@ -92,6 +93,31 @@ class ConnectionRouteTest {
         assertEquals(RoutePreference.ONION, storedProfileRoute("direct"))
         assertEquals(RoutePreference.DIRECT, storedProfileRoute("DIRECT"))
         assertEquals(RoutePreference.AUTO, storedProfileRoute("AUTO"))
+    }
+
+    @Test
+    fun statusHubVerificationAppliesOnlyToTheExactCurrentOnionConnection() {
+        val hub = OwnerStatusHubPin(nodeId = "status-hub", publicKeyHex = "02".repeat(1952), onion = "hub.onion:443")
+        val saved = profile(vector).copy(ownerStatusHub = hub)
+        val verified = OwnerStatusHubVerification(saved, generation = 4L, resetEpoch = 8L)
+        val connected = WorkspaceState(
+            profile = saved,
+            generation = 4L,
+            sessionResetEpoch = 8L,
+            phase = ConnectionPhase.CONNECTED,
+            activeRoute = ConnectionRoute.ONION,
+            ownerStatusHubVerification = verified,
+        )
+        assertTrue(verified.currentFor(connected))
+        assertFalse(verified.currentFor(connected.copy(profile = saved.copy(ownerStatusHub = null))))
+        assertFalse(verified.currentFor(connected.copy(profile = saved.copy(ownerStatusHub = hub.copy(publicKeyHex = "new")))))
+        assertFalse(verified.currentFor(connected.copy(profile = saved.copy(onion = "replacement.onion:443"))))
+        assertFalse(verified.currentFor(connected.copy(sessionResetEpoch = 9L)))
+        assertFalse(verified.currentFor(connected.copy(generation = 5L)))
+        assertFalse(verified.currentFor(connected.copy(phase = ConnectionPhase.RECONNECTING)))
+        assertNull(connected.routeStatus(ConnectionRoute.DIRECT, null).ownerStatusHubVerification)
+        assertNull(connected.connectionStatus(ConnectionPhase.RECONNECTING, null, false, null).ownerStatusHubVerification)
+        assertNull(connected.clearSessions().ownerStatusHubVerification)
     }
 
     @Test
