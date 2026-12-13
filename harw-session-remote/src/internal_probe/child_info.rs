@@ -29,7 +29,7 @@ use super::{
 use crate::{
     ConnectCancellation,
     endpoint_credentials::{
-        ChildInfoDestination, SealedChildInfoOutbox, SealedDeliveryError, SignedChildInfo,
+        ChildInfoDestination, PostAcknowledgement, SealedChildInfoOutbox, SealedDeliveryError, SignedChildInfo,
         VerifiedTerminalReceipt,
     },
 };
@@ -125,11 +125,6 @@ impl<'a> DirectChildInfoSender<'a> {
             Some(mailbox) => broker::request(broker::Operation::Deposit, mailbox, message.ciphertext())?,
             None => child_info_request(INTERNAL_SEALED_CHILD_INFO_PATH, message.ciphertext().clone())?,
         };
-        let success_status = if self.mailbox.is_some() {
-            StatusCode::ACCEPTED
-        } else {
-            StatusCode::NO_CONTENT
-        };
         let mut transport = self.connect(
             b"harw.agent-internal.child-info.submit/v1\0", &context, deadline, cancellation,
         ).await.map_err(BeforeSend)?;
@@ -155,22 +150,21 @@ impl<'a> DirectChildInfoSender<'a> {
 
         let send = async {
             let response = transport.send_request(request).await.map_err(|_| OutcomeUncertain)?;
-            if response.status() != success_status {
-                return Err(OutcomeUncertain);
-            }
+            let acknowledgement = post_acknowledgement(self.mailbox.is_some(), response.status())
+                .ok_or(OutcomeUncertain)?;
             read_exact(response, 0).await.map_err(|_| OutcomeUncertain)?;
-            Ok(())
+            Ok::<_, DirectChildInfoSendError>(acknowledgement)
         };
-        tokio::select! {
+        let acknowledgement = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(OutcomeUncertain),
             result = tokio::time::timeout_at(deadline, send) => result.map_err(|_| OutcomeUncertain)??,
-        }
+        };
         drop(transport);
 
         let cancellation = cancellation.clone();
         tokio::task::spawn_blocking(move || {
-            submission.accepted_if(|| {
+            submission.acknowledge_if(acknowledgement, || {
                 !cancellation.is_cancelled() && Instant::now() < expiry
                     && unix_time_ms().is_some_and(|now| (issued_at..expires_at).contains(&now))
                     && current_grant()
@@ -375,4 +369,27 @@ fn preflight(deadline: Instant, cancellation: &ConnectCancellation) -> Result<()
 
 fn unix_time_ms() -> Option<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis().try_into().ok()
+}
+
+fn post_acknowledgement(brokered: bool, status: StatusCode) -> Option<PostAcknowledgement> {
+    match (brokered, status) {
+        (true, StatusCode::ACCEPTED) => Some(PostAcknowledgement::BrokerCustody),
+        (false, StatusCode::NO_CONTENT) => Some(PostAcknowledgement::InboxAccepted),
+        _ => None,
+    }
+}
+
+#[test]
+fn broker_custody_never_confirms_inbox_delivery() {
+    assert_eq!(
+        post_acknowledgement(true, StatusCode::ACCEPTED),
+        Some(PostAcknowledgement::BrokerCustody)
+    );
+    assert_eq!(
+        post_acknowledgement(false, StatusCode::NO_CONTENT),
+        Some(PostAcknowledgement::InboxAccepted)
+    );
+    assert_eq!(post_acknowledgement(true, StatusCode::NO_CONTENT), None);
+    assert_eq!(post_acknowledgement(false, StatusCode::ACCEPTED), None);
+    assert_eq!(post_acknowledgement(true, StatusCode::OK), None);
 }

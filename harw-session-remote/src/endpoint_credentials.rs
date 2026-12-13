@@ -30,6 +30,8 @@ pub use child_info::{
 };
 #[cfg(all(unix, feature = "onion"))]
 pub(crate) use child_info_outbox::VerifiedTerminalReceipt;
+#[cfg(all(unix, any(feature = "onion", test)))]
+pub(crate) use child_info_outbox::PostAcknowledgement;
 #[cfg(unix)]
 pub use child_info_outbox::{
     SealedChildInfoExternalFloor, SealedChildInfoOutbox, SealedChildInfoOutboxCheckpoint,
@@ -550,15 +552,23 @@ mod tests {
         submission.before_send()?;
         assert_eq!(outbox.ready_frame()?, pending);
         assert_eq!(outbox.ready_message_id()?, [0x90; 16]);
-        outbox.begin(ContentDigest::of(&pending))?.accepted()?;
+        outbox
+            .begin(ContentDigest::of(&pending))?
+            .acknowledge_if(super::PostAcknowledgement::InboxAccepted, || true)?;
         assert_eq!(outbox.status()?, SealedChildInfoOutboxStatus::Empty);
         outbox.stage(&destination, &signer, &info, [0x91; 16], 121, 160)?;
         let next = outbox.ready_frame()?;
         let next_frame =
             harw_protocol::e2ee::SealedControlFrame::decode(&next).map_err(|_| "outbox frame")?;
         assert_eq!(next_frame.header().sequence, 1);
-        let interrupted = outbox.begin(ContentDigest::of(&next))?;
-        assert_eq!(interrupted.accepted_if(|| false), Err(SealedDeliveryError::Uncertain));
+        let deposited = outbox.begin(ContentDigest::of(&next))?;
+        let journal = outbox_dir.join("child-info-outbox-v1.json");
+        let before_custody = std::fs::read(&journal)?;
+        deposited.acknowledge_if(super::PostAcknowledgement::BrokerCustody, || true)?;
+        assert_eq!(std::fs::read(&journal)?, before_custody);
+        assert!(outbox.begin(ContentDigest::of(&next)).is_err());
+        assert_eq!(outbox.status()?, SealedChildInfoOutboxStatus::Uncertain);
+        assert!(outbox.last_reconciled_receipt()?.is_none());
         drop(outbox);
         let reopened = SealedChildInfoOutbox::reopen(&outbox_dir, &outbox_floor, scope)?;
         assert_eq!(reopened.status()?, SealedChildInfoOutboxStatus::Uncertain);
@@ -649,6 +659,18 @@ mod tests {
         );
         assert_eq!(reopened.status()?, SealedChildInfoOutboxStatus::Empty);
         assert_eq!(reopened.last_reconciled_receipt()?, Some(receipt));
+        let reopened = std::sync::Arc::new(reopened);
+        reopened.stage(&destination, &signer, &info, [0x92; 16], 166, 180)?;
+        let final_frame = reopened.ready_frame()?;
+        let frame = harw_protocol::e2ee::SealedControlFrame::decode(&final_frame)
+            .map_err(|_| "post-reconciliation sequence")?;
+        assert_eq!(frame.header().sequence, 2);
+        let interrupted = reopened.begin(ContentDigest::of(&final_frame))?;
+        assert_eq!(
+            interrupted.acknowledge_if(super::PostAcknowledgement::InboxAccepted, || false),
+            Err(SealedDeliveryError::Uncertain)
+        );
+        assert_eq!(reopened.status()?, SealedChildInfoOutboxStatus::Uncertain);
         std::fs::write(outbox_dir.join("child-info-outbox-v1.json"), initial_state)?;
         assert!(SealedChildInfoOutbox::reopen(&outbox_dir, &outbox_floor, scope).is_err());
         assert!(

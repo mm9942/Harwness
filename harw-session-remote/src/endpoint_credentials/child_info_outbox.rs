@@ -876,15 +876,36 @@ pub(crate) struct Submission {
     frame: ContentDigest,
 }
 
+/// A broker has no authority to acknowledge delivery on the recipient's behalf.
+#[cfg(any(feature = "onion", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PostAcknowledgement {
+    InboxAccepted,
+    BrokerCustody,
+}
+
 #[cfg(any(feature = "onion", test))]
 impl Submission {
-    #[cfg(test)]
-    pub(crate) fn accepted(self) -> Result<(), Error> {
-        self.accepted_if(|| true)
-    }
-
-    pub(crate) fn accepted_if(self, current: impl FnOnce() -> bool) -> Result<(), Error> {
-        self.finish(true, current)
+    pub(crate) fn acknowledge_if(
+        self,
+        acknowledgement: PostAcknowledgement,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), Error> {
+        match acknowledgement {
+            PostAcknowledgement::InboxAccepted => self.finish(true, current),
+            PostAcknowledgement::BrokerCustody => {
+                // begin() already persisted the exact frame as receipt-only.
+                // Keep both the sequence and the journal revision unchanged.
+                let _floor = self.outbox.floor.lock()?;
+                let _journal = self.outbox.journal.lock()?;
+                let (state, _) = self.outbox.current()?;
+                let pending = state.pending.ok_or(Error::Conflict)?;
+                if !pending.may_have_sent || ContentDigest::of(&pending.ciphertext) != self.frame {
+                    return Err(Error::Conflict);
+                }
+                current().then_some(()).ok_or(Error::Uncertain)
+            }
+        }
     }
 
     pub(crate) fn before_send(self) -> Result<(), Error> {
