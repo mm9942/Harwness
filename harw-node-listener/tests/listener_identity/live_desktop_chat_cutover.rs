@@ -294,13 +294,37 @@ pub(super) async fn exercise_signed_cutover(
     })?;
     let primary_publication = primary.wait_published(NETWORK).await.ok_or("primary publication")?;
     let authority = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)?;
-    let public = gateway.identity.public_key.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    // Distinct at enrollment, but the signed successor will share the
+    // Hub's Onion identity. A different virtual port cannot isolate it.
+    let hub = test_node("status-hub", 3)?;
+    let successor_locator = successor_spec
+        .config
+        .expected_locator
+        .as_ref()
+        .ok_or("successor locator")?;
+    let hub_port = if successor_locator.port() == 8443 {
+        443
+    } else {
+        8443
+    };
+    let public = |node: &TestNode| {
+        node.identity
+            .public_key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
     let profile = ConnectionProfile::from_json(&serde_json::json!({
         "version": 1,
         "label": "desktop",
         "server_node_id": gateway.id.as_str(),
-        "server_public_key_hex": public,
+        "server_public_key_hex": public(&gateway),
         "onion": prior.locator,
+        "owner_status_hub": {
+            "node_id": hub.id.as_str(),
+            "public_key_hex": public(&hub),
+            "onion": format!("{}:{hub_port}", successor_locator.host()),
+        },
     }).to_string())?;
     let enrolled_authority = LocatorAuthority::from_trusted_key(
         scope.authority_id.clone(),
@@ -352,6 +376,33 @@ pub(super) async fn exercise_signed_cutover(
     assert_eq!(shown.durable, first.head.durable);
     assert_eq!(shown.durable, 1);
 
+    // Genesis has no signed Client Commit. This refusal must leave the
+    // original attachment intact, including its recorded replay position.
+    let status = owner
+        .read_managed_owner_status(
+            &profile,
+            session.session_id.clone(),
+            tokio::time::Instant::now() + RPC,
+            &cancel,
+        )
+        .await;
+    assert!(
+        matches!(status, Err(RolloverError::Invalid)),
+        "unexpected genesis status: {status:?}"
+    );
+    let listed = tokio::time::timeout(RPC, old.list()).await??;
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.session_id == session.session_id)
+    );
+    assert!(!old.connection().route_retired());
+    assert!(!old.connection().peer_revoked());
+    let resume = old.attach_with_resume(attachment);
+    let recorded = resume.from.ok_or("missing predecessor replay cursor")?;
+    assert_eq!(recorded.generation, shown.generation);
+    assert_eq!(recorded.durable, shown.durable);
+
     let timestamp = now_ms()?;
     let root = prior.anchor(&scope, digest(authority.public_key().as_ref()))?;
     let offer = RouteOffer {
@@ -363,7 +414,7 @@ pub(super) async fn exercise_signed_cutover(
         prior_high_water: 1,
         candidate: RouteVersion {
             generation: successor_generation.get(),
-            locator: successor_spec.config.expected_locator.as_ref().ok_or("successor locator")?.to_string(),
+            locator: successor_locator.to_string(),
         },
         rotation_id: [3; 16],
         probe_nonce: [4; 32],
@@ -466,10 +517,16 @@ pub(super) async fn exercise_signed_cutover(
     assert_eq!(committed.active_generation, successor_generation);
     assert!(committed.commit_confirmed);
     assert!(primary_publication.is_live(), "the old publisher may still be draining");
-    tokio::time::timeout(RPC, async {
-        while let Ok(Some(_)) = old_frames.next().await {}
-    }).await?;
-    assert!(old.list().await.is_err(), "old carrier still answered after commit");
+    assert!(old.connection().route_retired(), "the old route was not retired locally");
+    assert!(!old.connection().peer_revoked(), "locator retirement was misreported as device revocation");
+    assert!(matches!(
+        tokio::time::timeout(RPC, old_frames.next()).await?,
+        Err(harw_protocol::PortError::Transport(_))
+    ), "the retired attachment must fail before releasing any queued frame");
+    assert!(matches!(
+        tokio::time::timeout(RPC, old.list()).await?,
+        Err(harw_protocol::PortError::Transport(_))
+    ), "the retired Session carrier must reject requests locally");
     let stale_create = tokio::time::timeout(
         RPC,
         predecessor_wire.create(CreateParams {
@@ -499,13 +556,52 @@ pub(super) async fn exercise_signed_cutover(
         })
         .await?;
     assert_ne!(created.session_id, session.session_id);
-    let (resumed, mut frames) = new.attach(AttachParams { from: Some(shown), ..attachment }).await?;
+    let (resumed, mut frames) = new.attach(resume).await?;
     assert_eq!(resumed.session.session_id, first.session.session_id);
     assert_eq!(resumed.host_epoch, first.host_epoch);
     assert_eq!(resumed.replay_from, shown);
+
+    // With a confirmed Commit it is the *current* Onion host collision
+    // that must stop this lookup, before consuming the replay below.
+    let status = owner
+        .read_managed_owner_status(
+            &profile,
+            session.session_id.clone(),
+            tokio::time::Instant::now() + RPC,
+            &cancel,
+        )
+        .await;
+    assert!(
+        matches!(status, Err(RolloverError::Scope)),
+        "unexpected successor status: {status:?}"
+    );
     let next = next_message(&mut *frames, &session.session_id, "unseen during cutover").await?;
     assert_eq!(next.durable, 2);
     assert_eq!(next.generation, shown.generation);
+    // RemotePort sends this RPC on the same connection used for attach.
+    let listed = tokio::time::timeout(RPC, new.list()).await??;
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.session_id == session.session_id)
+    );
+    assert!(!new.connection().route_retired());
+    assert!(!new.connection().peer_revoked());
+    let saved = new
+        .connection()
+        .resume_cursor(&session.session_id)
+        .ok_or("missing successor replay cursor")?;
+    assert_eq!(saved.generation, next.generation);
+    assert_eq!(saved.durable, next.durable);
+    let cached = tokio::time::timeout(RPC, chat_port(&owner, &cancel)).await??;
+    assert!(
+        std::ptr::eq(new.connection(), cached.connection()),
+        "the refused status visit displaced the successor Chat connection"
+    );
+    drop(cached);
+    let current = tokio::time::timeout(RPC, owner.status()).await??;
+    assert_eq!(current.active_generation, successor_generation);
+    assert!(current.commit_confirmed);
 
     #[cfg(feature = "live-onion-terminal-rollover")]
     if let Some(open) = terminal_open {
