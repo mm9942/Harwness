@@ -683,6 +683,45 @@ impl RecordStore {
             .ok_or_else(|| HostError::Storage("durable host epoch unavailable".into()))
     }
 
+    /// Read and hold the current durable epoch under one shared acquisition.
+    /// Use only with independently admitted local operations that are allowed
+    /// to revalidate across epochs, never to refresh an exact-epoch handle.
+    ///
+    /// # Errors
+    /// Returns storage errors for a missing, replaced or invalid epoch.
+    /// Returns `Ok(None)` only if an epoch writer holds the lock.
+    pub fn try_with_current_durable_epoch<T>(
+        &self,
+        effect: impl FnOnce(NonZeroU64) -> T,
+    ) -> Result<Option<T>, HostError> {
+        use std::{fs::TryLockError, os::unix::fs::MetadataExt as _};
+
+        let directory = self.epoch_directory()?;
+        let mut contended = false;
+        let lock = Self::lock_epoch(&directory, false, |file| match file.try_lock_shared() {
+            Ok(()) => Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                contended = true;
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            Err(TryLockError::Error(error)) => Err(error),
+        });
+        let _lock = match lock {
+            Ok(lock) => lock,
+            Err(_) if contended => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let pinned = directory.metadata()?;
+        let current = self.epoch_directory()?.metadata()?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(HostError::Storage("host epoch directory changed".into()));
+        }
+        let epoch = Self::epoch_at(&directory)?
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| HostError::Storage("durable host epoch unavailable".into()))?;
+        Ok(Some(effect(epoch)))
+    }
+
     pub(crate) fn is_current_epoch(&self, expected: u64) -> bool {
         self.epoch_directory()
             .and_then(|dir| Self::epoch_at(&dir))

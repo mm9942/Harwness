@@ -460,9 +460,8 @@ pub(super) async fn execute_intent_cycle_claim(
         (other, _) => other,
     };
     #[cfg(all(target_os = "linux", feature = "onion"))]
-    if personal
-        .as_ref()
-        .is_some_and(|execution| execution.verify().is_err())
+    if let Some(execution) = &personal
+        && execution.verify_after_run().await.is_err()
     {
         return personal_authority_unavailable();
     }

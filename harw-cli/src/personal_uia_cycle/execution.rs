@@ -6,6 +6,7 @@ use std::{
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use harw_core::{ModelError, ModelFuture, ModelProvider, ModelRequest};
@@ -217,69 +218,93 @@ impl Prepared {
             return Err(HostError::Revoked);
         }
         let records = HostRecords::new(&target.remote_dir().join("host"));
-        target.with_current_catalog(|catalog, record| {
-            let epoch = records.durable_epoch()?;
-            if !same_coordinator(binding, record, epoch)? {
-                return Err(HostError::Revoked);
-            }
-            let authorized = || {
-                records
-                    .with_stable_epoch(epoch.get(), || {
-                        catalog.with_exact_records(&[record], || {
-                            super::require_local_writer(target)?;
-                            let member = target.member();
-                            if member.device != binding.device
-                                || member.node != binding.member_node
-                                || member.key_fingerprint != binding.member_pin
-                                || member.issued_revision != binding.member_revision
-                                || destination(
-                                    &load_config(home, target.profile_name())?,
-                                    &binding.route,
-                                )? != binding.destination
-                            {
-                                return Err(HostError::Revoked);
-                            }
-                            let scope = resolve_workspace(home, &self.schedule.key.tenant, cwd)?;
-                            revalidate_workspace(
-                                home,
-                                &scope,
-                                &binding.workspace_digest,
-                                binding.workspace_directory,
-                            )?;
-                            let input =
-                                harw_plan_bridge::cycle_job::IntentCycleJobInput::from_job(job)?;
-                            if input.personal_execution != Some(self.schedule.source)
-                                || input.workspace_root.as_deref() != Some(scope.canonical_root())
-                                || input.learning_root.is_some()
-                                || TriggerAdmissionStore::new(&target.instance_dir())
-                                    .read_existing_job(
-                                        &self.schedule,
-                                        &job.scope,
-                                        &job.job.kind,
-                                        &job.job.id,
-                                        jobs,
-                                    )
-                                    .map_err(as_host_error)?
-                                    .is_none()
-                            {
-                                return Err(HostError::Revoked);
-                            }
-                            if Timestamp::now() >= binding.grant_expiry {
-                                return Err(HostError::Revoked);
-                            }
-                            effect()
-                        })
+        let mut effect = Some(effect);
+        retry_epoch_window(
+            job.lease.is_some(),
+            || {
+                records.try_with_current_durable_epoch(|epoch| {
+                    target.with_current_catalog(|catalog, record| {
+                        if !same_coordinator(binding, record, epoch)? {
+                            return Err(HostError::Revoked);
+                        }
+                        target.with_current_work_grant(
+                            epoch,
+                            binding.grant_revision,
+                            binding.grant_expiry,
+                            || catalog.with_exact_records(&[record], || {
+                                super::require_local_writer(target)?;
+                                let member = target.member();
+                                if member.device != binding.device
+                                    || member.node != binding.member_node
+                                    || member.key_fingerprint != binding.member_pin
+                                    || member.issued_revision != binding.member_revision
+                                    || destination(
+                                        &load_config(home, target.profile_name())?,
+                                        &binding.route,
+                                    )? != binding.destination
+                                {
+                                    return Err(HostError::Revoked);
+                                }
+                                let scope = resolve_workspace(home, &self.schedule.key.tenant, cwd)?;
+                                revalidate_workspace(
+                                    home,
+                                    &scope,
+                                    &binding.workspace_digest,
+                                    binding.workspace_directory,
+                                )?;
+                                let input =
+                                    harw_plan_bridge::cycle_job::IntentCycleJobInput::from_job(job)?;
+                                if input.personal_execution != Some(self.schedule.source)
+                                    || input.workspace_root.as_deref() != Some(scope.canonical_root())
+                                    || input.learning_root.is_some()
+                                    || TriggerAdmissionStore::new(&target.instance_dir())
+                                        .read_existing_job(
+                                            &self.schedule,
+                                            &job.scope,
+                                            &job.job.kind,
+                                            &job.job.id,
+                                            jobs,
+                                        )
+                                        .map_err(as_host_error)?
+                                        .is_none()
+                                {
+                                    return Err(HostError::Revoked);
+                                }
+                                if Timestamp::now() >= binding.grant_expiry {
+                                    return Err(HostError::Revoked);
+                                }
+                                effect.take().ok_or(HostError::Revoked)?()
+                            }),
+                        )
                     })
-                    .ok_or(HostError::Revoked)?
-            };
-            target.with_current_work_grant(
-                epoch,
-                binding.grant_revision,
-                binding.grant_expiry,
-                authorized,
-            )
-        })
+                })?.transpose()
+            },
+            std::thread::sleep,
+        )
     }
+}
+
+// Wait only when the independently checked epoch lock is contended and
+// a leased worker needs to revalidate. No authority lock survives a wait.
+fn retry_epoch_window<T>(
+    leased: bool,
+    mut attempt: impl FnMut() -> Result<Option<T>, HostError>,
+    mut wait: impl FnMut(Duration),
+) -> Result<T, HostError> {
+    if let Some(result) = attempt()? {
+        return Ok(result);
+    }
+    if leased {
+        for delay_ms in [10, 20, 40, 80] {
+            wait(Duration::from_millis(delay_ms));
+            if let Some(result) = attempt()? {
+                return Ok(result);
+            }
+        }
+    }
+    Err(HostError::Busy(
+        "Personal UIA coordinator epoch is changing".into(),
+    ))
 }
 
 pub(crate) struct Execution {
@@ -373,7 +398,14 @@ impl Execution {
         ExactRequestAdmission::with_scope(move || execution.verify().is_ok(), operation).await
     }
 
-    pub(crate) fn verify(&self) -> Result<(), HostError> {
+    pub(crate) async fn verify_after_run(self: &Arc<Self>) -> Result<(), HostError> {
+        let execution = Arc::clone(self);
+        tokio::task::spawn_blocking(move || execution.verify())
+            .await
+            .map_err(as_host_error)?
+    }
+
+    pub(super) fn verify(&self) -> Result<(), HostError> {
         let job = self.jobs.get(&self.claim.job.id)?;
         if job.scope != self.claim.scope {
             return Err(HostError::Revoked);
@@ -613,6 +645,66 @@ mod tests {
         record.coordinator_key = binding.instance.coordinator.key_fingerprint;
         record.config_revision = NonZeroU64::new(2).ok_or("test config revision")?;
         assert!(!same_coordinator(&binding, &record, restarted)?);
+        Ok(())
+    }
+
+    #[test]
+    fn leased_recheck_reads_the_new_epoch_after_a_contended_restart_window() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let records = HostRecords::new(dir.path());
+        let (record, binding, _) = fixture()?;
+        let original = binding.instance.coordinator.epoch;
+        for revision in 1..=original.get() {
+            assert_eq!(records.next_epoch()?, revision);
+        }
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(".epoch.lock"))?;
+        lock.try_lock()?;
+        let mut held = Some(lock);
+        let mut checked = 0;
+        let mut wait_count = 0;
+        let accepted = retry_epoch_window(
+            true,
+            || {
+                records
+                    .try_with_current_durable_epoch(|epoch| {
+                        checked += 1;
+                        if same_coordinator(&binding, &record, epoch)? {
+                            Ok(epoch)
+                        } else {
+                            Err(HostError::Revoked)
+                        }
+                    })?
+                    .transpose()
+            },
+            |_| {
+                wait_count += 1;
+                drop(held.take());
+                assert_eq!(records.next_epoch().ok(), original.get().checked_add(1));
+            },
+        )?;
+        assert_eq!(accepted.get(), original.get() + 1);
+        assert_eq!(checked, 1);
+        assert_eq!(wait_count, 1);
+
+        let mut waits = Vec::new();
+        assert_eq!(
+            retry_epoch_window::<()>(true, || Err(HostError::Revoked), |delay| waits.push(delay)),
+            Err(HostError::Revoked)
+        );
+        assert!(waits.is_empty());
+        assert!(matches!(
+            retry_epoch_window::<()>(false, || Ok(None), |delay| waits.push(delay)),
+            Err(HostError::Busy(_))
+        ));
+        assert!(waits.is_empty());
+        assert!(matches!(
+            retry_epoch_window::<()>(true, || Ok(None), |delay| waits.push(delay)),
+            Err(HostError::Busy(_))
+        ));
+        assert_eq!(waits.iter().map(Duration::as_millis).sum::<u128>(), 150);
         Ok(())
     }
 
