@@ -15,15 +15,15 @@ use harw_protocol::{
         AssistantCapability, AssistantInstanceRef, AssistantSubmitOutcome, AssistantSubmitRequest,
     },
 };
-use harw_runtime::{EntryKind, ModelSource, PersonalUiaComposer, SecretResolver};
+use harw_runtime::{ModelSource, PersonalUiaComposer, SecretResolver};
 use harw_session_host::{
     AssistantSubmitHorizon, HostConnection,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
-use harw_types::{IngressSurface, ItemId, PermissionTier, Principal, PrincipalKind};
+use harw_types::ItemId;
 use tokio::sync::Mutex;
 
-use crate::personal_uia_memory::RecallDirectory;
+use crate::{personal_uia_memory::RecallDirectory, personal_uia_recall::ProcessorRoutePolicy};
 
 const HISTORY_BYTES: NonZeroU64 = NonZeroU64::new(16 * 1024 * 1024).unwrap();
 
@@ -32,6 +32,7 @@ pub(super) struct Submission {
     catalog: Arc<PersonalUiaCatalog>,
     record: PersonalUiaRecord,
     recall_directory: RecallDirectory,
+    processor: Arc<ProcessorRoutePolicy>,
 }
 
 impl Submission {
@@ -50,24 +51,17 @@ impl Submission {
         let resolver =
             crate::secret_store::open_personal_uia_secret_resolver(home, config, &route.provider)?
                 .map(|resolver| Arc::new(resolver) as Arc<dyn SecretResolver + Send + Sync>);
-        let principal = Principal::trusted_ingress(
-            PrincipalKind::Operation,
-            "personal-uia-coordinator",
-            IngressSurface::Gateway,
-            PermissionTier::Observer,
-        );
-        let mut spec =
-            crate::runtime_entry::runtime_spec(EntryKind::OneShot, home, profile, principal);
-        // The instance pins its installed definition independently of the CLI binary.
-        spec.embedded = None;
-        let composer =
-            build_personal_uia_composer(instance, record, spec, ModelSource::Configured, resolver)
-                .map_err(|error| error.to_string())?;
+        let processor = Arc::new(ProcessorRoutePolicy::new(home, profile)
+            .map_err(|_| "Personal UIA processor profile is unavailable")?);
+        let composer = build_personal_uia_composer(
+            instance, record, processor.spec().clone(), ModelSource::Configured, resolver,
+        ).map_err(|error| error.to_string())?;
         Ok(Some(Self {
             composer: Mutex::new(composer),
             catalog,
             record: record.clone(),
             recall_directory,
+            processor,
         }))
     }
 }
@@ -121,16 +115,21 @@ impl PersonalUiaSubmitPort for Submission {
             )?;
             // End all borrows of the non-Sync composer before blocking I/O.
             let recall = match recall {
-                Some(input) => Some(
-                    tokio::task::spawn_blocking(move || input.open())
+                Some(input) => {
+                    let processor = Arc::clone(&self.processor);
+                    Some(tokio::task::spawn_blocking(move || input.open(processor))
                         .await
-                        .map_err(|_| PortError::Denied("personal recall unavailable".into()))??,
-                ),
+                        .map_err(|_| PortError::Denied("personal recall unavailable".into()))??)
+                }
                 None => None,
             };
             let persona = match persona {
-                Some(input) => Some(tokio::task::spawn_blocking(move || input.open_persona())
-                    .await.map_err(|_| PortError::Denied("personal persona disclosure unavailable".into()))??),
+                Some(input) => {
+                    let processor = Arc::clone(&self.processor);
+                    Some(tokio::task::spawn_blocking(move || input.open_persona(processor))
+                        .await
+                        .map_err(|_| PortError::Denied("personal persona disclosure unavailable".into()))??)
+                }
                 None => None,
             };
             let result = compose_personal_message_with_horizon_and_disclosure(

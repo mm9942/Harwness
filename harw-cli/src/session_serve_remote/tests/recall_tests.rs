@@ -598,6 +598,17 @@ async fn exercise_ingress(
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
+        assert_stale_processor_declines(
+            &root.join("home"),
+            &mut authorized,
+            instance,
+            revision,
+            RECALL,
+            &cancel,
+            &mut requests,
+        )
+        .await?;
+
         change_fact_and_make_peer_read_only()?;
         assert!(matches!(
             submit(&mut authorized, instance, revision, RECALL, &cancel).await?,
@@ -772,6 +783,36 @@ async fn submit(
         .await?;
     assert!(page.can_submit);
     Ok(connection.submit(instance, revision, text, cancel).await?)
+}
+
+async fn assert_stale_processor_declines(
+    home: &Path,
+    connection: &mut AssistantConversationConnection,
+    instance: &AssistantInstanceRef,
+    revision: NonZeroU64,
+    request: &str,
+    cancel: &ConnectCancellation,
+    requests: &mut mpsc::Receiver<Value>,
+) -> TestResult {
+    let profile = harw_home::profile_dir(home, &harw_home::active_profile_name(home))?;
+    let path = profile.join("providers").join(format!("{PROVIDER}.toml"));
+    let original = fs::read(&path)?;
+    fs::write(
+        &path,
+        format!(
+            "name = \"{PROVIDER}\"\napi = \"openai-chat\"\nbase_url = \"http://127.0.0.1:1/v1\"\nauth_header = \"none\"\n",
+        ),
+    )?;
+    // The old gateway model is still mounted. Changing only the provider
+    // file must suppress the authorized disclosure to that old backend.
+    let outcome = submit(connection, instance, revision, request, cancel).await;
+    fs::write(&path, original)?;
+    assert!(matches!(outcome?, AssistantSubmitOutcome::RefreshRequired));
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    Ok(())
 }
 
 async fn next_request(requests: &mut mpsc::Receiver<Value>) -> TestResult<Value> {

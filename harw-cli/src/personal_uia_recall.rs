@@ -1,33 +1,88 @@
 //! Resolve one explicitly named Personal UIA fact for a sealed foreground turn.
 //! A memory grant never conveys transport or conversation authority.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use harw_core::turn_loop::PersonalTurnPurpose;
 use harw_local_host::personal_uia::{PersonalForegroundMessage, PersonalForegroundRecall};
 use harw_memory::FactScope;
 use harw_protocol::PortError;
 use harw_runtime::{
-    PersonalTurnCheck, PersonalUiaComposer,
+    EntryKind, PersonalTurnCheck, PersonalUiaComposer, RuntimeSpec,
     personal_persona::{
         PersonalPersonaApproval, PersonalPersonaCheck, PersonalPersonaDisclosureAuthority,
     },
     personal_recall::{
         CurrentFactAccess, MemoryStorageScope, PersonalFactNamespace, PersonalRecallAuthority,
         PersonalRecallCheck, PersonalRecallSendCheck, ProcessorDestination,
-        RemoteProcessingAuthority,
+        RemoteProcessingAuthority, processor_route_for_config,
     },
 };
 use harw_session_host::{
     AssistantAdmission, AssistantTurnTarget, HostConnection, HostError,
     canonical_persistent_uia_user_message_id, uia_catalog::PersonalUiaRecord,
 };
-use harw_types::{ContentDigest, ItemId};
+use harw_types::{ContentDigest, IngressSurface, ItemId, PermissionTier, Principal, PrincipalKind};
 use jiff::Timestamp;
 
 use crate::personal_uia_memory::{
     MemoryRecord, PERSONA_DISCLOSURE_SLOT, RecallDirectory, valid_fact_name,
 };
+
+/// The exact local profile and runtime layering that constructed the
+/// mounted one-shot model. No model or credential is opened for a recheck.
+pub(crate) struct ProcessorRoutePolicy {
+    spec: RuntimeSpec,
+    profile: String,
+}
+
+impl ProcessorRoutePolicy {
+    pub(crate) fn new(home: &Path, profile_dir: &Path) -> Result<Self, HostError> {
+        let profile = harw_home::active_profile_name(home);
+        let selected = harw_home::profile_dir(home, &profile).map_err(|_| HostError::Revoked)?;
+        if selected.as_path() != profile_dir {
+            return Err(HostError::Revoked);
+        }
+        let principal = Principal::trusted_ingress(
+            PrincipalKind::Operation,
+            "personal-uia-coordinator",
+            IngressSurface::Gateway,
+            PermissionTier::Observer,
+        );
+        let mut spec = crate::runtime_entry::runtime_spec(EntryKind::OneShot, home, profile_dir, principal);
+        spec.embedded = None;
+        Ok(Self { spec, profile })
+    }
+
+    pub(crate) fn spec(&self) -> &RuntimeSpec {
+        &self.spec
+    }
+
+    pub(crate) fn load(&self) -> Result<harw_config::ResolvedConfig, HostError> {
+        if harw_home::active_profile_name(&self.spec.home) != self.profile {
+            return Err(HostError::Revoked);
+        }
+        let (config, _) = harw_runtime::load_config_for_profile(&self.spec, &self.profile)
+            .map_err(|_| HostError::Revoked)?;
+        if harw_home::active_profile_name(&self.spec.home) != self.profile {
+            return Err(HostError::Revoked);
+        }
+        Ok(config)
+    }
+
+    fn matches(&self, request: &Request) -> bool {
+        let route = &request.target.model_route;
+        self.load().is_ok_and(|config| {
+            processor_route_for_config(
+                &config,
+                &route.provider,
+                &route.model,
+                request.target.config_revision,
+            )
+            .is_ok_and(|current| current == request.route)
+        })
+    }
+}
 
 fn asks_for_persona(text: &str) -> Result<bool, PortError> {
     let Some(rest) = text.strip_prefix("/persona") else {
@@ -199,7 +254,10 @@ impl Request {
         Ok(())
     }
 
-    pub(crate) fn open(self) -> Result<PersonalForegroundRecall, PortError> {
+    pub(crate) fn open(
+        self,
+        processor: Arc<ProcessorRoutePolicy>,
+    ) -> Result<PersonalForegroundRecall, PortError> {
         if self.name == PERSONA_DISCLOSURE_SLOT {
             return Err(unavailable());
         }
@@ -212,6 +270,7 @@ impl Request {
         let authority = Arc::new(RecallGrant(Arc::new(BoundGrant {
             request: self,
             grant,
+            processor,
         })));
         Ok(PersonalForegroundRecall {
             fact_name,
@@ -222,6 +281,7 @@ impl Request {
 
     pub(crate) fn open_persona(
         self,
+        processor: Arc<ProcessorRoutePolicy>,
     ) -> Result<Arc<dyn PersonalPersonaDisclosureAuthority>, PortError> {
         if self.name != PERSONA_DISCLOSURE_SLOT {
             return Err(persona_unavailable());
@@ -235,6 +295,7 @@ impl Request {
             bound: Arc::new(BoundGrant {
                 request: self,
                 grant,
+                processor,
             }),
             persona,
         }))
@@ -276,6 +337,7 @@ impl Request {
 struct BoundGrant {
     request: Request,
     grant: MemoryRecord,
+    processor: Arc<ProcessorRoutePolicy>,
 }
 
 impl BoundGrant {
@@ -308,7 +370,12 @@ impl PersonalRecallAuthority for RecallGrant {
         check: &PersonalRecallCheck<'_>,
         fact_digest: ContentDigest,
     ) -> Option<PersonalRecallSendCheck> {
-        if self.0.grant.fact_digest != fact_digest || !self.0.request.matches(check) {
+        // The configured backend asks the bound recall input to prepare
+        // this check again at the actual HTTP dispatch boundary.
+        if self.0.grant.fact_digest != fact_digest
+            || !self.0.request.matches(check)
+            || !self.0.processor.matches(&self.0.request)
+        {
             return None;
         }
         let bound = Arc::clone(&self.0);
@@ -343,12 +410,13 @@ impl PersonalPersonaDisclosureAuthority for PersonaGrant {
         let expected = self.persona.clone();
         let revalidate = Arc::new(move || {
             let request = &bound.request;
-            request
-                .directory
-                .revalidate_persona_disclosure(&request.record, &expected, &bound.grant, |grant| {
-                    request.revalidate_grant(grant)
-                })
-                .is_ok()
+            bound.processor.matches(request)
+                && request
+                    .directory
+                    .revalidate_persona_disclosure(&request.record, &expected, &bound.grant, |grant| {
+                        request.revalidate_grant(grant)
+                    })
+                    .is_ok()
         });
         if !revalidate() {
             return None;

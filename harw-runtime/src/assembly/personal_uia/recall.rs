@@ -144,16 +144,41 @@ pub fn processor_route_for_config(
     model: &ModelId,
     config_revision: NonZeroU64,
 ) -> RuntimeResult<String> {
-    let configured = config.providers.get(provider.as_str()).ok_or_else(denied)?;
+    let configured = crate::model::installed_personal_uia_provider(config, provider, model)?;
     let endpoint =
         harw_provider_http::one_shot_effective_endpoint(configured).map_err(|_| denied())?;
-    Ok(processor_route_id(
+    let endpoint_id = processor_route_id(
         provider,
         model,
         config_revision.get(),
         &configured.api,
         &endpoint,
-    ))
+    );
+    let mut identity = b"harw.personal-uia.recall-processor-policy.v2\0".to_vec();
+    append_field(&mut identity, endpoint_id.as_bytes());
+    // Hash only configured routing values and references. No credentials are resolved here.
+    let auth = configured
+        .auth
+        .as_ref()
+        .map(harw_config::SecretRef::as_ref_string);
+    append_field(
+        &mut identity,
+        auth.as_deref().unwrap_or_default().as_bytes(),
+    );
+    append_field(
+        &mut identity,
+        configured
+            .auth_header
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    let headers: std::collections::BTreeMap<_, _> = configured.headers.iter().collect();
+    for (name, value) in headers {
+        append_field(&mut identity, name.as_bytes());
+        append_field(&mut identity, value.as_bytes());
+    }
+    Ok(ContentDigest::of(&identity).to_string())
 }
 
 /// Hash the explicit processor route without incorporating a credential.
@@ -516,6 +541,85 @@ mod tests {
             let live = Arc::clone(&self.live);
             Some(Arc::new(move || live.load(Ordering::Acquire)))
         }
+    }
+
+    #[test]
+    fn processor_policy_binds_routing_headers_and_credential_reference_without_order_dependence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = ProviderId::from("fixture");
+        let model = ModelId::from("private-model");
+        let mut config = harw_config::ResolvedConfig::default();
+        config.models.insert(
+            model.as_str().to_owned(),
+            serde_json::from_value(serde_json::json!({
+                "id": model.as_str(),
+                "provider": provider.as_str(),
+            }))
+            .map_err(|_| "invalid synthetic model fixture")?,
+        );
+        config.providers.insert(
+            provider.as_str().to_owned(),
+            serde_json::from_value(serde_json::json!({
+                "name": provider.as_str(),
+                "api": "openai-chat",
+                "base_url": "https://fixture.invalid/v1",
+                "auth": "env:SYNTHETIC_OLD_REFERENCE",
+                "auth_header": "bearer",
+                "headers": {"x-routing-cell": "one", "x-routing-partition": "private"}
+            }))
+            .map_err(|_| "invalid synthetic provider fixture")?,
+        );
+
+        let route = |config: &harw_config::ResolvedConfig| {
+            processor_route_for_config(config, &provider, &model, NonZeroU64::MIN)
+        };
+        let approved = route(&config)?;
+        let legacy = processor_route_id(
+            &provider,
+            &model,
+            1,
+            "openai-chat",
+            "https://fixture.invalid/v1",
+        );
+        assert!(approved != legacy);
+        let mut reordered = config.clone();
+        let same = reordered
+            .providers
+            .get_mut(provider.as_str())
+            .ok_or("provider fixture missing")?;
+        same.headers.clear();
+        same.headers
+            .insert("x-routing-partition".to_owned(), "private".to_owned());
+        same.headers
+            .insert("x-routing-cell".to_owned(), "one".to_owned());
+        assert!(route(&reordered)? == approved);
+
+        let mut changed = config.clone();
+        let entry = changed
+            .providers
+            .get_mut(provider.as_str())
+            .ok_or("provider fixture missing")?;
+        entry
+            .headers
+            .insert("x-routing-cell".to_owned(), "two".to_owned());
+        assert!(route(&changed)? != approved);
+
+        let mut changed = config.clone();
+        let entry = changed
+            .providers
+            .get_mut(provider.as_str())
+            .ok_or("provider fixture missing")?;
+        entry.auth = Some(harw_config::SecretRef::Env(
+            "SYNTHETIC_NEW_REFERENCE".to_owned(),
+        ));
+        assert!(route(&changed)? != approved);
+        let entry = changed
+            .providers
+            .get_mut(provider.as_str())
+            .ok_or("provider fixture missing")?;
+        entry.enabled = false;
+        assert!(route(&changed).is_err());
+        Ok(())
     }
 
     #[test]

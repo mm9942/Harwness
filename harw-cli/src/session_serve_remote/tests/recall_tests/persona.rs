@@ -283,5 +283,15 @@ pub(super) async fn exercise_admission(fixture: AdmissionFixture<'_>) -> TestRes
     let renamed = next_request(requests).await?.to_string();
     assert!(renamed.contains(REVISION_ONE_NAME));
     assert!(!renamed.contains(PERSONA_NAME));
+    assert_stale_processor_declines(
+        &home,
+        authorized,
+        instance,
+        revision,
+        PERSONA_REQUEST,
+        cancel,
+        requests,
+    )
+    .await?;
     Ok(())
 }

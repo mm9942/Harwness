@@ -24,6 +24,7 @@ use crate::{
     output::Printer,
     personal_uia_grant::Target,
     personal_uia_provision::{INVALID_CONFIRMATION, STORAGE_ERROR},
+    personal_uia_recall::ProcessorRoutePolicy,
 };
 
 #[cfg(test)]
@@ -282,8 +283,7 @@ fn review(
         } else {
             let profile = harw_home::profile_dir(home, target.profile_name())
                 .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
-            let config = harw_config::discover_config(&[home.to_path_buf(), profile])
-                .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
+            let config = ProcessorRoutePolicy::new(home, &profile)?.load()?;
             processor_route_for_config(
                 &config,
                 &route.provider,

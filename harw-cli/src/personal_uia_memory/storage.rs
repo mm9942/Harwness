@@ -671,6 +671,24 @@ mod tests {
             "fixture-route",
             now
         ));
+        let mut replacement_member = member.clone();
+        replacement_member.issued_revision += 1;
+        assert!(!persisted.permits(
+            &uia,
+            &replacement_member,
+            send.revision,
+            send.expires_at,
+            "fixture-route",
+            now,
+        ));
+        assert!(!persisted.permits(
+            &uia,
+            &member,
+            send.revision,
+            persisted.expires_at,
+            "fixture-route",
+            now,
+        ));
         let mut other_member = member.clone();
         other_member.key_fingerprint = [3; 32];
         assert!(!persisted.permits(
