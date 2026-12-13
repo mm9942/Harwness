@@ -102,7 +102,7 @@ pub trait PersonalTurnLease: Send + Sync {
     /// the coordinator must reconcile under the same writer before any retry.
     fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>>;
 
-    /// Append a recalled assistant reply inside both the sender and fact gates.
+    /// Append a disclosed reply inside the sender and all selected disclosure gates.
     fn append_disclosed_reply<'a>(
         &'a self,
         _item: &'a TurnItem,
@@ -424,17 +424,19 @@ impl PersonalUiaComposer {
         } else {
             (None, None)
         };
-        let persona_provider_check = if let Some(persona) = persona {
+        let (persona_provider_check, disclosure_commit_gate) = if let Some(persona) = persona {
             let processor = self.recall_processor_route().ok_or_else(persona_unavailable)?;
-            let (fragment, current) = persona.for_turn(&check, processor).map_err(|_| persona_unavailable())?;
+            let (fragment, current, commit) = persona
+                .for_turn(&check, processor, recall_commit_gate)
+                .map_err(|_| persona_unavailable())?;
             let before = Arc::clone(&current);
             if !tokio::task::spawn_blocking(move || before()).await.unwrap_or(false) {
                 return Err(persona_unavailable());
             }
             control = control.with_personal_persona(fragment)?;
-            Some(current)
+            (Some(current), Some(commit))
         } else {
-            None
+            (None, recall_commit_gate)
         };
         let lease = authority
             .acquire(check)
@@ -446,7 +448,7 @@ impl PersonalUiaComposer {
             message_id: &message.id,
             message_digest,
             lease: lease.as_ref(),
-            recall_commit_gate,
+            disclosure_commit_gate,
         };
         let model = AdmittedModel {
             inner: self.provider.as_ref(),
@@ -471,7 +473,7 @@ struct AdmittedState<'a> {
     message_id: &'a ItemId,
     message_digest: ContentDigest,
     lease: &'a dyn PersonalTurnLease,
-    recall_commit_gate: Option<PersonalRecallCommitGate>,
+    disclosure_commit_gate: Option<PersonalRecallCommitGate>,
 }
 
 impl StateStore for AdmittedState<'_> {
@@ -497,7 +499,7 @@ impl StateStore for AdmittedState<'_> {
                 return Err(denied_transcript_operation().into());
             }
             if matches!(item, TurnItem::AssistantMessage(_))
-                && let Some(gate) = &self.recall_commit_gate
+                && let Some(gate) = &self.disclosure_commit_gate
             {
                 return self
                     .lease

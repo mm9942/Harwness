@@ -13,8 +13,11 @@ use harw_local_host::build_personal_uia_composer;
 use harw_node_transport::{NodeTransportClient, UpgradeError, empty_body};
 use harw_protocol::{Cursor, channel::ClientChannel, items::TurnItem};
 use harw_runtime::{
-    ModelSource, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
-    PersonalTurnMessage, RuntimeError,
+    ModelSource, PersonalContextDisclosure, PersonalTurnAuthority, PersonalTurnCheck,
+    PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage, RuntimeError,
+    personal_persona::{
+        PersonalPersonaApproval, PersonalPersonaCheck, PersonalPersonaDisclosureAuthority,
+    },
     personal_recall::{
         CurrentFactAccess, PersonalRecallAuthority, PersonalRecallCheck, PersonalRecallCommitGate,
         PersonalRecallInput, PersonalRecallSendCheck, ProcessorDestination,
@@ -293,6 +296,48 @@ async fn run_local_fixture() -> TestResult {
         );
         assert_no_provider_request(&mut model.requests);
 
+        // This composer rejected the stale fact before writing. Its first
+        // message now has only Persona consent, valid at dispatch and return.
+        let persona_store = InMemoryStateStore::new();
+        let persona_message = PersonalTurnMessage {
+            id: ItemId::new(),
+            text: persona::PERSONA_REQUEST.to_owned(),
+        };
+        let persona_id = persona_message.id.clone();
+        let approval = ExpiredPersonaReply {
+            digest: successor_composer.persona_projection_digest()?,
+            route: processor.clone(),
+        };
+        let prepared = successor_composer
+            .prepare_persona(head, purpose, &persona_message, Arc::new(approval))
+            .await?;
+        let result = successor_composer
+            .compose_with_persona(
+                &LocalLease(&persona_store, &record.canonical_session),
+                head,
+                purpose,
+                persona_message,
+                CancelToken::new(),
+                PersonalContextDisclosure {
+                    persona: prepared,
+                    recall: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(harw_core::CoreError::SessionStore(harw_session_store::SessionStoreError::Io(error)))
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        let sent = next_request(&mut model.requests).await?;
+        assert!(sent["messages"].to_string().contains(persona::PERSONA_NAME));
+        assert!(!sent["messages"].to_string().contains(APPROVED_BODY));
+        let history = persona_store.load_history(&record.canonical_session).await?;
+        assert_eq!(history.len(), 1);
+        assert!(
+            matches!(history.last(), Some(TurnItem::UserMessage(user)) if user.id == persona_id)
+        );
+
         // The sender, fact and processor stay approved through the model
         // response. Only the independent reply deadline has elapsed.
         let expired = message();
@@ -380,6 +425,33 @@ fn assert_no_provider_request(requests: &mut mpsc::Receiver<Value>) {
         requests.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+}
+
+struct ExpiredPersonaReply {
+    digest: ContentDigest,
+    route: String,
+}
+
+impl PersonalPersonaDisclosureAuthority for ExpiredPersonaReply {
+    fn current_disclosure(
+        &self,
+        check: &PersonalPersonaCheck<'_>,
+    ) -> Option<PersonalPersonaApproval> {
+        (check.projection_digest == self.digest && check.processor_route == self.route)
+            .then(|| PersonalPersonaApproval {
+                allow_canonical_readership: true,
+                revalidate: Arc::new(|| true),
+            })
+    }
+
+    fn commit_gate(
+        &self,
+        check: &PersonalPersonaCheck<'_>,
+    ) -> Option<(PersonalRecallCommitGate, Timestamp)> {
+        self.current_disclosure(check)?;
+        let gate: PersonalRecallCommitGate = Arc::new(|append| append());
+        Some((gate, Timestamp::MIN))
+    }
 }
 
 #[derive(Clone)]

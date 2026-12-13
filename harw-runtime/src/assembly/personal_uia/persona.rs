@@ -17,7 +17,10 @@ use harw_protocol::{
 use harw_types::{ContentDigest, ItemId, ModelId, ProviderId};
 use serde::{Deserialize, Serialize};
 
-use super::{PersonalTurnCheck, PersonalUiaBinding};
+use super::{
+    PersonalTurnCheck, PersonalUiaBinding,
+    recall::{PersonalRecallCommitGate, recall_commit_denied},
+};
 use crate::{RuntimeError, RuntimeResult};
 
 pub type PersonalPersonaSendCheck = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -50,6 +53,15 @@ pub trait PersonalPersonaDisclosureAuthority: Send + Sync {
         check: &PersonalPersonaCheck<'_>,
     ) -> Option<PersonalPersonaApproval>;
 
+    /// Hold the exact Persona revision and consent through the assistant
+    /// append, inside the writer's sender guard. Missing authority fails closed.
+    fn commit_gate(
+        &self,
+        _check: &PersonalPersonaCheck<'_>,
+    ) -> Option<(PersonalRecallCommitGate, jiff::Timestamp)> {
+        None
+    }
+
     /// The trusted coordinator may pin an independently reviewed descriptive
     /// revision for this turn. `current_disclosure` still validates the resulting
     /// exact projection and carries its provider-time currentness check.
@@ -70,6 +82,8 @@ pub struct PreparedPersonalPersona {
     processor_route: String,
     fragment: Fragment,
     current: PersonalPersonaSendCheck,
+    commit: PersonalRecallCommitGate,
+    expires_at: jiff::Timestamp,
 }
 
 impl PreparedPersonalPersona {
@@ -77,7 +91,8 @@ impl PreparedPersonalPersona {
         self,
         turn: &PersonalTurnCheck<'_>,
         processor_route: &str,
-    ) -> RuntimeResult<(Fragment, PersonalPersonaSendCheck)> {
+        recall: Option<PersonalRecallCommitGate>,
+    ) -> RuntimeResult<(Fragment, PersonalPersonaSendCheck, PersonalRecallCommitGate)> {
         if &self.binding != turn.binding
             || self.expected_head != turn.expected_head
             || &self.message_id != turn.message_id
@@ -89,7 +104,25 @@ impl PreparedPersonalPersona {
         {
             return Err(denied());
         }
-        Ok((self.fragment, self.current))
+        // The Persona snapshot precedes the disclosure locks. A separately
+        // approved fact still needs its own gate. Check expiry after all I/O.
+        let persona = self.commit;
+        let expires_at = self.expires_at;
+        let commit: PersonalRecallCommitGate = Arc::new(move |append| {
+            persona(&mut || {
+                let mut publish = || {
+                    if jiff::Timestamp::now() >= expires_at {
+                        return Err(recall_commit_denied());
+                    }
+                    append()
+                };
+                match &recall {
+                    Some(gate) => gate(&mut publish),
+                    None => publish(),
+                }
+            })
+        });
+        Ok((self.fragment, self.current, commit))
     }
 }
 
@@ -290,6 +323,7 @@ impl PersonalPersonaProjection {
             .current_disclosure(&check)
             .filter(|approval| approval.allow_canonical_readership && (approval.revalidate)())
             .ok_or_else(denied)?;
+        let (commit, expires_at) = current.commit_gate(&check).ok_or_else(denied)?;
         let section = TurnControl::PERSONAL_PERSONA_SECTION;
         let fragment = Fragment {
             label: FragmentLabel::try_new(section).map_err(|_| denied())?,
@@ -316,6 +350,8 @@ impl PersonalPersonaProjection {
             processor_route: processor_route.to_owned(),
             fragment,
             current: approval.revalidate,
+            commit,
+            expires_at,
         })
     }
 }
@@ -349,6 +385,7 @@ mod tests {
         expected_route: &'static str,
         expected_digest: ContentDigest,
         live: Arc<AtomicBool>,
+        deadline: Option<jiff::Timestamp>,
     }
 
     impl PersonalPersonaDisclosureAuthority for Consent {
@@ -366,6 +403,20 @@ mod tests {
                 allow_canonical_readership: self.agreed_readership,
                 revalidate: Arc::new(move || live.load(Ordering::Acquire)),
             })
+        }
+
+        fn commit_gate(
+            &self,
+            check: &PersonalPersonaCheck<'_>,
+        ) -> Option<(PersonalRecallCommitGate, jiff::Timestamp)> {
+            let current = self.current_disclosure(check)?.revalidate;
+            let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+                if !current() {
+                    return Err(recall_commit_denied());
+                }
+                append()
+            });
+            Some((gate, self.deadline?))
         }
     }
 
@@ -455,9 +506,13 @@ initiative = "proactive"
             expected_route: route,
             expected_digest: declared.digest()?,
             live: Arc::clone(&live),
+            deadline: Some(jiff::Timestamp::MAX),
         };
         assert!(declared.prepare(turn, route, &consent).is_err());
         consent.agreed_readership = true;
+        consent.deadline = None;
+        assert!(declared.prepare(turn, route, &consent).is_err());
+        consent.deadline = Some(jiff::Timestamp::MAX);
         assert!(declared.prepare(turn, "foreign-route", &consent).is_err());
         let changed = PersonalTurnCheck {
             message_digest: ContentDigest::of(b"changed text"),
@@ -466,7 +521,7 @@ initiative = "proactive"
         assert!(
             declared
                 .prepare(turn, route, &consent)?
-                .for_turn(&changed, route)
+                .for_turn(&changed, route, None)
                 .is_err()
         );
         let moved = PersonalTurnCheck {
@@ -476,16 +531,32 @@ initiative = "proactive"
         assert!(
             declared
                 .prepare(turn, route, &consent)?
-                .for_turn(&moved, route)
+                .for_turn(&moved, route, None)
                 .is_err()
         );
-        let (fragment, current) = declared
+        let (fragment, current, commit) = declared
             .prepare(turn, route, &consent)?
-            .for_turn(&turn, route)?;
+            .for_turn(&turn, route, None)?;
         assert_eq!(fragment.trust, TrustClass::Data);
         assert_eq!(fragment.body, body);
+        let mut writes = 0;
+        let mut append = || {
+            writes += 1;
+            Ok(())
+        };
+        commit(&mut append)?;
+        let deny_fact: PersonalRecallCommitGate = Arc::new(|_| Err(recall_commit_denied()));
+        let (_, _, combined) =
+            declared
+                .prepare(turn, route, &consent)?
+                .for_turn(&turn, route, Some(deny_fact))?;
+        assert!(combined(&mut append).is_err());
+
+        // Approval can be withdrawn after the final provider-side check.
         assert!(current());
         live.store(false, Ordering::Release);
+        assert!(commit(&mut append).is_err());
+        assert_eq!(writes, 1);
         assert!(!current());
         assert!(declared.prepare(turn, route, &consent).is_err());
         Ok(())

@@ -348,6 +348,45 @@ impl BoundGrant {
     fn is_current(&self) -> bool {
         self.request.current().as_ref() == Some(&self.grant)
     }
+
+    fn commit_gate(
+        self: &Arc<Self>,
+        persona: Option<crate::personal_uia_persona::Snapshot>,
+    ) -> (PersonalRecallCommitGate, Timestamp) {
+        let bound = Arc::clone(self);
+        let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+            let request = &bound.request;
+            // The writer holds sender admission. Do not enter the host again.
+            let mut append_result = Ok(());
+            let publish = |current: &MemoryRecord| {
+                request.revalidate_grant(current)?;
+                if !bound.processor.matches(request) {
+                    return Err(HostError::Revoked);
+                }
+                append_result = append();
+                Ok(())
+            };
+            let held = match &persona {
+                Some(snapshot) => request.directory.revalidate_persona_disclosure(
+                    &request.record,
+                    snapshot,
+                    &bound.grant,
+                    publish,
+                ),
+                None => request
+                    .directory
+                    .with_exact_recall_disclosure(&bound.grant, publish),
+            };
+            held.map_err(|_| {
+                SessionStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "personal reply disclosure unavailable",
+                ))
+            })?;
+            append_result
+        });
+        (gate, self.grant.expires_at)
+    }
 }
 
 struct RecallGrant(Arc<BoundGrant>);
@@ -399,26 +438,7 @@ impl PersonalRecallAuthority for RecallGrant {
         if self.0.grant.fact_digest != fact_digest || !self.0.request.matches(check) {
             return None;
         }
-        let bound = Arc::clone(&self.0);
-        let gate: PersonalRecallCommitGate = Arc::new(move |append| {
-            let request = &bound.request;
-            // The writer holds host admission here. Stay inside the original
-            // disclosure row and do not enter the host a second time.
-            let mut append_result = Ok(());
-            request.directory.with_exact_recall_disclosure(&bound.grant, |current| {
-                request.revalidate_grant(current)?;
-                if !bound.processor.matches(request) {
-                    return Err(HostError::Revoked);
-                }
-                append_result = append();
-                // The caller propagates the durable writer's own error.
-                Ok(())
-            }).map_err(|_| SessionStoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied, "personal recall reply disclosure unavailable",
-            )))?;
-            append_result
-        });
-        Some((gate, self.0.grant.expires_at))
+        Some(self.0.commit_gate(None))
     }
 }
 
@@ -427,7 +447,27 @@ struct PersonaGrant {
     persona: crate::personal_uia_persona::Snapshot,
 }
 
+impl PersonaGrant {
+    fn matches(&self, check: &PersonalPersonaCheck<'_>) -> bool {
+        self.bound.request.matches_turn(&check.turn)
+            && self.bound.request.route == check.processor_route
+            && self.bound.grant.fact_digest
+                == crate::personal_uia_persona::disclosure_digest(
+                    self.persona.revision,
+                    check.projection_digest,
+                )
+    }
+}
+
 impl PersonalPersonaDisclosureAuthority for PersonaGrant {
+    fn commit_gate(
+        &self,
+        check: &PersonalPersonaCheck<'_>,
+    ) -> Option<(PersonalRecallCommitGate, Timestamp)> {
+        self.matches(check)
+            .then(|| self.bound.commit_gate(Some(self.persona.clone())))
+    }
+
     fn owner_overrides(&self) -> Option<&harw_runtime::personal_persona::PersonalPersonaOverrides> {
         Some(&self.persona.fields)
     }
@@ -436,13 +476,7 @@ impl PersonalPersonaDisclosureAuthority for PersonaGrant {
         &self,
         check: &PersonalPersonaCheck<'_>,
     ) -> Option<PersonalPersonaApproval> {
-        let revision = self.persona.revision;
-        let digest =
-            crate::personal_uia_persona::disclosure_digest(revision, check.projection_digest);
-        if !self.bound.request.matches_turn(&check.turn)
-            || self.bound.request.route != check.processor_route
-            || self.bound.grant.fact_digest != digest
-        {
+        if !self.matches(check) {
             return None;
         }
         let bound = Arc::clone(&self.bound);
