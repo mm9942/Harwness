@@ -749,40 +749,52 @@ where
             return Ok(());
         }
     };
-    let mut send = std::pin::pin!(ws.send(message));
-    let write = poll_fn(|cx| {
-        if let Err(reason) = admit_carrier(retirement, || {
-            admission.map_or(Ok(()), |scope| scope.admit_reply())
-        }) {
-            return Poll::Ready(Err(ConnectionEnd::Closed(reason)));
-        }
-        let mut poll_send = || {
-            send.as_mut()
-                .poll(cx)
-                .map(|result| result.map_err(|error| ConnectionEnd::Transport(error.to_string())))
-        };
-        let Some(guard) = guard else {
-            return poll_send();
-        };
-        match guard.poll(poll_send) {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                // Refuse to flush anything else, even a close frame that
-                // would flush private bytes already staged by tungstenite.
-                let reason = retire_carrier(retirement, CloseReason::Revoked);
-                Poll::Ready(Err(ConnectionEnd::Closed(reason)))
+    let mut send_polled = false;
+    let result = {
+        let mut send = std::pin::pin!(ws.send(message));
+        let write = poll_fn(|cx| {
+            if let Err(reason) = admit_carrier(retirement, || {
+                admission.map_or(Ok(()), |scope| scope.admit_reply())
+            }) {
+                return Poll::Ready(Err(ConnectionEnd::Closed(reason)));
+            }
+            let mut poll_send = || {
+                send_polled = true;
+                send.as_mut()
+                    .poll(cx)
+                    .map(|result| result.map_err(|error| ConnectionEnd::Transport(error.to_string())))
+            };
+            let Some(guard) = guard else {
+                return poll_send();
+            };
+            match guard.poll(poll_send) {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    // Refuse to flush anything else, even a close frame that
+                    // would flush private bytes already staged by tungstenite.
+                    let reason = retire_carrier(retirement, CloseReason::Revoked);
+                    Poll::Ready(Err(ConnectionEnd::Closed(reason)))
+                }
+            }
+        });
+        tokio::select! {
+            biased;
+            // Dropping the socket on interruption prevents a close handshake
+            // from flushing private bytes still buffered by tungstenite.
+            reason = shutdown => Err(ConnectionEnd::Closed(reason)),
+            written = tokio::time::timeout(timeout, write) => {
+                written.map_err(|_| ConnectionEnd::Transport("session transport write timed out".into()))?
             }
         }
-    });
-    tokio::select! {
-        biased;
-        // Dropping the socket on interruption prevents a close handshake
-        // from flushing private bytes still buffered by tungstenite.
-        reason = shutdown => Err(ConnectionEnd::Closed(reason)),
-        written = tokio::time::timeout(timeout, write) => {
-            written.map_err(|_| ConnectionEnd::Transport("session transport write timed out".into()))?
-        }
+    };
+    // A revocation racing an unstarted ordinary write can still report
+    // 4004. Once a send has been polled, closing could flush staged data.
+    if !send_polled && guard.is_none()
+        && matches!(result, Err(ConnectionEnd::Closed(CloseReason::Revoked)))
+    {
+        return Err(close(ws, CloseReason::Revoked, retirement).await);
     }
+    result
 }
 
 async fn close<S>(
