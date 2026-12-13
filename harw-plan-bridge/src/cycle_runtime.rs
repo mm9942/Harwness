@@ -365,6 +365,17 @@ impl std::error::Error for CycleStoreError {}
 /// lock, so no claim, renewal, cancellation or reclaim of the job can commit
 /// in between; keep holds short — the job's own heartbeat waits for them.
 pub trait LeaseLivenessGuard: Send + Sync {
+    /// Run one synchronous driver store operation under any additional
+    /// authority, outside the job and cycle record locks. The operation must
+    /// finish before returning. No model or executor call runs in this scope.
+    ///
+    /// # Errors
+    /// Refuse without invoking the operation if its authority is no longer current.
+    fn with_driver_authority(&self, operation: Box<dyn FnOnce() + '_>) -> Result<(), String> {
+        operation();
+        Ok(())
+    }
+
     /// Verifies that `token` is the current, non-expired lease of its job
     /// and keeps it from being replaced until the returned hold is dropped.
     ///
@@ -1473,10 +1484,21 @@ impl<P: CycleProposer, E: CycleStepExecutor> CycleDriver<P, E> {
         F: FnOnce(&CycleStore) -> Result<T, CycleStoreError> + Send + 'static,
     {
         let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || operation(&store))
-            .await
-            .map_err(|error| CycleRunError::Join(error.to_string()))?
-            .map_err(CycleRunError::Store)
+        tokio::task::spawn_blocking(move || {
+            let Some(guard) = &store.liveness else {
+                return operation(&store);
+            };
+            let mut result = None;
+            guard
+                .with_driver_authority(Box::new(|| result = Some(operation(&store))))
+                .map_err(CycleStoreError::LeaseNotLive)?;
+            result.ok_or_else(|| {
+                CycleStoreError::LeaseNotLive("driver operation was not admitted".into())
+            })?
+        })
+        .await
+        .map_err(|error| CycleRunError::Join(error.to_string()))?
+        .map_err(CycleRunError::Store)
     }
 }
 
@@ -3884,6 +3906,65 @@ mod tests {
         );
         assert_eq!(state(&reopened, &first)?, None);
         assert_eq!(state(&reopened, &third)?, Some(DeliveryState::Pending));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_after_read_refuses_checkpoint_even_with_a_live_job_lease() -> TestResult {
+        struct RevokedAfterRead(Arc<Mutex<Vec<String>>>);
+
+        impl LeaseLivenessGuard for RevokedAfterRead {
+            fn with_driver_authority(
+                &self,
+                operation: Box<dyn FnOnce() + '_>,
+            ) -> Result<(), String> {
+                if !self.0.lock().map_err(|_| "lock")?.is_empty() {
+                    return Err("work grant revoked".into());
+                }
+                operation();
+                Ok(())
+            }
+
+            fn hold(&self, _token: &LeaseToken) -> Result<Box<dyn LeaseHold>, String> {
+                Ok(Box::new(FsyncStallHold {
+                    checks: AtomicUsize::new(0),
+                    live_checks: usize::MAX,
+                }))
+            }
+        }
+
+        let id = "cycle-grant-revoked";
+        let fx = fixture(id)?;
+        let proposer = Script::new(vec![Ok(CycleProposal::Advance {
+            segments: vec![Segment::Read {
+                target: "source".to_owned(),
+            }],
+        })]);
+        let executor = Executor::new(vec![Ok(tested_observations())]);
+        let guard = Arc::new(RevokedAfterRead(Arc::clone(&executor.executed)));
+        let mut driver = CycleDriver::new(
+            Arc::new(guarded_store(&fx, guard)?),
+            proposer,
+            executor,
+            Arc::new(FixedReissuer(rights()?)),
+        );
+        let result = driver
+            .run(
+                id,
+                &token(&fx.work_id, 1),
+                &fx.admission,
+                &CancelToken::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(CycleRunError::Store(CycleStoreError::LeaseNotLive(reason)))
+                if reason == "work grant revoked"
+        ));
+        let stored = fx.store.load(id).map_err(ctx("reload"))?;
+        assert!(stored.in_flight.is_some());
+        assert_eq!(stored.checkpoint.fence.sequence, 0);
+        assert!(stored.status().criteria_covered.is_empty());
         Ok(())
     }
 

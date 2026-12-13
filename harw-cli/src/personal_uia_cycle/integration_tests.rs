@@ -15,6 +15,7 @@ use harw_fsutil::OpenMode;
 use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_node_transport::node_key_fingerprint;
 use harw_plan_bridge::{
+    LeaseLivenessGuard as _,
     cycle_job::IntentCycleJobInput,
     trigger_cycle::{TriggerCycleRequest, TriggerCycleReview},
 };
@@ -450,7 +451,7 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
     let claim = jobs.claim(
         &work_id,
         &ClaimRequest {
-            worker_id: "cycle-fixture-worker".into(),
+            worker_id: crate::job_worker::PERSONAL_CYCLE_WORKER_ID.into(),
             lease_ttl: SignedDuration::from_secs(300),
             now: Timestamp::now(),
         },
@@ -463,21 +464,37 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
     ))?;
     assert_eq!(execution.model_id().as_str(), PERSONAL_MODEL);
     execution.verify()?;
-    let mut foreign_claim = claim.clone();
-    foreign_claim.scope = harw_job_runtime::JobScope::new(
+    let mut admitted = None;
+    execution.with_driver_authority(Box::new(|| {
+        admitted = Some(
+            execution
+                .hold(&claim.token)
+                .and_then(|held| held.still_live()),
+        );
+    }))?;
+    admitted.ok_or("missing driver operation")??;
+    let mut stale_token = claim.token.clone();
+    stale_token.nonce.push('x');
+    assert!(execution.hold(&stale_token).is_err());
+    let mut wrong_holder = claim.clone();
+    wrong_holder.lease.holder = "other-worker".into();
+    let mut wrong_scope = claim.clone();
+    wrong_scope.scope = harw_job_runtime::JobScope::new(
         TenantId::try_from_str("cycle-fixture-other-tenant")?,
         claim.scope.workspace().clone(),
         claim.scope.submitter().clone(),
     );
-    assert!(matches!(
-        authhub.block_on(execution::Execution::open(
-            &home,
-            &workspace,
-            Arc::clone(&jobs),
-            &foreign_claim
-        )),
-        Err(HostError::Revoked)
-    ));
+    for foreign_claim in [wrong_holder, wrong_scope] {
+        assert!(matches!(
+            authhub.block_on(execution::Execution::open(
+                &home,
+                &workspace,
+                Arc::clone(&jobs),
+                &foreign_claim
+            )),
+            Err(HostError::Revoked)
+        ));
+    }
 
     let running = jobs.get(&work_id)?;
     write_provider(
@@ -486,6 +503,13 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
         REPLACEMENT_ENDPOINT,
     )?;
     assert!(matches!(execution.verify(), Err(HostError::Revoked)));
+    let mut stale_step = false;
+    assert!(
+        execution
+            .with_driver_authority(Box::new(|| stale_step = true))
+            .is_err()
+    );
+    assert!(!stale_step);
     assert!(matches!(
         authhub.block_on(execution::Execution::open(
             &home,
@@ -495,9 +519,19 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
         )),
         Err(HostError::Revoked)
     ));
+    assert_eq!(jobs.get(&work_id)?, running);
     write_provider(&personal_provider_file, PERSONAL_PROVIDER, PINNED_ENDPOINT)?;
     execution.verify()?;
+    // A successful verification renews the lease and increments the job revision.
+    let renewed = jobs.get(&work_id)?;
+    assert!(renewed.revision > running.revision);
     grants.revoke(&origin.device, original_grant)?;
+    assert!(
+        execution
+            .with_driver_authority(Box::new(|| stale_step = true))
+            .is_err()
+    );
+    assert!(!stale_step);
     fs::write(document, historical_source)?;
     assert!(invoke(&home, ORIGIN, &pending_args).is_err());
     assert!(matches!(
@@ -515,7 +549,7 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
             ))
             .is_err()
     );
-    assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![running]);
+    assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![renewed]);
     Ok(())
 }
 

@@ -10,14 +10,16 @@ use std::{
 };
 
 use harw_core::{ModelError, ModelFuture, ModelProvider, ModelRequest};
-use harw_job_runtime::JobClaim;
+use harw_job_runtime::{JobClaim, LeaseToken, StoredJob};
 use harw_job_store::{RecordStore, StoreError};
+use harw_plan_bridge::{LeaseHold, LeaseLivenessGuard};
 use harw_provider_http::ExactRequestAdmission;
 use harw_session_host::{
     HostError,
     record::RecordStore as HostRecords,
     uia_catalog::{PersonalUiaModelRoute, PersonalUiaRecord},
 };
+use harw_session_store::job_store::JobLeaseGuard;
 use harw_session_store::{JobStore, TriggerAdmissionStore, TriggerSchedule};
 use harw_types::{ContentDigest, DeviceId, ModelId, WorkId};
 use jiff::Timestamp;
@@ -336,6 +338,22 @@ pub(crate) struct Execution {
     model: Arc<dyn ModelProvider>,
 }
 
+fn current_claim(jobs: &JobStore, claim: &JobClaim) -> Result<StoredJob, HostError> {
+    let job = jobs.get(&claim.job.id)?;
+    if job.scope != claim.scope
+        || job.job.attempts != 0
+        || job.lease_epoch != 1
+        || claim.lease.holder != crate::job_worker::PERSONAL_CYCLE_WORKER_ID
+        || !claim.lease.matches_token(&claim.token)
+        || !job.lease.as_ref().is_some_and(|lease| {
+            lease.holder == claim.lease.holder && lease.matches_token(&claim.token)
+        })
+    {
+        return Err(HostError::Revoked);
+    }
+    Ok(job)
+}
+
 impl Execution {
     pub(crate) async fn open(
         home: &Path,
@@ -346,13 +364,9 @@ impl Execution {
         let prepared = Prepared::read(&jobs, &claim.job.id)?;
         let binding = &prepared.binding;
         let target = prepared.target(home).await?;
-        let job = jobs.get(&claim.job.id)?;
-        if job.scope != claim.scope {
-            return Err(HostError::Revoked);
-        }
+        let job = current_claim(&jobs, claim)?;
         prepared.with_current(home, cwd, &jobs, &target, &job, || {
-            jobs.hold_live_lease(&claim.token)?.still_live()?;
-            Ok(())
+            WorkLease::acquire(&jobs, &claim.token, binding.grant_expiry).map(drop)
         })?;
         let config = load_config(home, target.profile_name())?;
         if binding.destination != destination(&config, &binding.route)? {
@@ -424,22 +438,92 @@ impl Execution {
             .map_err(as_host_error)?
     }
 
-    pub(super) fn verify(&self) -> Result<(), HostError> {
-        let job = self.jobs.get(&self.claim.job.id)?;
-        if job.scope != self.claim.scope {
-            return Err(HostError::Revoked);
-        }
+    fn with_current<T>(
+        &self,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let job = current_claim(&self.jobs, &self.claim)?;
         self.prepared.with_current(
             &self.home,
             &self.cwd,
             &self.jobs,
             &self.target,
             &job,
-            || {
-                self.jobs.hold_live_lease(&self.claim.token)?.still_live()?;
-                Ok(())
-            },
+            effect,
         )
+    }
+
+    pub(crate) fn with_current_lease<T>(&self, effect: impl FnOnce() -> T) -> Result<T, HostError> {
+        self.with_current(|| {
+            let _lease = WorkLease::acquire(
+                &self.jobs,
+                &self.claim.token,
+                self.prepared.binding.grant_expiry,
+            )?;
+            Ok(effect())
+        })
+    }
+
+    pub(super) fn verify(&self) -> Result<(), HostError> {
+        self.with_current_lease(|| ())
+    }
+}
+
+// Hold the same epoch, membership, grant and catalog locks as request
+// admission around each driver transaction. The store acquires the job
+// lease inside that scope, then the cycle record lock. Never reacquire
+// the authority locks from inside a held lease.
+impl LeaseLivenessGuard for Execution {
+    fn with_driver_authority(&self, operation: Box<dyn FnOnce() + '_>) -> Result<(), String> {
+        self.with_current(|| {
+            operation();
+            Ok(())
+        })
+        .map_err(|_| "Personal UIA work authority unavailable".to_owned())
+    }
+
+    fn hold(&self, token: &LeaseToken) -> Result<Box<dyn LeaseHold>, String> {
+        if token != &self.claim.token {
+            return Err("Personal UIA claim changed".into());
+        }
+        let held = WorkLease::acquire(&self.jobs, token, self.prepared.binding.grant_expiry)
+            .map_err(|_| "Personal UIA lease unavailable".to_owned())?;
+        Ok(Box::new(held))
+    }
+}
+
+struct WorkLease {
+    lease: JobLeaseGuard,
+    grant_expiry: Timestamp,
+}
+
+impl WorkLease {
+    fn acquire(
+        jobs: &JobStore,
+        token: &LeaseToken,
+        grant_expiry: Timestamp,
+    ) -> Result<Self, HostError> {
+        // Lease renewal can wait on a competing heartbeat. Do not start a
+        // new operation if the grant expired while acquiring the job lock.
+        let lease = jobs.hold_live_lease(token)?;
+        lease.still_live()?;
+        if Timestamp::now() >= grant_expiry {
+            return Err(HostError::Revoked);
+        }
+        Ok(Self {
+            lease,
+            grant_expiry,
+        })
+    }
+}
+
+impl LeaseHold for WorkLease {
+    fn still_live(&self) -> Result<(), String> {
+        self.lease.still_live().map_err(|error| error.to_string())?;
+        if Timestamp::now() >= self.grant_expiry {
+            return Err("Personal UIA work grant expired".into());
+        }
+        Ok(())
     }
 }
 

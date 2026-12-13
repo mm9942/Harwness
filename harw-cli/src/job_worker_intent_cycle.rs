@@ -323,8 +323,15 @@ pub(super) async fn execute_intent_cycle_claim(
 
     // Fenced to the live claim, not only to its epoch (see "Fenced to the
     // live claim"): the driver and the learning drain share this store.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let liveness: Arc<dyn LeaseLivenessGuard> = match &personal {
+        Some(execution) => execution.clone(),
+        None => lease_liveness(&job_store),
+    };
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let liveness = lease_liveness(&job_store);
     let store = match CycleStore::open_in_job_root(job_store.root()) {
-        Ok(store) => Arc::new(store.with_lease_liveness(lease_liveness(&job_store))),
+        Ok(store) => Arc::new(store.with_lease_liveness(liveness)),
         Err(error) => {
             return JobOutcome::Failed {
                 reason: sanitize_failure(&format!("intent-cycle store unavailable: {error}")),
@@ -345,7 +352,19 @@ pub(super) async fn execute_intent_cycle_claim(
             reason: "budget: the wall-clock budget is already exhausted".to_owned(),
         };
     };
-    if let Err(reason) = ensure_record(&store, &cycle_input, &claim, &plan.admission, &authority) {
+    // Initial creation precedes the driver's fenced store operations.
+    let ensure = || ensure_record(&store, &cycle_input, &claim, &plan.admission, &authority);
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let ensured = match &personal {
+        Some(execution) => match execution.with_current_lease(ensure) {
+            Ok(result) => result,
+            Err(_) => return personal_authority_unavailable(),
+        },
+        None => ensure(),
+    };
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let ensured = ensure();
+    if let Err(reason) = ensured {
         return JobOutcome::Failed { reason };
     }
     // Shared by the executor (fills it on every read) and the proposer (shows
