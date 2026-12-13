@@ -1279,13 +1279,16 @@ impl AgentIr {
         self
     }
 
-    /// `true` if [`Self::snapshot`] is present and equals a fresh
-    /// computation (same domain, same digest).
+    /// `true` if this IR uses the supported schema and its snapshot equals a
+    /// fresh computation (same domain, same digest).
     #[must_use]
     pub fn verify_snapshot(&self) -> bool {
-        self.has_valid_persona_role() && self.snapshot
-            .as_ref()
-            .is_some_and(|snapshot| *snapshot == self.compute_snapshot())
+        self.schema == AGENT_IR_SCHEMA
+            && self.has_valid_persona_role()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| *snapshot == self.compute_snapshot())
     }
 
     /// The role and persona must also agree at trust boundaries that decode an IR.

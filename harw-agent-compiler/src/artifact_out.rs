@@ -18,7 +18,7 @@
 //! reproducible.
 
 use harw_agent_artifact::{AgentInput, Artifact, Bundle, BundleBuilder, ChildLink};
-use harw_agent_dsl::ir_v2::{AgentIr, Trace};
+use harw_agent_dsl::ir_v2::{AGENT_IR_SCHEMA, AgentIr, Trace};
 
 use crate::error::CompileError;
 use crate::unit::CompileUnit;
@@ -31,6 +31,9 @@ pub const INSTRUCTIONS_PAYLOAD_PATH: &str = "instructions/system.md";
 /// # Errors
 /// [`CompileError::Other`] if the IR cannot be serialized (not expected).
 pub fn header_value(ir: &AgentIr) -> Result<serde_json::Value, CompileError> {
+    if ir.schema != AGENT_IR_SCHEMA {
+        return Err(CompileError::Other("unsupported agent IR schema".into()));
+    }
     if !ir.has_valid_persona_role() {
         return Err(CompileError::Other(
             "non-UIA IR cannot carry persona metadata".into(),
@@ -104,6 +107,14 @@ pub fn bundle_of(artifact: &Artifact) -> Result<Bundle, CompileError> {
     Bundle::from_artifact(artifact).map_err(CompileError::Bundle)
 }
 
+/// A runner must understand Persona on every bundled entry, including ones
+/// that are not selected as the root of this invocation.
+pub(crate) fn requires_persona_ir(bundle: &Bundle) -> bool {
+    std::iter::once(&bundle.header.ir)
+        .chain(bundle.agents.values().map(|entry| &entry.ir))
+        .any(|ir| ir.get("persona").is_some_and(|metadata| !metadata.is_null()))
+}
+
 /// Reads the root IR back from an artifact.
 ///
 /// # Errors
@@ -129,6 +140,9 @@ pub fn entry_ir(bundle: &Bundle, id: &str) -> Result<AgentIr, CompileError> {
 fn decode_ir(value: serde_json::Value, context: &str) -> Result<AgentIr, CompileError> {
     let ir: AgentIr = serde_json::from_value(value)
         .map_err(|error| CompileError::Other(format!("{context} holds no AgentIr v2: {error}")))?;
+    if ir.schema != AGENT_IR_SCHEMA {
+        return Err(CompileError::Other(format!("{context} uses an unsupported agent IR schema")));
+    }
     if !ir.has_valid_persona_role() {
         return Err(CompileError::Other(format!(
             "{context} contains persona metadata on a non-UIA role"

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use harw_agent_artifact::{Bundle, TransportProfile};
+use harw_agent_artifact::{Artifact, Bundle, TransportProfile};
 use serde::Serialize;
 
 use crate::env::{CompilerEnv, HARW_VERSION};
@@ -89,13 +89,27 @@ pub fn package_name(binary: &str) -> String {
 /// as given, nothing records time or environment.
 #[must_use]
 pub fn native_crate(spec: &NativeSpec) -> NativeCrate {
+    let persona = Artifact::from_bytes(&spec.artifact)
+        .ok()
+        .and_then(|artifact| Bundle::from_artifact(&artifact).ok())
+        .is_some_and(|bundle| crate::artifact_out::requires_persona_ir(&bundle));
+    native_crate_with_persona(spec, persona)
+}
+
+fn native_crate_with_persona(spec: &NativeSpec, persona: bool) -> NativeCrate {
     let package = match spec.flavor {
         NativeFlavor::Runner => package_name(&spec.binary),
         NativeFlavor::Harw => spec.binary.clone(),
     };
     let (cargo_toml, main_rs) = match spec.flavor {
-        NativeFlavor::Runner => (runner_cargo_toml(spec, &package), runner_main_rs(spec)),
-        NativeFlavor::Harw => (harw_cargo_toml(spec, &package), harw_main_rs(spec)),
+        NativeFlavor::Runner => (
+            runner_cargo_toml(spec, &package, persona),
+            runner_main_rs(spec, persona),
+        ),
+        NativeFlavor::Harw => (
+            harw_cargo_toml(spec, &package, persona),
+            harw_main_rs(spec, persona),
+        ),
     };
     NativeCrate {
         package,
@@ -112,7 +126,8 @@ fn toml_path(path: &Path) -> String {
     toml::Value::String(path.display().to_string()).to_string()
 }
 
-fn runner_cargo_toml(spec: &NativeSpec, package: &str) -> String {
+fn runner_cargo_toml(spec: &NativeSpec, package: &str, persona: bool) -> String {
+    let persona_dependency = persona_dependency(spec, persona);
     let runner_path = toml_path(&spec.harw_src.join("harw-agent-runner"));
     let artifact_path = toml_path(&spec.harw_src.join("harw-agent-artifact"));
     let msrv = native_transport_msrv(spec);
@@ -140,7 +155,7 @@ fn runner_cargo_toml(spec: &NativeSpec, package: &str) -> String {
          \n\
          [dependencies]\n\
          harw-agent-artifact = {{ path = {artifact_path} }}\n\
-         harw-agent-runner = {{ path = {runner_path}, default-features = false, features = [\n\
+         {persona_dependency}harw-agent-runner = {{ path = {runner_path}, default-features = false, features = [\n\
          {features}\
          ] }}\n\
          \n\
@@ -157,8 +172,9 @@ fn runner_cargo_toml(spec: &NativeSpec, package: &str) -> String {
     )
 }
 
-fn runner_main_rs(spec: &NativeSpec) -> String {
+fn runner_main_rs(spec: &NativeSpec, persona: bool) -> String {
     let verification = native_verification();
+    let persona_check = persona_source_check(persona);
     format!(
         "//! `{binary}`: the agent {id} {version}, compiled by\n\
          //! `harw agent build --native` (harw {HARW_VERSION}).\n\
@@ -168,7 +184,7 @@ fn runner_main_rs(spec: &NativeSpec) -> String {
          \n\
          #![forbid(unsafe_code)]\n\
          \n\
-         fn main() -> std::process::ExitCode {{\n\
+         {persona_check}fn main() -> std::process::ExitCode {{\n\
          {verification}\
          \x20   harw_agent_runner::run_embedded(include_bytes!(\"../{NATIVE_ARTIFACT_FILE}\"))\n\
          }}\n",
@@ -178,7 +194,8 @@ fn runner_main_rs(spec: &NativeSpec) -> String {
     )
 }
 
-fn harw_cargo_toml(spec: &NativeSpec, package: &str) -> String {
+fn harw_cargo_toml(spec: &NativeSpec, package: &str, persona: bool) -> String {
+    let persona_dependency = persona_dependency(spec, persona);
     let cli_path = toml_path(&spec.harw_src.join("harw-cli"));
     let artifact_path = toml_path(&spec.harw_src.join("harw-agent-artifact"));
     let msrv = native_transport_msrv(spec);
@@ -205,7 +222,7 @@ fn harw_cargo_toml(spec: &NativeSpec, package: &str) -> String {
          \n\
          [dependencies]\n\
          harw-agent-artifact = {{ path = {artifact_path} }}\n\
-         # harw-cli with its default features: a normal harw.\n\
+         {persona_dependency}# harw-cli with its default features: a normal harw.\n\
          harw-cli = {{ path = {cli_path}{transport_feature} }}\n\
          \n\
          [profile.release]\n\
@@ -228,8 +245,9 @@ fn native_transport_msrv(spec: &NativeSpec) -> &'static str {
     }
 }
 
-fn harw_main_rs(spec: &NativeSpec) -> String {
+fn harw_main_rs(spec: &NativeSpec, persona: bool) -> String {
     let verification = native_verification();
+    let persona_check = persona_source_check(persona);
     format!(
         "//! `{binary}`: a personalized harw (harw {HARW_VERSION}) with the\n\
          //! user-interface agent {id} {version} as its fixed root, compiled by\n\
@@ -241,7 +259,7 @@ fn harw_main_rs(spec: &NativeSpec) -> String {
          \n\
          #![forbid(unsafe_code)]\n\
          \n\
-         fn main() -> std::process::ExitCode {{\n\
+         {persona_check}fn main() -> std::process::ExitCode {{\n\
          {verification}\
          \x20   harw_cli::run_with_embedded_uia(\n\
          \x20       include_bytes!(\"../{NATIVE_ARTIFACT_FILE}\"),\n\
@@ -253,6 +271,25 @@ fn harw_main_rs(spec: &NativeSpec) -> String {
         binary = spec.binary,
         home = spec.home_name.as_deref().unwrap_or("harw-uia"),
     )
+}
+
+fn persona_dependency(spec: &NativeSpec, persona: bool) -> String {
+    if persona {
+        let path = toml_path(&spec.harw_src.join("harw-agent-dsl"));
+        format!("harw-agent-dsl = {{ path = {path} }}\n")
+    } else {
+        String::new()
+    }
+}
+
+// A supplied older --harw-src can have the same version string while lacking
+// the Persona decoder. Bind code generation to the decoder's actual API.
+fn persona_source_check(persona: bool) -> &'static str {
+    if persona {
+        "const _: &str = harw_agent_dsl::ir_v2::PERSONA_IR_CAPABILITY;\n\n"
+    } else {
+        ""
+    }
 }
 
 fn native_verification() -> String {
@@ -458,7 +495,9 @@ impl NativeBackend<'_> {
         let key = cache_key(&digest, features, self.target, &harw_src);
         let cache = self.env.build_cache_dir();
         let crate_dir = cache.join(&key);
-        let generated = native_crate(&NativeSpec {
+        let bundle = Bundle::from_artifact(artifact).map_err(CompileError::Bundle)?;
+        let persona = crate::artifact_out::requires_persona_ir(&bundle);
+        let generated = native_crate_with_persona(&NativeSpec {
             flavor,
             home_name: home_name.map(str::to_owned),
             binary: binary.to_owned(),
@@ -466,13 +505,9 @@ impl NativeBackend<'_> {
             version: version.to_owned(),
             harw_src: harw_src.clone(),
             features: features.clone(),
-            transport: Bundle::from_artifact(artifact)
-                .map_err(CompileError::Bundle)?
-                .header
-                .transport
-                .map(|manifest| manifest.profile),
+            transport: bundle.header.transport.map(|manifest| manifest.profile),
             artifact: artifact.to_bytes(),
-        });
+        }, persona);
         progress(&format!(
             "generating {} in {}",
             generated.package,

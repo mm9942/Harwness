@@ -555,16 +555,26 @@ fn run_agent(ctx: &mut CommandContext<'_>, target: &str, prompt: Option<&str>) -
             runner.path.display(),
             runner.source
         ));
-        let manifest = match crate::artifact_out::bundle_of(&artifact) {
-            Ok(bundle) => bundle.header.transport,
+        let bundle = match crate::artifact_out::bundle_of(&artifact) {
+            Ok(bundle) => bundle,
             Err(error) => return CommandOutput::from_error(&error, &[]),
         };
-        if let Some(manifest) = manifest {
+        let reads_persona = crate::artifact_out::requires_persona_ir(&bundle);
+        if reads_persona || bundle.header.transport.is_some() {
             let capabilities = match ctx.probe.capabilities(&runner.path) {
                 Ok(capabilities) => capabilities,
                 Err(error) => return CommandOutput::from_error(&error, &[]),
             };
-            if let Some(reason) = capabilities.transport_problem(manifest) {
+            let mut problems = capabilities.problems(&[], &[]);
+            problems.extend(capabilities.persona_problem(reads_persona));
+            problems.extend(
+                bundle
+                    .header
+                    .transport
+                    .and_then(|manifest| capabilities.transport_problem(manifest)),
+            );
+            if !problems.is_empty() {
+                let reason = problems.join("; ");
                 return CommandOutput::from_error(
                     &CompileError::RunnerIncompatible {
                         runner: runner.path,
@@ -1428,12 +1438,25 @@ mod tests {
         );
     }
 
+    fn plain_test_artifact()
+    -> Result<harw_agent_artifact::Artifact, harw_agent_artifact::ArtifactError> {
+        use harw_agent_artifact::{AgentInput, BundleBuilder};
+
+        BundleBuilder::new(AgentInput {
+            id: "test.agent.demo@1".to_owned(),
+            name: "demo".to_owned(),
+            ir: json!({"name": "demo"}),
+            files: Vec::new(),
+            children: Vec::new(),
+        })
+        .build()
+    }
+
     #[test]
     fn test_run_reports_the_missing_runner_for_a_bare_artifact()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let artifact =
-            harw_agent_artifact::ArtifactBuilder::new(&json!({"name": "demo"})).build()?;
+        let artifact = plain_test_artifact()?;
         let artifact_path = dir.path().join("demo.harwa");
         std::fs::write(&artifact_path, artifact.to_bytes())?;
         let env = CompilerEnv::isolated(dir.path().join("home"), dir.path().to_path_buf());
@@ -1461,8 +1484,7 @@ mod tests {
     fn test_run_execs_a_bare_artifact_through_a_located_runner()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let artifact =
-            harw_agent_artifact::ArtifactBuilder::new(&json!({"name": "demo"})).build()?;
+        let artifact = plain_test_artifact()?;
         let artifact_path = dir.path().join("demo.harwa");
         std::fs::write(&artifact_path, artifact.to_bytes())?;
         let home = dir.path().join("home");
@@ -1499,8 +1521,7 @@ mod tests {
     fn test_run_uses_a_private_temp_dir_and_never_the_predictable_path()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let artifact =
-            harw_agent_artifact::ArtifactBuilder::new(&json!({"name": "demo"})).build()?;
+        let artifact = plain_test_artifact()?;
         let artifact_path = dir.path().join("demo.harwa");
         std::fs::write(&artifact_path, artifact.to_bytes())?;
         let env = CompilerEnv::isolated(dir.path().join("home"), dir.path().to_path_buf());

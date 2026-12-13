@@ -252,6 +252,13 @@ impl RunnerCapabilities {
         problems
     }
 
+    /// Check the decoder capability required by Persona-bearing artifacts.
+    pub(crate) fn persona_problem(&self, required: bool) -> Option<String> {
+        (required && !self.features.iter().any(|feature| {
+            feature == harw_agent_dsl::ir_v2::PERSONA_IR_CAPABILITY
+        })).then(|| "it does not read typed UIA persona metadata".to_owned())
+    }
+
     /// Checks the additional contract required by a profiled bundle.
     #[must_use]
     pub fn transport_problem(

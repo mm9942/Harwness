@@ -807,6 +807,22 @@ pronouns = ["they", "them"]
             .text
             .contains("synthetic private presentation canary")
     );
+    let digest = root.snapshot.clone();
+    let mut invalid = root.clone();
+    invalid.schema = "harwness.agent-ir/v99".to_owned();
+    let invalid = invalid.with_snapshot();
+    assert_ne!(invalid.snapshot, digest);
+    assert!(!invalid.verify_snapshot());
+    assert!(header_value(&invalid).is_err());
+    let invalid_bundle = harw_agent_artifact::BundleBuilder::new(harw_agent_artifact::AgentInput {
+        id: invalid.id.to_string(),
+        name: "future-schema".to_owned(),
+        ir: serde_json::to_value(&invalid)?,
+        files: Vec::new(),
+        children: Vec::new(),
+    })
+    .build()?;
+    assert!(ir_from_artifact(&invalid_bundle).is_err());
     let mut invalid = root.clone();
     invalid.role = AgentRoleId::Worker;
     assert!(header_value(&invalid.with_snapshot()).is_err());
@@ -837,5 +853,81 @@ pronouns = ["they", "them"]
     );
     build(&env, &plain, &options, &FullRunner, &mut |_| {})?;
     build(&env, &compiled, &options, &PersonaAwareRunner, &mut |_| {})?;
+
+    use harw_agent_compiler::backend::native::{NativeFlavor, NativeSpec, native_crate};
+    assert!(bundle.header.transport.is_none());
+    let mut native = NativeSpec {
+        flavor: NativeFlavor::Harw,
+        binary: "harw-persona-fixture".to_owned(),
+        definition_id: compiled.unit.ir.id.to_string(),
+        home_name: Some("persona-fixture".to_owned()),
+        version: compiled.unit.ir.version.to_string(),
+        harw_src: env.cwd.clone(),
+        features: Default::default(),
+        transport: None,
+        artifact: artifact.to_bytes(),
+    };
+    for flavor in [NativeFlavor::Harw, NativeFlavor::Runner] {
+        native.flavor = flavor;
+        let output = native_crate(&native);
+        assert!(
+            output
+                .text("Cargo.toml")
+                .ok_or("generated manifest")?
+                .contains("harw-agent-dsl")
+        );
+        assert!(
+            output
+                .text("src/main.rs")
+                .ok_or("generated main")?
+                .contains("harw_agent_dsl::ir_v2::PERSONA_IR_CAPABILITY")
+        );
+    }
+    native.artifact = plain.artifact.to_bytes();
+    let legacy = native_crate(&native);
+    assert!(
+        !legacy
+            .text("Cargo.toml")
+            .ok_or("legacy manifest")?
+            .contains("harw-agent-dsl")
+    );
+    assert!(
+        !legacy
+            .text("src/main.rs")
+            .ok_or("legacy main")?
+            .contains("PERSONA_IR_CAPABILITY")
+    );
+
+    #[cfg(unix)]
+    {
+        let runner = env
+            .home_runner_dir(&env.host_target)
+            .join("harw-agent-runner");
+        std::fs::create_dir_all(runner.parent().ok_or("test runner parent")?)?;
+        harw_agent_artifact::write_executable(&runner, b"#!/bin/sh\nexit 3\n")?;
+        let saved = env.cwd.join("persona.harwa");
+        std::fs::write(&saved, artifact.to_bytes())?;
+        let run = |probe: &dyn RunnerProbe, saved: &Path| {
+            run_command(
+                &mut CommandContext {
+                    env: env.clone(),
+                    probe,
+                    case_runner: &EchoStub,
+                    progress: &mut |_| {},
+                },
+                AgentCommand::Run {
+                    target: saved.display().to_string(),
+                    prompt: None,
+                },
+            )
+        };
+        let rejected = run(&FullRunner, &saved);
+        assert_eq!(rejected.json["error"], "runner-incompatible");
+        assert!(rejected.text.contains("typed UIA persona"));
+        assert_eq!(run(&PersonaAwareRunner, &saved).exit_code, 3);
+        let legacy = env.cwd.join("legacy.harwa");
+        std::fs::write(&legacy, plain.artifact.to_bytes())?;
+        assert_eq!(run(&FullRunner, &legacy).exit_code, 3);
+    }
     Ok(())
 }
