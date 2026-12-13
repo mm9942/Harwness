@@ -5,7 +5,7 @@ use harw_job_runtime::StoredJob;
 use harw_node_transport::node_key_fingerprint;
 use harw_onion::rotation::LocatorGeneration;
 use harw_protocol::{
-    SessionPort,
+    PortError, SessionPort,
     channel::CLIENT_ONION_SERVICE,
     onion_rollover::{RolloverPlane, RouteScope},
     session_wire::CreateParams,
@@ -14,7 +14,7 @@ use harw_protocol::{
 use harw_session_host::membership::VerifiedUserMembership;
 use harw_session_remote::{
     AssistantActivityConnection, ConnectCancellation, ConnectOptions, RemotePort, RoutePolicy,
-    rollover::{MountedRollover, PinMount, RolloverEnrollment},
+    rollover::{MountedRollover, PinMount, RolloverEnrollment, RolloverPhase},
 };
 use harw_session_ws::codec::{CloseReason, peer_close_error};
 use tokio::{
@@ -191,6 +191,7 @@ impl<'a> Cutover<'a> {
         jobs: &JobStore,
         records: &HostRecords,
         original: &StoredJob,
+        release_by: Deadline,
     ) -> TestResult {
         let sessions = records.list()?;
         assert_eq!(sessions.len(), 1);
@@ -200,12 +201,27 @@ impl<'a> Cutover<'a> {
             selector.instance.coordinator.epoch.get()
         );
         assert_eq!(original.lease_epoch, 1);
-        check_lease(original, original)?;
+        assert_eq!(original.job.attempts, 0);
+        assert!(original.completion.is_none() && original.cancellation.is_none());
+        let first = original.lease.as_ref().ok_or("missing first cycle lease")?;
+        assert_eq!(first.holder, "personal-uia-cycle");
+        assert!(!first.nonce.is_empty());
+
+        // The loopback server can start its timer before the submit process
+        // exits. Leave time to release the request even on a timeout,
+        // without counting on a later heartbeat to extend the claim.
+        let now = Deadline::now();
+        let lease_left = Duration::try_from(first.expires_at.duration_since(Timestamp::now()))?;
+        let deadline = release_by.min(now + lease_left) - Duration::from_secs(10);
+        if deadline <= now {
+            return Err("no time left for a live cycle cutover".into());
+        }
         let runtime = self.server.runtime;
-        let routes = self.server.routes()?;
-        let (activity, successor) = runtime.block_on(async {
-            let deadline = Deadline::now() + onion_overlap::BARRIER - Duration::from_secs(10);
+        let previous = runtime.block_on(async {
             timeout_at(deadline, async {
+                let pin = self.client.status().await?;
+                assert_eq!(pin.active_generation, LocatorGeneration::FIRST);
+                assert_eq!(pin.phase, RolloverPhase::Staged);
                 let previous = self
                     .activity
                     .job_status(selector.clone(), &self.cancel)
@@ -216,6 +232,22 @@ impl<'a> Cutover<'a> {
                 let before = self.predecessor.list().await?;
                 assert_eq!(before.len(), 1);
                 assert_eq!(before[0].session_id, sessions[0].session_id);
+                Ok::<_, Box<dyn std::error::Error>>(previous)
+            })
+            .await?
+        })?;
+
+        // Independently read the durable claim after the predecessor RPCs
+        // and immediately before the signed decision.
+        let before = jobs.get(&selector.work_id)?;
+        assert!(before.revision >= previous.job_revision);
+        check_lease(original, &before)?;
+        if Deadline::now() >= deadline {
+            return Err("cycle cutover timed out before commit".into());
+        }
+        let routes = self.server.routes()?;
+        let (activity, successor) = runtime.block_on(async {
+            timeout_at(deadline, async {
                 routes.commit(&self.client, &self.cancel, deadline).await?;
 
                 let refused = self.predecessor.create(CreateParams::default()).await;
@@ -223,11 +255,15 @@ impl<'a> Cutover<'a> {
                 let drained = peer_close_error(Some(CloseReason::Draining.to_close_frame()));
                 assert_eq!(refused.err(), Some(drained));
                 routes.check_cutover()?;
-                assert!(
-                    self.activity
-                        .job_status(selector.clone(), &self.cancel)
-                        .await
-                        .is_err()
+                // The managed visit must fail its local generation check,
+                // independently of the listener's drain verdict above.
+                let retired = self
+                    .activity
+                    .job_status(selector.clone(), &self.cancel)
+                    .await;
+                assert_eq!(
+                    retired.err(),
+                    Some(PortError::Transport("channel route retired".into()))
                 );
                 let activity = self
                     .client
@@ -239,6 +275,7 @@ impl<'a> Cutover<'a> {
                 );
                 let successor = activity.job_status(selector.clone(), &self.cancel).await?;
                 assert!(successor.follows(&previous));
+                assert!(successor.job_revision >= before.revision);
                 assert_eq!(successor.state, AssistantJobState::Running);
                 assert!(successor.result.is_none());
                 Ok::<_, Box<dyn std::error::Error>>((activity, successor))
@@ -248,7 +285,12 @@ impl<'a> Cutover<'a> {
         assert_eq!(records.list()?, sessions);
         let held = jobs.get(&selector.work_id)?;
         assert!(held.revision >= successor.job_revision);
-        check_lease(original, &held)?;
+        check_lease(&before, &held)?;
+        routes.check_cutover()?;
+        routes.check_confirmation()?;
+        if Deadline::now() >= deadline {
+            return Err("cycle cutover exceeded its live claim budget".into());
+        }
         self.activity = activity;
         self.observed = Some(Observation {
             selector,
@@ -289,10 +331,15 @@ impl<'a> Cutover<'a> {
                     .job_status(observed.selector, &self.cancel)
                     .await?;
                 assert!(replay == terminal);
+                let pin = self.client.status().await?;
+                assert_eq!(pin.active_generation.get(), 2);
+                assert_eq!(pin.phase, RolloverPhase::Committed);
+                assert!(pin.commit_confirmed);
                 Ok::<_, Box<dyn std::error::Error>>(())
             })
             .await?
         })?;
+        self.server.routes()?.check_confirmation()?;
         drop((self.activity, self.predecessor, self.client));
         self.server.shutdown()
     }
@@ -303,6 +350,7 @@ fn check_occurrence(original: &StoredJob, current: &StoredJob) {
     assert_eq!(current.scope, original.scope);
     assert_eq!(current.input, original.input);
     assert_eq!(current.submitted_at, original.submitted_at);
+    assert!(current.revision >= original.revision);
     assert_eq!(current.lease_epoch, 1);
     assert_eq!(current.job.attempts, 0);
     assert!(current.cancellation.is_none());
@@ -319,6 +367,9 @@ fn check_lease(original: &StoredJob, current: &StoredJob) -> TestResult {
     assert!(held.matches_token(&first.token()));
     assert_eq!(held.holder, first.holder);
     assert_eq!(held.acquired_at, first.acquired_at);
+    assert_eq!(held.ttl, first.ttl);
+    assert!(held.heartbeat_at >= first.heartbeat_at);
+    assert!(held.expires_at >= first.expires_at);
     assert!(!held.is_expired(Timestamp::now()));
     Ok(())
 }

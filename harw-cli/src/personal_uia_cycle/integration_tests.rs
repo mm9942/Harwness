@@ -68,7 +68,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const OWNER: &str = "u_10000000000000000000000000000000";
 pub(super) const ORIGIN: &str = "cycle-fixture-origin";
-const OTHER_DEVICE: &str = "cycle-fixture-second";
+pub(super) const OTHER_DEVICE: &str = "cycle-fixture-second";
 pub(super) const COORDINATOR: &str = "cycle-fixture-coordinator";
 pub(super) const OBJECTIVE: &str = "Check whether the fixture README has a Usage heading.";
 const INSTANCE: &str = "cycle-fixture-uia";

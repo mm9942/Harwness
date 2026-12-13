@@ -30,6 +30,7 @@ pub(crate) struct SignedRoutes {
     candidate: Option<OnionCandidatePublisher>,
     published: Option<Published>,
     retained: Option<(Digest, RolloverStageObservation)>,
+    expected: Option<CommittedAck>,
 }
 
 struct Published {
@@ -131,6 +132,7 @@ impl SignedRoutes {
                 candidate: None,
                 published: None,
                 retained: None,
+                expected: None,
             },
             locator,
             pin,
@@ -277,12 +279,33 @@ impl SignedRoutes {
         assert_eq!(status.phase, RolloverPhase::Committed);
         assert_eq!(status.active_generation.get(), 2);
         assert!(status.commit_confirmed);
-        let retained = self
-            .controller
-            .journal
-            .read_confirmation(expected.commitment()?)?;
-        assert!(retained.as_ref() == Some(&expected));
+        self.expected = Some(expected);
         self.check_cutover()
+    }
+
+    // Re-read the same signed transition and authenticated receipt while
+    // the worker is parked and again after its verified terminal result.
+    pub(crate) fn check_confirmation(&self) -> TestResult {
+        let expected = self.expected.as_ref().ok_or("missing cycle decision")?;
+        let journal = &self.controller.journal;
+        let view = journal.current()?;
+        assert!(view.pending.is_none());
+        assert_eq!(view.completed.len(), 1);
+        assert!(view.active == expected.candidate);
+        let active = view
+            .active_handover()
+            .ok_or("missing active cycle commit")?;
+        assert_eq!(active.progress.required, 1);
+        assert_eq!(active.progress.staged, 1);
+        assert_eq!(active.progress.committed, 1);
+        let retained = journal.read_confirmation(expected.commitment()?)?;
+        assert!(retained.as_ref() == Some(expected));
+        let published = self
+            .published
+            .as_ref()
+            .ok_or("missing cycle publications")?;
+        assert!(self.gate.current_publication(&published.successor));
+        Ok(())
     }
 
     pub(crate) fn check_cutover(&self) -> TestResult {

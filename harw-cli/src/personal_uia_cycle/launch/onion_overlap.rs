@@ -1,6 +1,6 @@
 //! Live fixture only: one real Host, one published Client Onion and the
-//! original enrolled device. The client loses the foreground reply and recovers
-//! its exact committed pair only after the Host is replaced.
+//! original enrolled device and a separate read-only observer. The sender
+//! recovers a lost reply and discusses an approved result after host restart.
 
 use std::{num::NonZeroU16, sync::Mutex};
 
@@ -35,11 +35,15 @@ const RESTART: Duration = Duration::from_secs(20);
 pub(super) const MESSAGE: &str = "Overlap test: please reply with the usual sun canary.";
 pub(super) const REPLY: &str = "The usual sun canary is here.";
 
-pub(super) fn is_conversation(request: &Value) -> bool {
+pub(super) const ORIGIN_REPLY: &str = "I can review that file.";
+pub(super) const RESULT_QUESTION: &str = "/recall cycle-result What still needs my decision?";
+pub(super) const RESULT_REPLY: &str = "The check passed. Your acceptance is pending.";
+
+pub(super) fn latest_user_contains(request: &Value, text: &str) -> bool {
     request["messages"]
         .as_array()
         .and_then(|messages| messages.iter().rfind(|message| message["role"] == "user"))
-        .is_some_and(|message| message["content"].to_string().contains(MESSAGE))
+        .is_some_and(|message| message["content"].to_string().contains(text))
 }
 
 pub(super) fn install_definition(
@@ -87,6 +91,7 @@ pub(super) struct ForegroundBarrier {
     pub(super) arrived: tokio::sync::Notify,
     pub(super) release: tokio::sync::Notify,
     pub(super) calls: AtomicUsize,
+    pub(super) result_request: OnceLock<Value>,
 }
 
 pub(super) struct PendingForeground {
@@ -121,6 +126,7 @@ impl FixtureHost {
         let phone = fixture_node(ORIGIN, 31)?;
         let mut pins = PinnedPeers::new();
         pins.pin_identity(&phone.identity)?;
+        pins.pin_identity(&fixture_node(OTHER_DEVICE, 32)?.identity)?;
         let verifier: Arc<dyn NodeVerifier> = Arc::new(TranscriptWrappedVerifier::new(pins));
         let mut config = RemoteServeConfig::new(&profile.join(STATE_DIR_NAME), home, profile);
         let peer_file = tokio::fs::read(remote.join(crate::session_listener::PEERS_FILE)).await?;
@@ -219,6 +225,36 @@ impl LiveHost {
             node,
             verifier,
         })
+    }
+
+    pub(super) async fn export_origin(
+        &self,
+        instance: &AssistantInstanceRef,
+        revision: NonZeroU64,
+    ) -> TestResult<Vec<u8>> {
+        let cancel = ConnectCancellation::new();
+        let mut chat = self
+            .connector
+            .connect_assistant_conversation(&self.profile, &cancel)
+            .await?;
+        let page = chat
+            .history(instance, revision, None, NonZeroU16::MIN, &cancel)
+            .await?;
+        assert!(page.can_submit && page.history.messages.is_empty());
+        let intent = chat.prepare_submit(instance, revision, OBJECTIVE)?;
+        let receipt = intent.receipt_handle();
+        assert!(receipt.export_owner_work_reference().is_err());
+        let AssistantSubmitOutcome::Completed {
+            user_message,
+            assistant_message,
+        } = chat.submit_prepared(intent, &cancel).await?
+        else {
+            return Err("could not obtain a confirmed work origin".into());
+        };
+        let reference = receipt.export_owner_work_reference()?;
+        assert_eq!(reference.user_message, user_message);
+        assert_eq!(reference.assistant_message, assistant_message);
+        Ok(reference.encode_document()?)
     }
 
     pub(super) async fn prepare(
@@ -320,11 +356,89 @@ impl LiveHost {
             assert_eq!(result.attempt_epoch.get(), attempt);
             assert_eq!(result.verified_criteria.get(), 1);
             assert!(result.requires_owner_acceptance);
-            Ok(())
+            drop((activity, selection, receipts));
+            self.discuss_result(fresh, revision, work, expected_revision)
+                .await
         }
         .await;
         self.shutdown().await;
         verify
+    }
+
+    async fn discuss_result(
+        &self,
+        fresh: &AssistantInstanceRef,
+        revision: NonZeroU64,
+        work: &WorkId,
+        expected_revision: u64,
+    ) -> TestResult {
+        let cancel = ConnectCancellation::new();
+        let mut pins = PinnedPeers::new();
+        pins.pin_identity(&self.node.identity)?;
+        let reader = OnionConnector::with_client(
+            fixture_node(OTHER_DEVICE, 32)?,
+            Arc::new(TranscriptWrappedVerifier::new(pins)),
+            self.connector.onion_client_owner(),
+        )
+        .with_budgets(OnionConnectBudgets {
+            bootstrap: TOR_BOOTSTRAP,
+            dial: TOR_STEP,
+            node_handshake: TOR_STEP,
+        });
+        let (mut author, mut peer, activity) = tokio::try_join!(
+            self.connector
+                .connect_assistant_conversation(&self.profile, &cancel),
+            reader.connect_assistant_conversation(&self.profile, &cancel),
+            reader.connect_assistant_activity(&self.profile, &cancel),
+        )?;
+        let current = activity
+            .job_status(job_request(fresh, revision, work), &cancel)
+            .await?;
+        assert_eq!(current.job_revision, expected_revision);
+        assert_eq!(current.state, AssistantJobState::Completed);
+        assert!(
+            current
+                .result
+                .is_some_and(|result| result.requires_owner_acceptance)
+        );
+        let page = author
+            .history(fresh, revision, None, NonZeroU16::MIN, &cancel)
+            .await?;
+        assert!(page.can_submit);
+        let AssistantSubmitOutcome::Completed {
+            user_message,
+            assistant_message,
+        } = author
+            .submit(fresh, revision, RESULT_QUESTION, &cancel)
+            .await?
+        else {
+            return Err("approved result discussion did not complete".into());
+        };
+        let limit = NonZeroU16::new(6).ok_or("history page size")?;
+        let (a, b) = tokio::try_join!(
+            author.history(fresh, revision, None, limit, &cancel),
+            peer.history(fresh, revision, None, limit, &cancel),
+        )?;
+        assert!(a.can_submit && !b.can_submit);
+        assert!(
+            peer.prepare_submit(fresh, revision, RESULT_QUESTION)
+                .is_err()
+        );
+        assert!(a.history.messages == b.history.messages);
+        let [source, welcome, overlap, recovered, question, answer] = b.history.messages.as_slice()
+        else {
+            return Err("missing one of three canonical turns".into());
+        };
+        assert_eq!(source.text, OBJECTIVE);
+        assert_eq!(welcome.text, ORIGIN_REPLY);
+        assert_eq!(overlap.text, MESSAGE);
+        assert_eq!(recovered.text, REPLY);
+        assert_eq!(question.id, user_message);
+        assert_eq!(question.text, RESULT_QUESTION);
+        assert_eq!(answer.id, assistant_message);
+        assert_eq!(answer.text, RESULT_REPLY);
+        assert_eq!(answer.role, AssistantHistoryRole::Assistant);
+        Ok(())
     }
 
     pub(super) async fn shutdown(mut self) {

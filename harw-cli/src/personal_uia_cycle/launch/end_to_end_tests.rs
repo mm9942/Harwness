@@ -52,8 +52,9 @@ use crate::{
     personal_uia_cycle::{
         instance,
         integration_tests::{
-            COORDINATOR, OBJECTIVE, ORIGIN, PERSONAL_MODEL, PERSONAL_PROVIDER, enroll_fixture,
-            publish_catalog, serve_public_key, synthetic_key, write_completed_turn, write_provider,
+            COORDINATOR, OBJECTIVE, ORIGIN, OTHER_DEVICE, PERSONAL_MODEL, PERSONAL_PROVIDER,
+            enroll_fixture, publish_catalog, serve_public_key, synthetic_key, write_completed_turn,
+            write_provider,
         },
         run_json_with_launcher,
     },
@@ -284,7 +285,7 @@ fn run_overlap_fixture(
     let grants = PersonalUiaGrantStore::from_directory(
         open_private(&state.join("grants"))?,
         instance.clone(),
-        registry,
+        registry.clone(),
     )?;
     let now = Timestamp::now();
     let expiry = now.checked_add(SignedDuration::from_secs(3600))?;
@@ -299,6 +300,21 @@ fn run_overlap_fixture(
             AssistantCapability::ObserveActivity,
         ],
     )?;
+
+    if matches!(live, Some(LiveWork::Cycle)) {
+        let reader =
+            registry.owner_provisioning_membership(&DeviceId::try_from_str(OTHER_DEVICE)?)?;
+        grants.grant(
+            &reader,
+            None,
+            expiry,
+            &[
+                AssistantCapability::Discover,
+                AssistantCapability::ReadConversation,
+                AssistantCapability::ObserveActivity,
+            ],
+        )?;
+    }
 
     let workspace = root.path().join("workspace");
     fs::create_dir(&workspace)?;
@@ -327,10 +343,12 @@ fn run_overlap_fixture(
     }
     let requests = requests.ok_or("missing Intent Cycle model receiver")?;
     let document = root.path().join("completed-turn.json");
-    fs::write(
-        &document,
-        write_completed_turn(&state, &record, instance.clone(), &origin)?.encode_document()?,
-    )?;
+    let source = if let Some(host) = overlap.as_ref() {
+        authhub.block_on(host.export_origin(&instance, record.config_revision))?
+    } else {
+        write_completed_turn(&state, &record, instance.clone(), &origin)?.encode_document()?
+    };
+    fs::write(&document, source)?;
     // Warm both real carriers before starting the detached HTTP barrier.
     let visits = overlap
         .as_ref()
@@ -423,10 +441,19 @@ fn run_overlap_fixture(
         let binary = binary.ok_or("missing process fixture binary")?;
         assert!(!attempt_worker_without_ticket(binary, &home, &workspace, &work)?.success());
         assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+        let mut reply = ParkedReply {
+            sender: Some(release),
+            worker: None,
+            cleanup: live.map(|_| foreground.as_ref()),
+        };
         // output() has reaped the submit CLI before returning its receipt.
         let admitted = cli(&confirmed)?;
         assert_eq!(admitted["launch"], "requested");
-        seen.push(requests.recv_timeout(PROCESS_TIMEOUT)?);
+        let first = requests.recv_timeout(PROCESS_TIMEOUT)?;
+        seen.push(first.body);
+        if matches!(worker_ending, WorkerEnding::Complete) {
+            reply.worker = Some(detached_worker(&home, &work)?);
+        }
         let running = jobs.get(&work)?;
         assert_eq!(running.job.state, JobState::Running);
         assert!(running.lease.is_some());
@@ -436,20 +463,19 @@ fn run_overlap_fixture(
             verify_abrupt_worker_loss(binary, &home, &jobs, &records, &work, &running)?;
             // Keep the synthetic response blocked until both recovery commands
             // have finished. The first model request is the only one received.
-            drop(release);
+            drop(reply);
             assert!(requests.try_recv().is_err());
             assert_eq!(fs::read_to_string(readme)?, README);
             return Ok(());
         }
-        worker_proc = Some(detached_worker(&home, &work)?);
         if let Some(live) = cutover.as_mut() {
             let selector = serde_json::from_value(admitted["activity"].clone())?;
             assert!(
                 selector == onion_overlap::job_request(&instance, record.config_revision, &work)
             );
-            live.commit(selector, &jobs, &records, &running)?;
+            live.commit(selector, &jobs, &records, &running, first.release_by)?;
             assert_eq!(records.durable_epoch()?, epoch);
-            assert_eq!(Some(detached_worker(&home, &work)?), worker_proc);
+            assert_eq!(Some(detached_worker(&home, &work)?), reply.worker);
             assert!(requests.try_recv().is_err());
         }
         if let (Some(visits), Some(live)) = (visits, overlap.as_mut()) {
@@ -482,10 +508,9 @@ fn run_overlap_fixture(
                     .is_some_and(|(current, original)| current.nonce == original.nonce)
             );
         }
-        release
-            .send(())
-            .map_err(|_| "worker's loopback request was dropped")?;
+        reply.release(first.release_by)?;
         wait_for_completion(&jobs, &work)?;
+        worker_proc = reply.worker.take();
     } else {
         assert_eq!(cli(&confirmed)?["launch"], "requested");
         let original_ticket = ticket.take().ok_or("no worker launch was requested")?;
@@ -569,7 +594,10 @@ fn run_overlap_fixture(
         return Err(format!(
             "durable completion: {:?}; model requests: {:?}",
             completion.outcome,
-            requests.try_iter().collect::<Vec<_>>()
+            requests
+                .try_iter()
+                .map(|request| request.body)
+                .collect::<Vec<_>>()
         )
         .into());
     };
@@ -614,6 +642,13 @@ fn run_overlap_fixture(
     }
     if let Some(live) = overlap {
         let fresh = crate::personal_uia_cycle::instance(&record, records.durable_epoch()?);
+        let report = disclose_completed_cycle(
+            binary.ok_or("missing detached CLI")?,
+            &home,
+            fresh.key.instance_id.as_str(),
+            &work,
+            expiry,
+        )?;
         authhub.block_on(live.complete(
             &fresh,
             record.config_revision,
@@ -622,9 +657,25 @@ fn run_overlap_fixture(
             completed.lease_epoch,
         ))?;
         assert_eq!(foreground.calls.load(Ordering::Acquire), 1);
+        let reply_request = foreground
+            .result_request
+            .get()
+            .ok_or("missing result model request")?;
+        assert!(onion_overlap::latest_user_contains(
+            reply_request,
+            onion_overlap::RESULT_QUESTION,
+        ));
+        let messages = reply_request["messages"].to_string();
+        for line in report.lines() {
+            assert!(messages.contains(line));
+        }
+        assert!(!messages.contains("fixture-file-excerpt-4711"));
+        assert!(!messages.contains(workspace.to_str().ok_or("fixture workspace")?));
+        assert_eq!(jobs.get(&work)?, completed);
+        assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
     }
 
-    seen.extend(requests.try_iter());
+    seen.extend(requests.try_iter().map(|request| request.body));
     assert_eq!(seen.len(), 3);
     assert!(
         seen.iter()
@@ -633,6 +684,68 @@ fn run_overlap_fixture(
     assert!(!seen[0].to_string().contains("fixture-file-excerpt-4711"));
     assert!(seen[1].to_string().contains("fixture-file-excerpt-4711"));
     Ok(())
+}
+
+fn disclose_completed_cycle(
+    binary: &Path,
+    home: &Path,
+    instance: &str,
+    work: &WorkId,
+    expiry: Timestamp,
+) -> TestResult<String> {
+    let deadline = expiry.to_string();
+    let review = |device: &str, trigger: &str, confirmation: Option<&str>| {
+        let mut command = isolated_process(binary, home);
+        command.args([
+            "--json",
+            "uia",
+            "memory",
+            "--device",
+            device,
+            "--instance",
+            instance,
+            "grant-result",
+            "--trigger",
+            trigger,
+            "--work",
+            work.as_str(),
+            "--fact",
+            "cycle-result",
+            "--expires-at",
+            &deadline,
+            "--allow-canonical-readership",
+        ]);
+        if let Some(token) = confirmation {
+            command.args(["--confirm", token]);
+        }
+        command.output()
+    };
+    let preview = review(ORIGIN, TRIGGER, None)?;
+    assert!(preview.status.success());
+    let preview: Value = serde_json::from_slice(&preview.stdout)?;
+    assert_eq!(preview["state"], "preview");
+    assert_eq!(preview["result_source"]["work"], work.as_str());
+    assert_eq!(preview["result_source"]["trigger"], TRIGGER);
+    let report = preview["result_preview"]
+        .as_str()
+        .ok_or("missing reviewed result")?;
+    assert!(report.contains("Owner acceptance remains outstanding."));
+    assert!(!report.contains("fixture-file-excerpt-4711"));
+    let token = preview["confirmation"]
+        .as_str()
+        .ok_or("missing disclosure review")?;
+    assert!(
+        !review(ORIGIN, "another-trigger", Some(token))?
+            .status
+            .success()
+    );
+    assert!(!review(OTHER_DEVICE, TRIGGER, None)?.status.success());
+    let applied = review(ORIGIN, TRIGGER, Some(token))?;
+    assert!(applied.status.success());
+    let applied: Value = serde_json::from_slice(&applied.stdout)?;
+    assert_eq!(applied["state"], "applied");
+    assert_eq!(applied["fact_digest"], preview["fact_digest"]);
+    Ok(report.to_owned())
 }
 
 fn invoke(
@@ -667,15 +780,63 @@ fn invoke(
     run_json_with_launcher(&cli.global, args, launch)
 }
 
+#[derive(Debug)]
+struct CycleRequest {
+    body: Value,
+    release_by: tokio::time::Instant,
+}
+
+enum ReplyRelease {
+    Checked,
+    Cleanup,
+}
+
+// On a failed live check, let the real worker finish while the temporary
+// profile and model server still exist. Closing its HTTP request instead
+// would start the worker's provider retries. The kill fixture must never
+// release the first response.
+struct ParkedReply<'a> {
+    sender: Option<tokio::sync::oneshot::Sender<ReplyRelease>>,
+    worker: Option<PathBuf>,
+    cleanup: Option<&'a onion_overlap::ForegroundBarrier>,
+}
+
+impl ParkedReply<'_> {
+    fn release(&mut self, release_by: tokio::time::Instant) -> TestResult {
+        if tokio::time::Instant::now() >= release_by {
+            return Err("worker's loopback release deadline expired".into());
+        }
+        self.sender
+            .take()
+            .ok_or("worker's loopback request was already released")?
+            .send(ReplyRelease::Checked)
+            .map_err(|_| "worker's loopback request was dropped".into())
+    }
+}
+
+impl Drop for ParkedReply<'_> {
+    fn drop(&mut self) {
+        if let Some(foreground) = self.cleanup {
+            if let Some(sender) = self.sender.take() {
+                foreground.release.notify_one();
+                let _ = sender.send(ReplyRelease::Cleanup);
+            }
+            if let Some(worker) = &self.worker {
+                let _ = wait_for_worker_exit(worker);
+            }
+        }
+    }
+}
+
 fn serve_script(
     runtime: &tokio::runtime::Runtime,
     running_work: Arc<OnceLock<WorkId>>,
     host_root: PathBuf,
     profile: PathBuf,
-    first_reply_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    first_reply_gate: Option<tokio::sync::oneshot::Receiver<ReplyRelease>>,
     live: Option<LiveWork>,
     foreground: Arc<onion_overlap::ForegroundBarrier>,
-) -> TestResult<(SocketAddr, Receiver<Value>)> {
+) -> TestResult<(SocketAddr, Receiver<CycleRequest>)> {
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address = listener.local_addr()?;
     let (sender, receiver) = mpsc::sync_channel(8);
@@ -709,9 +870,9 @@ fn serve_script(
 }
 
 struct ModelScript {
-    seen_cycle_requests: SyncSender<Value>,
+    seen_cycle_requests: SyncSender<CycleRequest>,
     request_count: AtomicUsize,
-    first_reply_gate: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    first_reply_gate: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<ReplyRelease>>>,
     running_work: Arc<OnceLock<WorkId>>,
     host_root: PathBuf,
     profile: PathBuf,
@@ -741,7 +902,29 @@ async fn script_reply(
             .status(StatusCode::BAD_REQUEST)
             .body(Full::new(Bytes::new()))?);
     }
-    if matches!(script.live, Some(LiveWork::Cycle)) && onion_overlap::is_conversation(&value) {
+    if matches!(script.live, Some(LiveWork::Cycle)) {
+        // The owner must first export a confirmed turn before a worker can
+        // exist. Never park that turn behind the worker's release gate.
+        if script.running_work.get().is_none() {
+            if !onion_overlap::latest_user_contains(&value, OBJECTIVE) {
+                return Err("unexpected model request before cycle submission".into());
+            }
+            return model_reply(onion_overlap::ORIGIN_REPLY.into());
+        }
+        if script.request_count.load(Ordering::Acquire) == 3
+            && onion_overlap::latest_user_contains(&value, onion_overlap::RESULT_QUESTION)
+        {
+            script
+                .foreground
+                .result_request
+                .set(value)
+                .map_err(|_| "duplicate cycle result discussion")?;
+            return model_reply(onion_overlap::RESULT_REPLY.into());
+        }
+    }
+    if matches!(script.live, Some(LiveWork::Cycle))
+        && onion_overlap::latest_user_contains(&value, onion_overlap::MESSAGE)
+    {
         if script.request_count.load(Ordering::Acquire) != 1
             || script.foreground.calls.fetch_add(1, Ordering::Relaxed) != 0
         {
@@ -752,21 +935,32 @@ async fn script_reply(
         return model_reply(onion_overlap::REPLY.to_owned());
     }
     let request_index = script.request_count.fetch_add(1, Ordering::AcqRel);
-    script.seen_cycle_requests.try_send(value)?;
+    let budget = if script.live.is_some() {
+        onion_overlap::BARRIER
+    } else {
+        PROCESS_TIMEOUT
+    };
+    let release_by = tokio::time::Instant::now() + budget;
+    script.seen_cycle_requests.try_send(CycleRequest {
+        body: value,
+        release_by,
+    })?;
     let proposal = match request_index {
         0 => {
             if let Some(gate) = script.first_reply_gate.lock().await.take() {
-                let budget = if script.live.is_some() {
-                    onion_overlap::BARRIER
-                } else {
-                    PROCESS_TIMEOUT
-                };
-                tokio::time::timeout(budget, gate).await??;
-            }
-            if matches!(script.live, Some(LiveWork::Cycle))
-                && script.foreground.calls.load(Ordering::Acquire) != 1
-            {
-                return Err("cycle released without one foreground response".into());
+                match tokio::time::timeout_at(release_by, gate).await {
+                    Ok(Ok(ReplyRelease::Checked)) => {
+                        if matches!(script.live, Some(LiveWork::Cycle))
+                            && script.foreground.calls.load(Ordering::Acquire) != 1
+                        {
+                            return Err("cycle released without one foreground response".into());
+                        }
+                    }
+                    // The owner cannot pass without sending Checked in time.
+                    // On failure, answer the worker before profile teardown.
+                    _ if script.live.is_some() => {}
+                    _ => return Err("worker's loopback gate closed or expired".into()),
+                }
             }
             let work = script
                 .running_work

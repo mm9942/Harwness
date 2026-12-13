@@ -253,7 +253,7 @@ mod tests {
         AssistantInstanceId, AssistantInstanceKey, AssistantScope, DefinitionRef,
     };
     use harw_session_host::uia_catalog::PersonalUiaModelRoute;
-    use harw_session_store::{CancelRequest, ClaimRequest};
+    use harw_session_store::{CancelRequest, ClaimRequest, CompleteRequest};
     use harw_tui::WorkDriverLaunchPhase;
     use harw_types::{DeviceId, ModelId, NodeId, ProviderId, SessionId, TenantId, WorkspaceId};
     use jiff::SignedDuration;
@@ -270,6 +270,12 @@ mod tests {
     fn personal_status_retains_the_original_attempt_after_running_job_cancellation()
     -> Result<(), Box<dyn std::error::Error>> {
         exercise_terminal_observation(AssistantJobState::Cancelled)
+    }
+
+    #[test]
+    fn successful_work_driver_reselection_exposes_no_private_proposal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        exercise_terminal_observation(AssistantJobState::Completed)
     }
 
     fn exercise_terminal_observation(terminal_state: AssistantJobState)
@@ -418,6 +424,35 @@ mod tests {
         let after = recover()?;
         let repinned = after.selector(epoch);
         assert_eq!(repinned.admission, request.admission);
+        if terminal_state == AssistantJobState::Completed {
+            let at = now.checked_add(SignedDuration::from_secs(1))?;
+            jobs.complete(
+                &work_id,
+                &CompleteRequest {
+                    token: claim.token,
+                    completed_at: at,
+                    outcome: JobOutcome::Succeeded {
+                        result: serde_json::json!({
+                            "source": "work-driver", "job_id": work_id.as_str(),
+                            "proposal": {"status": "achieved", "evidence_summary": "private proposal"},
+                        }),
+                    },
+                },
+            )?;
+            let reopened = JobStore::new(&profile);
+            let before = reopened.get(&work_id)?;
+            let fresh = ApprovedWorkDriver::read(&state, &record, &reopened, &work_id, original)?;
+            let terminal = fresh.status(&repinned, at)?;
+            assert_eq!(terminal.state, AssistantJobState::Completed);
+            assert_eq!(terminal.job_revision, before.revision);
+            assert!(terminal.follows(&observed));
+            let wire = serde_json::to_string(&terminal)?;
+            assert!(!wire.contains("private proposal"));
+            assert!(!wire.contains("private job details"));
+            assert!(!wire.contains(detached.work.session.as_str()));
+            assert_eq!(reopened.get(&work_id)?, before);
+            return Ok(());
+        }
         let expired = after.status(&repinned, now.checked_add(ttl)?)?;
         assert_eq!(expired.state, AssistantJobState::OutcomeUnknown);
         assert_eq!(expired.job_revision, observed.job_revision);
