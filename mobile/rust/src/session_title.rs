@@ -155,6 +155,12 @@ mod implementation {
         {
             return false;
         }
+        if matches!(&route.auth, Some(harw_config::SecretRef::Secrets(slot))
+            if slot.starts_with(crate::secrets::ROUTE_SLOT_PREFIX))
+            && crate::secrets::route_secret_slot(route_id, route).is_none()
+        {
+            return false;
+        }
         if route.api == harw_provider_http::CHATGPT_PLAN_API {
             route_id == "chatgpt"
                 && route.base_url.trim_end_matches('/') == harw_provider_http::CHATGPT_PLAN_BASE_URL

@@ -1403,6 +1403,66 @@ mod tests {
         Ok(result)
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_chat_route_synchronous_overrides_imported_model_until_switched_back()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/v1", listener.local_addr()?);
+        let slot = crate::secrets::route_target_slot("xai", "openai-chat", &url);
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        store
+            .resolver()
+            .store(&slot, b"fixture-key".to_vec().into())
+            .map_err(|error| error.diagnostic())?;
+        std::fs::write(
+            home.providers_dir().join("xai.toml"),
+            format!(
+                "name = 'xai'\napi = 'openai-chat'\nbase_url = '{url}'\nauth = 'secrets:{slot}'\nmodels = ['grok-4.6']\n"
+            ),
+        )?;
+        let models = home.home().join("models");
+        std::fs::create_dir_all(&models)?;
+        let model_path = models.join("xai--grok-4.6.toml");
+        let imported =
+            "id = 'grok-4.6'\nprovider = 'xai'\ncontext_window = 128000\nstream = true\n";
+        std::fs::write(&model_path, imported)?;
+        store.set_route_synchronous("xai".into(), true)?;
+        home.set_active_route("xai", "grok-4.6")?;
+        let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+        let port = backend.port();
+        let session = port.create(CreateParams::default()).await?.session_id;
+        let (request, (reply, _)) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(
+                serve_fixture_reply(&listener, "fixture-key", false),
+                async {
+                    let mut frames = send_fixture_turn(port, session, "Synchronous prompt").await?;
+                    Ok(read_fixture_turn(&mut *frames).await?)
+                }
+            )
+        })
+        .await??;
+        assert!(!request["stream"].as_bool().unwrap_or(false));
+        assert_eq!(request["model"], "grok-4.6");
+        assert_eq!(reply?, "Synchronous reply");
+        store.set_route_synchronous("xai".into(), false)?;
+        assert_eq!(std::fs::read_to_string(model_path)?, imported);
+        let streaming = port.create(CreateParams::default()).await?.session_id;
+        let (reply, _) = run_fixture_api_turn(
+            port,
+            &listener,
+            &streaming,
+            "Streaming prompt",
+            "fixture-key",
+            false,
+        )
+        .await?;
+        assert_eq!(reply?, "Local fixture reply");
+        Ok(())
+    }
+
     async fn send_fixture_turn(
         port: &dyn SessionPort,
         session_id: harw_types::SessionId,
@@ -1515,6 +1575,12 @@ mod tests {
                 "401 Unauthorized",
                 "application/json",
                 r#"{"error":{"message":"API key rejected","type":"invalid_request_error","code":"invalid_api_key"}}"#,
+            )
+        } else if !payload["stream"].as_bool().unwrap_or(false) {
+            (
+                "200 OK",
+                "application/json",
+                r#"{"id":"fixture","object":"chat.completion","created":1,"model":"grok-4.6","choices":[{"index":0,"message":{"role":"assistant","content":"Synchronous reply"},"finish_reason":"stop"}]}"#,
             )
         } else {
             (

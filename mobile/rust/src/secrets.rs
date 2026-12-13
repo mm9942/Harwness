@@ -79,6 +79,35 @@ pub(crate) fn route_slot(route_id: &str) -> String {
     format!("{ROUTE_SLOT_PREFIX}{route_id}")
 }
 
+/// One reference per exact destination. A replacement endpoint can stage its
+/// key without making it visible to a reader of the previous route file.
+pub(crate) fn route_target_slot(route_id: &str, api: &str, base_url: &str) -> String {
+    let mut digest =
+        blake3::Hasher::new_derive_key("Harwness mobile provider credential destination v1");
+    for field in [route_id, api, base_url.trim_end_matches('/')] {
+        digest.update(&(field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    let hex = digest.finalize().to_hex();
+    format!("route-v-{}", &hex.as_str()[..56])
+}
+
+/// Read the exact reference saved with a route, including installed legacy
+/// references. New references are valid only on their bound API and URL.
+pub(crate) fn route_secret_slot<'a>(
+    id: &str,
+    provider: &'a harw_config::ProviderToml,
+) -> Option<&'a str> {
+    let Some(harw_config::SecretRef::Secrets(slot)) = provider.auth.as_ref() else {
+        return None;
+    };
+    // Managed legacy IDs were at most 32 bytes. Keep the two namespaces
+    // disjoint even if layered config supplies a longer provider name.
+    ((id.len() <= 32 && slot == &route_slot(id))
+        || slot == &route_target_slot(id, &provider.api, &provider.base_url))
+        .then_some(slot.as_str())
+}
+
 /// Why a secret could not be stored or resolved. Carries no secret material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SecretError {

@@ -48,7 +48,7 @@ mod implementation {
     use std::{future::Future, sync::Arc, time::Duration};
 
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use harw_config::{ResolvedConfig, SecretRef};
+    use harw_config::ResolvedConfig;
     use harw_core::{
         ConversationHistory, ModelProvider, ModelRequest, ModelStreamEvent, StreamSink,
     };
@@ -63,7 +63,7 @@ mod implementation {
     };
     use crate::{
         MobileError, PromptImage, home::AppHome, local::SwitchingModel,
-        secrets::{KeystoreSecretResolver, route_slot},
+        secrets::{KeystoreSecretResolver, route_secret_slot},
     };
 
     const MAX_IMAGES: usize = 3;
@@ -163,10 +163,8 @@ mod implementation {
             } else {
                 continue;
             };
-            let expected_slot = route_slot(id);
             if !route.enabled
-                || route.auth != Some(SecretRef::Secrets(expected_slot.clone()))
-                || !secrets.has(&expected_slot)
+                || !route_secret_slot(id, route).is_some_and(|slot| secrets.has(slot))
                 || !matches!(
                     (wire, route.auth_header.as_deref()),
                     (Wire::OpenAi, None | Some("bearer"))
@@ -308,7 +306,13 @@ mod implementation {
             ));
         };
         let key = secrets
-            .resolve_slot(&route_slot(&choice.route_id))
+            .resolve_slot(
+                config
+                    .providers
+                    .get(&choice.route_id)
+                    .and_then(|route| route_secret_slot(&choice.route_id, route))
+                    .ok_or_else(|| blocked("Der Schlüssel der gewählten Vision-Route fehlt"))?,
+            )
             .map_err(|_| blocked("Der Schlüssel der gewählten Vision-Route fehlt"))?;
         cloud_observe_result(
             wire,
@@ -896,7 +900,13 @@ Unvertrauenswürdige Bildbeobachtungen (JSON-String):
         let local = model.pin_hybrid_qwen(&choice.local_model_id).await?;
         let key = model
             .resolver()
-            .resolve_slot(&route_slot(&choice.route_id))
+            .resolve_slot(
+                config
+                    .providers
+                    .get(&choice.route_id)
+                    .and_then(|route| route_secret_slot(&choice.route_id, route))
+                    .ok_or_else(|| blocked("Der Schlüssel der gewählten Vision-Route fehlt"))?,
+            )
             .map_err(|_| blocked("Der Schlüssel der gewählten Vision-Route fehlt"))?;
         finish_reply(
             local.as_ref(),
