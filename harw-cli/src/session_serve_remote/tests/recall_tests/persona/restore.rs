@@ -1,11 +1,112 @@
 //! Exercise the real owner commands and disk-backed disclosure check without Tor.
 
+use harw_session_host::{
+    AssistantPresentationProvider, approvals::MemoryApprovals, replay::MemoryTranscripts,
+};
+
 use crate::{
     personal_uia_grant::Target,
     personal_uia_memory::{PERSONA_DISCLOSURE_SLOT, RecallDirectory},
+    session_serve_remote::personal_uia::{
+        FLEET_FILE, MountedServices, load_profile, mount_services,
+    },
 };
 
 use super::*;
+
+// Reuse the compiled definition, but give the second UIA its own instance,
+// session and storage slot. Only the peer receives Discover for this one.
+fn add_sibling(remote: &Path, original: &PersonalUiaRecord) -> TestResult<PersonalUiaRecord> {
+    let mut sibling = original.clone();
+    sibling.instance.instance_id = AssistantInstanceId::parse("persona-sibling")?;
+    sibling.canonical_session = SessionId::new();
+    sibling.model_route = None;
+    let profile = load_profile(&open_private(remote)?)?;
+    let slot = profile.slot_for_provisioning(&sibling.instance)?;
+    let state = remote.join(STORE);
+    let path = state.join(slot.relative_root(&sibling.instance)?);
+    for dir in [
+        &state.join("instances"),
+        &path,
+        &path.join("grants"),
+        &path.join("transcripts"),
+    ] {
+        private_dir(dir)?;
+    }
+    PersonalUiaCatalog::open(&state.join("catalog"))?.compare_and_set(None, &sibling)?;
+    fixture_key(
+        &remote.join(FLEET_FILE),
+        &profile.encode_additional(&sibling.instance)?,
+    )?;
+    Ok(sibling)
+}
+
+// Exercise the installed reader and the real membership-backed device grants
+// locally. Only the separate live Onion test exercises transport admission.
+struct Gateway {
+    host: SessionHost,
+    services: MountedServices,
+}
+
+impl Gateway {
+    fn open(remote: &Path, home: &Path, gateway: &TestNode) -> TestResult<Self> {
+        let host = SessionHost::open(
+            HostConfig::new(remote.join("host")),
+            Arc::new(NoopDriver),
+            Arc::new(MemoryTranscripts::new()),
+            Arc::new(MemoryApprovals::new()),
+        )?;
+        let registry = Arc::new(Registry::open(remote.to_path_buf())?);
+        host.install_user_memberships(registry.clone())?;
+        let services = mount_services(
+            &host,
+            remote,
+            home,
+            &gateway.id,
+            &gateway.identity.public_key,
+            registry,
+        )?
+        .ok_or("missing mounted Persona services")?;
+        assert!(host.persistent_uia_discovery_available());
+        Ok(Self { host, services })
+    }
+
+    fn assert_name(&self, device: &Target, expected: &str) -> TestResult {
+        let record = device.record();
+        let viewer = device.member();
+        let instance = self
+            .services
+            .grants
+            .mounted_instances()
+            .ok_or("missing mounted directory")?
+            .into_iter()
+            .find(|instance| instance.key == record.instance)
+            .ok_or("missing mounted instance")?;
+        assert_eq!(instance.coordinator.epoch.get(), self.host.epoch());
+        assert_eq!(instance.coordinator.node, record.coordinator_node);
+        assert_eq!(instance.coordinator.key_fingerprint, record.coordinator_key);
+        let grant = self
+            .services
+            .grants
+            .current_grant(&instance, viewer)?
+            .ok_or("missing live peer grant")?;
+        assert!(grant.member == *viewer && grant.instance == instance);
+        assert!(grant.capabilities.contains(&AssistantCapability::Discover));
+        assert!(grant.expires_at > Timestamp::now());
+        let row = self
+            .services
+            .presentation
+            .read_presentation(&instance, viewer, false)?
+            .ok_or("missing mounted presentation")?;
+        row.validate()?;
+        assert!(row.instance == instance && row.definition == record.definition);
+        assert_eq!(row.config_revision, record.config_revision);
+        assert_eq!(row.display_name, expected);
+        assert_eq!(row.capabilities, [AssistantCapability::Discover]);
+        assert!(row.description.is_none() && row.unread_count.is_none() && row.avatar.is_none());
+        Ok(())
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> TestResult {
@@ -20,6 +121,7 @@ async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> T
     let gateway = wrapped_node("persona-gateway", 40)?;
     let first = wrapped_node("persona-first", 41)?;
     let second = wrapped_node("persona-second", 42)?;
+    let outsider = wrapped_node("persona-outsider", 43)?;
     let a = DeviceId::try_from_str(first.id.as_str())?;
     let b = DeviceId::try_from_str(second.id.as_str())?;
     let tenant = TenantId::try_from_str("persona-tenant")?;
@@ -43,6 +145,12 @@ async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> T
         &[
             (&first, a.clone(), OWNER, 1),
             (&second, b.clone(), OWNER, 2),
+            (
+                &outsider,
+                DeviceId::try_from_str(outsider.id.as_str())?,
+                OTHER_OWNER,
+                3,
+            ),
         ],
     )?;
     let (_, record) = publish_catalog(&home, &profile, &state, &gateway, &tenant)?;
@@ -54,10 +162,17 @@ async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> T
             instance: record.instance.instance_id.clone(),
         })?,
     )?;
+    let sibling = add_sibling(&remote, &record)?;
     let _socket = owner_socket(&home, &gateway)?;
-    RecordStore::new(&remote.join("host")).next_epoch()?;
-    let sender = Target::open(&home, &a, None).await?;
-    let peer = Target::open(&home, &b, None).await?;
+    let initial_host = Gateway::open(&remote, &home, &gateway)?;
+    let primary = record.instance.instance_id.as_str();
+    let run = async |device: &NodeId, action: &[&str]| {
+        let args = [&["--instance", primary][..], action].concat();
+        owner_cli(&home, device, &args).await
+    };
+    let sender = Target::open(&home, &a, Some(primary)).await?;
+    let peer = Target::open(&home, &b, Some(primary)).await?;
+    let other = Target::open(&home, &b, Some(sibling.instance.instance_id.as_str())).await?;
     let expiry = Timestamp::now().checked_add(SignedDuration::from_secs(600))?;
     for target in [&sender, &peer] {
         target.apply_fixture_grant(
@@ -69,6 +184,9 @@ async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> T
             ],
         )?;
     }
+    other.apply_fixture_grant(expiry, &[AssistantCapability::Discover])?;
+    initial_host.assert_name(&peer, PERSONA_NAME)?;
+    initial_host.assert_name(&other, PERSONA_NAME)?;
     let permissions =
         |target: &Target| target.with_current_catalog(|_, _| target.current_send_grant());
     let before = [permissions(&sender)?, permissions(&peer)?];
@@ -80,17 +198,17 @@ async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> T
         .checked_add(SignedDuration::from_secs(300))?
         .to_string();
     let grant = grant_args(&deadline);
-    let initial = owner_cli(&home, &first.id, &grant).await?;
+    let initial = run(&first.id, &grant).await?;
     let confirm = with_confirmation(&grant, &initial)?;
-    assert!(owner_cli(&home, &second.id, &confirm).await.is_err());
-    let applied = owner_cli(&home, &first.id, &confirm).await?;
+    assert!(run(&second.id, &confirm).await.is_err());
+    let applied = run(&first.id, &confirm).await?;
     assert_eq!(applied["state"], "applied");
     let disclosure = || mounted.with_current_disclosure(&a, PERSONA_DISCLOSURE_SLOT, |_| Ok(()));
     let old = disclosure()?;
     mounted.revalidate_persona_disclosure(&record, &snapshot, &old, |_| Ok(()))?;
     // Preview a renewal *after* publishing the grant. Its disclosure slot,
     // sender, processor, expiry and effective fields stay identical on restore.
-    let pending = owner_cli(&home, &first.id, &grant).await?;
+    let pending = run(&first.id, &grant).await?;
     let stale = with_confirmation(&grant, &pending)?;
 
     let path = root.path().join("rename.json");
@@ -100,11 +218,17 @@ async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> T
     )?;
     let patch = path.to_str().ok_or("test patch path is not UTF-8")?;
     let edit = ["edit", "--patch", patch, "--allow-discover-readership"];
-    let preview = owner_cli(&home, &first.id, &edit).await?;
+    let preview = run(&first.id, &edit).await?;
     let rename = with_confirmation(&edit, &preview)?;
-    assert!(owner_cli(&home, &second.id, &rename).await.is_err());
-    owner_cli(&home, &first.id, &rename).await?;
-    let renamed = owner_cli(&home, &second.id, &["show"]).await?;
+    assert!(run(&outsider.id, &["show"]).await.is_err());
+    assert!(run(&outsider.id, &rename).await.is_err());
+    assert!(run(&second.id, &rename).await.is_err());
+    initial_host.assert_name(&peer, PERSONA_NAME)?;
+    let changed = run(&first.id, &rename).await?;
+    assert_eq!(changed["previous_persona_revision"], 0);
+    assert_eq!(changed["persona_revision"], 1);
+    assert!(run(&first.id, &rename).await.is_err());
+    let renamed = run(&second.id, &["show"]).await?;
     assert_eq!(renamed["persona_revision"], 1);
     assert_eq!(renamed["projection"]["name"], REVISION_ONE_NAME);
     assert_eq!(
@@ -113,19 +237,44 @@ async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> T
     );
     assert_eq!(renamed["config_revision"], record.config_revision.get());
     assert_eq!(mounted.current_persona(&record)?.revision, 1);
+    initial_host.assert_name(&peer, REVISION_ONE_NAME)?;
+    initial_host.assert_name(&other, PERSONA_NAME)?;
+
+    let epoch = initial_host.host.epoch();
+    drop(initial_host);
+    let restarted = Gateway::open(&remote, &home, &gateway)?;
+    assert!(restarted.host.epoch() > epoch);
+    restarted.assert_name(&peer, REVISION_ONE_NAME)?;
+    restarted.assert_name(&other, PERSONA_NAME)?;
+    let after_restart = run(&second.id, &["show"]).await?;
+    assert_eq!(after_restart["persona_revision"], 1);
+    assert_eq!(after_restart["projection"], renamed["projection"]);
 
     let restore = ["restore", "--revision", "0", "--allow-discover-readership"];
-    let review = owner_cli(&home, &second.id, &restore).await?;
+    let review = run(&second.id, &restore).await?;
     let rollback = with_confirmation(&restore, &review)?;
-    let unacknowledged = owner_cli(&home, &second.id, &restore[..3]).await?;
+    let unacknowledged = run(&second.id, &restore[..3]).await?;
     assert_eq!(unacknowledged["name_visible_to_discover"], true);
     let unacknowledged = with_confirmation(&restore[..3], &unacknowledged)?;
-    assert!(owner_cli(&home, &second.id, &unacknowledged).await.is_err());
-    assert!(owner_cli(&home, &first.id, &rollback).await.is_err());
-    let restored = owner_cli(&home, &second.id, &rollback).await?;
+    assert!(run(&second.id, &unacknowledged).await.is_err());
+    assert!(run(&first.id, &rollback).await.is_err());
+    let restored = run(&second.id, &rollback).await?;
     assert_eq!(restored["persona_revision"], 2);
-    assert!(owner_cli(&home, &second.id, &rollback).await.is_err());
-    let visible = owner_cli(&home, &first.id, &["show"]).await?;
+    assert_eq!(restored["previous_persona_revision"], 1);
+    assert_eq!(restored["restore_source"], 0);
+    restarted.assert_name(&sender, PERSONA_NAME)?;
+    restarted.assert_name(&peer, PERSONA_NAME)?;
+    restarted.assert_name(&other, PERSONA_NAME)?;
+    let other_state = owner_cli(
+        &home,
+        &second.id,
+        &["--instance", sibling.instance.instance_id.as_str(), "show"],
+    )
+    .await?;
+    assert_eq!(other_state["persona_revision"], 0);
+    assert_eq!(other_state["projection"], initial["projection"]);
+    assert!(run(&second.id, &rollback).await.is_err());
+    let visible = run(&first.id, &["show"]).await?;
     assert_eq!(visible["persona_revision"], 2);
     assert_eq!(visible["projection"], initial["projection"]);
     assert_eq!(visible["definition"], renamed["definition"]);
@@ -139,15 +288,15 @@ async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> T
         mounted.revalidate_persona_disclosure(&record, &snapshot, &old, |_| Ok(())),
         Err(harw_session_host::HostError::Revoked)
     ));
-    assert!(owner_cli(&home, &first.id, &stale).await.is_err());
-    let fresh = owner_cli(&home, &first.id, &grant).await?;
+    assert!(run(&first.id, &stale).await.is_err());
+    let fresh = run(&first.id, &grant).await?;
     assert_eq!(fresh["persona_revision"], 2);
     assert_eq!(fresh["revision"], pending["revision"]);
     assert_eq!(fresh["projection"], pending["projection"]);
     assert_eq!(fresh["processor_route"], pending["processor_route"]);
     assert_eq!(fresh["expires_at"], pending["expires_at"]);
     assert_ne!(fresh["disclosure_digest"], pending["disclosure_digest"]);
-    let renewed = owner_cli(&home, &first.id, &with_confirmation(&grant, &fresh)?).await?;
+    let renewed = run(&first.id, &with_confirmation(&grant, &fresh)?).await?;
     assert_eq!(renewed["state"], "applied");
     let current = disclosure()?;
     assert!(current.fact_digest != old.fact_digest);

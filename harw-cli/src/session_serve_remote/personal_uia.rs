@@ -75,6 +75,27 @@ pub(super) fn mount_presentation(
     public_key: &[u8],
     membership: Arc<Registry>,
 ) -> Result<Option<Arc<dyn PersonalUiaSubmitPort>>, HostError> {
+    let mounted = mount_services(host, remote_dir, home, node, public_key, membership)?;
+    Ok(mounted.and_then(|services| services.submit))
+}
+
+pub(super) struct MountedServices {
+    submit: Option<Arc<dyn PersonalUiaSubmitPort>>,
+    // The local fixture observes the exact services installed on this host.
+    #[cfg(test)]
+    pub(super) grants: Arc<dyn AssistantGrantAuthority>,
+    #[cfg(test)]
+    pub(super) presentation: Arc<CatalogPersonalUiaPresentation>,
+}
+
+pub(super) fn mount_services(
+    host: &SessionHost,
+    remote_dir: &Path,
+    home: &Path,
+    node: &NodeId,
+    public_key: &[u8],
+    membership: Arc<Registry>,
+) -> Result<Option<MountedServices>, HostError> {
     let remote = File::from(open_dir_nofollow(remote_dir)?);
     ensure_owned_directory(&remote)?;
     let configured = load_profile(&remote)?;
@@ -152,6 +173,7 @@ pub(super) fn mount_presentation(
         });
     }
 
+    let grants: Arc<dyn AssistantGrantAuthority> = Arc::new(FleetGrants(grants));
     host.install_persistent_uia_admission(
         AssistantTrust {
             issuer: node.clone(),
@@ -159,7 +181,7 @@ pub(super) fn mount_presentation(
             coordinator: node.clone(),
             coordinator_key_fingerprint: coordinator_key,
         },
-        Arc::new(FleetGrants(grants)),
+        Arc::clone(&grants),
     )?;
     let history_available = transcript_paths_ready
         && host
@@ -229,8 +251,14 @@ pub(super) fn mount_presentation(
             Ok(directory.current_persona(record)?.fields.name().map(str::to_owned))
         }),
     );
-    host.install_persistent_uia_presentation(presentation)?;
-    Ok((!submissions.is_empty()).then(|| Arc::new(FleetSubmissions(submissions)) as _))
+    host.install_persistent_uia_presentation(presentation.clone())?;
+    Ok(Some(MountedServices {
+        submit: (!submissions.is_empty()).then(|| Arc::new(FleetSubmissions(submissions)) as _),
+        #[cfg(test)]
+        grants,
+        #[cfg(test)]
+        presentation,
+    }))
 }
 
 struct FleetGrants(HashMap<AssistantInstanceRef, PersonalUiaGrantStore>);
