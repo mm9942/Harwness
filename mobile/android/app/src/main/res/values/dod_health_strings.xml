@@ -3,4 +3,6 @@
     <string name="dod_health_schema">Sentinel health schema %1$s</string>
     <string name="dod_health_schema_unknown">Sentinel health schema unknown</string>
     <string name="dod_health_schema_unsupported">Unsupported Sentinel health schema %1$s</string>
+    <string name="dod_health_attention">Retrying, degraded or unknown · %1$d</string>
+    <string name="dod_health_attention_partial">Retrying, degraded or unknown · ≥ %1$d (partial list)</string>
 </resources>

@@ -18,5 +18,5 @@
     <string name="dod_defense_recorded_failure">Failure recorded</string>
     <string name="dod_defense_no_effect">No effect recorded</string>
     <string name="dod_defense_unresolved">Outcome unresolved</string>
-    <string name="dod_defense_retired_unresolved">Unresolved outcome retired</string>
+    <string name="dod_defense_retired_unresolved">Approval retired · outcome unresolved</string>
 </resources>

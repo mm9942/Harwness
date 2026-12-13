@@ -456,7 +456,7 @@ impl DodView {
             return;
         }
         let stale = if sensors.get("stale").and_then(Value::as_bool) == Some(true) {
-            " — stale, the sentinel stopped writing it"
+            " — stale, outside the observation window"
         } else {
             ""
         };
@@ -464,6 +464,12 @@ impl DodView {
             "  {prefix}health written {}{stale}",
             field(sensors, "written_at")
         )));
+        if sensors.get("sensors_truncated").and_then(Value::as_bool) == Some(true) {
+            lines.push(Line::styled(
+                format!("  {prefix}Sensor list incomplete; some rows were omitted."),
+                style::warning_style(theme),
+            ));
+        }
         if let Some(warnings) = sensors.get("warnings").and_then(Value::as_array) {
             for warning in warnings.iter().take(2).filter_map(Value::as_str) {
                 lines.push(Line::styled(
@@ -1199,6 +1205,24 @@ pub(crate) mod tests {
         });
         assert!(styled, "warning colour survives the wrap");
         assert_eq!(wrap_to_width(vec![Line::raw("abc")], 0).len(), 1);
+    }
+
+    #[test]
+    fn dod_view_labels_verified_but_truncated_sensor_rows() {
+        let mut view = DodView::new();
+        let mut sensors = sensors_fixture(true);
+        sensors["sensors_truncated"] = json!(true);
+        sensors["stale"] = json!(true);
+        view.apply_data(&sensors);
+        let text = screen(&view, 100, 25);
+        assert!(
+            text.contains("Sensor list incomplete; some rows were omitted."),
+            "{text}"
+        );
+        assert!(
+            text.contains("stale, outside the observation window"),
+            "{text}"
+        );
     }
 
     #[test]

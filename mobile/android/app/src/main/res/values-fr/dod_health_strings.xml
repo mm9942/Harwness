@@ -3,4 +3,6 @@
     <string name="dod_health_schema">Schéma d’état de Sentinel %1$s</string>
     <string name="dod_health_schema_unknown">Schéma d’état de Sentinel inconnu</string>
     <string name="dod_health_schema_unsupported">Schéma d’état de Sentinel %1$s non pris en charge</string>
+    <string name="dod_health_attention">Nouvelle tentative, état dégradé ou inconnu · %1$d</string>
+    <string name="dod_health_attention_partial">Nouvelle tentative, état dégradé ou inconnu · ≥ %1$d (liste partielle)</string>
 </resources>

@@ -3,4 +3,6 @@
     <string name="dod_health_schema">Sentinel-Zustandsschema %1$s</string>
     <string name="dod_health_schema_unknown">Sentinel-Zustandsschema unbekannt</string>
     <string name="dod_health_schema_unsupported">Nicht unterstütztes Sentinel-Zustandsschema %1$s</string>
+    <string name="dod_health_attention">Neuer Versuch, eingeschränkt oder unbekannt · %1$d</string>
+    <string name="dod_health_attention_partial">Neuer Versuch, eingeschränkt oder unbekannt · ≥ %1$d (unvollständige Liste)</string>
 </resources>

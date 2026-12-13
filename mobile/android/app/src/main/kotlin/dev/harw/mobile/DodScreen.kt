@@ -425,7 +425,13 @@ private fun LazyListScope.overview(snapshot: MobileDodSnapshot) {
                 },
             )
             if (snapshot.health == "readable") {
-                Text("Retrying, degraded or unknown · ${snapshot.sensors.count { it.state != "bound" }}")
+                val attentionCount = snapshot.sensors.count { it.state != "bound" }
+                val countLabel = if (snapshot.sensorsTruncated) {
+                    R.string.dod_health_attention_partial
+                } else {
+                    R.string.dod_health_attention
+                }
+                Text(stringResource(countLabel, attentionCount))
             }
             Text("Findings export · ${snapshot.findingsState}")
             Text("Recent findings · ${snapshot.findings.size}" + if (snapshot.findingsComplete) "" else " (partial page)")
