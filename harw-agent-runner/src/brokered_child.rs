@@ -792,8 +792,7 @@ async fn provision(
     spec: &ChildRunSpec,
 ) -> Result<AdmittedWorkerIpc, SetupError> {
     let endpoint = staging.join("broker.sock");
-    let listener = UnixListener::bind(&endpoint)?;
-    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))?;
+    let listener = bind_private_broker(&endpoint).await?;
     let (broker_node, worker_node) = provisioned_identities(manager.instance(), &job.job_id)?;
     let broker = WorkloadIpcIdentity::generate(broker_node)?;
     provision_pin(&mut job.stdin, endpoint, &broker, &worker_node).await?;
@@ -818,6 +817,12 @@ async fn provision(
         spec.cancel.clone(),
     )
     .await?)
+}
+
+async fn bind_private_broker(endpoint: &Path) -> io::Result<UnixListener> {
+    let listener = UnixListener::bind(endpoint)?;
+    tokio::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600)).await?;
+    Ok(listener)
 }
 
 async fn provision_pin(
@@ -1003,6 +1008,28 @@ async fn stop_worker(manager: &JobManager, job: &JobId, parent: &str) -> Result<
 mod tests {
     use super::*;
     use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+    #[tokio::test]
+    async fn private_broker_is_restricted_before_accepting_the_owner_peer() -> Result<(), SetupError>
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        let staging = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let endpoint = staging.path().join("broker.sock");
+        let listener = bind_private_broker(&endpoint).await?;
+        let metadata = tokio::fs::symlink_metadata(&endpoint).await?;
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let uid = rustix::process::geteuid().as_raw();
+        assert_eq!(metadata.uid(), uid);
+
+        let _client = UnixStream::connect(&endpoint).await?;
+        let (_, pid) = tokio::time::timeout(SETUP_TIMEOUT, accept_peer(listener, uid)).await??;
+        assert_eq!(pid.get(), std::process::id());
+        Ok(())
+    }
 
     #[test]
     fn native_worker_signature_binds_the_exact_executable_bundle_and_child()
