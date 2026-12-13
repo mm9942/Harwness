@@ -222,6 +222,7 @@ internal fun SessionConversation(
     agentVersion: Int = 0,
     showQuickPickers: Boolean = true,
 ) {
+    val fileSlot = ChatFileSlot(ChatFileOwner.of(state), sessionId)
     val view = state.windows[sessionId]
     val snapshot = view?.snapshot
     val generation = view?.generation?.takeIf { state.online && it == state.generation }
@@ -271,7 +272,7 @@ internal fun SessionConversation(
         committedCursor = snapshot?.head?.durable?.takeIf { active && !reloading && !replyRunning },
         hasTitle = session?.title?.isNotBlank() == true,
     )
-    val draftText = window.draft(sessionId).text
+    val draftText = window.draft(fileSlot).text
     LaunchedEffect(sessionId, state.online, state.generation) {
         connection.refreshManageSupport()
         if (!state.local) connection.refreshCatalog(sessionId)
@@ -283,9 +284,9 @@ internal fun SessionConversation(
         if (card != null && card !== seenCard) {
             val effect = card.result.effect
             if (commandsOpen && effect != ManageEffect.REFUSED && effect != ManageEffect.STEPUP_REQUIRED &&
-                window.draft(sessionId).text.startsWith("/")
+                window.draft(fileSlot).text.startsWith("/")
             ) {
-                window.edit(sessionId, "")
+                window.edit(fileSlot, "")
             }
         }
         seenCard = card
@@ -315,7 +316,7 @@ internal fun SessionConversation(
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
             ComposerManagedCommandSheet(requestedRead, connection, state, sessionId, generation, currentSession, closeRead) {
-                if (currentSession() && window.draft(sessionId).text == requestedRead.draft) window.edit(sessionId, "")
+                if (currentSession() && window.draft(fileSlot).text == requestedRead.draft) window.edit(fileSlot, "")
             }
         }
     } else if (commandsOpen && manageOn) {
@@ -329,7 +330,7 @@ internal fun SessionConversation(
                 sessionId = sessionId,
                 initialQuery = slashQuery(draftText) ?: "",
                 onBack = { commandsOpen = false },
-                onInsert = { line -> window.edit(sessionId, line) },
+                onInsert = { line -> window.edit(fileSlot, line) },
             )
         }
     }
@@ -420,14 +421,14 @@ internal fun SessionConversation(
     val reloadProject = window.projectKey
     val canReloadAnswer = active && !state.stopping && !reloading && !replyRunning &&
         historicalTimeline == null && approvals.isEmpty() &&
-        state.pendingActions.none { it.sessionId == sessionId } && !window.draft(sessionId).sending
+        state.pendingActions.none { it.sessionId == sessionId } && !window.draft(fileSlot).sending
 
     // Reload reattaches the reader. Reserve exact Stop, Send and approval
     // controls by never manually detaching their live attachment mid-action.
     fun reloadCurrentAnswer() {
         val expectedGeneration = generation ?: return
         if (!canReloadAnswer || restoredTimeline != null || window.sessionId != sessionId ||
-            window.projectKey != reloadProject || window.draft(sessionId).sending
+            window.projectKey != reloadProject || window.draft(fileSlot).sending
         ) return
         val latest = connection.state.value
         if (!latest.online || latest.stopping || latest.generation != expectedGeneration ||
@@ -705,7 +706,7 @@ internal fun SessionConversation(
                         onClick = {
                             val latest = connection.state.value
                             if (window.sessionId == sessionId && !authorizingApproval &&
-                                !window.draft(sessionId).sending && latest.local == state.local &&
+                                !window.draft(fileSlot).sending && latest.local == state.local &&
                                 latest.profile == state.profile && latest.deviceNodeId == state.deviceNodeId &&
                                 latest.sessionResetEpoch == state.sessionResetEpoch &&
                                 latest.canRetryApprovalReplay(sessionId, generation)
@@ -713,7 +714,7 @@ internal fun SessionConversation(
                                 connection.reloadAnswer(sessionId)
                             }
                         },
-                        enabled = !authorizingApproval && !window.draft(sessionId).sending &&
+                        enabled = !authorizingApproval && !window.draft(fileSlot).sending &&
                             state.canRetryApprovalReplay(sessionId, generation),
                         modifier = Modifier.align(Alignment.End).padding(horizontal = 10.dp),
                     ) { Text(stringResource(R.string.directory_retry)) }
@@ -1045,7 +1046,7 @@ internal fun SessionConversation(
                     { count -> ctx.getString(R.string.chat_slash_export_images, count) },
                 )) {
                     is ChatTranscriptText.Ready -> {
-                        if (exportDocument(transcript.text, authorized)) window.edit(sessionId, "")
+                        if (exportDocument(transcript.text, authorized)) window.edit(fileSlot, "")
                         else notice(R.string.chat_slash_export_failed)
                     }
                     ChatTranscriptText.Empty -> notice(R.string.chat_slash_export_empty)
@@ -1053,8 +1054,6 @@ internal fun SessionConversation(
                 }
             }
             val mediaProject = window.projectKey
-            val fileOwner = ChatFileOwner.of(state)
-            val fileSlot = ChatFileSlot(fileOwner, sessionId)
             val saveFile = rememberChatFileSaver(window, connection, fileSlot, generation, snapshot?.head?.generation)
             ConversationFeed(
                 agentName = agentName,
@@ -1198,17 +1197,17 @@ internal fun SessionConversation(
                 access == ConversationAccess.Writable && turnId == null && !sendPending && !interruptPending
             }
             val sendEnabled = sendHead != null
-            val queuedFirst = window.firstMessageFor(sessionId, fileOwner)
+            val queuedFirst = window.firstMessage(fileSlot)
             LaunchedEffect(fileSlot, queuedFirst, sendEnabled, generation) {
                 if (queuedFirst != null && generation != null && sendHead != null) {
-                    window.takeFirstMessage(sessionId, fileOwner) ?: return@LaunchedEffect
+                    window.takeFirstMessage(fileSlot) ?: return@LaunchedEffect
                     window.submit(connection, fileSlot, generation, sendHead)
                 }
             }
             val imagesSupported by produceState(false, state.online, state.generation) {
                 value = state.online && connection.supportsImages()
             }
-            val draft = window.draft(sessionId)
+            val draft = window.draft(fileSlot)
             val libraryProfile = state.profile
             val lifecycle = LocalLifecycleOwner.current.lifecycle
             var foreground by remember(lifecycle) { mutableStateOf(lifecycle.currentState == Lifecycle.State.RESUMED) }
@@ -1269,10 +1268,10 @@ internal fun SessionConversation(
                     queuedFirst == null && draft.rewindBefore == null
             }?.let { target ->
                 {
-                    val latest = window.draft(sessionId)
+                    val latest = window.draft(fileSlot)
                     if (libraryTargetCurrent(target, target.scope) && !resolvingLibrarySend &&
                         !latest.sending && !latest.uncertain && latest.rewindBefore == null &&
-                        window.firstMessage(sessionId) == null
+                        window.firstMessage(fileSlot) == null
                     ) cloudLibraryPicker = target
                 }
             }
@@ -1283,7 +1282,7 @@ internal fun SessionConversation(
                 val latest = connection.state.value
                 val currentWindow = latest.windows[sessionId]
                 val currentSnapshot = currentWindow?.snapshot
-                val currentDraft = window.draft(sessionId)
+                val currentDraft = window.draft(fileSlot)
                 generation != null && window.sessionId == sessionId && window.projectKey == attachmentProject &&
                     latest.profile == state.profile && latest.deviceNodeId == state.deviceNodeId &&
                     latest.local == state.local && latest.online && !latest.stopping &&
@@ -1348,21 +1347,21 @@ internal fun SessionConversation(
                 showStop = active && (turnId != null || sendPending || draft.sending || interruptPending),
                 onInterrupt = interrupt,
                 onAttachImage = if (imagesSupported) ({ image ->
-                    if (galleryCurrent()) window.attachImage(sessionId, image)
+                    if (galleryCurrent()) window.attachImage(fileSlot, image)
                 }) else null,
                 attachmentIdentity = attachmentIdentity,
                 galleryOwnerCurrent = galleryCurrent,
                 onChooseCloudLibrary = pickCloudLibrary,
-                onDetachImage = { index -> window.detachImage(sessionId, index) },
-                onImageError = { message -> window.failImage(sessionId, message) },
+                onDetachImage = { index -> window.detachImage(fileSlot, index) },
+                onImageError = { message -> window.failImage(fileSlot, message) },
                 enabled = composerEnabled,
                 canSend = sendEnabled && !resolvingLibrarySend &&
                     (selectedCloudImage == null || selectedCloudImage.target == cloudLibraryReady),
                 busy = sendPending || resolvingLibrarySend,
                 hasDeferredAttachment = selectedCloudImage != null,
-                onEdit = { window.edit(sessionId, it) },
+                onEdit = { window.edit(fileSlot, it) },
                 onReview = { transcriptJump++ },
-                onDiscard = { window.discardUncertainDraft(sessionId, fileSlot) },
+                onDiscard = { window.discardUncertainDraft(fileSlot) },
                 onSend = {
                     if (generation != null && head != null) {
                         val picked = cloudLibraryItem
@@ -1371,7 +1370,7 @@ internal fun SessionConversation(
                         } else if (!resolvingLibrarySend && picked.target == cloudLibraryReady &&
                             libraryTargetCurrent(picked.target, picked.target.scope)
                         ) {
-                            val originalDraft = window.draft(sessionId)
+                            val originalDraft = window.draft(fileSlot)
                             val originalFiles = fileComposer.files
                             resolvingLibrarySend = true
                             scope.launch {
@@ -1389,11 +1388,11 @@ internal fun SessionConversation(
                                         val current = connection.state.value.windows[sessionId]?.snapshot?.head
                                         if (fileComposer.files != originalFiles || payload.assetId != picked.assetId ||
                                             !libraryTargetCurrent(picked.target, finalScope) ||
-                                            !sameCloudLibrarySend(picked, cloudLibraryItem, originalDraft, window.draft(sessionId), head, current) ||
+                                            !sameCloudLibrarySend(picked, cloudLibraryItem, originalDraft, window.draft(fileSlot), head, current) ||
                                             !window.submitCloudLibraryImage(connection, picked.target, finalScope, originalDraft, head, payload.jpeg)
                                         ) {
                                             if (libraryTargetCurrent(picked.target, finalScope)) {
-                                                window.failImage(sessionId, "Chat oder Entwurf hat sich geändert. Es wurde nichts gesendet.")
+                                                window.failImage(fileSlot, "Chat oder Entwurf hat sich geändert. Es wurde nichts gesendet.")
                                             }
                                             return@launch
                                         }
@@ -1404,7 +1403,7 @@ internal fun SessionConversation(
                                 } catch (_: Exception) {
                                     if (libraryTargetCurrent(picked.target, picked.target.scope)) {
                                         cloudLibraryItem = null
-                                        window.failImage(sessionId, "Das Cloud-Bild ist nicht mehr verfügbar. Es wurde nichts gesendet; wähle es erneut.")
+                                        window.failImage(fileSlot, "Das Cloud-Bild ist nicht mehr verfügbar. Es wurde nichts gesendet; wähle es erneut.")
                                     }
                                 } finally { resolvingLibrarySend = false }
                             }

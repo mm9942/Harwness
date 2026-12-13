@@ -81,12 +81,7 @@ internal class LocalAssistantSearchTarget(
             showingWork = true
             return true
         }
-        if (previous != null) {
-            val draft = previous.window.draft(previous.link.sessionId)
-            if (draft.text.isNotEmpty() || draft.images.isNotEmpty() || draft.attempt != null || draft.sending) {
-                return false
-            }
-        }
+        if (previous != null && previous.window.hasUnsentDraft(previous.link.sessionId)) return false
         val id = row.sessionId
         val title = row.title?.takeUnless(String::isBlank) ?: "Lokale Session"
         val link = LocalUiaWorkLink(id, generation, title, System.currentTimeMillis(), SystemClock.elapsedRealtime())

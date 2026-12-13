@@ -270,7 +270,7 @@ private fun ScopedChatSettings(
     }
     // Keep launcher and download completion alive when the settings sheet is hidden.
     val localVisionHint = if (state.local) {
-        rememberLocalVisionHint(window.draft(sessionId).images.isNotEmpty(), localModelRefresh, sessionId = sessionId) { localModelRefresh++ }
+        rememberLocalVisionHint(window.draft(ChatFileSlot(ChatFileOwner.of(state), sessionId)).images.isNotEmpty(), localModelRefresh, sessionId = sessionId) { localModelRefresh++ }
     } else null
 
     IconButton(onClick = { page = ChatSettingsPage.Overview }) {

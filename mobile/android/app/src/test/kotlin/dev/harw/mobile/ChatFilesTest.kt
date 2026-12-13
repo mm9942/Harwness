@@ -63,12 +63,60 @@ class ChatFilesTest {
 
     @Test fun fileOnlyFirstMessageWaitsForTheOwnerThatCreatedTheSession() {
         val window = HarwWindowModel(SavedStateHandle())
-        val local = ChatFileOwner(true, null, "phone")
-        val cloud = ChatFileOwner(false, null, "phone")
-        window.queueFirstMessage("same-id", "", emptyList(), cloud)
-        assertNull(window.takeFirstMessage("same-id", local))
-        assertEquals("", window.takeFirstMessage("same-id", cloud))
-        assertNull(window.firstMessage("same-id"))
+        val local = ChatFileSlot(ChatFileOwner(true, null, "phone"), "same-id")
+        val cloud = ChatFileSlot(ChatFileOwner(false, null, "phone"), "same-id")
+        window.queueFirstMessage(cloud, "", emptyList())
+        assertNull(window.takeFirstMessage(local))
+        assertEquals("", window.takeFirstMessage(cloud))
+        assertNull(window.firstMessage(cloud))
+    }
+
+    @Test fun firstLocalPromptRemainsInItsOwnComposerAfterReopeningAndCloudProfileReset() {
+        val window = HarwWindowModel(SavedStateHandle())
+        val local = ChatFileSlot(ChatFileOwner(true, null, "phone"), "shared-test-id")
+        val before = ChatFileSlot(ChatFileOwner(false, null, "phone", SessionProfileVisit("first", 1L)), local.id)
+        val after = before.copy(owner = before.owner.copy(visit = SessionProfileVisit("second", 2L)))
+        window.useProfile("first")
+        window.select(local.id)
+        window.selectProject("local-project")
+        window.queueFirstMessage(local, "First local prompt", emptyList())
+        window.queueFirstMessage(before, "First cloud prompt", emptyList())
+
+        assertEquals("First local prompt", window.takeFirstMessage(local))
+        assertEquals("First cloud prompt", window.takeFirstMessage(before))
+        assertNull(window.takeFirstMessage(local))
+        assertEquals("First local prompt", window.draft(local).text)
+        assertEquals("First cloud prompt", window.draft(before).text)
+        assertEquals("", window.draft(after).text)
+
+        window.select(null)
+        window.select(local.id)
+        assertEquals("First local prompt", window.draft(local).text)
+        assertTrue(window.observeSessionReset(2L, keepLocalSession = true))
+        window.useProfile("second", requirePrior = true, keepLocalSession = true)
+        assertEquals(local.id, window.sessionId)
+        assertEquals("local-project", window.projectKey)
+        assertEquals("First local prompt", window.draft(local).text)
+        assertEquals("", window.draft(before).text)
+        assertEquals("", window.draft(after).text)
+    }
+
+    @Test fun closingANewChatKeepsTextOnlyOnItsOwnBackend() {
+        val window = HarwWindowModel(SavedStateHandle())
+        window.openNewChat(local = false, projectKey = null)
+        window.newChatEdit("Cloud draft")
+        window.closeNewChat()
+        window.openNewChat(local = true, projectKey = null)
+        assertEquals("", window.newChat?.text)
+        window.newChatEdit("Local draft")
+        window.closeNewChat()
+        window.observeSessionReset(2L, keepLocalSession = true)
+
+        window.openNewChat(local = false, projectKey = null)
+        assertEquals("", window.newChat?.text)
+        window.closeNewChat()
+        window.openNewChat(local = true, projectKey = null)
+        assertEquals("Local draft", window.newChat?.text)
     }
 
     private val session = ChatFileSlot(ChatFileOwner(true, null, "phone"), "session")
