@@ -11,7 +11,7 @@ use harw_types::TokenUsage;
 use serde_json::{Map, Value};
 
 /// Obergrenze eines einzelnen SSE-Events (Schutz gegen endlose Zeilen).
-const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Ein dekodiertes SSE-Event (`event:`-Name optional, `data:` verbunden).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,16 +94,53 @@ impl SseDecoder {
 /// [`ModelError::Timeout`], wenn `idle_timeout` ohne ein Byte verstreicht;
 /// Transport-, Größen- und Frame-Fehler unverändert.
 pub(crate) async fn read_sse(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     idle_timeout: Option<std::time::Duration>,
     mut on_frame: impl FnMut(SseFrame) -> Result<bool, ModelError>,
 ) -> Result<(), ModelError> {
+    read_sse_controlled(response, idle_timeout, |frame| {
+        Ok(if on_frame(frame)? {
+            SseControl::Finish
+        } else {
+            SseControl::Continue
+        })
+    })
+    .await
+}
+
+pub(crate) enum SseControl {
+    Continue,
+    Finish,
+    /// The output is complete. Briefly allow final usage before closing.
+    DrainUsage,
+}
+
+pub(crate) async fn read_sse_controlled(
+    mut response: reqwest::Response,
+    idle_timeout: Option<std::time::Duration>,
+    mut on_frame: impl FnMut(SseFrame) -> Result<SseControl, ModelError>,
+) -> Result<(), ModelError> {
+    use std::time::Duration;
+    use tokio::time::{Instant, timeout, timeout_at};
+
+    const TRAILING_USAGE_GRACE: Duration = Duration::from_secs(1);
+
     let mut decoder = SseDecoder::default();
+    let mut drain_deadline = None;
     loop {
-        let next = match idle_timeout {
-            Some(idle) => match tokio::time::timeout(idle, response.chunk()).await {
+        let next = if let Some(deadline) = drain_deadline {
+            // Comments and other chunks must never extend the drain window.
+            if Instant::now() >= deadline {
+                return Ok(());
+            }
+            match timeout_at(deadline, response.chunk()).await {
                 Ok(next) => next,
-                Err(_elapsed) => {
+                Err(_) => return Ok(()),
+            }
+        } else if let Some(idle) = idle_timeout {
+            match timeout(idle, response.chunk()).await {
+                Ok(next) => next,
+                Err(_) => {
                     return Err(ModelError::Timeout {
                         message: format!(
                             "provider stream was idle for {} s (stream_idle_timeout_secs)",
@@ -111,8 +148,9 @@ pub(crate) async fn read_sse(
                         ),
                     });
                 }
-            },
-            None => response.chunk().await,
+            }
+        } else {
+            response.chunk().await
         };
         let Some(chunk) =
             next.map_err(|error| crate::error::model_error_for_transport(error, true))?
@@ -120,15 +158,19 @@ pub(crate) async fn read_sse(
             break;
         };
         for frame in decoder.push(&chunk)? {
-            if on_frame(frame)? {
-                return Ok(());
+            match on_frame(frame)? {
+                SseControl::Continue => {}
+                SseControl::Finish => return Ok(()),
+                SseControl::DrainUsage => {
+                    drain_deadline.get_or_insert_with(|| Instant::now() + TRAILING_USAGE_GRACE);
+                }
             }
         }
     }
     // Ein letzter, nicht durch Leerzeile abgeschlossener Frame.
     for frame in decoder.push(b"\n\n")? {
-        if on_frame(frame)? {
-            return Ok(());
+        if matches!(on_frame(frame)?, SseControl::Finish) {
+            break;
         }
     }
     Ok(())
@@ -704,6 +746,10 @@ impl ChatStreamAccumulator {
                 )),
             );
         }
+        if self.has_finish_reason() {
+            // Only usage and stream controls are processed after completion.
+            return Ok(false);
+        }
         let Some(choice) = chunk
             .get("choices")
             .and_then(Value::as_array)
@@ -719,18 +765,21 @@ impl ChatStreamAccumulator {
         if let Some(reason) = finished {
             self.finish_reason = Some(reason.clone());
         }
-        let Some(delta) = choice.get("delta") else {
-            if finished.is_some() {
-                emit_live(sink, self.live.flush());
-            }
-            return Ok(false);
-        };
+        let delta = &choice["delta"];
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
             self.has_content = true;
             self.content.push_str(text);
             emit_live(sink, self.live.push(text));
         }
         if finished.is_some() {
+            if let Some(text) = choice.pointer("/message/content").and_then(Value::as_str)
+                && let Some(suffix) = text.strip_prefix(self.content.as_str())
+                && !suffix.is_empty()
+            {
+                self.has_content = true;
+                self.content.push_str(suffix);
+                emit_live(sink, self.live.push(suffix));
+            }
             emit_live(sink, self.live.flush());
         }
         if let Some(fragment) = delta.get("refusal").and_then(Value::as_str) {
@@ -790,6 +839,10 @@ impl ChatStreamAccumulator {
             }
         }
         Ok(false)
+    }
+
+    pub(crate) fn has_finish_reason(&self) -> bool {
+        self.finish_reason.is_some()
     }
 
     fn visible_prefix(&self) -> String {
@@ -1321,6 +1374,21 @@ mod tests {
         assert_eq!(body["usage"]["prompt_tokens"], 7);
         let events = seen.lock().map(|g| g.clone()).unwrap_or_default();
         assert!(events.contains(&ModelStreamEvent::TextDelta("Hi".into())));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_chat_message_appends_only_the_unseen_text() -> TestResult {
+        let frames = decode_all(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hallo\"}}]}\n\n",
+            "data: {\"choices\":[{\"message\":{\"content\":\"Hallo Welt\"},\"finish_reason\":\"stop\"}]}\n\n",
+        ))?;
+        let mut acc = ChatStreamAccumulator::default();
+        for frame in &frames {
+            assert!(!acc.push(frame, None)?);
+        }
+        let body = completed_chat_body(acc)?;
+        assert_eq!(body["choices"][0]["message"]["content"], "Hallo Welt");
         Ok(())
     }
 

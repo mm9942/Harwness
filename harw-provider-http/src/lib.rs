@@ -4679,12 +4679,8 @@ impl OpenAiResponsesProvider {
                 }
             }
         } else {
-            let body = response
-                .text()
-                .await
-                .map_err(|error| model_error_for_transport(error, true))?;
-
             if !status.is_success() {
+                let body = read_error_detail(response, self.request_timeout).await;
                 if self.chatgpt_plan.is_some()
                     && let Ok(value) = serde_json::from_str(&body)
                     && let Some(error) = chatgpt_plan::response_error(&value)
@@ -4732,6 +4728,10 @@ impl OpenAiResponsesProvider {
                 return Err(error);
             }
 
+            let body = response
+                .text()
+                .await
+                .map_err(|error| model_error_for_transport(error, true))?;
             serde_json::from_str(&body)?
         };
         let names = tool_names::ToolNameCodec::for_request(&request);
@@ -4935,6 +4935,48 @@ mod exact_request_admission_tests {
     }
 }
 
+/// Streaming requests only have a header deadline. A server may return a
+/// single JSON document instead, including on an error path.
+async fn bounded_document(
+    mut response: reqwest::Response,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, ModelError> {
+    let oversized = || ModelError::RequestFailed("provider document exceeds size limit".into());
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(oversized());
+    }
+    tokio::time::timeout(timeout, async {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| model_error_for_transport(error, true))?
+        {
+            if chunk.len() > limit - bytes.len() {
+                return Err(oversized());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| ModelError::Timeout {
+        message: "provider document did not complete before its deadline".into(),
+    })?
+}
+
+/// Keep the HTTP classification even when the optional detail is unavailable.
+async fn read_error_detail(response: reqwest::Response, timeout: Duration) -> String {
+    let bytes = bounded_document(response, 64 * 1024, timeout.min(Duration::from_secs(10)))
+        .await
+        .unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Liest eine gestreamte Responses-/Chat-Antwort und rekonstruiert daraus den
 /// nicht-gestreamten Body; Deltas gehen live an `sink`.
 async fn read_native_stream(
@@ -4945,9 +4987,43 @@ async fn read_native_stream(
 ) -> Result<sse::NativeStreamOutcome, ModelError> {
     match transport {
         Transport::Chat => {
+            // Some Chat endpoints return a complete JSON document even on
+            // stream=true. Reading it as SSE drops every byte of the reply.
+            // Require a finished choice before the regular tool parser runs.
+            if response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|header| header.to_str().ok())
+                .and_then(|header| header.split(';').next())
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+            {
+                let bytes = bounded_document(response, sse::MAX_EVENT_BYTES, idle_timeout).await?;
+                let body: Value = serde_json::from_slice(&bytes)?;
+                if body.get("error").is_some_and(|error| !error.is_null())
+                    || !body
+                        .pointer("/choices/0/message")
+                        .is_some_and(Value::is_object)
+                    || !body
+                        .pointer("/choices/0/finish_reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|reason| !reason.trim().is_empty())
+                {
+                    return Err(ModelError::RequestFailed(
+                        "provider returned an incomplete chat document instead of a stream".into(),
+                    ));
+                }
+                return Ok(sse::NativeStreamOutcome::Completed(body));
+            }
             let mut accumulator = sse::ChatStreamAccumulator::default();
-            match sse::read_sse(response, Some(idle_timeout), |frame| {
-                accumulator.push(&frame, Some(sink))
+            match sse::read_sse_controlled(response, Some(idle_timeout), |frame| {
+                use sse::SseControl;
+                Ok(if accumulator.push(&frame, Some(sink))? {
+                    SseControl::Finish
+                } else if accumulator.has_finish_reason() {
+                    SseControl::DrainUsage
+                } else {
+                    SseControl::Continue
+                })
             })
             .await
             {
