@@ -117,6 +117,7 @@ internal open class MainActivity : HarwLocaleActivity() {
     private val stepUpAuthorization = StepUpAuthorization(this)
     private var themePref by mutableStateOf("system")
     private var updateRefresh by mutableStateOf(0L)
+    private var openUpdateAfterUnlock by mutableStateOf(false)
     private var assistantDev by mutableStateOf<LocalUiaDevSession?>(null)
     private var legacyLocalWorkHandoff by mutableStateOf<(() -> Unit)?>(null)
     private var startupPin by mutableStateOf<LocalUiaProfile?>(null)
@@ -385,6 +386,10 @@ internal open class MainActivity : HarwLocaleActivity() {
                         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                             val commands = window.operatorCommands
                             val terminal = window.remoteTerminal?.takeIf { it.isPresentedBy(terminalPresentation) }
+                            // A retained terminal can only be hidden by its rebound presenter.
+                            if (openUpdateAfterUnlock && (window.remoteTerminal == null || terminal != null)) {
+                                LaunchedEffect(terminal) { showUpdateRequest() }
+                            }
                             if (terminal != null) {
                                 RemoteTerminalScreen(
                                     terminal,
@@ -428,16 +433,24 @@ internal open class MainActivity : HarwLocaleActivity() {
             deferredLink = intent
             return
         }
-        if (intent.action == HarwConnectionService.OpenSessionAlertAction ||
+        if (intent.requestsUpdate() || intent.action == HarwConnectionService.OpenSessionAlertAction ||
             (intent.data == null && intent.hasExtra(HarwConnectionService.ExtraOpenSession))
         ) {
             handleLink(intent)
             return
         }
         closeExternalSurfaces()
-        // Cold starts and unlocks already check on entry. Every warm tap requests a new check.
-        if (intent.getBooleanExtra(ExtraOpenUpdate, false)) updateRefresh++
         handleLink(intent)
+    }
+
+    private fun Intent.requestsUpdate(): Boolean =
+        action == null && data == null && !hasExtra(HarwConnectionService.ExtraOpenSession) &&
+            getBooleanExtra(ExtraOpenUpdate, false)
+
+    private fun showUpdateRequest() {
+        closeExternalSurfaces()
+        updateRefresh++
+        openUpdateAfterUnlock = false
     }
 
     private fun closeExternalSurfaces() {
@@ -479,6 +492,11 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     private fun handleWorkspaceLink(intent: Intent) {
+        if (intent.requestsUpdate()) {
+            intent.removeExtra(ExtraOpenUpdate)
+            if (window.remoteTerminal == null) showUpdateRequest() else openUpdateAfterUnlock = true
+            return
+        }
         val uri = intent.data
         if (uri != null && uri.scheme == "harw" && uri.host == "profile") {
             // Rückweg der Admin-Einrichtung: unvertraute Eingabe, geprüft in installAdminProfile.

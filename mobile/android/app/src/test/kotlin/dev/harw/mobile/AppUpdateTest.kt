@@ -44,6 +44,32 @@ class AppUpdateTest {
     }
 
     @Test
+    fun manifestRetriesRecoverWithoutAnotherLifecycleStart() {
+        var wait = 0L
+        for (expected in listOf(30L, 60L, 120L, 240L, 300L, 300L)) {
+            wait = nextUpdateCheckDelay(wait, succeeded = false)
+            assertEquals(expected * 1_000L, wait)
+        }
+        val regular = nextUpdateCheckDelay(wait, succeeded = true)
+        assertEquals(30 * 60_000L, regular)
+        assertEquals(30_000L, nextUpdateCheckDelay(regular, succeeded = false))
+    }
+
+    @Test
+    fun backgroundReleaseReplacesOldDownloadButRespectsLaterAndManualReopen() {
+        val old = offer(76)
+        val fresh = offer(77)
+        val latest = newestUpdate(beta, 75, old, fresh)
+        assertEquals(fresh, pendingUpdate(latest, old, snoozed = false, manual = false))
+        assertNull(pendingUpdate(latest, old, snoozed = true, manual = false))
+        assertNull(pendingUpdate(latest, null, snoozed = true, manual = false))
+        val reopened = pendingUpdate(latest, null, snoozed = true, manual = true)
+        assertEquals(fresh, reopened)
+        assertEquals(fresh, pendingUpdate(latest, reopened, snoozed = true, manual = false))
+        assertNull(pendingUpdate(null, reopened, snoozed = false, manual = false))
+    }
+
+    @Test
     fun stoppedStreamExitsAtHeartbeatAndNextStreamDeliversFreshManifest() {
         val received = mutableListOf<String>()
         var active = true

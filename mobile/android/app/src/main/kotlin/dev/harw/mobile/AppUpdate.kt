@@ -126,7 +126,7 @@ internal object AppUpdates {
         if (info.channel != selected.value) return
         val offer = newestUpdate(selected.value, installedCode(context), available.value, info)
         available.value = offer
-        if (offer == null || force || !isSnoozed(context, offer)) pending.value = offer
+        pending.value = pendingUpdate(offer, pending.value, offer != null && isSnoozed(context, offer), force)
     }
 
     private fun isSnoozed(context: Context, info: UpdateInfo): Boolean {
@@ -195,8 +195,11 @@ internal object AppUpdates {
     /** Benachrichtigung, wenn die App nicht offen ist; pro Version nur einmal. */
     @Synchronized
     fun notify(context: Context, info: UpdateInfo) {
-        if (info.channel != selected.value || isSnoozed(context, info)) return
-        if ((available.value?.versionCode ?: 0) > info.versionCode) return
+        // A job or push may be the first to observe a release while this app is open.
+        // Update the visible offer even when Android notifications are disabled.
+        if (info.channel != selected.value) return
+        consider(context, info)
+        if (info != available.value || isSnoozed(context, info)) return
         val p = prefs(context)
         if (p.getInt("${info.channel.wire}_notified_code", 0) >= info.versionCode) return
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
@@ -204,8 +207,9 @@ internal object AppUpdates {
         if (!nm.areNotificationsEnabled() ||
             nm.getNotificationChannel(UpdateChannel)?.importance == NotificationManager.IMPORTANCE_NONE
         ) return
+        // Model download notifications also open MainActivity. Extras do not identify a PendingIntent.
         val open = PendingIntent.getActivity(
-            context, 0,
+            context, UpdateJobId,
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 .putExtra(ExtraOpenUpdate, true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
@@ -306,8 +310,13 @@ internal fun UpdateHost(refresh: Long) {
     // A previous blocking SSE read must never hold up a resume or notification tap.
     LaunchedEffect(lifecycle, release, refresh) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            val latest = withContext(Dispatchers.IO) { AppUpdates.fetchLatest(release) }
-            if (latest != null) AppUpdates.consider(context, latest)
+            var wait = 0L
+            while (isActive && AppUpdates.channel.value == release) {
+                val latest = withContext(Dispatchers.IO) { AppUpdates.fetchLatest(release) }
+                if (latest != null) AppUpdates.consider(context, latest)
+                wait = nextUpdateCheckDelay(wait, latest != null)
+                delay(wait)
+            }
         }
     }
     LaunchedEffect(lifecycle, release) {
@@ -323,6 +332,7 @@ internal fun UpdateHost(refresh: Long) {
 @Composable
 private fun UpdateDialog(context: Context, offer: UpdateInfo) {
     val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var showNotes by remember(offer.versionCode) { mutableStateOf(false) }
     var progress by remember(offer.versionCode) { mutableFloatStateOf(-1f) }
     var message by remember(offer.versionCode) { mutableStateOf<String?>(null) }
@@ -367,9 +377,16 @@ private fun UpdateDialog(context: Context, offer: UpdateInfo) {
                             message = "Download fehlgeschlagen oder Prüfsumme falsch."
                             return@launch
                         }
+                        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                            message = "Die APK wurde geprüft. Tippe erneut auf Jetzt installieren."
+                            return@launch
+                        }
                         message = try {
-                            if (AppUpdates.install(context, file)) null
-                            else "Erlaube die Installation und tippe erneut auf Jetzt installieren. Die geprüfte APK bleibt gespeichert."
+                            synchronized(AppUpdates) {
+                                if (!AppUpdates.current(offer)) return@launch
+                                if (AppUpdates.install(context, file)) null
+                                else "Erlaube die Installation und tippe erneut auf Jetzt installieren. Die geprüfte APK bleibt gespeichert."
+                            }
                         } catch (_: android.content.ActivityNotFoundException) {
                             "Auf diesem Gerät ist kein Paket-Installer verfügbar."
                         } catch (_: SecurityException) {

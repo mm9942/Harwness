@@ -31,6 +31,20 @@ internal fun newestUpdate(
 internal fun updateSnoozed(code: Int, deferredCode: Int, deferredAt: Long, now: Long): Boolean =
     code == deferredCode && deferredAt > 0L && now >= deferredAt && now - deferredAt < 24 * 3600_000L
 
+/** A network may serve the manifest while blocking the long-lived event stream. */
+internal fun nextUpdateCheckDelay(previous: Long, succeeded: Boolean): Long = when {
+    succeeded -> 30 * 60_000L
+    previous <= 0L || previous > 5 * 60_000L -> 30_000L
+    else -> (previous * 2).coerceAtMost(5 * 60_000L)
+}
+
+internal fun pendingUpdate(
+    offer: UpdateInfo?,
+    pending: UpdateInfo?,
+    snoozed: Boolean,
+    manual: Boolean,
+): UpdateInfo? = offer?.takeIf { manual || !snoozed || it == pending }
+
 internal fun consumeUpdateEvents(lines: Sequence<String>, active: () -> Boolean, onUpdate: (String) -> Unit) {
     var event = ""
     for (line in lines) {
