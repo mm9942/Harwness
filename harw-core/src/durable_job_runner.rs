@@ -743,10 +743,8 @@ impl DurableJobRunner {
             let target = work_id.clone();
             let token = token.clone();
             let candidate = outcome.clone();
-            let authority = match &candidate {
-                JobOutcome::Succeeded { .. } => self.success_authority.clone(),
-                _ => None,
-            };
+            let authority = self.success_authority.clone();
+            let success = matches!(&candidate, JobOutcome::Succeeded { .. });
             let cancellation = cancellation.clone();
             let attempt_result = blocking("complete", move || {
                 let request = || CompleteRequest {
@@ -757,6 +755,9 @@ impl DurableJobRunner {
                 let Some(guard) = authority else {
                     return store.complete(&target, &request()).map(Some);
                 };
+                if !success {
+                    return complete_guarded_status(&store, &target, &request()).map(Some);
+                }
                 let mut result = None;
                 guard.with_current(
                     &token,
@@ -806,6 +807,16 @@ impl DurableJobRunner {
         }
         Ok(completion)
     }
+}
+
+// Even a redacted fallback needs the same live job lease through rename.
+// A refusal here must propagate, never retry as yet another blocked status.
+fn complete_guarded_status(
+    store: &JobStore,
+    target: &WorkId,
+    request: &CompleteRequest,
+) -> Result<JobCompletion, SessionStoreError> {
+    store.complete_checked(target, request, |lease| Timestamp::now() < lease)
 }
 
 // Runs one blocking store call on the blocking pool.
@@ -1276,6 +1287,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn guarded_blocked_status_cannot_outlive_the_lease() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let store = JobStore::new(temp.path());
+        let mut job = record("guarded-blocked")?;
+        let started = Timestamp::now()
+            .checked_add(SignedDuration::from_secs(-120))
+            .map_err(ctx("past claim time"))?;
+        job.job.created_at = started;
+        job.job.updated_at = started;
+        job.not_before = started;
+        job.submitted_at = started;
+        store.admit(&job).map_err(ctx("admit"))?;
+        let id = &job.job.id;
+        let claim = store.claim(id, &request(started)).map_err(ctx("claim"))?;
+        let before = store.get(id).map_err(ctx("before refusal"))?;
+        // Simulate a request prepared while live and stalled until after expiry.
+        let blocked = CompleteRequest {
+            token: claim.token,
+            completed_at: started,
+            outcome: JobOutcome::Blocked {
+                reason: "job completion authority unavailable".into(),
+            },
+        };
+        assert!(matches!(
+            complete_guarded_status(&store, id, &blocked),
+            Err(SessionStoreError::JobCompletionRefused { .. })
+        ));
+        assert_eq!(store.get(id).map_err(ctx("after refusal"))?, before);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn guarded_success_publishes_only_the_durable_outcome_once() -> TestResult {
         struct Guard(Option<Timestamp>);
@@ -1331,7 +1374,12 @@ mod tests {
                     }
                 );
             } else {
-                assert!(matches!(&committed.outcome, JobOutcome::Blocked { .. }));
+                assert_eq!(
+                    committed.outcome,
+                    JobOutcome::Blocked {
+                        reason: "job completion authority unavailable".into(),
+                    }
+                );
             }
             assert!(drive().await.is_err(), "a consumed claim cannot republish");
             let stored = store.get(&id).map_err(ctx("read completion"))?;

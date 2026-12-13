@@ -492,14 +492,41 @@ pub(super) async fn execute_intent_cycle_claim(
         (other, _) => other,
     };
     #[cfg(all(target_os = "linux", feature = "onion"))]
-    if let Some(execution) = &personal
-        && (execution.verify_after_run().await.is_err()
+    if let Some(execution) = &personal {
+        if execution.verify_after_run().await.is_err()
             || (matches!(&outcome, JobOutcome::Succeeded { .. })
-                && !control.personal_success.bind(execution)))
-    {
-        return personal_authority_unavailable();
+                && !control.personal_success.bind(execution))
+        {
+            return personal_authority_unavailable();
+        }
+        return personal_cycle_outcome(outcome);
     }
     sanitize_outcome(outcome)
+}
+
+// Only success is authorized again during commit. The profile-wide job
+// overview also displays reasons, which can include a model's free-form
+// proposal or a provider error. Keep those out of every other outcome.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn personal_cycle_outcome(outcome: JobOutcome) -> JobOutcome {
+    match outcome {
+        JobOutcome::Succeeded { .. } => outcome,
+        JobOutcome::Blocked { .. } => JobOutcome::Blocked {
+            reason: "Personal UIA intent cycle blocked".into(),
+        },
+        JobOutcome::Failed { .. } if outcome.is_timed_out() => {
+            JobOutcome::timed_out("Personal UIA intent cycle")
+        }
+        JobOutcome::Failed { reason } if reason.starts_with("budget:") => JobOutcome::Failed {
+            reason: "budget: Personal UIA intent cycle exceeded its budget".into(),
+        },
+        JobOutcome::Failed { .. } => JobOutcome::Failed {
+            reason: "Personal UIA intent cycle failed".into(),
+        },
+        JobOutcome::Cancelled { .. } => JobOutcome::Cancelled {
+            reason: "Personal UIA intent cycle cancelled".into(),
+        },
+    }
 }
 
 fn personal_authority_unavailable() -> JobOutcome {
@@ -1657,6 +1684,39 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn personal_cycle_keeps_model_reasons_out_of_the_job_overview() {
+        let marker = "fixture-file-excerpt-4711";
+        for original in [
+            JobOutcome::Blocked {
+                reason: format!("intent cycle blocked: {marker}"),
+            },
+            JobOutcome::Blocked {
+                reason: format!("intent cycle escalated: {marker}"),
+            },
+            JobOutcome::Failed {
+                reason: format!("intent cycle failed: {marker}"),
+            },
+            JobOutcome::Failed {
+                reason: format!("budget: {marker}"),
+            },
+            JobOutcome::timed_out(marker),
+            JobOutcome::Cancelled {
+                reason: marker.into(),
+            },
+        ] {
+            let disposition = original.disposition();
+            let projected = personal_cycle_outcome(original);
+            assert_eq!(projected.disposition(), disposition);
+            assert!(!format!("{projected:?}").contains(marker));
+        }
+        let success = JobOutcome::Succeeded {
+            result: serde_json::json!({"terminal": "completion_proposed"}),
+        };
+        assert_eq!(personal_cycle_outcome(success.clone()), success);
     }
 
     #[test]
