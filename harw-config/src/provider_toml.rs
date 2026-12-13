@@ -102,8 +102,10 @@ pub struct ProviderToml {
     /// [`Self::effective_request_timeout_secs`]). `0` ist ungültig.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_timeout_secs: Option<u64>,
-    /// Runde 7, Teil L4: Leerlauf-Zeitlimit beim Streaming — so viele
-    /// Sekunden ohne ein einziges empfangenes Byte brechen den Stream ab.
+    /// Leerlauf-Zeitlimit in Sekunden. Bei Chat Completions zählt der
+    /// Fortschritt der Antwort, bei anderen SSE-Transporten der Datenempfang.
+    /// Reine Lebenszeichen halten einen Chat nicht offen. Bei Stillstand
+    /// nach Annahme der Chat-Anfrage erfolgt keine automatische Wiederholung.
     /// Ein laufender Stream hat **kein** Gesamt-Zeitlimit mehr. `None` =
     /// Vorgabe (lokal 120 s, sonst gleich dem Request-Zeitlimit, siehe
     /// [`Self::effective_stream_idle_timeout_secs`]). `0` ist ungültig.

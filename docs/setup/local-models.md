@@ -18,7 +18,7 @@ one can be overridden individually in `providers/<name>.toml`.
 | `auth_header` | `bearer` | `none` (only without `auth`) | no key, no `Authorization` header |
 | `max_concurrency` | unlimited | `1` (on creation and in the catalog) | one model, one GPU: requests run sequentially |
 | `request_timeout_secs` | 120 | 600 | total time without streaming, or wait time until response headers |
-| `stream_idle_timeout_secs` | = request timeout | 120 | abort only once **no byte** arrives for this long |
+| `stream_idle_timeout_secs` | = request timeout | 120 | seconds without model progress for Chat Completions, or without bytes for other SSE transports |
 | `retry_timeouts` | `true` | `false` | timeouts are not retried locally |
 | `max_tokens_field` | `max_completion_tokens` | `max_tokens` | field name for the output limit (`both` sends both) |
 | `send_reasoning_effort` | `true` | `false` | `reasoning_effort` in the request |
@@ -27,9 +27,14 @@ one can be overridden individually in `providers/<name>.toml`.
 
 Further points:
 
-- **Streaming:** while streaming, there is no overall time limit. A long
-  but steadily flowing response is therefore not cut off. This also
-  applies to cloud providers.
+- **Streaming** has no overall time limit for local or cloud providers.
+  For Chat Completions, new text, reasoning, tool-call data, refusal text
+  or increasing token counts extend the idle deadline. Heartbeats, empty
+  deltas and repeated usage counters cannot keep a stalled chat open.
+  After the provider accepts the stream, an idle interruption preserves
+  any visible partial answer, discards pending tool calls and avoids an
+  automatic retry. An interruption before the first visible text returns
+  an error.
 - **Context window:** local models never get the manufacturer's window
   from the built-in catalog. A locally started `Qwen3-32B` has whatever
   window the server was given via `--max-model-len` or the context length

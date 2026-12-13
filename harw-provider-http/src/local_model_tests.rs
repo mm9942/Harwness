@@ -394,6 +394,33 @@ async fn streaming_auth_error_cannot_wait_forever_for_a_diagnostic_body() -> Tes
 }
 
 #[tokio::test]
+async fn heartbeat_only_chat_returns_a_non_retryable_error_before_late_content() -> TestResult {
+    let mut parts = vec![(Duration::ZERO, SSE_HEAD.as_bytes().to_vec())];
+    parts.extend((0..10).map(|_| (Duration::from_millis(100), b"data: ping\n\n".to_vec())));
+    parts.push((Duration::ZERO, sse_delta("late")));
+    parts.push((Duration::ZERO, b"data: [DONE]\n\n".to_vec()));
+    let (base_url, requests, server) = fake_server(vec![Script {
+        parts,
+        hold: Duration::ZERO,
+    }])?;
+    let mut provider = streaming_provider(&base_url)?;
+    provider.stream_idle_timeout = Duration::from_millis(300);
+    let (request, seen) = streaming_request();
+    let result = provider.respond(request).await;
+    server.join().map_err(join_error)??;
+    let Err(error) = result else {
+        return Err(TestError::Unexpected(
+            "late answer after idle deadline".to_owned(),
+        ));
+    };
+    assert!(matches!(error, ModelError::Truncated { .. }), "{error}");
+    assert!(!error.is_retryable());
+    assert_eq!(seen.lock().map(|text| text.is_empty()).ok(), Some(true));
+    assert_eq!(requests.try_iter().count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stalled_chat_retains_visible_text_without_replaying_the_request() -> TestResult {
     let mut parts = vec![
         (Duration::ZERO, SSE_HEAD.as_bytes().to_vec()),
