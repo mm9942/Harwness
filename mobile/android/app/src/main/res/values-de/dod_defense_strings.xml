@@ -3,7 +3,7 @@
     <string name="dod_defense_missing">Dieser Knoten hat kein Abwehrprotokoll bereitgestellt.</string>
     <string name="dod_defense_invalid">Das Abwehrprotokoll konnte nicht verifiziert werden.</string>
     <string name="dod_defense_stale">Historisches Protokoll. Die letzte Veröffentlichung liegt außerhalb des aktuellen Beobachtungszeitraums.</string>
-    <string name="dod_defense_verified">Verifizierte Protokollhistorie</string>
+    <string name="dod_defense_verified">Verifizierte Protokollhistorie. Der aktuelle Kernelzustand und ein möglicher Warden-Hold sind ungeprüft.</string>
     <string name="dod_defense_written">Veröffentlicht %1$s</string>
     <string name="dod_defense_truncated">Unvollständige Historie. Ältere Ergebnisse können fehlen.</string>
     <string name="dod_defense_empty">Dieses Protokoll enthält keine gespeicherten Ergebnisse.</string>

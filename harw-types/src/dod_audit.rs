@@ -85,6 +85,11 @@ impl DefenseAudit {
         let mut keys = BTreeSet::new();
         self.rows.iter().all(|row| {
             (0..=self.written_unix).contains(&row.issued_unix)
+                && !matches!(
+                    (row.action, row.outcome),
+                    (DefenseAction::Freeze, DefenseOutcome::ObservedThawed)
+                        | (DefenseAction::Thaw, DefenseOutcome::ObservedFrozen)
+                )
                 && keys.insert((row.record_digest, row.action))
         })
     }

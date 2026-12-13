@@ -33,7 +33,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -185,6 +184,7 @@ internal fun DodScreen(
     val currentFence by rememberUpdatedState(fence)
     val currentRoute by rememberUpdatedState(routeCurrent)
     var read by remember(fence) { mutableStateOf<DodReadResult>(DodReadResult.Unavailable) }
+    var auditRequestedAt by remember(fence) { mutableStateOf(0L) }
     var loading by remember(fence) { mutableStateOf(false) }
     var confirmationError by remember(fence) { mutableStateOf<String?>(null) }
     var checkingAnswer by remember(fence) { mutableStateOf(false) }
@@ -199,6 +199,9 @@ internal fun DodScreen(
     }
     val ready = (read as? DodReadResult.Ready)?.takeIf { scope != null && dodAlertScope(connection.state.value) == scope }
     val snapshot = ready?.value?.snapshot
+    val audit = if (section == DodSection.Decisions && snapshot != null) {
+        rememberDefenseAudit(snapshot, auditRequestedAt)
+    } else DodDefenseAuditView(MobileDodDefenseAuditState.MISSING)
     val inbox = snapshot?.inbox
     val actor = inbox?.answerScope
     val rawAnswerState by connection.dodAnswers.state.collectAsState()
@@ -231,9 +234,15 @@ internal fun DodScreen(
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (current() && latestReceiptLookup == receiptRequestId) {
                 loading = true
+                val requestedAt = android.os.SystemClock.elapsedRealtime()
                 val result = try { connection.readDod(scope, query) } finally { loading = false }
                 if (!current() || latestReceiptLookup != receiptRequestId) break
-                if (result != DodReadResult.Busy) read = result
+                if (result != DodReadResult.Busy) {
+                    // Include the round trip in the audit age. A busy read
+                    // must not give an older snapshot a new starting time.
+                    if (selectedSection == DodSection.Decisions) auditRequestedAt = requestedAt
+                    read = result
+                }
                 delay(if (result == DodReadResult.Busy) 1_000 else 15_000)
             }
         }
@@ -300,7 +309,7 @@ internal fun DodScreen(
                     findingAfter = after
                 }
                 DodSection.Incidents -> incidents(inbox) { journalAfter = it }
-                DodSection.Decisions -> decisions(snapshot, verdictBefore, { verdictBefore = it }) { journalAfter = it }
+                DodSection.Decisions -> decisions(snapshot, audit, verdictBefore, { verdictBefore = it }) { journalAfter = it }
                 DodSection.Inbox -> operatorInbox(
                     inbox, ready.value.pagingSupported,
                     ready.value.answerSupported && inbox?.answerScope != null, answer,
@@ -596,7 +605,8 @@ private fun LazyListScope.incidents(inbox: MobileDodInbox?, onPage: (MobileDodJo
 }
 
 private fun LazyListScope.decisions(
-    snapshot: MobileDodSnapshot, verdictBefore: MobileDodVerdictCursor?, onVerdictPage: (MobileDodVerdictCursor?) -> Unit,
+    snapshot: MobileDodSnapshot, audit: DodDefenseAuditView,
+    verdictBefore: MobileDodVerdictCursor?, onVerdictPage: (MobileDodVerdictCursor?) -> Unit,
     onPage: (MobileDodJournalCursor?) -> Unit,
 ) {
     item { DodCard {
@@ -624,9 +634,8 @@ private fun LazyListScope.decisions(
             DodTerminalCard(it)
         }
     }
-    val verifiedAudit = verifiedDodDefenseAudit(snapshot.defenseAuditState, snapshot.defenseAudit)
-    item { DodDefenseAuditSummary(snapshot.defenseAuditState, verifiedAudit) }
-    items(verifiedAudit?.rows.orEmpty()) { row -> DodDefenseAuditRow(row) }
+    item { DodDefenseAuditSummary(audit.state, audit.history) }
+    items(audit.history?.rows.orEmpty()) { row -> DodDefenseAuditRow(row) }
     verdicts(snapshot, verdictBefore, onVerdictPage)
 }
 
@@ -782,10 +791,58 @@ private fun DodCard(content: @Composable () -> Unit) {
     }
 }
 
-internal fun verifiedDodDefenseAudit(
+internal data class DodDefenseAuditView(
+    val state: MobileDodDefenseAuditState,
+    val history: MobileDodDefenseAudit? = null,
+    val expiresInMillis: Long = 0L,
+)
+
+// The 30-second window in MobileDodSnapshot starts at publication. Count
+// elapsed time on the phone without comparing the two devices' wall clocks.
+internal fun dodDefenseAuditView(
     state: MobileDodDefenseAuditState,
     audit: MobileDodDefenseAudit?,
-): MobileDodDefenseAudit? = audit.takeIf { state == MobileDodDefenseAuditState.VERIFIED }
+    asOfUnix: Long,
+    elapsedMillis: Long,
+): DodDefenseAuditView {
+    if (state != MobileDodDefenseAuditState.VERIFIED) return DodDefenseAuditView(state)
+    if (audit == null || audit.writtenUnix !in 0L..asOfUnix || elapsedMillis < 0L) {
+        return DodDefenseAuditView(MobileDodDefenseAuditState.INVALID)
+    }
+    val ageSeconds = asOfUnix - audit.writtenUnix
+    if (ageSeconds > 30L || elapsedMillis > (30L - ageSeconds) * 1_000L) {
+        return DodDefenseAuditView(MobileDodDefenseAuditState.STALE)
+    }
+    // The Rust projection accepts a sample exactly at the boundary.
+    return DodDefenseAuditView(state, audit, (30L - ageSeconds) * 1_000L - elapsedMillis + 1L)
+}
+
+@Composable
+private fun rememberDefenseAudit(snapshot: MobileDodSnapshot, requestedAt: Long): DodDefenseAuditView {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    fun current() = dodDefenseAuditView(
+        snapshot.defenseAuditState, snapshot.defenseAudit, snapshot.asOfUnix,
+        android.os.SystemClock.elapsedRealtime() - requestedAt,
+    )
+    var view by remember(snapshot, requestedAt) { mutableStateOf(current()) }
+    LaunchedEffect(snapshot, requestedAt, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            // A busy read keeps the last snapshot. Recheck on resume and
+            // expire it even when the next successful read never arrives.
+            val fresh = current()
+            view = fresh
+            if (fresh.expiresInMillis > 0L) {
+                try {
+                    delay(fresh.expiresInMillis)
+                } finally {
+                    // On pause, hide rows until resume has rechecked their age.
+                    view = DodDefenseAuditView(MobileDodDefenseAuditState.STALE)
+                }
+            }
+        }
+    }
+    return view
+}
 
 @Composable
 private fun DodDefenseAuditSummary(state: MobileDodDefenseAuditState, verified: MobileDodDefenseAudit?) {

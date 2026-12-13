@@ -1117,6 +1117,57 @@ mod tests {
     }
 
     #[test]
+    fn partial_audit_age_uses_publication_and_keeps_the_recorded_outcome() {
+        use harw_types::dod_audit::{DefenseAction, DefenseAudit, DefenseAuditRow, DefenseOutcome};
+
+        let mut snapshot = empty();
+        let age = std::time::Duration::from_secs(30);
+        let row = DefenseAuditRow {
+            record_digest: harw_types::ContentDigest::of(b"synthetic finding"),
+            issued_unix: 1,
+            action: DefenseAction::Freeze,
+            outcome: DefenseOutcome::RecordedExecution,
+        };
+        let report = DefenseAudit::capture(5, true, vec![row]);
+        snapshot.defense_audit = Some(report.clone());
+        snapshot.as_of_unix = 35;
+        assert!(snapshot.validate().is_ok());
+        assert_eq!(
+            snapshot.defense_audit_state(age),
+            DefenseAuditState::Verified
+        );
+        snapshot.as_of_unix = 36;
+        assert_eq!(snapshot.defense_audit_state(age), DefenseAuditState::Stale);
+        assert!(report.truncated);
+        assert_eq!(snapshot.defense_audit, Some(report));
+    }
+
+    #[test]
+    fn defense_audit_rejects_an_observation_of_the_opposite_action() {
+        use harw_types::dod_audit::{DefenseAction, DefenseAudit, DefenseAuditRow, DefenseOutcome};
+
+        let mut snapshot = empty();
+        let age = std::time::Duration::from_secs(30);
+        for (action, outcome) in [
+            (DefenseAction::Freeze, DefenseOutcome::ObservedThawed),
+            (DefenseAction::Thaw, DefenseOutcome::ObservedFrozen),
+        ] {
+            let row = DefenseAuditRow {
+                record_digest: harw_types::ContentDigest::of(b"synthetic finding"),
+                issued_unix: 1,
+                action,
+                outcome,
+            };
+            snapshot.defense_audit = Some(DefenseAudit::capture(1, false, vec![row]));
+            assert_eq!(
+                snapshot.defense_audit_state(age),
+                DefenseAuditState::Invalid
+            );
+            assert!(snapshot.validate().is_err());
+        }
+    }
+
+    #[test]
     fn unavailable_is_not_an_empty_verified_success() {
         let mut snapshot = empty();
         assert!(snapshot.validate().is_ok());
