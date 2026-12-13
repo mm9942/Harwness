@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.file.Files
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -134,7 +135,38 @@ class ChatFilesTest {
             assertNull(requests.write(target, { false }, { it.copyTo(destination, overwrite = true) }, {}))
             assertEquals("keep", destination.readText())
             assertFalse(temp.exists())
-        } finally { destination.delete() }
+        } finally { assertTrue(Files.deleteIfExists(destination.toPath())) }
+    }
+
+    @Test fun missingPrivateCopyDoesNotCountAsCleanupFailure() {
+        var failures = 0
+        val cleanup = TransferFileCleanup { failures++ }
+        val privateCopy = File.createTempFile("chat-cleanup", ".part")
+        cleanup.discard(privateCopy)
+        cleanup.discard(privateCopy)
+        assertFalse(privateCopy.exists())
+        assertTrue(cleanup.retry())
+        assertEquals(0, failures)
+    }
+
+    @Test fun cleanupFailureKeepsTheOwnedPathPendingUntilItCanBeRemoved() {
+        var failures = 0
+        val cleanup = TransferFileCleanup { failures++ }
+        val blockedPath = Files.createTempDirectory("chat-cleanup").toFile()
+        val child = File(blockedPath, "unexpected-child")
+        try {
+            child.writeText("keep")
+            cleanup.discard(blockedPath)
+            assertEquals(1, failures)
+            assertFalse(cleanup.retry())
+            assertEquals("keep", child.readText())
+            Files.delete(child.toPath())
+            assertTrue(cleanup.retry())
+            assertFalse(blockedPath.exists())
+        } finally {
+            if (child.exists()) Files.delete(child.toPath())
+            if (blockedPath.exists()) Files.delete(blockedPath.toPath())
+        }
     }
 
     @Test fun providerDisplayNamesStayWithinASingleDocumentName() {

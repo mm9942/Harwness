@@ -90,7 +90,7 @@ internal class ChatFileRequests(private val scope: CoroutineScope) {
                     failure()
                 }
             } finally {
-                temp?.delete()
+                temp?.let(ChatFileCache::discard)
             }
         }
         return job
@@ -128,7 +128,7 @@ internal class ChatFileRequests(private val scope: CoroutineScope) {
             } finally {
                 if (save?.target == target) save = null
             }
-        }.also { writing -> writing.invokeOnCompletion { file.delete() } }
+        }.also { writing -> writing.invokeOnCompletion { ChatFileCache.discard(file) } }
         return job
     }
 
@@ -137,7 +137,7 @@ internal class ChatFileRequests(private val scope: CoroutineScope) {
         save = null
         job?.cancel()
         job = null
-        prepared?.delete()
+        prepared?.let(ChatFileCache::discard)
         prepared = null
     }
 

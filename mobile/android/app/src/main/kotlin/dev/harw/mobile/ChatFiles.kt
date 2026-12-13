@@ -3,10 +3,14 @@ package dev.harw.mobile
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.compose.runtime.mutableStateMapOf
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -72,17 +76,53 @@ internal fun safeChatFileName(name: String?): String =
     name.orEmpty().substringAfterLast('/').substringAfterLast('\\')
         .filterNot { it.isISOControl() }.trim().takeUnless { it.isEmpty() || it == "." || it == ".." } ?: "Datei"
 
+/** Cleanup is independent of completed transfers and may be retried before allocating new private files. */
+internal class TransferFileCleanup(
+    private val reportFailure: () -> Unit = { Log.w("HarwFileCleanup", "Could not remove a private transfer file") },
+) {
+    private val pending = mutableSetOf<File>()
+
+    @Synchronized
+    fun discard(file: File) {
+        if (remove(file)) pending.remove(file) else pending.add(file)
+    }
+
+    @Synchronized
+    fun retry(): Boolean {
+        pending.removeAll(::remove)
+        return pending.isEmpty()
+    }
+
+    private fun remove(file: File): Boolean {
+        try {
+            Files.delete(file.toPath())
+            return true
+        } catch (_: NoSuchFileException) {
+            return true
+        } catch (_: IOException) {
+            reportFailure()
+        } catch (_: SecurityException) {
+            reportFailure()
+        }
+        return false
+    }
+}
+
 /** This cache holds ordinary chat attachments only. No selection survives process death. */
 internal object ChatFileCache {
     private var directory: File? = null
+    private val cleanup = TransferFileCleanup()
+
+    fun discard(file: File) = cleanup.discard(file)
 
     @Synchronized
     fun temporary(context: Context): File {
         val dir = directory ?: File(context.cacheDir, "chat-file-drafts").also {
             // Both staging and native verified-export temporaries are flat files.
-            it.listFiles()?.forEach { stale -> stale.delete() }
+            it.listFiles()?.forEach(cleanup::discard)
             directory = it
         }
+        check(cleanup.retry()) { "Der private Dateispeicher konnte nicht bereinigt werden." }
         check(dir.isDirectory || dir.mkdirs()) { "Der private Dateispeicher ist nicht verfügbar." }
         return File.createTempFile("chat-", ".part", dir)
     }
@@ -161,7 +201,7 @@ internal class ChatFileDrafts(private val scope: CoroutineScope) {
             } catch (error: Exception) {
                 update(slot, file.id) { it.copy(phase = ChatFilePhase.Failed, error = error.localizedMessage) }
             } finally {
-                temp?.delete()
+                temp?.let(ChatFileCache::discard)
                 reads.remove(file.id)
             }
         }
@@ -186,7 +226,7 @@ internal class ChatFileDrafts(private val scope: CoroutineScope) {
     fun remove(slot: ChatFileSlot, id: String) {
         val file = get(slot).find { it.id == id } ?: return
         reads.remove(id)?.cancel()
-        file.localCopy?.delete()
+        file.localCopy?.let(ChatFileCache::discard)
         val keep = get(slot).filterNot { it.id == id }
         if (keep.isEmpty()) rows.remove(slot) else rows[slot] = keep
     }

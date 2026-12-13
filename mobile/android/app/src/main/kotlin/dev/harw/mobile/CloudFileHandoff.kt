@@ -25,6 +25,7 @@ internal object CloudFileHandoff {
     private var root: File? = null
     private val active = mutableSetOf<Reservation>()
     private val granted = mutableMapOf<Uri, Grant>()
+    private val cleanup = TransferFileCleanup()
 
     internal class Reservation(
         val part: File, val ready: File, val size: Long,
@@ -52,6 +53,7 @@ internal object CloudFileHandoff {
         initialize(context)
         val now = SystemClock.elapsedRealtime()
         granted.filterValues { it.expires <= now || !it.ownerCurrent() }.keys.toList().forEach { revoke(context, it) }
+        if (!cleanup.retry()) throw CloudFileException(CloudFileIssue.Storage)
         val dir = root ?: throw CloudFileException(CloudFileIssue.Storage)
         val completed = File(dir, "completed")
         if (!completed.isDirectory && !completed.mkdirs()) throw CloudFileException(CloudFileIssue.Storage)
@@ -78,8 +80,8 @@ internal object CloudFileHandoff {
     @Synchronized
     fun discard(reservation: Reservation) {
         if (active.remove(reservation)) {
-            reservation.part.delete()
-            reservation.ready.delete()
+            cleanup.discard(reservation.part)
+            cleanup.discard(reservation.ready)
         }
     }
 
@@ -121,7 +123,7 @@ internal object CloudFileHandoff {
         } catch (_: SecurityException) {
             // The registry and backing file also enforce withdrawal when Android already removed the grant.
         } finally {
-            grant.file.delete()
+            cleanup.discard(grant.file)
         }
     }
 
