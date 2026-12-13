@@ -521,6 +521,34 @@ impl Dialer {
         ).await
     }
 
+    pub(super) async fn connect_managed_assistant_history(
+        &self,
+        anchor: &ValidatedProfile,
+        managed: &ProfileRollover,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantHistoryConnection, ConnectFailure> {
+        let lifetime = self.bind_managed(anchor, managed)?;
+        on_bound_route(
+            &lifetime, cancellation, deadline,
+            managed.owner.connect_assistant_history(deadline, cancellation),
+        ).await
+    }
+
+    pub(super) async fn connect_managed_assistant_conversation(
+        &self,
+        anchor: &ValidatedProfile,
+        managed: &ProfileRollover,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantConversationConnection, ConnectFailure> {
+        let lifetime = self.bind_managed(anchor, managed)?;
+        on_bound_route(
+            &lifetime, cancellation, deadline,
+            managed.owner.connect_assistant_conversation(deadline, cancellation),
+        ).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn acquire_managed(
         &self,

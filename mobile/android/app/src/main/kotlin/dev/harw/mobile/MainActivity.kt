@@ -1060,6 +1060,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 PersonalUiaScreen(
                     connection = cloud,
                     source = personalUiaSource(cloudState),
+                    onProtectHistory = ::preparePrivateWindow,
                     viewingLocal = viewLocal,
                     privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
                     onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,

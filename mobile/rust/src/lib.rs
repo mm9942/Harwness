@@ -93,7 +93,11 @@ pub use core::cloud_assistant::{
 };
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
 pub use core::{MobileApprovalAuthorization, MobileCore};
-pub use core::personal_uia::{MobilePersonalUiaAvailability, MobilePersonalUiaPresentation};
+pub use core::personal_uia::{
+    MobilePersonalUiaAvailability, MobilePersonalUiaConversationPage, MobilePersonalUiaHistoryPage,
+    MobilePersonalUiaMessage, MobilePersonalUiaMessageRole, MobilePersonalUiaPresentation,
+    MobilePersonalUiaSubmitResult, MobilePersonalUiaVisit,
+};
 #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
 pub use core::route::managed::{
     MobileOnionRolloverCheckpointStore, MobileOnionRolloverReview, MobileOnionRolloverStorageError,

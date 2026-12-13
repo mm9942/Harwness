@@ -78,4 +78,20 @@
     <string name="personal_uia_presentation_available">Instanz verifiziert</string>
     <string name="personal_uia_presentation_connecting">Instanz verbindet sich</string>
     <string name="personal_uia_presentation_offline">Instanz offline</string>
+    <string name="personal_uia_history_recent">Neueste Nachrichten lesen</string>
+    <string name="personal_uia_history_older">Ältere Nachrichten lesen</string>
+    <string name="personal_uia_history_loading">Verlauf wird geladen…</string>
+    <string name="personal_uia_history_unavailable">Der Gesprächsverlauf konnte nicht bestätigt werden.</string>
+    <string name="personal_uia_history_empty">Keine Nachrichten in diesem Gespräch.</string>
+    <string name="personal_uia_history_you">Du</string>
+    <string name="personal_uia_history_assistant">UIA</string>
+    <string name="personal_uia_history_excerpt">Nachrichtenausschnitt</string>
+    <string name="personal_uia_submit_open">Gespräch zum Schreiben öffnen</string>
+    <string name="personal_uia_submit_message">Nachricht</string>
+    <string name="personal_uia_submit_send">Nachricht senden</string>
+    <string name="personal_uia_submit_limit">Bis zu 4 KiB Text</string>
+    <string name="personal_uia_submit_sending">Nachricht wird gesendet…</string>
+    <string name="personal_uia_submit_confirmed">Nachricht bestätigt. Lies die neuesten Nachrichten, um die Antwort zu sehen.</string>
+    <string name="personal_uia_submit_refresh_required">Das Sendeergebnis ist unbestätigt. Lies vor dem nächsten Senden die neuesten Nachrichten.</string>
+    <string name="personal_uia_verify_again">Auswahl erneut prüfen</string>
 </resources>

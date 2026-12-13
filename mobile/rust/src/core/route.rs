@@ -292,7 +292,65 @@ impl Dialer {
             return self.connect_managed_assistant(profile, &managed, deadline, cancellation).await;
         }
         let _ = deadline;
-        let locator = profile.onion.as_ref().ok_or_else(missing_onion)?;
+        let target = assistant_target(profile)?;
+        let stream = self.dial_assistant(route, target.locator, cancellation).await?;
+        harw_session_remote::connect_assistant_presentation_over(
+            stream, target, local, &profile.verifier, &onion_transport_options(), cancellation,
+            route.lifetime.clone(),
+        ).await
+    }
+
+    #[cfg(feature = "onion")]
+    pub(super) async fn connect_assistant_history(
+        &self,
+        route: &OptionalOnionRoute,
+        profile: &ValidatedProfile,
+        local: &LocalNode,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantHistoryConnection, ConnectFailure> {
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if let Some(managed) = self.managed_for(profile, local) {
+            return self.connect_managed_assistant_history(profile, &managed, deadline, cancellation).await;
+        }
+        let _ = deadline;
+        let target = assistant_target(profile)?;
+        let stream = self.dial_assistant(route, target.locator, cancellation).await?;
+        harw_session_remote::connect_assistant_history_over(
+            stream, target, local, &profile.verifier, &onion_transport_options(), cancellation,
+            route.lifetime.clone(),
+        ).await
+    }
+
+    #[cfg(feature = "onion")]
+    pub(super) async fn connect_assistant_conversation(
+        &self,
+        route: &OptionalOnionRoute,
+        profile: &ValidatedProfile,
+        local: &LocalNode,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantConversationConnection, ConnectFailure> {
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if let Some(managed) = self.managed_for(profile, local) {
+            return self.connect_managed_assistant_conversation(profile, &managed, deadline, cancellation).await;
+        }
+        let _ = deadline;
+        let target = assistant_target(profile)?;
+        let stream = self.dial_assistant(route, target.locator, cancellation).await?;
+        harw_session_remote::connect_assistant_conversation_over(
+            stream, target, local, &profile.verifier, &onion_transport_options(), cancellation,
+            route.lifetime.clone(),
+        ).await
+    }
+
+    #[cfg(feature = "onion")]
+    async fn dial_assistant(
+        &self,
+        route: &OptionalOnionRoute,
+        locator: &harw_onion::OnionLocator,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_onion::DialedAssistantOnionStream, ConnectFailure> {
         let dial = async {
             #[cfg(all(unix, feature = "android-vpn"))]
             if let Some(client) = route.protected.as_ref() {
@@ -303,22 +361,12 @@ impl Dialer {
             client.dial_assistant_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
                 .await.map_err(ConnectFailure::from_onion)
         };
-        let stream = tokio::select! {
+        tokio::select! {
             biased;
-            () = route.lifetime.retired() => return Err(route_retired()),
-            () = cancellation.cancelled() => return Err(route_retired()),
-            result = dial => result?,
-        };
-        let target = PinnedOnionPublication {
-            locator,
-            locator_generation: LocatorGeneration::FIRST,
-            node: &profile.expected_node,
-            key_fingerprint: profile_key(profile)?,
-        };
-        harw_session_remote::connect_assistant_presentation_over(
-            stream, target, local, &profile.verifier, &onion_transport_options(), cancellation,
-            route.lifetime.clone(),
-        ).await
+            () = route.lifetime.retired() => Err(route_retired()),
+            () = cancellation.cancelled() => Err(route_retired()),
+            result = dial => result,
+        }
     }
 
     #[cfg(feature = "onion")]
@@ -769,6 +817,16 @@ pub(super) fn onion_transport_options() -> ClientOptions {
         handshake_timeout: ONION_HANDSHAKE_TIMEOUT,
         ..ClientOptions::default()
     }
+}
+
+#[cfg(feature = "onion")]
+fn assistant_target(profile: &ValidatedProfile) -> Result<PinnedOnionPublication<'_>, ConnectFailure> {
+    Ok(PinnedOnionPublication {
+        locator: profile.onion.as_ref().ok_or_else(missing_onion)?,
+        locator_generation: LocatorGeneration::FIRST,
+        node: &profile.expected_node,
+        key_fingerprint: profile_key(profile)?,
+    })
 }
 
 #[cfg(feature = "onion")]

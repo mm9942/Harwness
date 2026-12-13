@@ -78,4 +78,20 @@
     <string name="personal_uia_presentation_available">Instance verified</string>
     <string name="personal_uia_presentation_connecting">Instance connecting</string>
     <string name="personal_uia_presentation_offline">Instance offline</string>
+    <string name="personal_uia_history_recent">Read latest messages</string>
+    <string name="personal_uia_history_older">Read older messages</string>
+    <string name="personal_uia_history_loading">Loading conversation…</string>
+    <string name="personal_uia_history_unavailable">Conversation history could not be verified.</string>
+    <string name="personal_uia_history_empty">No messages in this conversation.</string>
+    <string name="personal_uia_history_you">You</string>
+    <string name="personal_uia_history_assistant">Assistant</string>
+    <string name="personal_uia_history_excerpt">Message excerpt</string>
+    <string name="personal_uia_submit_open">Open conversation for writing</string>
+    <string name="personal_uia_submit_message">Message</string>
+    <string name="personal_uia_submit_send">Send message</string>
+    <string name="personal_uia_submit_limit">Up to 4 KiB of text</string>
+    <string name="personal_uia_submit_sending">Sending…</string>
+    <string name="personal_uia_submit_confirmed">Message confirmed. Read the latest messages to see the reply.</string>
+    <string name="personal_uia_submit_refresh_required">The outcome could not be confirmed. Read the latest messages before sending again.</string>
+    <string name="personal_uia_verify_again">Verify selection again</string>
 </resources>

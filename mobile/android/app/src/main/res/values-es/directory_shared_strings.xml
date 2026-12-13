@@ -78,4 +78,20 @@
     <string name="personal_uia_presentation_available">Instancia verificada</string>
     <string name="personal_uia_presentation_connecting">Conectando la instancia</string>
     <string name="personal_uia_presentation_offline">Instancia sin conexión</string>
+    <string name="personal_uia_history_recent">Leer los mensajes recientes</string>
+    <string name="personal_uia_history_older">Leer los mensajes anteriores</string>
+    <string name="personal_uia_history_loading">Cargando la conversación…</string>
+    <string name="personal_uia_history_unavailable">No se pudo verificar el historial de la conversación.</string>
+    <string name="personal_uia_history_empty">No hay mensajes en esta conversación.</string>
+    <string name="personal_uia_history_you">Tú</string>
+    <string name="personal_uia_history_assistant">UIA</string>
+    <string name="personal_uia_history_excerpt">Extracto del mensaje</string>
+    <string name="personal_uia_submit_open">Abrir conversación para escribir</string>
+    <string name="personal_uia_submit_message">Mensaje</string>
+    <string name="personal_uia_submit_send">Enviar mensaje</string>
+    <string name="personal_uia_submit_limit">Hasta 4 KiB de texto</string>
+    <string name="personal_uia_submit_sending">Enviando…</string>
+    <string name="personal_uia_submit_confirmed">Mensaje confirmado. Lee los últimos mensajes para ver la respuesta.</string>
+    <string name="personal_uia_submit_refresh_required">No se pudo confirmar el envío. Lee los últimos mensajes antes de volver a enviar.</string>
+    <string name="personal_uia_verify_again">Volver a verificar la selección</string>
 </resources>

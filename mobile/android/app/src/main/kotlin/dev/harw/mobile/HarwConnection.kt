@@ -2139,24 +2139,29 @@ internal class HarwConnection(private val context: Context, private val localBac
             current.profile == profile && current.generation == generation && gate.generation == generation
     }
 
-    /** Snapshot one explicit status read without changing the ordinary route or profile identity. */
     fun personalUiaSourceCurrent(expected: PersonalUiaSource): Boolean =
-        !localBackend && personalUiaSource(state.value) == expected
+        !localBackend && gate.generation == expected.generation && personalUiaSource(state.value) == expected
 
-    suspend fun readPersonalUiaPresentation(
-        expected: PersonalUiaSource,
-        uri: Uri,
-    ): uniffi.harw_mobile_ffi.MobilePersonalUiaPresentation? {
+    suspend fun openPersonalUiaVisit(expected: PersonalUiaSource, uri: Uri): PersonalUiaAccess? {
         val native = core ?: return null
-        if (!personalUiaSourceCurrent(expected)) return null
+        fun current() = core === native && personalUiaSourceCurrent(expected)
+        if (!current()) return null
         val selection = withContext(Dispatchers.IO) {
             requireNotNull(context.contentResolver.openInputStream(uri)).use(::readPersonalUiaSelection)
         }
-        if (core !== native || !personalUiaSourceCurrent(expected)) return null
-        return native.readPersonalUiaPresentation(expected.profile, selection)
-            .takeIf { core === native && personalUiaSourceCurrent(expected) }
+        suspend fun verifySelection(): PersonalUiaAccess? {
+            if (!current()) return null
+            val visit = native.openPersonalUiaVisit(expected.profile, selection)
+            if (!current()) {
+                visit.retire()
+                return null
+            }
+            return PersonalUiaAccess(visit, ::current, ::verifySelection)
+        }
+        return verifySelection()
     }
 
+    /** Snapshot one explicit status read without changing the ordinary route or profile identity. */
     fun ownerStatusTarget(sessionId: String): OwnerStatusTarget? {
         val before = state.value
         val profile = before.profile ?: return null

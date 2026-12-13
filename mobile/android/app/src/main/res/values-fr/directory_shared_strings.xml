@@ -78,4 +78,20 @@
     <string name="personal_uia_presentation_available">Instance vérifiée</string>
     <string name="personal_uia_presentation_connecting">Connexion de l’instance</string>
     <string name="personal_uia_presentation_offline">Instance hors ligne</string>
+    <string name="personal_uia_history_recent">Lire les messages récents</string>
+    <string name="personal_uia_history_older">Lire les messages précédents</string>
+    <string name="personal_uia_history_loading">Chargement de la conversation…</string>
+    <string name="personal_uia_history_unavailable">L’historique de la conversation n’a pas pu être vérifié.</string>
+    <string name="personal_uia_history_empty">Aucun message dans cette conversation.</string>
+    <string name="personal_uia_history_you">Vous</string>
+    <string name="personal_uia_history_assistant">UIA</string>
+    <string name="personal_uia_history_excerpt">Extrait du message</string>
+    <string name="personal_uia_submit_open">Ouvrir la conversation en écriture</string>
+    <string name="personal_uia_submit_message">Message</string>
+    <string name="personal_uia_submit_send">Envoyer le message</string>
+    <string name="personal_uia_submit_limit">Jusqu’à 4 Kio de texte</string>
+    <string name="personal_uia_submit_sending">Envoi en cours…</string>
+    <string name="personal_uia_submit_confirmed">Message confirmé. Lisez les derniers messages pour voir la réponse.</string>
+    <string name="personal_uia_submit_refresh_required">L’envoi n’a pas pu être confirmé. Lisez les derniers messages avant d’envoyer à nouveau.</string>
+    <string name="personal_uia_verify_again">Vérifier à nouveau la sélection</string>
 </resources>
