@@ -1,8 +1,10 @@
 //! Exercise the real readiness and signed successor intake on three temporary
 //! publications. A fixture controller retains observations in local files.
-//! This does not run the CLI scheduler or grant an Internal work route.
+//! An independent Client job reads the retained Commit receipt. This does
+//! not run the CLI scheduler or grant an Internal work route.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::signature::ML_DSA_87_SIGNING;
@@ -21,8 +23,11 @@ use harw_protocol::{
         ML_DSA_87_SIGNATURE_BYTES, PROBE_PATH, RolloverPlane, RouteDecision, RouteOffer,
         RouteScope, RouteVersion, SignedDecision, SignedOffer, VERSION, digest,
     },
-    session_wire::{AttachParams, CreateParams},
+    session_wire::{AttachParams, CreateParams, HostedState, SubmitParams, SubmitResult},
 };
+use harw_session_host::driver::DriverEvent;
+use harw_session_store::{ClaimRequest, CompleteRequest, JobEventSink, JobLifecycleEvent, JobStore};
+use harw_types::WorkId;
 use harw_session_remote::{
     ConnectOptions, RemotePort,
     internal_probe::{InternalProbeDialer, InternalProbeTarget, probe_internal},
@@ -31,6 +36,170 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt as _, Limited};
 
 const WIRE_STEP: Duration = Duration::from_secs(12);
+
+// The Internal inlet has no work API. A single, harmless Client turn owns
+// the durable job and observes the receipt through the local fixture store.
+struct ReceiptWorker {
+    root: std::path::PathBuf,
+    work_id: WorkId,
+    starts: AtomicUsize,
+    release: tokio::sync::Notify,
+}
+
+struct JobFrames(Arc<dyn EventSink>);
+
+impl JobEventSink for JobFrames {
+    fn publish(&self, event: JobLifecycleEvent) {
+        let Ok(serde_json::Value::String(state)) = serde_json::to_value(event.state) else {
+            return;
+        };
+        self.0.emit(DriverEvent::Job {
+            work_id: event.work_id.to_string(),
+            kind: "worker".into(),
+            state,
+            summary: None,
+        });
+    }
+}
+
+impl ReceiptWorker {
+    async fn run(
+        &self,
+        input: TurnInput,
+        mut cancel: CancelSignal,
+        sink: Arc<dyn EventSink>,
+    ) -> TestResult {
+        if input.client_msg_id != "read-internal-confirmation" {
+            return Err("unexpected fixture request".into());
+        }
+        if self.starts.fetch_add(1, Ordering::SeqCst) != 0 {
+            return Err("the Client started the receipt worker twice".into());
+        }
+        let root = self.root.clone();
+        let id = self.work_id.clone();
+        let (store, claim) = tokio::task::spawn_blocking(move || {
+            let store = JobStore::new_with_event_sink(&root, Arc::new(JobFrames(sink)));
+            let request = ClaimRequest {
+                worker_id: "internal-cutover-reader".into(),
+                now: SystemTime::now().try_into()?,
+                lease_ttl: "1800s".parse()?,
+            };
+            // Use the store's serialized admission schema. The store itself
+            // creates the lease, fencing epoch and lifecycle notifications.
+            let record = serde_json::from_value(serde_json::json!({
+                "job": {
+                    "id": id, "kind": "worker", "state": "ready", "attempts": 0,
+                    "budget": {"max_tokens": 0, "max_wall": "1800s", "max_tool_calls": 0},
+                    "usage": {"tokens": 0, "wall": "0s", "tool_calls": 0},
+                    "retry": {"max_attempts": 1, "base_delay": "1s", "factor": 2.0, "max_delay": "1s"},
+                    "created_at": request.now, "updated_at": request.now
+                },
+                "scope": {"tenant": "acme", "workspace": "fixture", "submitter": input.actor},
+                "input": {"session": input.session_id, "operation": "read-commit-receipt"},
+                "submitted_at": request.now, "not_before": request.now,
+                "lease_epoch": 0, "revision": 0
+            }))?;
+            store.admit(&record)?;
+            let claim = store.claim_exact(&record, &request)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((store, claim))
+        })
+        .await??;
+
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|cancelled| *cancelled) => return Err("Client turn cancelled during Internal cutover".into()),
+            result = tokio::time::timeout(Duration::from_secs(30 * 60), self.release.notified()) => result?,
+        }
+        let receipt = self.root.join("confirmed.json");
+        tokio::task::spawn_blocking(move || {
+            let record = store.get(&claim.job.id)?;
+            if record.lease.as_ref() != Some(&claim.lease) || record.job.attempts != 0 {
+                return Err("the Internal rotation changed the running job lease".into());
+            }
+            let ack = CommittedAck::from_wire(&std::fs::read(receipt)?)?;
+            let request = CompleteRequest {
+                token: claim.token,
+                completed_at: SystemTime::now().try_into()?,
+                outcome: serde_json::from_value(serde_json::json!({
+                    "kind": "succeeded", "detail": {"result": ack.commitment()?}
+                }))?,
+            };
+            store.complete(&claim.job.id, &request)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .await?
+    }
+}
+
+impl TurnDriver for ReceiptWorker {
+    fn prepare_execution(
+        &self,
+        _: &SessionId,
+        _: harw_session_host::driver::ExecutionAdmission,
+    ) -> DriverFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn create_session(&self, _: &SessionId, _: Option<&str>) -> DriverFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn run_turn(
+        &self,
+        input: TurnInput,
+        cancel: CancelSignal,
+        sink: Arc<dyn EventSink>,
+    ) -> DriverFuture<'_, TurnOutcome> {
+        Box::pin(async move {
+            Ok(match self.run(input, cancel, sink).await {
+                Ok(()) => TurnOutcome::Completed,
+                Err(error) => TurnOutcome::Failed(error.to_string()),
+            })
+        })
+    }
+
+    fn resume_after_approval(
+        &self,
+        _: &SessionId,
+        _: CancelSignal,
+        _: Arc<dyn EventSink>,
+    ) -> DriverFuture<'_, TurnOutcome> {
+        Box::pin(async { Ok(TurnOutcome::Failed("unexpected approval".into())) })
+    }
+
+    fn apply_setting(&self, _: &SessionId, _: Setting) -> DriverFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn model_name(&self, _: &SessionId) -> Option<String> {
+        None
+    }
+}
+
+async fn expect_job(
+    frames: &mut dyn harw_protocol::FrameSource,
+    session: &SessionId,
+    id: &WorkId,
+    expected: &str,
+) -> TestResult {
+    tokio::time::timeout(WIRE_STEP, async {
+        loop {
+            let frame = frames.next().await?.ok_or("Client Chat attachment closed")?;
+            assert_eq!(&frame.session_id, session);
+            match frame.frame {
+                SessionFrame::Holder { .. } => continue,
+                SessionFrame::Job { work_id, kind, state, .. } => {
+                    assert_eq!(work_id, id.as_str());
+                    assert_eq!(kind, "worker");
+                    assert_eq!(state, expected);
+                    return Ok(());
+                }
+                other => return Err(format!("expected job {expected}, received {}", other.kind()).into()),
+            }
+        }
+    })
+    .await?
+}
 
 fn fresh_bytes<const N: usize>() -> TestResult<[u8; N]> {
     let mut bytes = [0; N];
@@ -160,12 +329,32 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     }
     let root = tempfile::tempdir()?;
     // Keep the live Client pins separate from the deterministic local tests.
-    let rig = Rig::with_nodes(
-        node_from_seed("gateway", &fresh_bytes()?)?,
-        node_from_seed("node-a", &fresh_bytes()?)?,
-        node_from_seed("node-x", &fresh_bytes()?)?,
-    )?;
-    let _active = rig.listener.activate_accepted()?;
+    let gateway = node_from_seed("gateway", &fresh_bytes()?)?;
+    let enrolled = node_from_seed("node-a", &fresh_bytes()?)?;
+    DeviceRegistry::new(root.path()).enroll(&record("node-a", "dev-1", PermissionTier::Operator))?;
+    let mut server_pins = PinnedPeers::new();
+    server_pins.pin_identity(&enrolled.identity)?;
+    let mut client_verifier = PinnedPeers::new();
+    client_verifier.pin_identity(&gateway.identity)?;
+    let worker = Arc::new(ReceiptWorker {
+        root: root.path().to_owned(),
+        work_id: WorkId::new(),
+        starts: AtomicUsize::new(0),
+        release: tokio::sync::Notify::new(),
+    });
+    let host = Arc::new(SessionHost::open(
+        HostConfig::new(root.path().join("host")),
+        worker.clone(),
+        Arc::new(MemoryTranscripts::new()),
+        Arc::new(MemoryApprovals::new()),
+    )?);
+    let listener = NodeListener::new(
+        NodeTransportServer::new(gateway.local.clone(), Arc::new(server_pins), ServerOptions::default())?,
+        host.clone(),
+        Arc::new(RegistryIdentityMapper::new(root.path())),
+        WsLimits::default(),
+    );
+    let _active = listener.activate_accepted()?;
     let (processor, processor_signer) = internal_identity("fixture-internal-processor")?;
     let (agent, agent_signer) = internal_identity("fixture-internal-enrolled")?;
     let agent_key = node_key_fingerprint(&agent.public_key).ok_or("fixture recipient key")?;
@@ -198,7 +387,7 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         prior.clone(),
         processor.clone(),
         processor_signer,
-        &rig.gateway.identity,
+        &gateway.identity,
         [(agent.node_id.clone(), agent.public_key.clone())],
         {
             let agent = agent.node_id.clone();
@@ -326,7 +515,7 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         }
     })?;
     let chat_service = manager.start(&chat_id, |_| {}, {
-        let intake = rig.listener.intake();
+        let intake = listener.intake();
         move |stream| {
             let intake = intake.clone();
             async move {
@@ -403,9 +592,9 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         .await?;
     let chat = harw_session_remote::conn::connect_node_over(
         io,
-        &rig.gateway.id,
-        &rig.enrolled.local,
-        &rig.client_verifier,
+        &gateway.id,
+        &enrolled.local,
+        &client_verifier,
         ConnectOptions::new("independent Client Chat"),
         &ClientOptions::default(),
     )
@@ -421,7 +610,7 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         })
         .await?;
     assert_eq!(attached.session.session_id, session);
-    assert_eq!(attached.host_epoch, rig.host.epoch());
+    assert_eq!(attached.host_epoch, host.epoch());
     let ready = tokio::time::timeout(WIRE_STEP, chat_frames.next())
         .await??
         .ok_or("Client Chat closed before cutover")?;
@@ -502,6 +691,35 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     .await??;
     drop(connection);
 
+    // Start through the already attached Client, after staging and before
+    // opening the short-lived predecessor control channel.
+    let submit = SubmitParams {
+        session_id: session.clone(),
+        text: "Read the retained Internal confirmation".into(),
+        client_msg_id: "read-internal-confirmation".into(),
+        expect_head: attached.head,
+        force: false,
+        images: Vec::new(),
+        files: Vec::new(),
+        rewind_before: None,
+    };
+    assert!(matches!(
+        tokio::time::timeout(WIRE_STEP, chat.submit(submit)).await??,
+        SubmitResult::Accepted { position: 0 }
+    ));
+    expect_job(&mut *chat_frames, &session, &worker.work_id, "running").await?;
+    let read_job = || {
+        let job = worker.clone();
+        tokio::task::spawn_blocking(move || JobStore::new(&job.root).get(&job.work_id))
+    };
+    let running = read_job().await??;
+    // Attempts count failures. The lease epoch identifies this one claim.
+    assert_eq!(running.job.attempts, 0);
+    assert_eq!(running.lease_epoch, 1);
+    assert_eq!(running.input["session"], serde_json::to_value(&session)?);
+    assert!(running.lease.is_some());
+    assert!(running.completion.is_none());
+
     // Keep an actual authenticated connection on the old publication across
     // activation. Readiness is the only application method on this inlet.
     let mut old = internal_dial(&client, &prior, &agent_node, &processor).await?;
@@ -579,6 +797,16 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         assert_eq!(reply.status(), StatusCode::FORBIDDEN);
     }
     tokio::time::timeout(WIRE_STEP, old_channel.retired()).await?;
+
+    // The operation must still hold the very same lease while the old
+    // publisher is reachable and the new Internal generation is active.
+    let during = read_job().await??;
+    assert!(during.lease == running.lease);
+    assert_eq!(during.lease_epoch, running.lease_epoch);
+    assert_eq!(during.revision, running.revision);
+    assert_eq!(worker.starts.load(Ordering::SeqCst), 1);
+    assert!(chat_pub.is_live());
+    assert!(!chat.connection().peer_revoked());
 
     // Confirm Tor can still reach the exact predecessor publication. The
     // resumed service handshake must fail at the retired application intake.
@@ -689,6 +917,16 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
             .ok_or("missing bound Commit lookup")?;
         assert!(pending.is_lookup());
         assert!(pending.acknowledgement() == Some(&ack));
+        // Keep this authenticated lookup pending until the original Client
+        // attachment reports the still-running turn on the same host.
+        let sessions = chat.list().await?;
+        assert!(sessions.iter().any(|entry| {
+            entry.session_id == session
+                && entry.attached == 1
+                && entry.state == HostedState::Running
+        }));
+        assert_eq!(host.epoch(), attached.host_epoch);
+        assert!(pending.acknowledgement() == Some(&ack));
         let retained = CommittedAck::from_wire(&std::fs::read(&receipt_path)?)?;
         pending.finish_lookup(Ok(retained == ack));
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
@@ -708,18 +946,28 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     // The host has no heartbeat timer. This frame must cross the original
     // attachment after the Internal predecessor is gone.
     assert!(chat_pub.is_live());
-    rig.host.heartbeat();
+    host.heartbeat();
     let frame = tokio::time::timeout(WIRE_STEP, chat_frames.next())
         .await??
         .ok_or("original Client Chat attachment closed during cutover")?;
     assert_eq!(frame.session_id, session);
     assert_eq!(frame.cursor, attached.head);
     assert!(matches!(frame.frame, SessionFrame::Heartbeat));
-    assert!(
-        chat.list()
-            .await?
-            .iter()
-            .any(|entry| entry.session_id == session && entry.attached == 1)
+    // Only the fresh, authenticated lookup above releases the original job.
+    // Its result must name the exact signed transition, with no second claim.
+    worker.release.notify_one();
+    expect_job(&mut *chat_frames, &session, &worker.work_id, "completed").await?;
+    let completed = read_job().await??;
+    assert_eq!(completed.job.id, worker.work_id);
+    assert_eq!(completed.job.attempts, 0);
+    assert_eq!(completed.lease_epoch, running.lease_epoch);
+    assert!(completed.lease.is_none());
+    assert!(completed.cancellation.is_none());
+    assert_eq!(worker.starts.load(Ordering::SeqCst), 1);
+    let terminal = completed.completion.ok_or("missing durable worker result")?;
+    assert_eq!(
+        serde_json::to_value(terminal.outcome)?,
+        serde_json::json!({"kind": "succeeded", "detail": {"result": ack.commitment()?}})
     );
     drop(chat_frames);
     drop(chat);
