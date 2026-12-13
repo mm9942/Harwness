@@ -942,6 +942,108 @@ async fn reattach_replays_the_exact_durable_suffix() -> TestResult {
 }
 
 #[tokio::test]
+async fn reattach_after_a_terminal_event_does_not_restore_the_completed_turn() -> TestResult {
+    for failed in [false, true] {
+        let gate = Arc::new(Notify::new());
+        let fx = fixture_with(|driver| driver.gate = Some(Arc::clone(&gate)))?;
+        let client = connect(&fx.host, local(1, PermissionTier::Operator)).await?;
+        let session = client.create(CreateParams::default()).await?.session_id;
+        let (ack, mut frames) = client.attach(attach(&session, None)).await?;
+        let result = client
+            .submit(submit(&session, "hello", "m1", ack.head))
+            .await?;
+        assert!(matches!(result, SubmitResult::Accepted { .. }));
+        let delta = wait_for(&mut frames, |frame| {
+            matches!(frame, SessionFrame::Turn(TurnEvent::AssistantDelta { .. }))
+        })
+        .await?;
+        let SessionFrame::Turn(TurnEvent::AssistantDelta { turn_id, .. }) = delta.frame else {
+            return Err("expected the current turn's delta".into());
+        };
+
+        // Emit the terminal event from the current driver while the gate keeps
+        // run_turn from returning. Settlement cannot race these attachments.
+        let terminal = if failed {
+            TurnEvent::TurnFailed {
+                turn_id: turn_id.clone(),
+                reason: "deterministic failure".into(),
+                retryable: false,
+            }
+        } else {
+            TurnEvent::TurnCompleted {
+                turn_id: turn_id.clone(),
+                usage: None,
+            }
+        };
+        let is_terminal = |frame: &SessionFrame| match frame {
+            SessionFrame::Turn(TurnEvent::TurnCompleted { turn_id: id, .. }) => {
+                !failed && id == &turn_id
+            }
+            SessionFrame::Turn(TurnEvent::TurnFailed { turn_id: id, .. }) => {
+                failed && id == &turn_id
+            }
+            _ => false,
+        };
+        fx.driver
+            .sink()
+            .ok_or("current driver sink missing")?
+            .emit(DriverEvent::Turn(terminal));
+        let terminal_cursor = wait_for(&mut frames, &is_terminal).await?.cursor;
+        assert!(
+            client.list().await?.iter().any(|entry| {
+                entry.session_id == session && entry.state == HostedState::Running
+            })
+        );
+
+        for from in [
+            None,
+            Some(delta.cursor),
+            Some(Cursor {
+                live: terminal_cursor.live + 1,
+                ..terminal_cursor
+            }),
+        ] {
+            client.detach(session.clone()).await?;
+            let (ack, mut frames) = client.attach(attach(&session, from)).await?;
+            assert_eq!(ack.session.state, HostedState::Idle);
+            let mut observed = None;
+            let ready = wait_for(&mut frames, |frame| {
+                matches!(
+                    frame,
+                    SessionFrame::Presence { .. } | SessionFrame::Snapshot { .. }
+                ) || is_terminal(frame)
+            })
+            .await?;
+            let ready = if is_terminal(&ready.frame) {
+                observed = Some(ready.cursor);
+                wait_for(&mut frames, |frame| {
+                    matches!(
+                        frame,
+                        SessionFrame::Presence { .. } | SessionFrame::Snapshot { .. }
+                    )
+                })
+                .await?
+            } else {
+                ready
+            };
+            assert!(
+                matches!(ready.frame, SessionFrame::Presence { .. }),
+                "{:?}",
+                ready.frame
+            );
+            assert_eq!(
+                observed,
+                from.is_none_or(|cursor| cursor.live <= terminal_cursor.live)
+                    .then_some(terminal_cursor)
+            );
+        }
+        gate.notify_one();
+        wait_idle(&client, &session).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn attach_replays_across_hidden_durable_pages_without_stalling() -> TestResult {
     let dir = tempfile::tempdir()?;
     let transcripts = Arc::new(MemoryTranscripts::new());

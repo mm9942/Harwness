@@ -56,6 +56,8 @@ pub struct LiveRing {
     /// evicted or belongs to an earlier turn.
     floor: u32,
     turn: Option<TurnId>,
+    /// First terminal frame for this turn, even if its payload is evicted.
+    terminal_index: Option<u32>,
     assistant_text: String,
     reasoning_seen: bool,
     reasoning_text: String,
@@ -80,6 +82,7 @@ impl LiveRing {
             next: 0,
             floor: 0,
             turn: None,
+            terminal_index: None,
             assistant_text: String::new(),
             reasoning_seen: false,
             reasoning_text: String::new(),
@@ -98,6 +101,7 @@ impl LiveRing {
         self.context_round = None;
         self.context_compaction = None;
         self.turn = Some(turn_id);
+        self.terminal_index = None;
     }
 
     /// Append a frame and return its live index.
@@ -107,6 +111,15 @@ impl LiveRing {
     /// or `max_bytes` (the new frame itself too, if it alone is too large).
     pub fn push(&mut self, frame: SessionFrame) -> u32 {
         self.accumulate(&frame);
+        if let SessionFrame::Turn(
+            TurnEvent::TurnCompleted { turn_id, .. }
+            | TurnEvent::TurnFailed { turn_id, .. }
+            | TurnEvent::TurnAborted { turn_id },
+        ) = &frame
+            && self.turn.as_ref() == Some(turn_id)
+        {
+            self.terminal_index.get_or_insert(self.next);
+        }
         if self.next == u32::MAX {
             // Saturated: no unique index left. Stop buffering so every
             // earlier position falls back to a snapshot.
@@ -144,8 +157,25 @@ impl LiveRing {
         )
     }
 
-    /// Snapshot of the running turn (`None` when no turn is active).
+    /// Whether this turn published a terminal event ahead of driver settlement.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.terminal_index.is_some()
+    }
+
+    /// The original terminal frame and cursor index, if still within the replay budget.
+    pub(crate) fn terminal_frame(&self) -> Option<(u32, &SessionFrame)> {
+        let index = self.terminal_index?;
+        self.slots
+            .iter()
+            .find(|slot| slot.index == index)
+            .map(|slot| (index, &slot.frame))
+    }
+
+    /// Snapshot while the current turn is still producing output.
     pub fn snapshot(&self) -> Option<SessionFrame> {
+        if self.is_finished() {
+            return None;
+        }
         self.turn.as_ref().map(|turn_id| SessionFrame::Snapshot {
             turn_id: turn_id.clone(),
             assistant_text: self.assistant_text.clone(),
@@ -170,6 +200,7 @@ impl LiveRing {
         self.context_round = None;
         self.context_compaction = None;
         self.turn = None;
+        self.terminal_index = None;
     }
 
     /// Live index the next pushed frame gets.
@@ -422,6 +453,42 @@ mod tests {
         assert_eq!(id, t2);
         assert_eq!(text, "Hello, world");
         assert!(reasoning);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_event_prevents_snapshot_even_after_ring_eviction() -> TestResult {
+        let mut ring = LiveRing::new(1, DEFAULT_MAX_BYTES);
+        let current = turn("current")?;
+        ring.begin_turn(current.clone());
+        ring.push(SessionFrame::Turn(TurnEvent::TurnAborted {
+            turn_id: turn("foreign")?,
+        }));
+        assert!(
+            ring.snapshot().is_some(),
+            "a foreign terminal event ended the turn"
+        );
+
+        let terminal = ring.push(SessionFrame::Turn(TurnEvent::TurnAborted {
+            turn_id: current.clone(),
+        }));
+        assert_eq!(
+            ring.terminal_frame().map(|(index, _)| index),
+            Some(terminal)
+        );
+        assert!(ring.snapshot().is_none());
+
+        ring.push(delta(&current, "late output"));
+        assert!(ring.terminal_frame().is_none());
+        assert!(
+            ring.snapshot().is_none(),
+            "eviction restored a terminal turn"
+        );
+
+        ring.end_turn();
+        assert!(!ring.is_finished());
+        ring.begin_turn(turn("next")?);
+        assert!(ring.snapshot().is_some());
         Ok(())
     }
 
