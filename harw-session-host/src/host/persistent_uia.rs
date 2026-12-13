@@ -1,0 +1,349 @@
+//! Point-in-time admission for a separately mounted persistent UIA authority.
+
+use std::{num::NonZeroU64, sync::{Arc, OnceLock}};
+
+use harw_protocol::{
+    ClientCaps,
+    uia::{
+        AssistantCapability, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
+        AssistantPresentationSnapshot, AssistantScope, CoordinatorRef,
+    },
+};
+use harw_types::{AuthStrength, IngressSurface, NodeId, PrincipalKind, TrustZone};
+use jiff::Timestamp;
+
+use super::{HostConnection, SessionHost};
+use crate::{ConnectionId, HostError, membership::VerifiedUserMembership};
+
+/// Pins from explicit local composition. The issuer is the authority behind
+/// the mounted membership resolver. The coordinator is this host.
+pub struct AssistantTrust {
+    pub issuer: NodeId,
+    pub issuer_key_fingerprint: [u8; 32],
+    pub coordinator: NodeId,
+    pub coordinator_key_fingerprint: [u8; 32],
+}
+
+/// A current explicit owner grant from the configured coordinator's store.
+/// Membership in the owner account alone grants no persistent UIA access.
+pub struct AssistantDeviceGrant {
+    pub instance: AssistantInstanceRef,
+    pub member: VerifiedUserMembership,
+    pub revision: NonZeroU64,
+    pub expires_at: Timestamp,
+    pub capabilities: Vec<AssistantCapability>,
+}
+
+impl AssistantDeviceGrant {
+    fn permits(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+        capability: AssistantCapability,
+        now: Timestamp,
+    ) -> bool {
+        &self.instance == instance
+            && &self.member == member
+            && now < self.expires_at
+            && self.capabilities.contains(&capability)
+    }
+}
+
+/// Trusted reader for the explicitly selected coordinator and membership
+/// issuer. Implementations resolve a live owner/device grant from their
+/// authoritative store. A missing, revoked or ambiguous row returns no grant.
+pub trait AssistantGrantAuthority: Send + Sync {
+    fn current_grant(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+    ) -> Result<Option<AssistantDeviceGrant>, HostError>;
+}
+
+/// Trusted reader for one already authorized instance. Calculate viewer
+/// metadata only for the supplied device and only when its scope permits it.
+pub trait AssistantPresentationProvider: Send + Sync {
+    fn read_presentation(
+        &self,
+        instance: &AssistantInstanceRef,
+        viewer: &VerifiedUserMembership,
+        include_unread: bool,
+    ) -> Result<Option<AssistantPresentationSnapshot>, HostError>;
+}
+
+pub(super) struct MountedAssistantAuthority {
+    issuer: NodeId,
+    issuer_key_fingerprint: [u8; 32],
+    coordinator: CoordinatorRef,
+    grants: Arc<dyn AssistantGrantAuthority>,
+    presentation: OnceLock<Arc<dyn AssistantPresentationProvider>>,
+}
+
+/// One checked request and connection. Future adapters must revalidate at
+/// delivery and establish a separate ordered commit gate before mutating.
+#[derive(PartialEq, Eq)]
+pub struct AssistantAdmission {
+    connection: ConnectionId,
+    instance: AssistantInstanceRef,
+    member: VerifiedUserMembership,
+    capability: AssistantCapability,
+    effective_capabilities: Vec<AssistantCapability>,
+    grant_revision: NonZeroU64,
+    expires_at: Timestamp,
+}
+
+impl AssistantAdmission {
+    #[must_use]
+    pub fn instance(&self) -> &AssistantInstanceRef {
+        &self.instance
+    }
+
+    #[must_use]
+    pub const fn grant_revision(&self) -> NonZeroU64 {
+        self.grant_revision
+    }
+}
+
+fn unavailable() -> HostError {
+    HostError::Denied("persistent UIA admission unavailable".into())
+}
+
+fn permits_client_capability(caps: ClientCaps, capability: AssistantCapability) -> bool {
+    caps.observe
+        && match capability {
+            AssistantCapability::Discover | AssistantCapability::ReadConversation => true,
+            AssistantCapability::SendMessage => caps.steer,
+            _ => false,
+        }
+}
+
+impl SessionHost {
+    /// Mount the grant reader locally. This creates no listener, advertises
+    /// no feature and grants no capability to existing clients.
+    pub fn install_persistent_uia_admission(
+        &self,
+        trust: AssistantTrust,
+        grants: Arc<dyn AssistantGrantAuthority>,
+    ) -> Result<(), HostError> {
+        if self.inner.user_memberships.get().is_none()
+            || self.is_draining()
+            || trust.issuer_key_fingerprint == [0; 32]
+        {
+            return Err(unavailable());
+        }
+        let coordinator = CoordinatorRef {
+            node: trust.coordinator,
+            key_fingerprint: trust.coordinator_key_fingerprint,
+            epoch: NonZeroU64::new(self.epoch()).ok_or_else(unavailable)?,
+        };
+        coordinator.validate().map_err(|_| unavailable())?;
+        self.inner
+            .persistent_uia
+            .set(MountedAssistantAuthority {
+                issuer: trust.issuer,
+                issuer_key_fingerprint: trust.issuer_key_fingerprint,
+                coordinator,
+                grants,
+                presentation: OnceLock::new(),
+            })
+            .map_err(|_| unavailable())
+    }
+
+    /// Install one exact-instance presentation reader on the existing local
+    /// authority. Endpoint composition and negotiation are separate.
+    pub fn install_persistent_uia_presentation(
+        &self,
+        provider: Arc<dyn AssistantPresentationProvider>,
+    ) -> Result<(), HostError> {
+        if self.is_draining() {
+            return Err(unavailable());
+        }
+        let authority = self.inner.persistent_uia.get().ok_or_else(unavailable)?;
+        authority.presentation.set(provider).map_err(|_| unavailable())
+    }
+}
+
+impl HostConnection {
+    /// The future dedicated UIA client binder calls this for its authenticated
+    /// Client listener before hello. The selected issuer's membership resolver
+    /// and exact listener admission must already be mounted.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    #[doc(hidden)]
+    pub fn bind_persistent_uia_client(
+        &mut self,
+        ingress: &harw_onion::AcceptedOnionIngress,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        if self.persistent_uia_client.is_none()
+            && self.wire_minor.load(Ordering::Acquire) == 0
+            && self.host.persistent_uia.get().is_some()
+            && self.transport_admission.is_some()
+            && self.require_transport_admission().is_ok()
+            && ingress.is_client()
+            && ingress.publication().is_live()
+        {
+            let publication = ingress.publication().clone();
+            self.persistent_uia_client = Some(Arc::new(move || publication.is_live()));
+        }
+    }
+
+    fn persistent_uia_authority(
+        &self,
+        capability: AssistantCapability,
+    ) -> Result<&MountedAssistantAuthority, HostError> {
+        let caps = self.granted()?;
+        let identity = &self.identity;
+        if !self.ordinary_presence
+            || identity.zone != TrustZone::Remote
+            || identity.strength != AuthStrength::MutualTls
+            || identity.principal.kind() != PrincipalKind::Human
+            || identity.principal.surface() != IngressSurface::Gateway
+            || identity.agent.is_some()
+            || !identity.device.as_ref().is_some_and(|device| {
+                identity.principal.id() == format!("device:{device}")
+            })
+            || !identity.authenticated_key_fingerprint.is_some_and(|pin| pin != [0; 32])
+            || !permits_client_capability(caps, capability)
+        {
+            return Err(unavailable());
+        }
+        let authority = self.host.persistent_uia.get().ok_or_else(unavailable)?;
+        if self.host.is_draining()
+            || self.transport_admission.is_none()
+            || !self.persistent_uia_client.as_ref().is_some_and(|current| current())
+            || !self.host.records.is_current_epoch(authority.coordinator.epoch.get())
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(authority)
+    }
+
+    /// Check only a named instance for this connection. The instance's
+    /// issuer, owner, tenant, device proof and coordinator are host derived.
+    pub async fn admit_persistent_uia(
+        &self,
+        instance_id: AssistantInstanceId,
+        capability: AssistantCapability,
+    ) -> Result<AssistantAdmission, HostError> {
+        let authority = self.persistent_uia_authority(capability)?;
+        let member = self.authenticated_membership().await?.ok_or(HostError::NotFound)?;
+        let instance = AssistantInstanceRef {
+            key: AssistantInstanceKey {
+                scope: AssistantScope {
+                    issuer: authority.issuer.clone(),
+                    issuer_key_fingerprint: authority.issuer_key_fingerprint,
+                    tenant: member.tenant.clone(),
+                    user_id: member.user_id.clone(),
+                },
+                instance_id,
+            },
+            coordinator: authority.coordinator.clone(),
+        };
+        instance.validate().map_err(|_| unavailable())?;
+        if member.issued_revision == 0 {
+            return Err(unavailable());
+        }
+        let grants = Arc::clone(&authority.grants);
+        let lookup = instance.clone();
+        let binding = member.clone();
+        let grant = tokio::task::spawn_blocking(move || grants.current_grant(&lookup, &binding))
+            .await
+            .map_err(|_| HostError::Storage("persistent UIA grant lookup stopped".into()))??
+            .ok_or(HostError::NotFound)?;
+        if self.authenticated_membership().await?.as_ref() != Some(&member) {
+            return Err(HostError::Revoked);
+        }
+        self.persistent_uia_authority(capability)?;
+        let caps = self.granted()?;
+        if !grant.permits(&instance, &member, capability, Timestamp::now()) {
+            return Err(HostError::NotFound);
+        }
+        Ok(AssistantAdmission {
+            connection: self.identity.connection,
+            instance,
+            member,
+            capability,
+            effective_capabilities: [
+                AssistantCapability::Discover,
+                AssistantCapability::ReadConversation,
+                AssistantCapability::SendMessage,
+            ]
+            .into_iter()
+            .filter(|&capability| {
+                permits_client_capability(caps, capability)
+                    && grant.capabilities.contains(&capability)
+            })
+            .collect(),
+            grant_revision: grant.revision,
+            expires_at: grant.expires_at,
+        })
+    }
+
+    /// Return bounded presentation for one instance under its current
+    /// Discover grant. Client input carries only the selected instance ID.
+    pub async fn read_persistent_uia_presentation(
+        &self,
+        instance_id: AssistantInstanceId,
+    ) -> Result<AssistantPresentationSnapshot, HostError> {
+        let discovery = AssistantCapability::Discover;
+        let admission = self.admit_persistent_uia(instance_id, discovery).await?;
+        let provider = self
+            .persistent_uia_authority(discovery)?
+            .presentation
+            .get()
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let instance = admission.instance.clone();
+        let viewer = admission.member.clone();
+        let include_unread = admission
+            .effective_capabilities
+            .contains(&AssistantCapability::ReadConversation);
+        static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let permit = READERS
+            .try_acquire()
+            .map_err(|_| HostError::Busy("persistent UIA presentation busy".into()))?;
+        let mut snapshot = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            provider.read_presentation(&instance, &viewer, include_unread)
+        })
+        .await
+        .map_err(|_| HostError::Storage("persistent UIA presentation lookup stopped".into()))??
+        .ok_or(HostError::NotFound)?;
+        if snapshot.instance != admission.instance {
+            return Err(HostError::NotFound);
+        }
+        snapshot.capabilities.retain(|capability| {
+            admission.effective_capabilities.contains(capability)
+        });
+        if !snapshot.capabilities.contains(&AssistantCapability::ReadConversation) {
+            snapshot.unread_count = None;
+        }
+        // No exact avatar retrieval authority is attached to this reader.
+        snapshot.avatar = None;
+        snapshot.validate().map_err(|_| {
+            HostError::Protocol("invalid persistent UIA presentation".into())
+        })?;
+        self.revalidate_persistent_uia(&admission).await?;
+        Ok(snapshot)
+    }
+
+    /// Recheck the exact admission, including membership and grant changes.
+    /// A reconnect must obtain its own admission.
+    pub async fn revalidate_persistent_uia(
+        &self,
+        prior: &AssistantAdmission,
+    ) -> Result<(), HostError> {
+        if self.identity.connection != prior.connection {
+            return Err(HostError::Revoked);
+        }
+        match self
+            .admit_persistent_uia(prior.instance.key.instance_id.clone(), prior.capability)
+            .await
+        {
+            Ok(current) if &current == prior => Ok(()),
+            Ok(_) | Err(HostError::NotFound) => Err(HostError::Revoked),
+            Err(error) => Err(error),
+        }
+    }
+}

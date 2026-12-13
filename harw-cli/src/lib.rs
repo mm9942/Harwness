@@ -106,6 +106,7 @@ mod session_ops;
 mod session_serve;
 mod session_serve_remote;
 mod settings;
+mod setup_cmd;
 mod skill_cmd;
 mod tailscale_cmd;
 mod telegram_launcher;
@@ -623,6 +624,10 @@ fn run_kill(_args: Vec<OsString>) -> ExitCode {
 /// gebaute, personalisierte harw ([`run_with_embedded_uia`]) denselben
 /// Einstieg nutzen kann; das Verhalten des `harw`-Binaries ist unverändert.
 pub fn main_entry() -> ExitCode {
+    main_entry_with_first_use(|| {})
+}
+
+pub(crate) fn main_entry_with_first_use(first_use: impl FnOnce()) -> ExitCode {
     // The agent compiler reads the built-in definitions and the capability
     // catalog through an injected contract (`harw agent …`, `/agent …`, the
     // automatic UIA build); this process provides them.
@@ -643,11 +648,28 @@ pub fn main_entry() -> ExitCode {
         parsed => parsed,
     };
     let (cli, log_explicit) = cli;
+    let setup_status = matches!(&cli.command, Some(Command::Setup { .. }));
+    if !setup_status {
+        first_use();
+    }
     // `-C` und `--profile` gelten prozessweit und müssen vor dem ersten
     // Pfadzugriff (auch dem Laden von `[logging]`) wirken.
     if let Err(error) = apply_process_globals(&cli.global) {
-        eprintln!("harw: {error}");
+        if setup_status {
+            eprintln!("harw: Arbeitsverzeichnis oder Profil konnte nicht ausgewählt werden.");
+        } else {
+            eprintln!("harw: {error}");
+        }
         return ExitCode::from(2);
+    }
+    if setup_status {
+        return match dispatch(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("harw: {error}");
+                ExitCode::from(2)
+            }
+        };
     }
     let tui_active = starts_tui(&cli);
     let logging = if matches!(&cli.command, Some(Command::Cloud { .. } | Command::Features)) {
@@ -780,6 +802,7 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Channel { .. } => "channel",
             Command::Init => "init",
             Command::Onboard => "onboard",
+            Command::Setup { .. } => "setup",
             Command::Features => "features",
             Command::Doctor { .. } => "doctor",
             Command::Update { .. } => "update",
@@ -901,6 +924,7 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
                 ..
             }
             | Command::Provider { .. }
+            | Command::Setup { .. }
             // PL-97 D3: jede `harw dod`-Aktion liefert eine JSON-Form.
             | Command::Dod { .. }
             // PL-97 B2: `harw tool list|describe` ebenso.
@@ -1103,6 +1127,9 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             let home = home::resolve_home(home_override)?;
             home::ensure_home(&home).map_err(|error| error.to_string())?;
             onboarding::run_wizard(&home)
+        }
+        Some(Command::Setup { action: cli::SetupAction::Status }) => {
+            setup_cmd::status(home_override)
         }
         Some(Command::Channel {
             action: ChannelAction::Connect { channel, pair },
@@ -1431,6 +1458,7 @@ fn run_startup_migrations(
         Some(
             Command::Init
             | Command::Features
+            | Command::Setup { .. }
             | Command::Classify { .. }
             | Command::Run { .. }
             | Command::Debug { .. }

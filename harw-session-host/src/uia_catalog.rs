@@ -1,0 +1,392 @@
+//! Durable personal UIA metadata. Conversation content and writer leases
+//! continue to belong to the existing session stores.
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read};
+use std::num::NonZeroU64;
+use std::os::fd::AsFd as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+
+use harw_fsutil::{
+    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
+    ensure_private_regular, open_beneath, open_dir_nofollow, same_file_at,
+    write_atomic_at_with_outcome,
+};
+use harw_protocol::uia::{
+    AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef, DefinitionRef,
+};
+use harw_types::{ContentDigest, NodeId, SessionId};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::HostError;
+
+const VERSION: u8 = 1;
+const MAX_RECORD_BYTES: usize = 16 * 1024;
+const LOCK_NAME: &str = ".catalog.lock";
+
+/// Mapping supplied by trusted composition after owner and session admission.
+/// The live coordinator epoch comes from the mounted host at request time.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalUiaRecord {
+    pub instance: AssistantInstanceKey,
+    pub coordinator_node: NodeId,
+    pub coordinator_key: [u8; 32],
+    pub canonical_session: SessionId,
+    pub definition: DefinitionRef,
+    pub config_revision: NonZeroU64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogEntry {
+    version: u8,
+    record: PersonalUiaRecord,
+}
+
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionOwner {
+    version: u8,
+    session: SessionId,
+    instance: AssistantInstanceKey,
+}
+
+impl SessionOwner {
+    fn for_record(record: &PersonalUiaRecord) -> Self {
+        Self {
+            version: VERSION,
+            session: record.canonical_session.clone(),
+            instance: record.instance.clone(),
+        }
+    }
+
+    fn name(&self) -> String {
+        format!(
+            "session-{}.json",
+            ContentDigest::of(self.session.as_str().as_bytes())
+        )
+    }
+}
+
+/// Catalog in a directory controlled by the explicitly configured coordinator.
+/// A catalog record is identity metadata and never authenticates a caller.
+pub struct PersonalUiaCatalog {
+    directory: File,
+}
+
+impl PersonalUiaCatalog {
+    /// Open an existing private coordinator-owned directory without symlinks.
+    ///
+    /// # Errors
+    /// Returns storage errors for a missing directory or invalid ownership.
+    pub fn open(path: &Path) -> Result<Self, HostError> {
+        let directory = File::from(open_dir_nofollow(path)?);
+        ensure_owned_directory(&directory)?;
+        if directory.metadata()?.mode() & 0o077 != 0 {
+            return Err(HostError::Storage(
+                "personal UIA directory is not private".into(),
+            ));
+        }
+        Ok(Self { directory })
+    }
+
+    /// Read one exact instance in its authenticated owner scope.
+    ///
+    /// # Errors
+    /// Invalid keys, corrupt metadata and storage failures are reported.
+    pub fn read(&self, key: &AssistantInstanceKey) -> Result<Option<PersonalUiaRecord>, HostError> {
+        let name = Self::record_name(key)?;
+        self.read_entry(key, Path::new(&name))
+    }
+
+    /// Resolve a catalog record for the coordinator in a trusted live reference.
+    /// Epoch validation remains the responsibility of the mounted authority.
+    ///
+    /// # Errors
+    /// Returns storage errors or rejects malformed references.
+    pub fn read_for_coordinator(
+        &self,
+        instance: &AssistantInstanceRef,
+    ) -> Result<Option<PersonalUiaRecord>, HostError> {
+        instance
+            .validate()
+            .map_err(|_| HostError::Protocol("invalid personal UIA reference".into()))?;
+        Ok(self.read(&instance.key)?.filter(|record| {
+            record.coordinator_node == instance.coordinator.node
+                && record.coordinator_key == instance.coordinator.key_fingerprint
+        }))
+    }
+
+    /// Create at revision one or replace exactly the supplied current revision.
+    /// The coordinator and canonical transcript mapping are fixed in this catalog.
+    ///
+    /// # Errors
+    /// Rejects conflicts and invalid bindings. If synchronization fails after
+    /// replacement, read the exact key and reconcile before retrying.
+    pub fn compare_and_set(
+        &self,
+        expected: Option<NonZeroU64>,
+        record: &PersonalUiaRecord,
+    ) -> Result<(), HostError> {
+        let name = Self::record_name(&record.instance)?;
+        Self::validate_record(record)
+            .map_err(|()| HostError::Protocol("invalid personal UIA metadata".into()))?;
+        let entry = CatalogEntry {
+            version: VERSION,
+            record: record.clone(),
+        };
+        let bytes = Self::encode(&entry)?;
+
+        let _lock = self.lock()?;
+        let current = self.read_entry(&record.instance, Path::new(&name))?;
+        if current.as_ref().map(|old| old.config_revision) != expected {
+            return Err(HostError::Busy(
+                "personal UIA configuration revision changed".into(),
+            ));
+        }
+        let next = match expected {
+            Some(revision) => revision.get().checked_add(1),
+            None => Some(1),
+        };
+        if next != Some(record.config_revision.get()) {
+            return Err(HostError::Protocol(
+                "invalid next personal UIA revision".into(),
+            ));
+        }
+        if current.as_ref().is_some_and(|old| {
+            old.coordinator_node != record.coordinator_node
+                || old.coordinator_key != record.coordinator_key
+                || old.canonical_session != record.canonical_session
+        }) {
+            return Err(HostError::Denied(
+                "personal UIA coordinator and session are fixed".into(),
+            ));
+        }
+        if current.as_ref().is_some_and(|old| {
+            old.definition.id == record.definition.id
+                && (old.definition.revision > record.definition.revision
+                    || (old.definition.revision == record.definition.revision
+                        && old.definition.digest != record.definition.digest))
+        }) {
+            return Err(HostError::Denied(
+                "personal UIA definition revision changed".into(),
+            ));
+        }
+
+        // Reserve and sync the reverse mapping before publishing the instance.
+        // A crash between writes can leave a reservation. Only the same exact
+        // instance can reconcile it, so it cannot expose a second transcript.
+        let owner = SessionOwner::for_record(record);
+        let owner_name = owner.name();
+        match self.read_private::<SessionOwner>(Path::new(&owner_name))? {
+            Some(existing) if existing == owner => {}
+            Some(_) => {
+                return Err(HostError::Denied(
+                    "personal UIA session has an owner".into(),
+                ));
+            }
+            None => self.write_entry(&owner_name, &Self::encode(&owner)?)?,
+        }
+        self.write_entry(&name, &bytes)
+    }
+
+    fn encode(entry: &impl Serialize) -> Result<Vec<u8>, HostError> {
+        let bytes = serde_json::to_vec(entry)
+            .map_err(|_| HostError::Protocol("could not encode personal UIA metadata".into()))?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(HostError::Protocol(
+                "personal UIA metadata exceeds limit".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn write_entry(&self, name: &str, bytes: &[u8]) -> Result<(), HostError> {
+        match write_atomic_at_with_outcome(
+            self.directory.as_fd(),
+            OsStr::new(name),
+            bytes,
+            AtomicWriteOptions::private(),
+        )? {
+            AtomicWriteOutcome::Committed => Ok(()),
+            AtomicWriteOutcome::DurabilityUncertain(_) => Err(HostError::Storage(
+                "personal UIA metadata was replaced but its durability is uncertain".into(),
+            )),
+        }
+    }
+
+    fn record_name(key: &AssistantInstanceKey) -> Result<String, HostError> {
+        key.scope
+            .validate()
+            .map_err(|_| HostError::Protocol("invalid personal UIA scope".into()))?;
+        let bytes = serde_json::to_vec(key)
+            .map_err(|_| HostError::Protocol("could not encode personal UIA identity".into()))?;
+        Ok(format!("{}.json", ContentDigest::of(&bytes)))
+    }
+
+    fn validate_record(record: &PersonalUiaRecord) -> Result<(), ()> {
+        let coordinator = CoordinatorRef {
+            node: record.coordinator_node.clone(),
+            key_fingerprint: record.coordinator_key,
+            epoch: NonZeroU64::MIN,
+        };
+        coordinator.validate().map_err(|_| ())?;
+        record.definition.validate().map_err(|_| ())
+    }
+
+    fn read_entry(
+        &self,
+        key: &AssistantInstanceKey,
+        name: &Path,
+    ) -> Result<Option<PersonalUiaRecord>, HostError> {
+        let Some(entry) = self.read_private::<CatalogEntry>(name)? else {
+            return Ok(None);
+        };
+        if entry.version != VERSION || entry.record.instance != *key {
+            return Err(HostError::Storage(
+                "personal UIA catalog identity or version mismatch".into(),
+            ));
+        }
+        Self::validate_record(&entry.record)
+            .map_err(|()| HostError::Storage("invalid stored personal UIA binding".into()))?;
+        let expected = SessionOwner::for_record(&entry.record);
+        if self
+            .read_private::<SessionOwner>(Path::new(&expected.name()))?
+            .as_ref()
+            != Some(&expected)
+        {
+            return Err(HostError::Storage(
+                "personal UIA session owner mismatch".into(),
+            ));
+        }
+        Ok(Some(entry.record))
+    }
+
+    fn read_private<T: DeserializeOwned>(&self, name: &Path) -> Result<Option<T>, HostError> {
+        let fd = self.directory.as_fd();
+        let file = match open_beneath(fd, name, OpenMode::read_only()) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        ensure_private_regular(&file)?;
+        if file.metadata()?.nlink() != 1 {
+            return Err(HostError::Storage(
+                "personal UIA record has multiple links".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(HostError::Storage(
+                "personal UIA catalog record exceeds limit".into(),
+            ));
+        }
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| HostError::Storage("invalid personal UIA catalog record".into()))
+    }
+
+    fn lock(&self) -> Result<File, HostError> {
+        let fd = self.directory.as_fd();
+        let name = Path::new(LOCK_NAME);
+        let lock = open_beneath(
+            fd,
+            name,
+            OpenMode {
+                create: true,
+                ..OpenMode::read_write()
+            },
+        )?;
+        ensure_private_regular(&lock)?;
+        lock.lock()?;
+        if lock.metadata()?.nlink() != 1 || !same_file_at(fd, name, &lock)? {
+            return Err(HostError::Storage(
+                "personal UIA catalog lock changed".into(),
+            ));
+        }
+        Ok(lock)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use harw_protocol::uia::{AssistantInstanceId, AssistantScope};
+    use harw_types::TenantId;
+
+    use super::*;
+
+    #[test]
+    fn catalog_fences_revision_scope_and_canonical_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        let writer = PersonalUiaCatalog::open(directory.path())?;
+        let other_writer = PersonalUiaCatalog::open(directory.path())?;
+        let first = NonZeroU64::MIN;
+        let second = first.checked_add(1).ok_or("revision overflow")?;
+        let mut record = PersonalUiaRecord {
+            instance: AssistantInstanceKey {
+                scope: AssistantScope {
+                    issuer: NodeId::try_from_str("owner")?,
+                    issuer_key_fingerprint: [1; 32],
+                    tenant: TenantId::try_from_str("tenant")?,
+                    user_id: "maria".into(),
+                },
+                instance_id: AssistantInstanceId::parse("assistant-a")?,
+            },
+            coordinator_node: NodeId::try_from_str("home")?,
+            coordinator_key: [2; 32],
+            canonical_session: SessionId::try_from_str("canonical-chat")?,
+            definition: DefinitionRef {
+                id: "alice".into(),
+                revision: first,
+                digest: ContentDigest::of(b"alice"),
+            },
+            config_revision: first,
+        };
+
+        writer.compare_and_set(None, &record)?;
+        assert!(other_writer.read(&record.instance)? == Some(record.clone()));
+        let mut foreign_scope = record.instance.clone();
+        foreign_scope.scope.user_id = "other".into();
+        assert!(writer.read(&foreign_scope)?.is_none());
+        let foreign = PersonalUiaRecord {
+            instance: foreign_scope,
+            ..record.clone()
+        };
+        assert!(matches!(
+            other_writer.compare_and_set(None, &foreign),
+            Err(HostError::Denied(_))
+        ));
+
+        record.config_revision = second;
+        let mut moved = record.clone();
+        moved.canonical_session = SessionId::try_from_str("other-chat")?;
+        assert!(matches!(
+            writer.compare_and_set(Some(first), &moved),
+            Err(HostError::Denied(_))
+        ));
+        let mut changed_digest = record.clone();
+        changed_digest.definition.digest = ContentDigest::of(b"different-artifact");
+        assert!(matches!(
+            writer.compare_and_set(Some(first), &changed_digest),
+            Err(HostError::Denied(_))
+        ));
+        other_writer.compare_and_set(Some(first), &record)?;
+        assert!(matches!(
+            writer.compare_and_set(Some(first), &record),
+            Err(HostError::Busy(_))
+        ));
+        assert!(writer.read(&record.instance)? == Some(record));
+        Ok(())
+    }
+}

@@ -1,0 +1,158 @@
+use super::*;
+use harw_agent_dsl::roles::AgentRoleId;
+use harw_context::{ContextBudgetSpec, ContextCeiling, SectionName, TrustClass};
+use harw_instructions::{AgentIdentity, BaselineInstructionsProvider};
+
+const LEGACY_WORKING_DIRECTORY: &str = "/legacy-only-cwd";
+const LEGACY_PROJECT_ROOT: &str = "/legacy-only-project-root";
+const LEGACY_EXTRA_INSTRUCTION: &str = "legacy-only-project-instructions";
+
+fn personal_session(
+    calls: Arc<AtomicUsize>,
+    activation: SessionActivation,
+) -> TestResult<AgentSession> {
+    let registry = ExtensionRegistryBuilder::default()
+        .tool_provider(StubToolProvider::with_names(&["fs.read"]))
+        .instructions_provider(Arc::new(BaselineInstructionsProvider::new(
+            AgentIdentity::new("legacy-fixture", LEGACY_WORKING_DIRECTORY)
+                .with_project_root(LEGACY_PROJECT_ROOT)
+                .with_extra_context(vec![LEGACY_EXTRA_INSTRUCTION.to_owned()]),
+        )))
+        .context_provider(Arc::new(CountingContextSource { calls }))
+        .map_err(ctx("register context source"))?
+        .build();
+    let mut spawn = test_spawn_context()?;
+    spawn.organizational_role = AgentRoleId::UserInterface;
+    spawn.ceiling = Some(ContextCeiling {
+        sections: [
+            SectionName::try_new("personal.role")?,
+            SectionName::try_new(harw_context::ceiling::LEGACY_V1_SECTION)?,
+        ]
+        .into(),
+        max_trust: TrustClass::Instruction,
+        budget: ContextBudgetSpec {
+            total: harw_lens_types::BudgetSpec { total: 1024 },
+            per_section: Default::default(),
+        },
+    });
+    let (events, _) = mpsc::unbounded_channel();
+    Ok(AgentSession::new(AgentRole::Assistant, None, registry, events)
+        .with_spawn_context(spawn)
+        .with_activation(activation))
+}
+
+#[test]
+fn personal_compose_requires_a_role_ceiling_and_enabled_guidance() -> TestResult {
+    let ordinary = make_session(
+        StubToolProvider::with_names(&[]),
+        SessionActivation::new(ToolProfile::Full),
+    );
+    assert!(matches!(
+        TurnControl::new().with_personal_purpose(&ordinary, PersonalTurnPurpose::Converse),
+        Err(CoreError::TurnRejected(_)),
+    ));
+
+    for label in ["personal.role", "baseline"] {
+        let mut activation = SessionActivation::new(ToolProfile::Full);
+        activation.disable_instructions(label);
+        let disabled = personal_session(Arc::new(AtomicUsize::new(0)), activation)?;
+        assert!(matches!(
+            TurnControl::new().with_personal_purpose(&disabled, PersonalTurnPurpose::Converse),
+            Err(CoreError::TurnRejected(_)),
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn personal_compose_skips_provider_ingress_and_keeps_the_legacy_request_path() -> TestResult {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let session = personal_session(calls.clone(), SessionActivation::new(ToolProfile::Full))?;
+    let input = TurnInputContext {
+        session_id: session.id().clone(),
+        turn_id: harw_types::TurnId::new(),
+        metadata: serde_json::json!({"purposes": ["Execute"], "tools": ["fs.read"]}),
+    };
+    for (purpose, wording) in [
+        (PersonalTurnPurpose::Converse, "Ordinary conversation needs no work objective"),
+        (PersonalTurnPurpose::Explain, "Explain the requested topic"),
+        (PersonalTurnPurpose::ExploreIdea, "distinguish possibilities from known facts"),
+        (PersonalTurnPurpose::Draft, "Keep drafts and completed actions distinct"),
+        (PersonalTurnPurpose::Plan, "Approval and execution are separate steps"),
+    ] {
+        let control = TurnControl::new().with_personal_purpose(&session, purpose)?;
+        let (request, _) = assemble_round_request(
+            &session, &input, &control, &input.turn_id, &harw_types::TokenUsage::default(), None, None,
+        )
+        .await?
+        .ok_or(TestError::Missing("personal compose request"))?;
+        assert!(request.system_prompt.contains(wording));
+        assert!(request.system_prompt.contains("effects require separate authorization"));
+        assert!(request.system_prompt.contains(harw_instructions::DATA_BLOCK_NOTICE));
+        for marker in [
+            "## Working environment",
+            LEGACY_WORKING_DIRECTORY,
+            LEGACY_PROJECT_ROOT,
+            LEGACY_EXTRA_INSTRUCTION,
+        ] {
+            assert!(!request.system_prompt.contains(marker));
+        }
+        assert!(request.instruction_fragments.is_empty());
+        assert!(request.tools.is_empty());
+        assert!(request.data_block.is_none());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let legacy = workflow_request(&session).await?;
+    assert!(legacy.system_prompt.contains(LEGACY_WORKING_DIRECTORY));
+    assert!(legacy.system_prompt.contains(LEGACY_PROJECT_ROOT));
+    assert!(legacy.instruction_fragments.iter().any(|text| text == LEGACY_EXTRA_INSTRUCTION));
+    assert!(legacy.tools.iter().any(|tool| tool.name() == "fs.read"));
+    assert!(legacy.data_block.as_deref().is_some_and(|text| text.contains("fixture")));
+    assert!(!legacy.system_prompt.contains("Ordinary conversation needs no work objective"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn personal_compose_rejects_rebinding_and_model_generated_tool_calls() -> TestResult {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let activation = SessionActivation::new(ToolProfile::Minimal);
+    let mut session = personal_session(calls.clone(), activation.clone())?;
+    let mut other = personal_session(calls, activation)?;
+    let control = TurnControl::new().with_personal_purpose(&session, PersonalTurnPurpose::Draft)?;
+    let model = RecordingModel::new(vec![response_with(vec![ToolCall {
+        id: ToolCallId::new(),
+        name: ToolName::new("fs.read"),
+        arguments: serde_json::json!({"path": "example"}),
+    }])]);
+    let store = crate::state_store::InMemoryStateStore::new();
+    let result = run_turn(
+        &mut other, &model, &store, TurnInput::user("Draft a note").with_control(control.clone()),
+    )
+    .await;
+    assert!(matches!(result, Err(CoreError::TurnRejected(_))));
+    assert!(model.take_requests().is_empty());
+    assert!(other.history().is_empty());
+
+    let result = run_turn(
+        &mut session, &model, &store, TurnInput::user("Draft a note").with_control(control),
+    )
+    .await;
+    assert!(matches!(result, Err(CoreError::TurnRejected(_))));
+    let requests = model.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].tools.is_empty());
+    assert_eq!(
+        session.history().items().iter()
+            .filter(|item| matches!(item, TurnItem::UserMessage(_)))
+            .count(),
+        1,
+    );
+    assert!(!session.history().items().iter().any(|item| matches!(
+        item,
+        TurnItem::ToolCall(_) | TurnItem::ToolResult(_),
+    )));
+    assert_eq!(session.activation().profile(), ToolProfile::Minimal);
+    Ok(())
+}

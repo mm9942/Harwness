@@ -1003,14 +1003,29 @@ impl Feedback {
 }
 
 /// Liest eine Datei symlink-sicher; `Ok(None)` wenn sie nicht existiert.
-fn read_optional_no_symlink(path: &Path) -> MemoryResult<Option<Vec<u8>>> {
+fn read_optional_no_symlink(path: &Path, max_bytes: Option<usize>) -> MemoryResult<Option<Vec<u8>>> {
     match harw_fsutil::open_nofollow(path, harw_fsutil::OpenMode::read_only()) {
         Ok(mut file) => {
             let mut buf = Vec::new();
-            file.read_to_end(&mut buf).map_err(|e| MemoryError::Io {
+            let result = if let Some(max) = max_bytes {
+                let probe = u64::try_from(max.saturating_add(1)).unwrap_or(u64::MAX);
+                file.take(probe).read_to_end(&mut buf)
+            } else {
+                file.read_to_end(&mut buf)
+            };
+            result.map_err(|e| MemoryError::Io {
                 path: path.to_path_buf(),
                 source: e,
             })?;
+            if let Some(max) = max_bytes
+                && buf.len() > max
+            {
+                return Err(MemoryError::LimitExceeded {
+                    limit: "max_fact_file_bytes",
+                    max,
+                    actual: buf.len(),
+                });
+            }
             Ok(Some(buf))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -1090,6 +1105,10 @@ impl FactStore {
             scope,
             limits: FactLimits::default(),
         })
+    }
+
+    pub(crate) const fn scope(&self) -> FactScope {
+        self.scope
     }
 
     /// Setzt die Obergrenzen, die [`Self::write`] durchsetzt (Builder).
@@ -1232,8 +1251,16 @@ impl FactStore {
     /// [`MemoryError::Io`] bei sonstigen Lesefehlern (auch: `name` zeigt auf
     /// einen Symlink — das letzte Pfadglied wird nie verfolgt).
     pub fn read(&self, name: &str) -> MemoryResult<Option<Fact>> {
+        self.read_with_limit(name, None)
+    }
+
+    pub(crate) fn read_with_limit(
+        &self,
+        name: &str,
+        max_bytes: Option<usize>,
+    ) -> MemoryResult<Option<Fact>> {
         let path = self.path_for(name)?;
-        let Some(bytes) = read_optional_no_symlink(&path)? else {
+        let Some(bytes) = read_optional_no_symlink(&path, max_bytes)? else {
             return Ok(None);
         };
         let raw = String::from_utf8(bytes).map_err(|e| MemoryError::FrontmatterInvalid {
@@ -1389,7 +1416,7 @@ impl FactStore {
 
     fn read_usage_map(&self) -> MemoryResult<HashMap<String, UsageEntry>> {
         let path = self.usage_path();
-        match read_optional_no_symlink(&path)? {
+        match read_optional_no_symlink(&path, None)? {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| MemoryError::Serde {
                 context: "usage.json lesen",
                 source: e,
@@ -1632,7 +1659,7 @@ impl FactStore {
                 continue;
             }
             let path = self.path_for(&fact.name)?;
-            let Some(original) = read_optional_no_symlink(&path)? else {
+            let Some(original) = read_optional_no_symlink(&path, None)? else {
                 continue;
             };
             fact.confidence *= 0.5;

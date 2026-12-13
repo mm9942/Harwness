@@ -63,6 +63,8 @@ pub mod owner_readiness_contract;
 pub mod record;
 pub mod replay;
 pub mod stepup;
+#[cfg(unix)]
+pub mod uia_catalog;
 pub mod tool_host;
 
 pub use agents::{AgentCredential, AgentRegistry, Delegation, ResolvedAgent};
@@ -70,6 +72,8 @@ pub use durable_approvals::DurableApprovals;
 pub use durable_replay::DurableTranscripts;
 pub use error::HostError;
 pub use host::{
+    AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
+    AssistantTrust,
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, HostConfig, HostConnection,
     OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin, SessionHost,
     FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner,

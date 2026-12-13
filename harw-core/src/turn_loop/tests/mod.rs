@@ -1,5 +1,6 @@
 use super::*;
 
+mod personal;
 mod retrieval;
 
 /// Test submitter: records every submitted child and answers with a fresh

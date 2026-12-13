@@ -406,6 +406,11 @@ pub enum Command {
     Init,
     /// Richtet Anbieter, Modell und optional einen Kanal Schritt für Schritt ein.
     Onboard,
+    /// Liest den lokalen Einrichtungsstand ohne Modell oder Anmeldung.
+    Setup {
+        #[command(subcommand)]
+        action: SetupAction,
+    },
     /// Listet die einkompilierten optionalen Onion-Funktionen, unabhängig von der Host-Konfiguration.
     Features,
     /// Prüft Konfiguration und Verweise auf Fehler.
@@ -577,6 +582,13 @@ pub enum Command {
         #[arg(long, value_name = "UNIT", num_args = 0..=1, value_hint = ValueHint::Other)]
         print_systemd: Option<Option<String>>,
     },
+}
+
+/// Deterministische Systemeinrichtung.
+#[derive(Debug, Subcommand)]
+pub enum SetupAction {
+    /// Gibt den redigierten Einrichtungsstand als JSON aus.
+    Status,
 }
 
 /// Aktionen des `harw tailscale`-Subcommands.

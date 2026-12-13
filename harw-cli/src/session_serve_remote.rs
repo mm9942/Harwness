@@ -1965,7 +1965,7 @@ mod tests {
                     None,
                     gateway.local.clone(),
                     server_verifier.clone(),
-                    listener,
+                    Some(listener),
                 )
                 .await?,
             )
@@ -1986,7 +1986,8 @@ mod tests {
         // Prove the same fixture really mounts fenced status with matching
         // trust. The second startup makes that unchanged pin stale.
         let current = start().await?;
-        let phone_connection = connect_phone(current.addr()).await?;
+        let current_addr = current.addr().ok_or("fixture TCP listener missing")?;
+        let phone_connection = connect_phone(current_addr).await?;
         assert_eq!(phone_connection.hello_ack().host_epoch, 1);
         assert_eq!(
             phone_connection
@@ -2078,7 +2079,7 @@ mod tests {
         read_fixture_owner_status(
             root,
             hub_listener,
-            current.addr(),
+            current_addr,
             &gateway,
             &hub,
             &phone,
@@ -2124,7 +2125,8 @@ mod tests {
         }
 
         let stale = start().await?;
-        let phone_connection = connect_phone(stale.addr()).await?;
+        let stale_addr = stale.addr().ok_or("fixture TCP listener missing")?;
+        let phone_connection = connect_phone(stale_addr).await?;
         assert_eq!(phone_connection.hello_ack().host_epoch, 2);
         assert!(!phone_connection.hello_ack().features.iter().any(|name| {
             name == features::DIRECT_OWNER_STATUS_V1
@@ -2175,7 +2177,7 @@ mod tests {
             approve_optin: false,
         })?;
         let hub_transport =
-            NodeTransportClient::connect(stale.addr(), &hub.local, &gateway.id, &client_verifier)
+            NodeTransportClient::connect(stale_addr, &hub.local, &gateway.id, &client_verifier)
                 .await?;
         let (request, _) = harw_session_ws::upgrade::client_request("localhost")?;
         assert!(matches!(

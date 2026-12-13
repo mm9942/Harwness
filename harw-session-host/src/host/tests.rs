@@ -2064,3 +2064,232 @@ fn human_effect_orders_host_drain_and_refuses_following_effects() -> TestResult 
     });
     Ok(())
 }
+
+#[tokio::test]
+async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestResult {
+    use std::{num::NonZeroU64, sync::atomic::{AtomicBool, AtomicU64}};
+    use harw_protocol::uia::{
+        AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceRef,
+        AssistantPresentationSnapshot, DefinitionRef,
+    };
+    use harw_types::{
+        AuthStrength, ContentDigest, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone,
+    };
+    use crate::{
+        AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider, AssistantTrust,
+    };
+    use crate::membership::{UserMembershipResolver, VerifiedUserMembership};
+
+    struct Membership(VerifiedUserMembership);
+
+    impl UserMembershipResolver for Membership {
+        fn resolve_current(
+            &self,
+            identity: &ClientIdentity,
+        ) -> Result<Option<VerifiedUserMembership>, HostError> {
+            Ok(self.0.matches(identity).then(|| self.0.clone()))
+        }
+    }
+
+    struct Grants {
+        instance: AssistantInstanceId,
+        revision: AtomicU64,
+        read_conversation: AtomicBool,
+        wrong_device: AtomicBool,
+        wrong_epoch: AtomicBool,
+        expired: AtomicBool,
+    }
+
+    impl AssistantGrantAuthority for Grants {
+        fn current_grant(
+            &self,
+            instance: &AssistantInstanceRef,
+            member: &VerifiedUserMembership,
+        ) -> Result<Option<AssistantDeviceGrant>, HostError> {
+            if instance.key.instance_id != self.instance {
+                return Ok(None);
+            }
+            let Some(revision) = NonZeroU64::new(self.revision.load(Ordering::Acquire)) else {
+                return Ok(None);
+            };
+            let mut instance = instance.clone();
+            let mut member = member.clone();
+            if self.wrong_device.load(Ordering::Acquire) {
+                member.key_fingerprint = [111; 32];
+            }
+            if self.wrong_epoch.load(Ordering::Acquire) {
+                instance.coordinator.epoch = NonZeroU64::MAX;
+            }
+            Ok(Some(AssistantDeviceGrant {
+                instance,
+                member,
+                revision,
+                expires_at: if self.expired.load(Ordering::Acquire) {
+                    jiff::Timestamp::UNIX_EPOCH
+                } else {
+                    jiff::Timestamp::MAX
+                },
+                capabilities: if self.read_conversation.load(Ordering::Acquire) {
+                    vec![AssistantCapability::Discover, AssistantCapability::ReadConversation]
+                } else {
+                    vec![AssistantCapability::Discover]
+                },
+            }))
+        }
+    }
+
+    struct Presentation {
+        grant: Arc<Grants>,
+        calls: AtomicUsize,
+        cross_tenant: AtomicBool,
+        revoked_during_read: AtomicBool,
+    }
+
+    impl AssistantPresentationProvider for Presentation {
+        fn read_presentation(
+            &self,
+            instance: &AssistantInstanceRef,
+            viewer: &VerifiedUserMembership,
+            include_unread: bool,
+        ) -> Result<Option<AssistantPresentationSnapshot>, HostError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(viewer.device.as_str(), "uia-client");
+            assert_eq!(include_unread, self.grant.read_conversation.load(Ordering::Acquire));
+            let mut instance = instance.clone();
+            if self.cross_tenant.load(Ordering::Acquire) {
+                instance.key.scope.tenant = TenantId::from_str("uia-other-tenant");
+            }
+            if self.revoked_during_read.load(Ordering::Acquire) {
+                self.grant.revision.store(0, Ordering::Release);
+            }
+            Ok(Some(AssistantPresentationSnapshot {
+                instance,
+                display_name: "Mia".into(),
+                description: None,
+                avatar: None,
+                definition: DefinitionRef {
+                    id: "uia-mia".into(),
+                    revision: NonZeroU64::MIN,
+                    digest: ContentDigest::of(b"uia-mia"),
+                },
+                config_revision: NonZeroU64::MIN,
+                availability: AssistantAvailability::Available,
+                last_verified_unix: NonZeroU64::MIN,
+                capabilities: vec![
+                    AssistantCapability::Discover,
+                    AssistantCapability::ReadConversation,
+                    AssistantCapability::Configure,
+                ],
+                unread_count: Some(5),
+            }))
+        }
+    }
+
+    let fx = fixture()?;
+    let tenant = TenantId::try_from_str("uia-owner-tenant")?;
+    let member = VerifiedUserMembership {
+        user_id: "uia-owner".into(),
+        tenant: tenant.clone(),
+        device: DeviceId::try_from_str("uia-client")?,
+        node: NodeId::try_from_str("uia-peer")?,
+        key_fingerprint: [17; 32],
+        issued_revision: 3,
+    };
+    let instance = AssistantInstanceId::parse("uia-fixture")?;
+    let read = AssistantCapability::ReadConversation;
+    let grants = Arc::new(Grants {
+        instance: instance.clone(),
+        revision: AtomicU64::new(1),
+        read_conversation: AtomicBool::new(true),
+        wrong_device: AtomicBool::new(false),
+        wrong_epoch: AtomicBool::new(false),
+        expired: AtomicBool::new(false),
+    });
+    let trust = AssistantTrust {
+        issuer: NodeId::try_from_str("uia-issuer")?,
+        issuer_key_fingerprint: [23; 32],
+        coordinator: NodeId::try_from_str("uia-coordinator")?,
+        coordinator_key_fingerprint: [29; 32],
+    };
+    fx.host.install_user_memberships(Arc::new(Membership(member.clone())))?;
+    fx.host.install_persistent_uia_admission(trust, grants.clone())?;
+    let presentation = Arc::new(Presentation {
+        grant: grants.clone(),
+        calls: AtomicUsize::new(0),
+        cross_tenant: AtomicBool::new(false),
+        revoked_during_read: AtomicBool::new(false),
+    });
+    fx.host.install_persistent_uia_presentation(presentation.clone())?;
+
+    let mut identity = scoped(832, PermissionTier::Owner, &tenant);
+    identity.principal = Principal::trusted_ingress(
+        PrincipalKind::Human,
+        "device:uia-client",
+        IngressSurface::Gateway,
+        PermissionTier::Owner,
+    );
+    identity.zone = TrustZone::Remote;
+    identity.strength = AuthStrength::MutualTls;
+    identity.device = Some(member.device.clone());
+    identity.authenticated_node = Some(member.node);
+    identity.authenticated_key_fingerprint = Some(member.key_fingerprint);
+    let mut client = connect(&fx.host, identity.clone()).await?;
+    assert!(client.admit_persistent_uia(instance.clone(), read).await.is_err());
+    assert!(client.read_persistent_uia_presentation(instance.clone()).await.is_err());
+    assert_eq!(presentation.calls.load(Ordering::Acquire), 0);
+
+    // Test only. The dedicated binder will derive this from the accepted
+    // Client Onion publication and registered listener gate.
+    let live = Arc::new(AtomicBool::new(true));
+    let current = Arc::clone(&live);
+    client.persistent_uia_client = Some(Arc::new(move || current.load(Ordering::Acquire)));
+    client.bind_transport_admission(Arc::new(|| true));
+    let admitted = client.admit_persistent_uia(instance.clone(), read).await?;
+    assert_eq!(admitted.grant_revision(), NonZeroU64::MIN);
+    assert_eq!(admitted.instance().key.scope.tenant, tenant);
+    assert_eq!(admitted.instance().key.scope.user_id, member.user_id);
+    assert_eq!(admitted.instance().coordinator.epoch.get(), fx.host.epoch());
+    assert!(client.revalidate_persistent_uia(&admitted).await.is_ok());
+    assert!(client.admit_persistent_uia(instance.clone(), AssistantCapability::SendMessage).await.is_err());
+    assert!(client.admit_persistent_uia(AssistantInstanceId::parse("uia-other")?, read).await.is_err());
+
+    for fence in [&grants.wrong_device, &grants.wrong_epoch, &grants.expired] {
+        fence.store(true, Ordering::Release);
+        assert!(client.admit_persistent_uia(instance.clone(), read).await.is_err());
+        assert!(client.revalidate_persistent_uia(&admitted).await.is_err());
+        fence.store(false, Ordering::Release);
+    }
+    grants.revision.store(2, Ordering::Release);
+    assert!(client.revalidate_persistent_uia(&admitted).await.is_err());
+    assert!(client.admit_persistent_uia(instance.clone(), read).await.is_ok());
+
+    identity.connection = crate::ConnectionId(833);
+    let mut other = connect(&fx.host, identity).await?;
+    other.bind_transport_admission(Arc::new(|| true));
+    other.persistent_uia_client = Some(Arc::new(|| true));
+    assert!(other.admit_persistent_uia(instance.clone(), read).await.is_ok());
+    assert!(other.revalidate_persistent_uia(&admitted).await.is_err());
+
+    let snapshot = client.read_persistent_uia_presentation(instance.clone()).await?;
+    assert_eq!(snapshot.display_name, "Mia");
+    assert_eq!(snapshot.capabilities, vec![AssistantCapability::Discover, read]);
+    assert_eq!(snapshot.unread_count, Some(5));
+    grants.read_conversation.store(false, Ordering::Release);
+    let snapshot = client.read_persistent_uia_presentation(instance.clone()).await?;
+    assert_eq!(snapshot.capabilities, vec![AssistantCapability::Discover]);
+    assert_eq!(snapshot.unread_count, None);
+    grants.read_conversation.store(true, Ordering::Release);
+
+    presentation.cross_tenant.store(true, Ordering::Release);
+    assert!(client.read_persistent_uia_presentation(instance.clone()).await.is_err());
+    presentation.cross_tenant.store(false, Ordering::Release);
+    presentation.revoked_during_read.store(true, Ordering::Release);
+    assert!(client.read_persistent_uia_presentation(instance.clone()).await.is_err());
+    grants.revision.store(2, Ordering::Release);
+
+    live.store(false, Ordering::Release);
+    assert!(client.admit_persistent_uia(instance.clone(), read).await.is_err());
+    fx.host.revoke_device(&member.device);
+    assert!(other.admit_persistent_uia(instance, read).await.is_err());
+    Ok(())
+}

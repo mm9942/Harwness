@@ -26,6 +26,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -37,6 +39,19 @@ import uniffi.harw_mobile_ffi.UiaStore
 
 private const val UIA_FAILED = "Der Vorgang ist fehlgeschlagen."
 private const val DEFAULT_PERSONALITY_HINT = "Neutral ist die Standardpersönlichkeit."
+
+internal fun uiaDisplayName(value: String): String? {
+    // The FFI fields remain data, and this name never participates in navigation identity.
+    if (value.length > 120 || value.codePoints().anyMatch {
+        when (Character.getType(it)) {
+            Character.CONTROL.toInt(), Character.FORMAT.toInt(), Character.SURROGATE.toInt(),
+            Character.LINE_SEPARATOR.toInt(), Character.PARAGRAPH_SEPARATOR.toInt() -> true
+            else -> false
+        }
+    }) return null
+    val name = value.trim()
+    return name.takeIf { it.isNotEmpty() && it.codePointCount(0, it.length) <= 60 }
+}
 
 private fun uiaFailure(error: Exception): String = when (error) {
     is MobileException.Session -> error.detail
@@ -52,6 +67,7 @@ private fun uiaFailure(error: Exception): String = when (error) {
 @Composable
 internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
     var profiles by remember { mutableStateOf<List<UiaProfile>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -90,7 +106,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     LaunchedEffect(Unit) { run { } }
 
     Column(Modifier.fillMaxSize()) {
-        HarwHeader(title = "Agenten-Profile", onBack = onBack) {}
+        HarwHeader(title = stringResource(R.string.personal_uia_local_definitions), onBack = onBack) {}
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -108,13 +124,17 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                 Text("Noch keine UI-Agenten.", style = MaterialTheme.typography.bodyMedium)
             }
             profiles.forEach { profile ->
+                val displayName = uiaDisplayName(profile.name) ?: unnamed
                 Surface(
                     tonalElevation = 2.dp,
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(profile.name, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            displayName, style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
                         Text(
                             if (profile.active) "Aktiv" else "Vorhanden",
                             style = MaterialTheme.typography.labelMedium,
@@ -128,7 +148,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                                     onClick = {
                                         run {
                                             withContext(Dispatchers.IO) { store.activateUia(profile.id) }
-                                            notice = "„${profile.name}“ ist aktiv."
+                                            notice = "„${displayName}“ ist aktiv."
                                         }
                                     },
                                 ) { Text("Aktivieren") }
@@ -153,7 +173,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                 value = identity,
                 onValueChange = { identity = it.take(500) },
                 label = { Text("Selbstbeschreibung (optional)") },
-                supportingText = { Text("Leer: „Ich bin <Name>, eine lokale Benutzeroberflächen-Agentin.“") },
+                supportingText = { Text("Ohne Eingabe nennt die UIA ihren Namen und beschreibt ihre lokale Rolle.") },
                 minLines = 2,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -213,7 +233,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                         preview = null
                         run {
                             val created = withContext(Dispatchers.IO) { store.createUia(request) }
-                            notice = "„${created.name}“ wurde erstellt und aktiviert."
+                            notice = "„${uiaDisplayName(created.name) ?: unnamed}“ wurde erstellt und aktiviert."
                             name = ""
                             identity = ""
                             personality = ""
@@ -228,17 +248,18 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     }
 
     pendingDelete?.let { profile ->
+        val displayName = uiaDisplayName(profile.name) ?: unnamed
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("UI-Agent löschen?") },
-            text = { Text("„${profile.name}“ wird von diesem Gerät entfernt.") },
+            text = { Text("„${displayName}“ wird von diesem Gerät entfernt.") },
             confirmButton = {
                 TextButton(
                     onClick = {
                         pendingDelete = null
                         run {
                             withContext(Dispatchers.IO) { store.deleteUia(profile.id) }
-                            notice = "„${profile.name}“ wurde gelöscht."
+                            notice = "„${displayName}“ wurde gelöscht."
                         }
                     },
                 ) { Text("Löschen") }

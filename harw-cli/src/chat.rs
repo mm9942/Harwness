@@ -257,10 +257,7 @@ pub fn run_chat(
     // führt der Wizard durch die Einrichtung. „Einsatzbereit" heißt: die
     // `onboarding.seen`-Flags sind vollständig ODER es sind bereits ein
     // Default-Provider bzw. Provider gesetzt (robust gegen driftende Flags).
-    let workspace_ready = config.harness.onboarding.seen.is_complete()
-        || config.harness.default_provider.is_some()
-        || !config.providers.is_empty();
-    if !workspace_ready {
+    if !crate::onboarding::workspace_setup_seen(&config) {
         crate::onboarding::run_wizard(&home)?;
         (config, agents) = load_chat_config(&spec)?;
     }

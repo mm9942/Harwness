@@ -106,8 +106,7 @@ internal fun HomeShortcutLayout(
     shortcuts: List<HomeShortcut>,
     onSettings: () -> Unit,
     onNewSession: () -> Unit,
-    onAssistant: () -> Unit = {},
-    onCloudAssistant: () -> Unit = {},
+    onPersonalUia: () -> Unit,
     onLibrary: () -> Unit = {},
     onCloudLibrary: () -> Unit = {},
     onCloudFiles: () -> Unit = {},
@@ -121,7 +120,7 @@ internal fun HomeShortcutLayout(
         content(Modifier.fillMaxSize())
         if (shortcuts.isNotEmpty()) {
             HomeShortcutStack(
-                shortcuts, onSettings, onNewSession, onAssistant, onCloudAssistant,
+                shortcuts, onSettings, onNewSession, onPersonalUia,
                 onLibrary, onCloudLibrary, onCloudFiles, onOperatorCommands, onRemoteTerminal,
                 expanded = menuExpanded,
                 onExpandedChange = onMenuExpandedChange,
@@ -138,8 +137,7 @@ private fun HomeShortcutStack(
     shortcuts: List<HomeShortcut>,
     onSettings: () -> Unit,
     onNewSession: () -> Unit,
-    onAssistant: () -> Unit,
-    onCloudAssistant: () -> Unit,
+    onPersonalUia: () -> Unit,
     onLibrary: () -> Unit,
     onCloudLibrary: () -> Unit,
     onCloudFiles: () -> Unit,
@@ -154,17 +152,10 @@ private fun HomeShortcutStack(
     val newSessionShortcut = shortcuts.firstOrNull { it.action == HomeAction.NewSession }
     val menuButtons = shortcuts.mapNotNull { shortcut ->
         val button = when (shortcut.action) {
-            HomeAction.Assistant -> HomeShortcutButton(
+            HomeAction.PersonalUia -> HomeShortcutButton(
                 R.drawable.hero_sparkles,
-                stringResource(R.string.directory_assistant),
-                stringResource(if (shortcut.enabled) R.string.directory_local_only else R.string.directory_unavailable),
-                onClick = onAssistant,
-            )
-            HomeAction.CloudAssistant -> HomeShortcutButton(
-                R.drawable.hero_sparkles,
-                stringResource(R.string.directory_cloud_assistant),
-                cloudShortcutDetail(shortcut, R.string.directory_on_server),
-                onClick = onCloudAssistant,
+                stringResource(R.string.personal_uia_title),
+                onClick = onPersonalUia,
             )
             HomeAction.Settings -> HomeShortcutButton(
                 R.drawable.hero_cog_6_tooth, stringResource(R.string.directory_settings), onClick = onSettings,

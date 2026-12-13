@@ -874,8 +874,8 @@ internal open class MainActivity : HarwLocaleActivity() {
         val shortcuts = if (sessionId == null) {
             homeShortcuts(
                 state.online, state.canCreate, state.creating,
-                assistantDev = canOpenAssistant, privateLibrary = canOpenAssistant,
-                viewingLocal = viewLocal, cloudAssistant = availableCloudAssistant != null,
+                privateLibrary = canOpenAssistant,
+                viewingLocal = viewLocal,
                 cloudLibrary = availableCloudLibrary != null, cloudFiles = fileOwner(),
                 operatorCommands = PinnedOnionAnchor.of(cloudState) != null,
                 remoteTerminal = PinnedOnionAnchor.of(cloudState) != null,
@@ -1056,6 +1056,14 @@ internal open class MainActivity : HarwLocaleActivity() {
             )
         }
         when {
+            settingsRoute == SettingsRoute.PersonalUia -> {
+                PersonalUiaScreen(
+                    viewingLocal = viewLocal,
+                    privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
+                    onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,
+                    onBack = { openSettings(null) },
+                )
+            }
             settingsRoute == SettingsRoute.Hub -> {
                 SettingsHub(
                     state = manageState,
@@ -1389,8 +1397,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 }
                 HomeShortcutLayout(
                     shortcuts = if (dodTab != null) emptyList() else shortcuts,
-                    onAssistant = { openLocalPrivate(false) },
-                    onCloudAssistant = ::openCloudPrivate,
+                    onPersonalUia = { openSettings(SettingsRoute.PersonalUia) },
                     onLibrary = { openLocalPrivate(true) },
                     onCloudLibrary = ::openCloudLibrary,
                     onCloudFiles = ::openCloudFiles,
@@ -1508,8 +1515,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 }
                 HomeShortcutLayout(
                     shortcuts = shortcuts,
-                    onAssistant = { openLocalPrivate(false) },
-                    onCloudAssistant = ::openCloudPrivate,
+                    onPersonalUia = { openSettings(SettingsRoute.PersonalUia) },
                     onLibrary = { openLocalPrivate(true) },
                     onCloudLibrary = ::openCloudLibrary,
                     onCloudFiles = ::openCloudFiles,

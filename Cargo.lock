@@ -4100,21 +4100,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "harw-explorer"
-version = "0.10.0"
-dependencies = [
- "globset",
- "harw-fsutil",
- "ignore",
- "infer",
- "serde",
- "serde_json",
- "tempfile",
- "toml 1.2.2+spec-1.1.0",
- "tracing",
-]
-
-[[package]]
 name = "harw-escalator"
 version = "0.10.0"
 dependencies = [
@@ -4148,6 +4133,21 @@ dependencies = [
  "rustix 1.1.5",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "harw-explorer"
+version = "0.10.0"
+dependencies = [
+ "globset",
+ "harw-fsutil",
+ "ignore",
+ "infer",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.2.2+spec-1.1.0",
+ "tracing",
 ]
 
 [[package]]
@@ -4988,6 +4988,7 @@ dependencies = [
  "harw-dod-client",
  "harw-explorer",
  "harw-extension-api",
+ "harw-fsutil",
  "harw-home",
  "harw-infra-client",
  "harw-job-runtime",
@@ -5548,7 +5549,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "serde_json",
  "tokio",
  "tracing",
 ]

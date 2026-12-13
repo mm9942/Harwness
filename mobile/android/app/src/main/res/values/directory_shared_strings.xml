@@ -65,4 +65,10 @@
     </plurals>
     <string name="directory_gateway_disconnected">Connect to the gateway</string>
     <string name="directory_gateway_feature_unavailable">Unavailable for this connection</string>
+    <string name="personal_uia_title">Personal UIA</string>
+    <string name="personal_uia_unavailable">No personal UIA is available here yet.</string>
+    <string name="personal_uia_private_local">Open local private chat</string>
+    <string name="personal_uia_private_cloud">Open server private chat</string>
+    <string name="personal_uia_local_definitions">Local UIA definitions</string>
+    <string name="personal_uia_unnamed_local_definition">Unnamed local UIA</string>
 </resources>

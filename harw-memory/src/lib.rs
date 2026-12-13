@@ -72,6 +72,7 @@ pub mod learning_gate;
 pub mod llm_extract;
 pub mod outcome_tracker;
 pub mod promote;
+pub mod routing;
 pub mod short_term;
 pub mod store;
 pub mod summary;

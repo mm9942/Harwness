@@ -1,8 +1,7 @@
 package dev.harw.mobile
 
 internal enum class HomeAction {
-    Assistant,
-    CloudAssistant,
+    PersonalUia,
     Settings,
     Library,
     CloudLibrary,
@@ -32,12 +31,11 @@ private fun cloudShortcut(action: HomeAction, online: Boolean, supported: Boolea
 /** The caller supplies verified availability for the visible backend and selected profile. */
 internal fun homeShortcuts(
     online: Boolean, canCreate: Boolean, creating: Boolean,
-    assistantDev: Boolean = false, privateLibrary: Boolean = false,
-    viewingLocal: Boolean = true, cloudAssistant: Boolean = false, cloudLibrary: Boolean = false,
+    privateLibrary: Boolean = false,
+    viewingLocal: Boolean = true, cloudLibrary: Boolean = false,
     cloudFiles: Boolean = false, operatorCommands: Boolean = false, remoteTerminal: Boolean = false,
 ): List<HomeShortcut> = buildList {
-    if (viewingLocal) add(HomeShortcut(HomeAction.Assistant, enabled = assistantDev))
-    else add(cloudShortcut(HomeAction.CloudAssistant, online, cloudAssistant))
+    add(HomeShortcut(HomeAction.PersonalUia, enabled = true))
     add(HomeShortcut(HomeAction.Settings, enabled = true))
     if (viewingLocal) add(HomeShortcut(HomeAction.Library, enabled = privateLibrary))
     else {

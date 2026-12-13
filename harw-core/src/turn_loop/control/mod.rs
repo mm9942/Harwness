@@ -201,6 +201,7 @@ impl TurnTokenBudget {
 #[derive(Clone)]
 pub struct TurnControl {
     cancel: CancelToken,
+    personal_turn: Option<super::personal::PersonalTurn>,
     retry_progress: Option<crate::model::ModelRetryProgress>,
     limits: TurnLimits,
     clock: Arc<dyn Clock>,
@@ -281,6 +282,7 @@ impl TurnControl {
     pub fn new() -> Self {
         Self {
             cancel: CancelToken::new(),
+            personal_turn: None,
             retry_progress: None,
             limits: TurnLimits::unlimited(),
             clock: Arc::new(SystemClock),
@@ -305,6 +307,26 @@ impl TurnControl {
 
     pub(super) fn retry_progress(&self) -> Option<crate::model::ModelRetryProgress> {
         self.retry_progress.clone()
+    }
+
+    /// Selects the foreground personal compose path for this exact UIA session.
+    ///
+    /// The caller must already have selected and authorized the personal
+    /// conversation. The role section has to fit the session's current ceiling.
+    ///
+    /// # Errors
+    /// Returns an error when the session is not an eligible UIA root.
+    pub fn with_personal_purpose(
+        mut self,
+        session: &AgentSession,
+        purpose: super::PersonalTurnPurpose,
+    ) -> CoreResult<Self> {
+        self.personal_turn = Some(super::personal::PersonalTurn::select(session, purpose)?);
+        Ok(self)
+    }
+
+    pub(super) fn personal_turn(&self) -> Option<&super::personal::PersonalTurn> {
+        self.personal_turn.as_ref()
     }
 
     /// Mark the origin of an actual hosted user input. The durable store still

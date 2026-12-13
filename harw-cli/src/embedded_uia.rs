@@ -113,7 +113,7 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
         eprintln!("harw: {error}");
         return ExitCode::from(2);
     }
-    if let HomeChoice::Named(name) = home {
+    let named_home = if let HomeChoice::Named(name) = home {
         let path = match harw_home::set_named_home(name) {
             Ok(path) => path,
             Err(error) => {
@@ -121,14 +121,20 @@ pub fn run_with_embedded_uia(artifact: &'static [u8], home: HomeChoice) -> ExitC
                 return ExitCode::from(2);
             }
         };
-        let interactive = std::io::stdin().is_terminal();
-        first_start(&path, interactive, &mut stdin_answer);
-        if let Ok(cwd) = std::env::current_dir() {
-            first_project_use(&path, &cwd, interactive, &mut stdin_answer);
-        }
-    }
+        Some(path)
+    } else {
+        None
+    };
     let _ = EMBEDDED.set(embedded);
-    crate::main_entry()
+    crate::main_entry_with_first_use(move || {
+        if let Some(path) = named_home {
+            let interactive = std::io::stdin().is_terminal();
+            first_start(&path, interactive, &mut stdin_answer);
+            if let Ok(cwd) = std::env::current_dir() {
+                first_project_use(&path, &cwd, interactive, &mut stdin_answer);
+            }
+        }
+    })
 }
 
 fn run_client(home: HomeChoice) -> ExitCode {

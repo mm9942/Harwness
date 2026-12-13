@@ -22,6 +22,13 @@ Status: local baseline reconciled. The first Linux compile gate passed for CLI w
 Review all non-overlapping changes too; these are merely the first hotspots. Compare against both parents, not just dev. Keep source commit signing intact; new integration commit must meet repo signing policy.
 
 ## Wave I2 — Baseline acceptance before new feature work
+
+| Integrated evidence | Exact scope |
+| --- | --- |
+| Linux compilation | `e4ad06ee` compiled CLI with the Linux product profile, Node Listener, Session Daemon, Warden and Escalator, including managed terminal rollover and Internal Onion. |
+| Carrier regression | `carrier_retirement_closes_idle_dedicated_io` passed with managed Onion, terminal and operator-command support. |
+| Android native compilation | `8a7586e6` passed the ARM64 NDK compile check with Local Llama, Android VPN, Fleet Hub publication and the private UIA vault bridge. Kotlin/JVM tests, APK packaging and physical-device acceptance remain open. |
+
 - Use [the source closeout checklist](04-source-closeout.md) as the validation ledger. Record per-package, exact-SHA and real-environment results before claiming source-plan closure.
 - Use exact integrated SHA. cargo fmt --all -- --check; cargo metadata --locked; cargo check/test workspace with supported platform feature matrix; existing xtask architecture/edge/spawn/privilege/dependency/Warden/native-build/operator-decision gates; existing clippy/quality/Sonar workflows. Discover exact repo commands; do not invent green results. Preserve forbid(unsafe_code) baseline and reviewed existing FFI boundaries.
 - Run targeted session-host/store/driver, WorkDriver lane/recovery, TUI PTY, plan dialog, protocol codec compatibility, SDK/remote reconnect, node-listener/rollover/Hub proof, DoD/terminal suites. Compare with existing source test evidence (not additive test counts).

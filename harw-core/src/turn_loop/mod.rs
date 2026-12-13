@@ -504,6 +504,7 @@ mod delegation;
 pub(crate) mod discovery;
 mod dispatch;
 mod persistence;
+mod personal;
 pub(crate) mod retrieval;
 mod round_context;
 
@@ -513,6 +514,7 @@ pub use control::{
     TOOL_BUDGET_SKIP_PREFIX, TOOL_CALL_REFUSED_PREFIX, TurnControl, TurnLimits, TurnTokenBudget,
 };
 pub use delegation::{AGENTS_CATALOG_TOOL, AGENTS_DELEGATE_TOOL, HANDOFF_DESCRIPTION_CHARS};
+pub use personal::PersonalTurnPurpose;
 pub(crate) use delegation::generated_delegation_tool_available;
 use background_results::persist_background_results;
 use completion::{ModelStopOutcome, cancel_turn, cancel_turn_with_pending_calls, finish_model_stop, skip_calls_over_tool_budget};
@@ -2383,6 +2385,22 @@ async fn run_turn_with_approvals(
     approvals: Option<&ApprovalStore>,
     mut input: TurnInput,
 ) -> CoreResult<TurnOutcome> {
+    let personal_compose = input.control.personal_turn().is_some();
+    if let Some(personal) = input.control.personal_turn() {
+        personal.check_session(session)?;
+        if input.user_text.as_deref().is_none_or(|text| text.trim().is_empty())
+            || input.background_only
+            || !input.background_results.is_empty()
+            || !input.user_images.is_empty()
+            || !input.files.is_empty()
+            || !input.file_context.is_empty()
+            || input.rewind_before.is_some()
+        {
+            return Err(CoreError::TurnRejected(
+                "personal compose requires a foreground text message".to_owned(),
+            ));
+        }
+    }
     if let Some(target) = input.rewind_before.as_deref() {
         let text = input.user_text.take().ok_or_else(|| CoreError::TurnRejected(
             "rewind requires an explicit edit or retry prompt".to_owned(),
@@ -2473,7 +2491,9 @@ async fn run_turn_with_approvals(
         };
         *session.history_mut() = history;
         // PL-97 H7: wie `hydrate_from_store` auch den Skill-Injektor.
-        session.restore_skill_injector_from_store(store).await;
+        if !personal_compose {
+            session.restore_skill_injector_from_store(store).await;
+        }
     }
 
     // User-Input in den Verlauf spielen und persistieren.
@@ -2522,18 +2542,20 @@ async fn run_turn_with_approvals(
         }
     }
 
-    let delivered = match persist_background_results(
-        session, store, std::mem::take(&mut input.background_results),
-    ).await {
-        Ok(delivered) => delivered,
-        Err(error) => {
-            transition_after_turn_failure(session, &ctx, &error);
-            return Err(error);
+    if !personal_compose {
+        let delivered = match persist_background_results(
+            session, store, std::mem::take(&mut input.background_results),
+        ).await {
+            Ok(delivered) => delivered,
+            Err(error) => {
+                transition_after_turn_failure(session, &ctx, &error);
+                return Err(error);
+            }
+        };
+        if input.background_only && !delivered {
+            session.complete_turn(handle, harw_types::TokenUsage::default())?;
+            return Ok(TurnOutcome::Completed);
         }
-    };
-    if input.background_only && !delivered {
-        session.complete_turn(handle, harw_types::TokenUsage::default())?;
-        return Ok(TurnOutcome::Completed);
     }
 
     // Addendum D: harte Verdichtung am Beginn eines neuen Auftrags-Turns
@@ -2541,7 +2563,7 @@ async fn run_turn_with_approvals(
     // nach dem Einspielen des User-Inputs, damit die Schätzung den vollen,
     // aktuellen Verlauf sieht. `resume_after_child`/`resume_after_approval`
     // laufen nicht durch diese Funktion und sind damit keine Auftragsgrenze.
-    if input.rewind_before.is_none() {
+    if !personal_compose && input.rewind_before.is_none() {
         maybe_hard_compact_at_turn_start(session, model, store).await;
     }
 
@@ -3391,6 +3413,7 @@ async fn drive_turn(
     handle: TurnHandle,
     control: TurnControl,
 ) -> CoreResult<TurnOutcome> {
+    let personal_compose = control.personal_turn().is_some();
     // Ein Provider kann trotz expliziter Fortsetzungsanweisung erneut am
     // Ausgabelimit enden. Die feste Obergrenze verhindert einen stillen,
     // kostenpflichtigen Endlos-Loop; danach erhält der Aufrufer weiterhin den
@@ -3471,7 +3494,9 @@ async fn drive_turn(
     // überschreibt das Kassenbuch eines Turns vollständig (auch
     // `loads_used`), ein Aufruf je Model-Runde würde also innerhalb desselben
     // Turns bereits verbuchte `context.load`-Aufrufe verwerfen.
-    seed_context_load_ledger(session, &ctx.turn_id);
+    if !personal_compose {
+        seed_context_load_ledger(session, &ctx.turn_id);
+    }
 
     // Werkzeug-Budget (Kind): Aufrufe einer Antwort über dem Rest werden
     // nicht ausgeführt; nach der Runde mit den erlaubten endet der Turn.
@@ -3506,7 +3531,9 @@ async fn drive_turn(
         // Kompaktierung baut den Request über denselben Weg neu.
         // Abschlussmeldungen von Hintergrund-Kindern eines Orchestrator-Kindes
         // gehen in diese Runde (die UIA-Wurzel bekommt ihre über die TUI).
-        persist_background_results(session, store, Vec::new()).await?;
+        if !personal_compose {
+            persist_background_results(session, store, Vec::new()).await?;
+        }
         let continuation = continuation_instruction;
         let Some((mut request, mut round_context)) = assemble_round_request(
             session,
@@ -3540,7 +3567,7 @@ async fn drive_turn(
         let budget = RoundBudget::of(session);
         let mut estimated_tokens =
             crate::context_budget::estimate_request_tokens(&request, session.token_calibration());
-        let needs_emergency = budget.window_tokens > 0
+        let needs_emergency = !personal_compose && budget.window_tokens > 0
             && (session.pending_compaction()
                 || budget.overflows(estimated_tokens)
                 || session
@@ -3691,7 +3718,7 @@ async fn drive_turn(
             // Scheitert auch der, oder bewirkt die Verdichtung nichts, geht
             // der Fehler regulär an den Aufrufer.
             Err(error @ crate::model::ModelError::ContextLength { .. }) => {
-                if context_retry_used {
+                if personal_compose || context_retry_used {
                     return Err(error.into());
                 }
                 context_retry_used = true;
@@ -3800,7 +3827,7 @@ async fn drive_turn(
         //     Notfall-Verdichtung (Ziel 50 %) + Wiederholung wie beim
         //     `ModelError::ContextLength` oben. Bleibt die Verdichtung
         //     wirkungslos, gilt der bisherige `Truncated`-Pfad unten.
-        if matches!(
+        if !personal_compose && matches!(
             response.stop,
             crate::model::StopReason::ContextWindowExceeded
         ) && !context_retry_used
@@ -3825,6 +3852,11 @@ async fn drive_turn(
                 last_compaction_tokens_after = Some(outcome.tokens_after);
                 continue;
             }
+        }
+        if personal_compose && !response.tool_calls.is_empty() {
+            return Err(CoreError::TurnRejected(
+                "personal compose cannot execute model tool calls".to_owned(),
+            ));
         }
         // (b) `MaxTokens` mitten in Tool-Calls: die Argumente sind
         //     abgeschnitten und dürfen nie ausgeführt werden. Statt sofort
@@ -3865,7 +3897,9 @@ async fn drive_turn(
         // verworfener Request (Neubau nach Notfall-Verdichtung, Wiederholung
         // nach Kontextüberschreitung) hinterlässt so kein Ereignis, und jede
         // Lieferung wird genau einmal festgehalten.
-        record_skill_injections(session, store, &handle.turn_id).await;
+        if !personal_compose {
+            record_skill_injections(session, store, &handle.turn_id).await;
+        }
         // Ab hier angehängte Tool-Ergebnisse sind in `last_round_usage`
         // noch nicht enthalten — `maybe_compact` schätzt sie ab dieser Marke.
         history_mark = session.history().len();
@@ -4853,9 +4887,11 @@ async fn drive_turn(
     // Projektgedächtnis: alle Tool-Ergebnisse dieses Turns wurden bereits
     // über `notify_tool_outcome` gemeldet; hier, am erfolgreichen Turn-Ende,
     // erfährt der Beobachter, dass die Runde abgeschlossen ist.
-    crate::turn_feedback::notify_turn_texts(session);
-    if let Some(observer) = session.tool_outcome_observer().cloned() {
-        observer.on_turn_finished(session.id());
+    if !personal_compose {
+        crate::turn_feedback::notify_turn_texts(session);
+        if let Some(observer) = session.tool_outcome_observer().cloned() {
+            observer.on_turn_finished(session.id());
+        }
     }
 
     // `drive_turn` liefert `CoreResult<TurnOutcome>` — anders als

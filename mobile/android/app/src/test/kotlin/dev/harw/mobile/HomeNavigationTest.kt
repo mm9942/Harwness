@@ -2,6 +2,7 @@ package dev.harw.mobile
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -31,18 +32,18 @@ class HomeNavigationTest {
     @Test
     fun homeShortcutsAreOrderedFromTopToBottom() {
         assertEquals(
-            listOf(HomeAction.Assistant, HomeAction.Settings, HomeAction.Library, HomeAction.NewSession),
+            listOf(HomeAction.PersonalUia, HomeAction.Settings, HomeAction.Library, HomeAction.NewSession),
             homeShortcuts(online = true, canCreate = true, creating = false).map { it.action },
         )
     }
 
     @Test
-    fun unavailableAssistantAndMediaLibraryAreNotActionableRoutes() {
+    fun unavailableMediaLibraryDoesNotHideThePersonalUiaEntry() {
         for (online in listOf(false, true)) {
             val shortcuts = homeShortcuts(online = online, canCreate = true, creating = false)
             assertFalse(shortcuts.single { it.action == HomeAction.Library }.enabled)
             assertTrue(shortcuts.single { it.action == HomeAction.Settings }.enabled)
-            assertFalse(shortcuts.single { it.action == HomeAction.Assistant }.enabled)
+            assertTrue(shortcuts.single { it.action == HomeAction.PersonalUia }.enabled)
         }
     }
 
@@ -56,7 +57,7 @@ class HomeNavigationTest {
     @Test
     fun cloudShortcutsStayVisibleButRequireTheirOwnNegotiatedCapability() {
         assertFalse(homeShortcuts(true, true, false, privateLibrary = true, cloudLibrary = true)
-            .any { it.action in setOf(HomeAction.CloudLibrary, HomeAction.CloudAssistant, HomeAction.CloudFiles) })
+            .any { it.action in setOf(HomeAction.CloudLibrary, HomeAction.CloudFiles) })
 
         val offline = homeShortcuts(false, true, false, viewingLocal = false, cloudLibrary = true)
         assertTrue(homeShortcuts(false, true, false, viewingLocal = false, cloudFiles = true)
@@ -67,12 +68,32 @@ class HomeNavigationTest {
 
         val online = homeShortcuts(true, true, false, viewingLocal = false, cloudLibrary = true)
         assertEquals(
-            listOf(HomeAction.CloudAssistant, HomeAction.Settings, HomeAction.CloudLibrary, HomeAction.CloudFiles, HomeAction.NewSession),
+            listOf(HomeAction.PersonalUia, HomeAction.Settings, HomeAction.CloudLibrary, HomeAction.CloudFiles, HomeAction.NewSession),
             online.map { it.action },
         )
         assertTrue(online.single { it.action == HomeAction.CloudLibrary }.enabled)
-        assertEquals(CloudShortcutState.Unsupported, online.single { it.action == HomeAction.CloudAssistant }.cloudState)
-        assertFalse(online.single { it.action == HomeAction.CloudAssistant }.enabled)
-        assertFalse(online.any { it.action == HomeAction.Library || it.action == HomeAction.Assistant })
+        assertFalse(online.any { it.action == HomeAction.Library })
+    }
+
+    @Test
+    fun personalUiaHasOneStableRouteAcrossWorkspaceAndConnectionChanges() {
+        for (local in listOf(false, true)) {
+            for (online in listOf(false, true)) {
+                val shortcut = homeShortcuts(online, false, false, viewingLocal = local).first()
+                assertEquals(HomeShortcut(HomeAction.PersonalUia, enabled = true), shortcut)
+            }
+        }
+        assertNull(settingsParent(SettingsRoute.PersonalUia))
+    }
+
+    @Test
+    fun persistedLocalUiaNamesMustBeBoundedSingleLineText() {
+        assertEquals("Áine", uiaDisplayName("  Áine  "))
+        assertEquals("アルフレート", uiaDisplayName("アルフレート"))
+        assertEquals("🦉".repeat(60), uiaDisplayName("🦉".repeat(60)))
+        assertNull(uiaDisplayName(""))
+        assertNull(uiaDisplayName("x".repeat(61)))
+        assertNull(uiaDisplayName("Alice\nBob"))
+        assertNull(uiaDisplayName("Alice\u202e"))
     }
 }

@@ -3720,6 +3720,7 @@ dependencies = [
  "harw-dod-client",
  "harw-explorer",
  "harw-extension-api",
+ "harw-fsutil",
  "harw-home",
  "harw-infra-client",
  "harw-job-runtime",

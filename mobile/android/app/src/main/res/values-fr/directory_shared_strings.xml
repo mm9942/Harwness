@@ -65,4 +65,10 @@
     </plurals>
     <string name="directory_gateway_disconnected">Connecter la passerelle</string>
     <string name="directory_gateway_feature_unavailable">Indisponible pour cette connexion</string>
+    <string name="personal_uia_title">UIA personnelle</string>
+    <string name="personal_uia_unavailable">Aucune UIA personnelle disponible ici pour le moment.</string>
+    <string name="personal_uia_private_local">Ouvrir la conversation privée locale</string>
+    <string name="personal_uia_private_cloud">Ouvrir la conversation privée du serveur</string>
+    <string name="personal_uia_local_definitions">Définitions UIA locales</string>
+    <string name="personal_uia_unnamed_local_definition">UIA locale sans nom</string>
 </resources>

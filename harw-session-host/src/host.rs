@@ -326,6 +326,7 @@ struct HostInner {
     owner_creation: std::sync::OnceLock<crate::owner_creation::InstalledOwnerCreation>,
     direct_owner_placement: std::sync::OnceLock<Arc<dyn owner_relay::DirectOwnerPlacementAuthority>>,
     fleet_turns: std::sync::OnceLock<fleet_turn::HostedFleetTurns>,
+    persistent_uia: std::sync::OnceLock<persistent_uia::MountedAssistantAuthority>,
     owner_observation_reservations: owner_relay::reservation::OwnerObservationReservations,
 }
 
@@ -436,6 +437,7 @@ impl SessionHost {
                 owner_creation: std::sync::OnceLock::new(),
                 direct_owner_placement: std::sync::OnceLock::new(),
                 fleet_turns: std::sync::OnceLock::new(),
+                persistent_uia: std::sync::OnceLock::new(),
                 owner_observation_reservations: Default::default(),
             }),
         })
@@ -713,6 +715,7 @@ impl SessionHost {
             direct_owner_status: None,
             direct_owner_status_negotiated: AtomicBool::new(false),
             fleet_turn_onion: None,
+            persistent_uia_client: None,
             fleet_turn_negotiated: AtomicBool::new(false),
             fenced_direct_owner_status_negotiated: AtomicBool::new(false),
         })
@@ -2150,6 +2153,7 @@ pub struct HostConnection {
     direct_owner_status_negotiated: AtomicBool,
     fenced_direct_owner_status_negotiated: AtomicBool,
     fleet_turn_onion: Option<String>,
+    persistent_uia_client: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     fleet_turn_negotiated: AtomicBool,
 }
 
@@ -5810,6 +5814,11 @@ mod media_preview;
 mod session_files;
 mod owner_relay;
 mod fleet_turn;
+mod persistent_uia;
+pub use persistent_uia::{
+    AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
+    AssistantTrust,
+};
 pub use fleet_turn::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
 pub use owner_relay::{
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, OwnerObservationScope,

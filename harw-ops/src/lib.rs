@@ -293,6 +293,7 @@ pub mod work_result;
 // registriert über `register_work_driver_tools` neben der Planungsfläche.
 pub mod work_driver;
 pub mod workbench;
+pub mod proactive;
 
 use std::sync::{Arc, OnceLock};
 
@@ -441,6 +442,7 @@ register_ops! {
         Arc::new(help::HelpOperation),
         Arc::new(status::StatusOperation),
         Arc::new(settings::SettingsOperation),
+        Arc::new(proactive::ProactiveOperation),
         Arc::new(quit::QuitOperation),
         Arc::new(new::NewOperation),
         Arc::new(work::WorkOperation),

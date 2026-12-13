@@ -60,6 +60,9 @@ pub(super) async fn maybe_compact(
     task_completed: bool,
     last_compaction_tokens_after: &mut Option<u64>,
 ) {
+    if session.active_turn_control().is_some_and(|control| control.personal_turn().is_some()) {
+        return;
+    }
     let Some(policy) = session.auto_compact().copied() else {
         return;
     };
@@ -271,13 +274,22 @@ pub(super) async fn assemble_round_request(
     continuation: Option<&str>,
     max_output_override: Option<u64>,
 ) -> CoreResult<Option<(ModelRequest, RoundContext)>> {
+    let personal = control.personal_turn();
     let retrieval::Gathered {
         mut fragments,
         revisions,
-    } = tokio::select! {
-        biased;
-        _ = control.cancel_token().cancelled() => return Ok(None),
-        gathered = retrieval::gather(session, ctx) => gathered,
+    } = if let Some(personal) = personal {
+        personal.check_session(session)?;
+        retrieval::Gathered {
+            fragments: vec![personal.role_fragment()?],
+            revisions: retrieval::ContextRevisions::default(),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            _ = control.cancel_token().cancelled() => return Ok(None),
+            gathered = retrieval::gather(session, ctx) => gathered,
+        }
     };
     if let Some(instruction) = continuation {
         match continuation_fragment(instruction) {
@@ -302,10 +314,15 @@ pub(super) async fn assemble_round_request(
     }
     // PL-95 S3: getriggerte Skill-Auszüge dieser Runde (aus den seit der
     // letzten Runde angehängten Verlaufs-Items).
-    let skill_fragments = prepare_skill_injection(session)
-        .map(|round| round.fragments)
-        .unwrap_or_default();
-    let (mut tools, projection) = super::discovery::prepare_model_catalog(session)?;
+    let (skill_fragments, mut tools, projection) = if personal.is_some() {
+        (Vec::new(), Vec::new(), None)
+    } else {
+        let skills = prepare_skill_injection(session)
+            .map(|round| round.fragments)
+            .unwrap_or_default();
+        let (tools, projection) = super::discovery::prepare_model_catalog(session)?;
+        (skills, tools, projection)
+    };
     let mut workflow_delegation_available = false;
 
     // Nachtrag F (Delegationsprojektion): EIN deterministischer
@@ -320,7 +337,7 @@ pub(super) async fn assemble_round_request(
     // Modus wird vorher gemeldet, damit Kinder einer extern gefahrenen
     // Wurzel ihn erben. Ein benannter Grund ohne Ziele (Resttiefe 0, kein
     // Spawn-Kontext) lässt die Anfrage ohne Delegationswerkzeuge.
-    if let Some(spawner) = session.registry().spawner() {
+    if personal.is_none() && let Some(spawner) = session.registry().spawner() {
         let plan_mode = session.mode() == crate::mode::InteractionMode::Plan;
         spawner.note_caller_mode(session.id(), plan_mode);
         match session_delegation_targets(session, plan_mode)
@@ -373,15 +390,19 @@ pub(super) async fn assemble_round_request(
     }
 
     // Load the baseline only after tools and generated handoffs are composed.
-    let tool_names: Vec<&str> = tools.iter().map(ToolSpec::name).collect();
-    let mut instructions = load_instructions_inner(session, Some(&tool_names)).await;
+    let mut instructions = if personal.is_some() {
+        super::personal::PersonalTurn::baseline()
+    } else {
+        let tool_names: Vec<&str> = tools.iter().map(ToolSpec::name).collect();
+        load_instructions_inner(session, Some(&tool_names)).await
+    };
 
     // Workflow guidance is derived from the final tool surface, not the
     // baseline identity captured before composition. Static text only: no
     // repository content or user text is promoted to instruction trust. The
     // same admitted tool set/mode produces identical bytes for prompt caches.
     // This guidance neither grants authority nor changes organization routing.
-    if session.activation().is_instructions_enabled("workflow") {
+    if personal.is_none() && session.activation().is_instructions_enabled("workflow") {
         let names: Vec<&str> = tools
             .iter()
             .map(ToolSpec::name)
@@ -431,6 +452,11 @@ pub(super) async fn assemble_round_request(
         program,
         ceiling,
     )?;
+    if personal.is_some() {
+        super::personal::PersonalTurn::check_assembled_role(
+            &assembled.request.context_assembly.included_fragment_labels,
+        )?;
+    }
     let request = assembled.request
     .with_reasoning_effort(session.reasoning_effort())
     .with_model_id(session.active_model().cloned())
@@ -442,7 +468,7 @@ pub(super) async fn assemble_round_request(
     // Reconcile only exact selected skill excerpts, not another provider
     // with an identically named fragment.
     let skill_labels = assembled.included_skill_labels;
-    if let Some(injector) = session.skill_injector() {
+    if personal.is_none() && let Some(injector) = session.skill_injector() {
         for label in injector.reconcile(&skill_labels) {
             tracing::debug!(%label, "skills.triggered.omitted");
         }

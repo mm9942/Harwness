@@ -65,6 +65,7 @@ pub mod fleet;
 mod media;
 mod session;
 mod tool;
+mod uia_selection;
 
 #[cfg(feature = "agent-tools")]
 mod agent_tools;
@@ -131,6 +132,7 @@ pub use session::{
     CancelHandle, MAX_RESUMES_PER_TURN, Message, Role, Session, TurnReport, TurnStatus,
 };
 pub use tool::{ContextItem, ContextSource, FnTool, Tool, ToolContext, ToolError};
+pub use uia_selection::{PersonalUiaRefresh, PersonalUiaSelection, PersonalUiaUpdate};
 
 #[cfg(feature = "agent-tools")]
 pub use agent_tools::{

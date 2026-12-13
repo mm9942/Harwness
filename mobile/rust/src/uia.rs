@@ -511,6 +511,35 @@ pub(crate) fn compact_chat_persona(text: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn setup_previews_and_persists_neutral_or_explicit_identity()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let dir = tempfile::tempdir()?;
+    let store = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
+    let explicit = "Ich bin Robin, eine Assistentin. Meine Pronomen sind sie/ihr.";
+    for (name, identity, expected) in [
+        ("Quinn", "", "Ich bin Quinn und unterstütze dich in der lokalen Harw-Oberfläche."),
+        ("Robin", explicit, explicit),
+    ] {
+        let setup = UiaSetup {
+            name: name.into(),
+            identity: identity.into(),
+            personality: "Antworte freundlich.".into(),
+            user_name: "Mia".into(),
+            user_context: String::new(),
+        };
+        let preview = store.preview_uia(setup.clone())?;
+        assert!(preview.contains(&format!("\n## Identität\n\n{expected}\n\n## Persönlichkeit\n")));
+        assert!(preview.contains("## Anrede\n\nSprich den Nutzer mit „Mia“ an."));
+        let profile = store.create_uia(setup)?;
+        let (path, _, _) = store.scan().into_iter().find(|(_, id, _)| id == &profile.id)
+            .ok_or_else(|| std::io::Error::other("created UIA definition missing"))?;
+        assert_eq!(std::fs::read_to_string(path.join("system.md"))?, preview);
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "local-host"))]
 #[test]
 fn lean_persona_preserves_identity_and_personality_without_host_tools() {
@@ -684,10 +713,7 @@ fn render_system(clean: &CleanSetup) -> String {
         |rest| format!("# {}{rest}", clean.name),
     );
     let identity = if clean.identity.is_empty() {
-        format!(
-            "Ich bin {}, eine lokale Benutzeroberflächen-Agentin.",
-            clean.name
-        )
+        format!("Ich bin {} und unterstütze dich in der lokalen Harw-Oberfläche.", clean.name)
     } else {
         quote_block(&clean.identity)
     };

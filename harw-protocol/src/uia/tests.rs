@@ -1,0 +1,146 @@
+use super::*;
+use crate::ImageFormat;
+use crate::test_support::{TestResult, ctx};
+
+fn presentation() -> TestResult<AssistantPresentationSnapshot> {
+    Ok(AssistantPresentationSnapshot {
+        instance: AssistantInstanceRef {
+            key: AssistantInstanceKey {
+                scope: AssistantScope {
+                    issuer: NodeId::try_from_str("enrollment-hub").map_err(ctx("issuer"))?,
+                    issuer_key_fingerprint: [1; 32],
+                    tenant: TenantId::try_from_str("tenant").map_err(ctx("tenant"))?,
+                    user_id: "member-7".to_owned(),
+                },
+                instance_id: AssistantInstanceId::parse("uia_75").map_err(ctx("instance"))?,
+            },
+            coordinator: CoordinatorRef {
+                node: NodeId::try_from_str("coordinator").map_err(ctx("coordinator"))?,
+                key_fingerprint: [2; 32],
+                epoch: NonZeroU64::MIN,
+            },
+        },
+        display_name: "Míra".to_owned(),
+        description: None,
+        avatar: None,
+        definition: DefinitionRef {
+            id: "personal-uia".to_owned(),
+            revision: NonZeroU64::MIN,
+            digest: ContentDigest::of(b"definition"),
+        },
+        config_revision: NonZeroU64::MIN,
+        availability: AssistantAvailability::Available,
+        last_verified_unix: NonZeroU64::MIN,
+        capabilities: vec![
+            AssistantCapability::Discover,
+            AssistantCapability::ReadConversation,
+        ],
+        unread_count: Some(0),
+    })
+}
+
+#[test]
+fn discovery_request_rejects_oversized_values_and_caller_identity() -> TestResult {
+    let request: DiscoveryRequest = serde_json::from_str(r#"{"cursor":"_page-token","limit":1}"#)
+        .map_err(ctx("decode discovery request"))?;
+    assert_eq!(request.limit.get(), 1);
+    assert_eq!(
+        request.cursor.as_ref().map(DiscoveryCursor::as_str),
+        Some("_page-token"),
+    );
+    assert_eq!(
+        serde_json::to_value(request).map_err(ctx("encode discovery request"))?,
+        serde_json::json!({"cursor":"_page-token","limit":1}),
+    );
+    for raw in [
+        r#"{"limit":0}"#,
+        r#"{"limit":65}"#,
+        r#"{"cursor":"https://wrong"}"#,
+        r#"{"tenant":"wrong"}"#,
+        r#"{"user_id":"wrong"}"#,
+    ] {
+        assert!(serde_json::from_str::<DiscoveryRequest>(raw).is_err());
+    }
+    let too_long = serde_json::json!({"cursor":"x".repeat(MAX_CURSOR_BYTES + 1)});
+    assert!(serde_json::from_value::<DiscoveryRequest>(too_long).is_err());
+    assert!(serde_json::from_str::<AssistantInstanceId>(r#""a/b""#).is_err());
+    Ok(())
+}
+
+#[test]
+fn presentation_uses_stable_identity_and_bounds_visible_fields() -> TestResult {
+    let original = presentation()?;
+    assert_eq!(original.validate(), Ok(()));
+    let mut renamed = original.clone();
+    renamed.display_name = "Alfred".to_owned();
+    renamed.config_revision = NonZeroU64::MIN.saturating_add(1);
+    assert!(original.instance.key == renamed.instance.key);
+    renamed.instance.coordinator.epoch = NonZeroU64::MIN.saturating_add(1);
+    assert!(original.instance.key == renamed.instance.key);
+    assert!(original.instance != renamed.instance);
+
+    let mut other_issuer = renamed.clone();
+    other_issuer.instance.key.scope.issuer_key_fingerprint = [3; 32];
+    assert!(renamed.instance.key != other_issuer.instance.key);
+    renamed.display_name.push('\u{202e}');
+    assert_eq!(renamed.validate(), Err(UiaProtocolError::Presentation));
+    renamed.display_name = "界".repeat(MAX_DISPLAY_NAME_CHARS + 1);
+    assert_eq!(renamed.validate(), Err(UiaProtocolError::Presentation));
+
+    let mut invalid_avatar = original.clone();
+    invalid_avatar.avatar = Some(
+        MediaRef::new(
+            ContentDigest::of(b"image"),
+            ImageFormat::Png,
+            1024,
+            MAX_AVATAR_EDGE + 1,
+            1,
+        )
+        .map_err(ctx("avatar media reference"))?,
+    );
+    assert_eq!(invalid_avatar.validate(), Err(UiaProtocolError::Presentation));
+
+    let mut observer = original;
+    observer
+        .capabilities
+        .retain(|cap| *cap != AssistantCapability::ReadConversation);
+    assert_eq!(observer.validate(), Err(UiaProtocolError::Capabilities));
+    observer.unread_count = None;
+    assert_eq!(observer.validate(), Ok(()));
+    let mut oversized = serde_json::to_value(observer).map_err(ctx("encode presentation"))?;
+    oversized["capabilities"] =
+        serde_json::json!(vec![AssistantCapability::Discover; MAX_CAPABILITIES + 1]);
+    assert!(serde_json::from_value::<AssistantPresentationSnapshot>(oversized).is_err());
+    Ok(())
+}
+
+#[test]
+fn discovery_page_requires_progress_with_unique_bounded_rows() -> TestResult {
+    let cursor = DiscoveryCursor::try_from("existing".to_owned()).map_err(ctx("cursor"))?;
+    let request = DiscoveryRequest {
+        cursor: Some(cursor.clone()),
+        limit: DiscoveryLimit::try_from(1).map_err(ctx("limit"))?,
+    };
+    let entry = presentation()?;
+    let mut page = DiscoveryPage {
+        entries: vec![entry.clone()],
+        next: Some(cursor),
+    };
+    assert_eq!(page.validate_for(&request), Err(UiaProtocolError::Page));
+    page.next = Some(DiscoveryCursor::try_from("next".to_owned()).map_err(ctx("next cursor"))?);
+    assert_eq!(page.validate_for(&request), Ok(()));
+    page.entries.clear();
+    assert_eq!(page.validate_for(&request), Err(UiaProtocolError::Page));
+
+    page.entries = vec![entry.clone(), entry.clone()];
+    assert_eq!(page.validate(), Err(UiaProtocolError::Page));
+    page.entries[1].instance.key.instance_id =
+        AssistantInstanceId::parse("different-uia").map_err(ctx("second instance"))?;
+    assert_eq!(page.validate(), Ok(()));
+    assert_eq!(page.validate_for(&request), Err(UiaProtocolError::Page));
+    let oversized = serde_json::json!({
+        "entries": vec![entry; usize::from(MAX_DISCOVERY_LIMIT) + 1],
+    });
+    assert!(serde_json::from_value::<DiscoveryPage>(oversized).is_err());
+    Ok(())
+}
