@@ -166,6 +166,7 @@ class Model:
         event["kind"] = "candidate_final"
         check(len(tools) == 2 and quoted_value(last, "publication") == "blocked",
               "candidate not staged under a publication fence")
+        self.candidate_receipt = quoted_value(last, "receipt")
         return say("H23 candidate staged for review.")
 
     def reply(self, body):
@@ -683,12 +684,93 @@ class Proof:
                   and receipt["replacements"] == 1 and receipt["publication"].startswith("blocked"),
                   "incorrect candidate commitment")
             check((self.workspace / "proof.txt").read_bytes() == b"before", "workspace changed")
+            reason = outcome["detail"]["reason"]
+            check(path.stem == self.model.candidate_receipt and
+                  reason.startswith("work_driver:NeedsInput: Candidate staged: coding-candidates/" + path.name)
+                  and "Publication blocked" in reason, "blocked reason does not name this staged receipt")
             self.record("candidate review", publication="blocked", workspace_unchanged=True,
                         receipt=path.stem, parent_work_id=job["id"], parent_epoch=1,
                         graph_digest=row["input"]["admitted_plan"]["snapshot_digest"])
+            self.after_worker(row)
+            self.exit()
+            self.open()
+            self.after_worker(row, reopened=True)
+            check(json.loads(path.read_bytes()) == receipt and
+                  (self.workspace / "proof.txt").read_bytes() == b"before",
+                  "reopening the blocked Plan changed the candidate or published it")
             return
         check(job["state"] == "completed" and outcome.get("kind") == "succeeded", "missing Goal completion")
         check(any(e["kind"] == "judge" for e in self.model.events), "missing manual criterion verdict")
+        result = outcome["detail"]["result"]
+        check(result["source"] == "work-driver" and result["job_id"] == job["id"] and
+              result["goal_id"] == "g-h23" and result["proposal"]["status"] == "achieved",
+              "wrong Goal proposal receipt")
+        self.after_worker(row)
+        self.goal_refresh(result["goal_revision"])
+        check(self.records() == [row] and self.model.starts == 1, "Goal review changed the job")
+
+    def after_worker(self, row, reopened=False):
+        # Completed jobs move to the footer. Blocked jobs keep LIVE and
+        # can wrap the reason across multiple rows, including off-screen.
+        blocked = row["job"]["state"] == "blocked"
+        marker = re.compile(r"phase:\s*blocked\b" if blocked else r"WorkDriver\s*·\s*completed\b", re.I)
+        def rendered(text):
+            return (marker.search(text) and (not blocked or LIVE.search(text))
+                    and not re.search(r"phase:\s*running\b", text, re.I))
+        self.wait("post-worker display", rendered, 30)
+        # One complete discovery interval after the fresh render.
+        self.tui.settle(5)
+        screen = self.tui.screen.text()
+        check(rendered(screen) and not APPROVAL.search(screen) and not APPROVAL_TITLE.search(screen),
+              "post-worker status lost or replacement approval requested")
+        check(self.records() == [row] and self.model.starts == 1, "job changed after worker stopped")
+        self.record("post-worker display", state=row["job"]["state"], reopened=reopened,
+                    visible=marker.search(screen).group(), no_reprompt=True, jobs=1)
+
+    def goal_refresh(self, revision):
+        # A manual verdict is only a proposal. It need not attach evidence.
+        root = self.workspace / ".harw" / "goals" / "default"
+        history = root / "history.jsonl"
+        before = history.read_bytes()
+        goal = json.loads((root / f"rev-{revision}.json").read_bytes())
+        check(goal["id"] == "g-h23" and goal["status"] == "active" and goal["revision"] == revision,
+              "worker declared achievement or reported a stale Goal revision")
+
+        def show(status, rev):
+            self.tui.line("/goal show")
+            label = re.compile(rf"g-h23\s+\[?{status}\]?\s*\(Revision\s+{rev}\)", re.I)
+            text = self.wait("visible Goal " + status, label.search, 25)
+            self.record("Goal in original TUI", status=status, revision=rev,
+                        visible=label.search(text).group())
+
+        show("active", revision)
+        reader, self.tui = self.tui, None
+        try:
+            # Opening another reader is legal under the shared lock. A
+            # competing write must fail promptly without appending an event.
+            with (root / ".goal-store.lock").open("rb") as held:
+                fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                self.open()
+                self.tui.line("/goal achieve H23_LOCKED")
+                self.wait("Goal write contention", lambda s: re.search(
+                    r"Ziel geändert oder belegt|Goal (?:changed or busy|is locked)", s, re.I))
+                check(history.read_bytes() == before and not (root / f"rev-{revision+1}.json").exists(),
+                      "contended write changed Goal")
+                self.record("second TUI opened under shared lock", contended_write_rejected=True)
+            self.tui.line("/goal achieve H23_OWNER")
+            self.wait("explicit owner decision", lambda s: re.search(
+                rf"achieved\s*\(Revision\s+{revision+1}\)", s, re.I), 25)
+            self.exit()
+        finally:
+            if self.tui: self.tui.cleanup()
+            self.tui = reader
+        changed = history.read_bytes()
+        check(changed.startswith(before), "earlier Goal history changed")
+        event = json.loads(changed[len(before):])
+        check(event["revision"] == revision+1 and event["action"] ==
+              {"op": "set_status", "status": "achieved", "reason": "H23_OWNER"},
+              "missing or duplicated owner decision")
+        show("achieved", revision+1)
 
 
 def main():
