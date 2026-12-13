@@ -165,9 +165,9 @@ With `owner-placement-hub-onion`, an individual `[[owners]]` row can opt into `[
 
 The managed section takes `scope` (the `HubObserverScope` table), `client_scope` (the original Client `RouteScope` table), `client_genesis_onion`, `client_authority_public_key_hex`, `client_recipient_public_key_hex`, and `observer_public_key_hex`. These are public enrollment inputs from the independent provisioning authority. The Client recipient is the original Client device and remains distinct from the Status Hub.
 
-Specify `signed_checkpoint_file`, the absolute path to the owner-private JSON file containing `checkpoint` and the observer authority's `signature`. Specify `client_history_file`, the owner-private JSON export containing the entire signed Client chain from genesis. Genesis can omit the history file. Keep these files outside `retention_directory`. Specify existing private `runtime_directory` and `retention_directory`. Protect retention independently from the Hub's runtime and backups.
+Specify `signed_checkpoint_file`, the absolute path to the owner-private JSON file containing `checkpoint` and the observer authority's `signature`. Specify `client_history_file`, the owner-private JSON export containing the entire signed Client chain from genesis. The current fresh Owner proof requires an exact completed signed Client Commit at a generation greater than one. Commission from that verified generation with its full history. Keep these files outside `retention_directory`. Specify existing private `runtime_directory` and `retention_directory`. Protect retention independently from the Hub's runtime and backups.
 
-Set `provision_once = true` only in the commissioning invocation for one Owner. It verifies the selected signed checkpoint with `prior = null`, confirms the pinned Owner process at that exact current publication, installs the independent floor, and exits before mounting the Hub. Remove the flag for ordinary startup. Ordinary startup opens only a previously provisioned floor and refuses an absent, conflicting, or unverified file.
+Set `provision_once = true` only in the commissioning invocation for one Owner. It verifies the selected signed checkpoint with `prior = null`, confirms the pinned Owner process at the completed current publication, installs the independent floor, and exits before mounting the Hub. This commissioning checkpoint still requires the completed Client Commit. Remove the flag for ordinary startup. Ordinary startup opens only a previously provisioned floor and refuses an absent, conflicting, or unverified file.
 
 For a signed Client cutover, atomically replace the complete signed history and signed successor checkpoint files. Their contents must agree on the latest committed Client route. The next Hub incarnation verifies both histories, challenges the exact successor Owner, and advances the independent checkpoint from its exact predecessor before creating any prepared connections. The Hub monitors the identity of the signed files and shuts down cleanly with a failing exit on replacement so its service supervisor can restart it. Prepared handles belong to the previous incarnation. The persistent Hub Onion identity and separate Chat service are unaffected.
 
@@ -196,7 +196,12 @@ In an already open Onion chat, **Verify owner status** in chat settings
 runs the one read, not a background check, and does not change that
 chat's normal connection route. Old profiles need no change and do
 not show the action. Beta 70 displays both saved Onion addresses in the
-Android connection settings. The live device acceptance is still pending.
+Android connection settings. Static profiles can make the explicit read while
+the VPN owns the exact Chat route. Each peer is dialed in its own Owner
+Status circuit over the current protected Tor client. The read closes on
+VPN or network retirement and protected failures are returned to the caller.
+Managed Android Chat still requires a verified Owner proof alias for this read.
+The live device acceptance is still pending.
 
 The owner may set up to four distinct `[[report_assignments]]` rows in its
 private `owner-placement-hub.toml`: `tenant`, exact `session`, and nonzero

@@ -1,15 +1,28 @@
 # 01 — Integration ledger and release gate
 
-Status: local baseline reconciled. The first Linux compile gate passed for CLI with the Linux product profile, Node Listener, Session Daemon, Warden and Escalator, including managed terminal rollover and Internal Onion. Preserve the inherited [source closeout checklist](04-source-closeout.md) during verification. The branch includes #177 `6066f611` and selected #178 `cbb0dcce`. The local integration resolves exact #179 `bd234d17`. The PR targets `dev`.
+All three source heads are in the integration branch. The [source checklist](04-source-closeout.md) retains the acceptance work for each original PR. The delivery packages I0 and I1 in [chapter 20](20-unified-delivery-ledger.md) cover the inventory and the integrated baseline respectively.
 
 ## Wave I0 — Freeze and inventory
-- Fetch dev and each source branch in an authenticated worktree. Record full head SHA, merge bases, signing/provenance, exact source trees and test evidence. Check for advances before and after each integration wave; never silently substitute a newer source.
-- Compare complete trees from common ancestor 530c0bda9a365e1bcaef6aa211656a522ecd0c0f with git diff --name-status -M and git merge-tree --write-tree. API compare returns at most 300 files. Generate machine-readable full path ledger (source SHA, path, chosen behavior, reason, tests, owner, status).
-- Review the additional ancestry of feature/owner-mobile52; #179 is not merely 19 commits relative to dev. Include dependent features deliberately and account for removals/renames. Preserve source branch heads and releases.
-- Use the existing #180 branch in an isolated worktree. Merge `cbb0dcce` as a real parent, then start a true three-way merge of `bd234d17`. The full Git preview from the pinned snapshots found 185 conflicting paths, including 110 content and 75 add/add. Record the reviewed behavior for each resolved path and each security-sensitive auto-merge. Do not generate a synthetic merge with missing contents or force-push a source branch.
-- Divide source resolution into eight disjoint lanes: CLI and provider/operator workflows; protocol and WS codecs; Android/native client; Onion and session-remote transport; SDK and fleet APIs; DoD and deployment; hosted session/store/runtime authority; TUI, context and WorkDriver presentation. The integrator owns shared seams, node listener, terminal, both lockfiles, packaging and final validation. One integrator stages the work and runs the controlled builds. Link each lane to named requirements in [the checklist](04-source-closeout.md).
 
-## Wave I1 — Cross-cutting semantic conflicts (66 directly overlapping paths, not a conflict count)
+| Record | Pinned Git evidence |
+| --- | --- |
+| #177 → #178 | `6066f611e657aa2255490c3cec7cdcc481623427` is the base of #178 and an ancestor of its selected head `cbb0dcce7fddcccd93abc597c90fd3091d4b0d11`. |
+| #178 → #180 | `34724298d18628cbaa85d2e627b1c73c32a09836` joins `470ce177` and the selected #178 tip. |
+| #179 → #180 | `e4ad06eeac8dbc4e69afd581284c4ce5008eb200` joins `e56e29568b8061f046cb1df63a7d0faf78e4720c` and `bd234d170a3c954be53828e905aa33d5faa4134f`. The merge tree is `2c6a668b15f7388a7bd7508a1d3a98e199a78fbd`. |
+| Reviewed candidate | `0338a78e04f62c7a664e89dbddfad1776992de7a` has tree `52da5a1431d563ed9997b3acf44016e55ea7f972`. The #179 merge commit is unsigned. Keep the candidate's provenance and the signed, linear landing requirement distinct. |
+
+[The inventory](integration-paths.tsv) includes 1,059 unique paths across the three PR ranges and the full histories on both sides. The direct diffs cover 392, 178 and 156 paths, with 66 overlapping paths. The #179 base on `owner-mobile52` contributes a further comparison of 792 paths from the actual common ancestor `530c0bda`. These ranges overlap.
+
+Reproduce the inventory from the repository root with a complete Git object store.
+
+```sh
+python3 -IB docs/planning/pr180-persistent-uia/integration_paths.py --check
+```
+
+The check compares mode and object ID, both parents, merge base, complete ranges and the recorded three-way preview. The initial review column stays pinned to `3d5200d1`. Rebuilding this table for a later candidate would erase the distinction between the integration choice and subsequent repairs. See [the decision matrix](01a-merge-decisions.md) for all 110 content and 75 add/add conflicts, associated changes through `faa14273` and the remaining tests. Of these 185 paths, 33 retained the first parent, 47 the second, and 105 combine changes. The 67 clean automatic merges still need behavioral verification wherever authority, recovery or compatibility crosses modules.
+
+## Wave I1 — Cross-cutting behavior
+
 | Area | Paths / ownership | Required behavior |
 | --- | --- | --- |
 | Approval lifecycle | harw-protocol/src/approvals.rs, session_wire.rs; harw-session-host/src/{approvals,durable_approvals,host,fanout,tool_host}.rs; harw-session-driver/src/bridge.rs; harw-session-store/src/approval.rs; harw-session-ws/src/{codec,upgrade}.rs; harw-tool-plan/src/{ask_user,provider}.rs | Combine #177 restart interruption and exact parked-turn binding with #179 deadline rejection, structured questions, replay across independent chats. No duplicate approval, no resolving on behalf of actor, no resuming unrelated turn. Independent requests survive restart. |
@@ -19,9 +32,9 @@ Status: local baseline reconciled. The first Linux compile gate passed for CLI w
 | Android orchestration | MainActivity, HarwConnection, HarwConnectionService, WorkspaceScreen, SessionConversation, AndroidCloudFilesSources, ConnectionScreen, strings and revocation tests | Keep Beta73 UI/navigation and foreground service lifecycle; port transport capabilities without coupling Activity to service-owned attachments. Keep exact source generation in callbacks. |
 | Native / dependency graph | Cargo.lock; mobile/rust/Cargo.toml, Cargo.lock, src/{core,lib,projection,types}.rs, core/{route,cloud_files}.rs; harw-mobile-core/src/lib.rs | Resolve manifests before regenerating both lockfiles; validate actual feature matrix and generated UniFFI. No stale binary or reused bindings if ABI changes. |
 
-Review all non-overlapping changes too; these are merely the first hotspots. Compare against both parents, not just dev. Keep source commit signing intact; new integration commit must meet repo signing policy.
+Review non-overlapping changes against both parents. Preserve source commit signatures and follow the current signing policy for the landing.
 
-## Wave I2 — Baseline acceptance before new feature work
+## Wave I2 — Baseline acceptance
 
 | Integrated evidence | Exact scope |
 | --- | --- |
@@ -34,14 +47,26 @@ Review all non-overlapping changes too; these are merely the first hotspots. Com
 - Run targeted session-host/store/driver, WorkDriver lane/recovery, TUI PTY, plan dialog, protocol codec compatibility, SDK/remote reconnect, node-listener/rollover/Hub proof, DoD/terminal suites. Compare with existing source test evidence (not additive test counts).
 - Live: authenticated Tor dual publication, real signed Client cutover, independent Status Hub read and current publication fence, stale Hub must not stop chat, terminal receipt recovery on disposable VM with separate accounts and delegated cgroup v2, actual DoD VM authorization and rule readback.
 - Android: regenerate native library and UniFFI against integrated tree, debug/release ARM64, test local/remote multiwindow and approval replay on real Tor, app background/force-stop/rotation/reconnect, Android 9/10 credential handoff, current handset, stable update signature and migration from Beta73. Verify feed and artifact hash before controlled release; no deployment from this plan.
-- GitHub Actions billing lock is a blocker for required CI; local evidence can aid debugging but does not silently waive required gates.
+- Earlier branches reported a GitHub Actions billing lock. No workflow runs were returned for `0338a78e` on 2026-12-13. The cause for this revision is unconfirmed. Keep all required checks open until the service reports their results.
+
+### Static analysis on `0338a78e`
+
+The [PR quality gate](https://github.com/mm9942/Harwness/pull/180#issuecomment-7663663931) failed with security C and reliability C. This table maps the ten returned bug and vulnerability records to candidate repairs. The line numbers refer to the scanned revision. Each group still needs a fresh scan on the integrated candidate and review of remaining findings, including any issues outside those two types.
+
+| Reported rule and path | Sonar issue keys | Candidate change and regression |
+| --- | --- | --- |
+| `pythonsecurity:S8707` in `scripts/verify-owner-host.py` L71 and `scripts/provision-owner-profile.py` L120 | `AaJtAiO72JiwiDhID4zz`, `AaJtAiO22JiwiDhID4zv` | `faa14273` checks directory ownership and access on descriptor-relative reads. Test outside paths, symlink components and writable parents in [the owner fixtures](../../../scripts/tests/test_owner_profile_provision.py). |
+| `python:S2612` in `scripts/verify-owner-host.py` L136 | `AaJtAiO72JiwiDhID4zy` | `faa14273` stages the verified artifact for its owner only. Verify permissions, digest and rejected inputs with the same fixtures. |
+| `rust:S7493` in `harw-agent-runner/src/brokered_child.rs` L796 | `AaJtAiX92JiwiDhID40F` | `0989719f` awaits the private socket permission change before handing out a pin. Run `private_broker_is_restricted_before_accepting_the_owner_peer` under the Linux worker features. |
+| `kotlin:S899` in `CloudFileHandoff.kt` L81–82 and `ChatFileRequests.kt` L93 and L140 | `AaJsdHpzKfqhY_KdLdhy`, `AaJsdHpzKfqhY_KdLdhz`, `AaJsdHouKfqhY_KdLdhs`, `AaJsdHouKfqhY_KdLdhr` | `dcf7251a` revokes the transfer grant and retires the owned private copy. Exercise revoked, delayed and failed handoffs. |
+| `kotlin:S899` in `ChatFiles.kt` L164 and `ChatFilesTest.kt` L137 | `AaJsdHk0KfqhY_KdLdhJ`, `AaJsdHq3KfqhY_KdLdh8` | `dcf7251a` distinguishes absence from failed deletion and keeps failed cleanup pending. Run [ChatFilesTest](../../../mobile/android/app/src/test/kotlin/dev/harw/mobile/ChatFilesTest.kt) in both variants. |
 
 ## Wave I3 — PR structure
 Separate commits for integration, regression fixes, identity/entry policy, model config, observation, durable orchestration, mobile settings, mobile Inbox, tests. Keep each runnable. Include migration ledger with PR/source SHA, code/tests and status. Re-evaluate current heads before merge; if source PRs continue, explicitly incorporate their newer commits or document exclusion with owner approval. Do not mark ready, merge dev, close PRs, publish OTA, or restart live services until actual acceptance and operator review.
 
 The multi-parent integration ref preserves exact source ancestry for review. GitHub accepted updates to that candidate under its configured exception. The `dev` landing requires the normal signed, linear review path. If the approved method is a squash or an equivalent linear transfer, record and verify the source SHA and accepted integrated-tree mapping to `dev`, and rerun required exact-head gates before retiring the original PRs.
 
-## First personal UIA implementation
+## Earlier Personal UIA evidence
 
 - Rust tests passed for the UIA wire vocabulary, memory routing, persona schema, durable trigger persistence and exact-approved Intent Cycle handoff. The handoff leaves execution and durability to the existing JobStore and worker.
 - The Web typecheck, production build and 148 tests passed with Next 16.5.1, TypeScript 7.0.2 and Vitest 5.1.2. The personal assistant entry shows the absence of an authorized selection. Its authenticated backend remains a separate integration gate.
