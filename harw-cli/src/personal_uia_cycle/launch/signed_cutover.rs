@@ -169,9 +169,12 @@ impl<'a> Cutover<'a> {
                     Some(&host.node.identity.node_id),
                 );
                 predecessor.create(CreateParams::default()).await?;
+                let opening = Deadline::now();
                 let activity = client.connect_assistant_activity(deadline, &cancel).await
                     .map_err(|error| format!("initial activity on the predecessor: {error}"))?;
-                routes.stage(&client, &cancel, deadline).await
+                routes
+                    .stage(&client, &cancel, opening, deadline)
+                    .await
                     .map_err(|error| format!("stage the signed Client candidate: {error}"))?;
                 Ok::<_, Box<dyn std::error::Error>>((predecessor, activity))
             })
@@ -248,7 +251,7 @@ impl<'a> Cutover<'a> {
             return Err("cycle cutover timed out before commit".into());
         }
         let routes = self.server.routes()?;
-        let (activity, successor) = runtime.block_on(async {
+        let successor = runtime.block_on(async {
             timeout_at(deadline, async {
                 let activity = routes
                     .commit_and_open_activity(&self.client, &self.cancel, deadline)
@@ -274,12 +277,18 @@ impl<'a> Cutover<'a> {
                     activity.coordinator_epoch(),
                     self.activity.coordinator_epoch()
                 );
-                let successor = activity.job_status(selector.clone(), &self.cancel).await?;
+                // Discard the retired visit before resuming observation. Only
+                // the admitted selector and its last observation cross the gap.
+                drop(std::mem::replace(&mut self.activity, activity));
+                let successor = self
+                    .activity
+                    .job_status(selector.clone(), &self.cancel)
+                    .await?;
                 assert!(successor.follows(&previous));
                 assert!(successor.job_revision >= before.revision);
                 assert_eq!(successor.state, AssistantJobState::Running);
                 assert!(successor.result.is_none());
-                Ok::<_, Box<dyn std::error::Error>>((activity, successor))
+                Ok::<_, Box<dyn std::error::Error>>(successor)
             })
             .await?
         })?;
@@ -292,7 +301,6 @@ impl<'a> Cutover<'a> {
         if Deadline::now() >= deadline {
             return Err("cycle cutover exceeded its live claim budget".into());
         }
-        self.activity = activity;
         self.observed = Some(Observation {
             selector,
             original: original.clone(),

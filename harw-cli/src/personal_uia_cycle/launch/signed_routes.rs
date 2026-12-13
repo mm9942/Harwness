@@ -203,13 +203,27 @@ impl SignedRoutes {
         &mut self,
         client: &MountedRollover,
         cancel: &ConnectCancellation,
+        opening: Instant,
         deadline: Instant,
     ) -> TestResult {
         let published = self.published.as_ref().ok_or("missing cycle publishers")?;
+        // The first managed activity open already synchronizes and can deliver
+        // the authenticated candidate proof. Bound its age by the entire open,
+        // keeping half the freshness window for CLI admission and the first RPCs.
+        // The journal still checks the exact timestamp at stage and commit.
+        let mut initial = published.probe.staged().filter(|_| {
+            opening.elapsed() < Duration::from_millis(STAGE_FRESHNESS_MS / 2)
+        });
         loop {
-            let status = client.synchronize_before(deadline, cancel).await?;
+            let (status, proof) = match initial.take() {
+                Some(proof) => (client.status().await?, Some(proof)),
+                None => {
+                    let status = client.synchronize_before(deadline, cancel).await?;
+                    (status, published.probe.staged())
+                }
+            };
             assert_eq!(status.active_generation, LocatorGeneration::FIRST);
-            if let Some(proof) = published.probe.staged() {
+            if let Some(proof) = proof {
                 assert_eq!(status.phase, RolloverPhase::Staged);
                 let journal = &mut self.controller.journal;
                 let revision = journal.current()?.revision;
