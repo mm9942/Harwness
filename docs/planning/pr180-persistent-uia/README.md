@@ -63,14 +63,15 @@ The selected #178 tip contains exact #177 and entered #180 in signed merge `3472
 
 ## Implementation ledger
 
-Start integrated acceptance with the [working assistant walkthrough](v0-walkthrough.md). The [29 acceptance cases](20a-acceptance.md) distinguish source, fixtures and actual delivery on one revision. Use the [isolated VM procedure](vm-walkthrough.md) for AC-18–23.
+Start integrated acceptance with the [working assistant walkthrough](v0-walkthrough.md). The [29 acceptance cases](20a-acceptance.md) distinguish source, fixtures and actual delivery on one revision. Use the [isolated VM procedure](vm-walkthrough.md) for AC-18–23 and the [physical Android walkthrough](android-walkthrough.md) for the signed upgrade, local chat and two-device checks.
 - [x] Retrieve PR metadata, compare ancestry, retrieve full PR path lists, inspect exact latest commit diffs and targeted source contracts.
 - [x] Start integration branch at pinned #178 HEAD (includes #177).
 - [x] Add source closeout criteria and record the full merge preview.
 - [x] Record the persistent UIA and Android monitoring designs in their own plan documents.
 - [x] Integrate #179 with both parents retained and map all 185 conflicts in [the decisions](01a-merge-decisions.md) and [the path inventory](integration-paths.tsv).
 - [x] Record the initial Linux and ARM64 compile results and distinguish source-branch runs from integrated runs.
-- [ ] Verify the integrated baseline and review the remaining automatically merged behavior, migrations, quality gate and signing requirements.
+- [x] Compare every automatically merged path against both parents and trace high-risk changes through the [source review](01-integration.md#automatic-merge-review).
+- [ ] Verify the integrated behavior, migrations, quality gate and signing requirements on the final candidate.
 - [ ] Complete the working personal UIA milestone on the actual gateway, model route and second client. Keep bounded status observation distinct from delegation, approvals and provider disclosure.
 - [ ] Close each subsequent package in [the delivery ledger](20-unified-delivery-ledger.md) or record an explicit owner decision.
 - [ ] Independent review, exact merged-tree CI, upgrade/migration/release acceptance; only then ready-to-merge into dev.

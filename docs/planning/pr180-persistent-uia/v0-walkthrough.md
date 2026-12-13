@@ -224,15 +224,16 @@ cargo test --locked --offline -p harw-cli --lib --features onion detached_person
 env -u HARW_PROFILE cargo test --locked --offline -p harw-cli --lib --features onion personal_recall_rechecks_the_exact_fact_before_model_dispatch_without_tor
 ```
 
-These fixtures cover the exact admission ledger, one-use worker ticket and loopback provider bytes. The first worker fixture substitutes a launch function. For an actual detached process, set `HARW_BIN` to the absolute path of the matching Linux CLI built with `onion`. The two ignored Onion fixtures use temporary real Tor publishers and require Tor reachability even when Cargo resolves dependencies offline.
+These fixtures cover the exact admission ledger, one-use worker ticket and loopback provider bytes. The first worker fixture substitutes a launch function. For an actual detached process, set `HARW_BIN` to the absolute path of the matching Linux CLI built with `onion`. The three ignored Onion fixtures use temporary real Tor publishers and require Tor reachability even when Cargo resolves dependencies offline.
 
 ```bash
 HARW_DETACHED_TEST_BIN="$HARW_BIN" cargo test --locked --offline -p harw-cli --lib --features onion real_detached_cli_survives_submit_process_exit -- --ignored
 HARW_DETACHED_TEST_BIN="$HARW_BIN" cargo test --locked --offline -p harw-cli --lib --features onion real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_restart -- --ignored
+HARW_DETACHED_TEST_BIN="$HARW_BIN" cargo test --locked --offline -p harw-cli --lib --features onion real_goal_worker_continues_through_parallel_personal_onion_chat -- --ignored --test-threads=1
 env -u HARW_PROFILE cargo test --locked --offline -p harw-cli --lib --features onion live_onion_personal_submit_only_discloses_the_exact_approved_recall -- --ignored
 ```
 
-Record whether each filter executed a test. Treat the cases as source fixtures until the exact run is recorded. Physical Android behavior requires the handset exercise.
+Record whether each filter executed a test. Treat the cases as source fixtures until the exact run is recorded. Physical Android behavior requires the [handset exercise](android-walkthrough.md).
 
 For a separately approved Plan or Goal job, follow [WorkDriver observation](../../design/personal-uia-workdriver-observation.md). Its reference and status method are scoped to that admission.
 
