@@ -1,18 +1,18 @@
 # Beta 74 physical Android walkthrough
 
-Candidate `7f965f91bc8eb7be2c541e283e7bad09bcd03a39`, `dev.harw.mobile`, version `0.4.20-beta.13` (`versionCode 74`). Use the corresponding staged server build for host-dependent checks and record its full SHA separately. All rows below require a physical handset and are open until observed on this signed candidate. See the [acceptance matrix](20a-acceptance.md) and [existing Android evidence](04c-dod-android-evidence.md).
+Published Beta `7f965f91bc8eb7be2c541e283e7bad09bcd03a39`, `dev.harw.mobile`, version `0.4.20-beta.13` (`versionCode 74`). Use the corresponding staged server build for host-dependent checks and record its full SHA separately. All rows below require a physical handset and are open until observed on this signed candidate. See the [acceptance matrix](20a-acceptance.md) and [existing Android evidence](04c-dod-android-evidence.md).
 
 Use a disposable workspace, an enrolled Android handset and a separately authorized second device. Use only synthetic prompts and files. Pause all screen capture before entering credentials or opening imported references. Keep API keys, profiles, full Onion addresses, PINs, reference files and raw chat or notification data out of shared artifacts. Record redacted handset model, Android version, network, both build IDs, APK SHA-256, certificate fingerprint, UTC time and a pass/fail/unrun outcome per row.
 
 ## 1. Verify the signed artifact and in-app update
 
-Run the preflight from the clean **candidate** release checkout with the matching generated release artifacts and a private copy of the retained **pre-publication** Stable and Beta APKs/manifests. The generated bridge, native library, APK provenance and predecessor signer chain must agree.
+Compare the signed APK with the [recorded release digest, package and signing certificate](04c-dod-android-evidence.md#signed-beta-74-and-ota-delivery). Run the preflight from the clean **candidate** release checkout with the matching generated release artifacts and a private copy of the retained **pre-publication** Stable and Beta APKs/manifests. The generated bridge, native library, APK provenance and predecessor signer chain must agree.
 
 ```sh
 python3 mobile/scripts/verify-ota-release.py --apk "$APK" --commit 7f965f91bc8eb7be2c541e283e7bad09bcd03a39 --ota-root "$OTA_BEFORE_74"
 ```
 
-On separate handset runs, start from the retained Stable and Beta 73 builds with a saved staging profile, local conversation, credential and PIN configured. Choose **Beta** under **Update-Kanal** in app settings, check for the release and install through the in-app offer. At equal installed/feed codes, switching channel alone should provide no install offer. Once the higher Beta 74 feed is available, both older builds should receive 74. Verify that Stable still advertises its intended artifact, Beta serves the preflight digest, and the upgrade preserves profiles, transcript and PIN/key access. Record which predecessor was used. [Release checks](04c-dod-android-evidence.md#beta-74-and-inherited-android-device-acceptance).
+On separate handset runs, start from the retained Stable and Beta 73 builds with a saved staging profile, local conversation, credential and PIN configured. Choose **Beta** under **Update-Kanal** in app settings, check for the release and install through the in-app offer. At equal installed/feed codes, switching channel alone should provide no install offer. While the Beta feed advertises 74, both older builds should offer 74. Observe the automatic offer on the main screen before attempting the manual check in **App-Updates**. Test **Später** separately. Dismissing an offer for 24 hours should still allow an explicit check. Installation needs user confirmation. Verify that Stable still advertises its intended artifact, Beta serves the preflight digest, and the upgrade preserves profiles, transcript and PIN/key access. Record which predecessor was used. [Release checks](04c-dod-android-evidence.md#beta-74-and-inherited-android-device-acceptance).
 
 ## 2. First on-device chat with xAI direct Grok 4.6
 
