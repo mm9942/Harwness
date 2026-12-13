@@ -11,6 +11,7 @@
     <string name="chat_reply_interrupted">Die Antwort wurde unterbrochen.</string>
     <string name="chat_reply_reload">Antwort nachladen</string>
     <string name="chat_reply_retry">Erneut versuchen</string>
+    <string name="chat_reply_choose_model">Modell wählen</string>
     <string name="chat_reply_stop">Antwort stoppen</string>
     <string name="chat_reply_waiting_stop">Stoppen ist gerade nicht verfügbar</string>
 </resources>

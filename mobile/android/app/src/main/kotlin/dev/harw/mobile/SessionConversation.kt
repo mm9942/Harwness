@@ -90,6 +90,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -991,9 +992,13 @@ internal fun SessionConversation(
                 val retry: (() -> Unit)? = if (interruptedReply && rewindAvailable && retryPrompt != null) {
                     { resend(retryPrompt.id, null) }
                 } else null
+                val pickers = archiveMenu.quickPickers
+                val chooseModel = localReplyFailed && !replyRunning && !sendPending && view?.error == null &&
+                    showQuickPickers && pickers.model.enabled
                 ChatErrorNotice(
                     window.chatNotices, listOf(connection, state.profile, sessionId, failureId, it),
                     message = it, onRetry = retry, persistent = state.local,
+                    onChooseModel = if (chooseModel) pickers::openModel else null,
                 )
             }
             val versionsUi = VersionsUi(
@@ -1523,6 +1528,7 @@ private fun ChatErrorNotice(
     message: String,
     onRetry: (() -> Unit)? = null,
     persistent: Boolean = false,
+    onChooseModel: (() -> Unit)? = null,
 ) {
     LaunchedEffect(ledger, key, persistent) {
         ledger.show(key, persistent)?.let { deadline ->
@@ -1543,6 +1549,11 @@ private fun ChatErrorNotice(
         }
         IconButton(onClick = { ledger.dismiss(key) }) {
             Icon(Icons.Outlined.Close, contentDescription = "Fehlermeldung schließen", Modifier.size(18.dp))
+        }
+    }
+    if (onChooseModel != null) {
+        TextButton(onClick = onChooseModel, modifier = Modifier.padding(horizontal = 10.dp)) {
+            Text(stringResource(R.string.chat_reply_choose_model))
         }
     }
 }
@@ -3053,24 +3064,28 @@ internal fun LocalModelSheet(
         }.getOrNull()
     }
     val projectorDownload by ModelDownloads.state.collectAsState()
-    val options by produceState<List<Option>?>(null, provider, reload) {
-        val chosen = provider
-        value = if (chosen == null) null else withContext(Dispatchers.IO) {
-            try {
-                if (chosen == localId) {
-                    ModelManager(ModelStore(context.applicationContext)).local()
-                        .filter { it.state == ModelFileState.COMPLETE }
-                        .map { Option(it.id, it.label.ifBlank { it.id }) }
-                } else {
-                    ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
-                        val default = store.routes().firstOrNull { it.id == chosen }?.defaultModel.orEmpty()
-                        (store.routeModels(chosen) + listOfNotNull(default.takeIf { it.isNotBlank() }))
-                            .distinct().map { Option(it, it) }
+    val options by key(provider, reload) {
+        produceState<List<Option>?>(null) {
+            val chosen = provider
+            value = if (chosen == null) null else withContext(Dispatchers.IO) {
+                try {
+                    if (chosen == localId) {
+                        ModelManager(ModelStore(context.applicationContext)).local()
+                            .filter { it.state == ModelFileState.COMPLETE }
+                            .map { Option(it.id, it.label.ifBlank { it.id }) }
+                    } else {
+                        ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
+                            val default = store.routes().firstOrNull { it.id == chosen }?.defaultModel.orEmpty()
+                            (store.routeModels(chosen) + listOfNotNull(default.takeIf { it.isNotBlank() }))
+                                .distinct().map { Option(it, it) }
+                        }
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = e.message ?: "Modelle konnten nicht gelesen werden"
+                    emptyList()
                 }
-            } catch (e: Exception) {
-                error = e.message ?: "Modelle konnten nicht gelesen werden"
-                emptyList()
             }
         }
     }

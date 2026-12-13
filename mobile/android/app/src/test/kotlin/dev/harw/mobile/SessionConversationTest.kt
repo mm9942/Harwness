@@ -62,6 +62,21 @@ class SessionConversationTest {
     }
 
     @Test
+    fun failedReplyCanOpenTheScopedModelPickerOnlyWhileItIsAvailable() {
+        val pickers = ChatQuickPickers()
+        var modelOpened = 0
+        var agentOpened = 0
+        pickers.publish(ChatQuickChoice(enabled = true), ChatQuickChoice(enabled = true),
+            onAgent = { agentOpened++ }, onModel = { modelOpened++ })
+        pickers.openModel()
+        pickers.publish(ChatQuickChoice(), ChatQuickChoice(),
+            onAgent = { agentOpened++ }, onModel = { modelOpened++ })
+        pickers.openModel()
+        assertEquals(1, modelOpened)
+        assertEquals(0, agentOpened)
+    }
+
+    @Test
     fun incompleteMarkerRecognizesOnlySpecificFailure() {
         assertTrue(isIncompleteResponseNotice("Antwort unvollständig: Das Ausgabe- oder Kontextlimit wurde erreicht."))
         assertTrue(isIncompleteResponseNotice("model output was truncated"))
