@@ -51,6 +51,8 @@
 mod adapter;
 mod approval;
 #[cfg(feature = "onion")]
+mod assistant_history;
+#[cfg(feature = "onion")]
 mod assistant_presentation;
 mod builder;
 #[cfg(feature = "cloud-files")]
@@ -110,6 +112,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub use approval::{
     AUTO_DENY_REASON, ApprovalHandler, ApprovalPolicy, ApprovalRequest, AutoDeny, Decision,
     FnApproval, approval_fn,
+};
+#[cfg(feature = "onion")]
+pub use assistant_history::{
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryReader,
+    AssistantHistoryRole, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
 };
 #[cfg(feature = "onion")]
 pub use assistant_presentation::AssistantPresentationClient;

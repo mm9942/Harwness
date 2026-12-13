@@ -9,7 +9,7 @@ use harw_session_remote::{
 };
 
 use crate::{
-    AssistantInstanceRef, AssistantPresentationSnapshot, ConnectionProfile, NodeContext,
+    AssistantHistoryReader, AssistantInstanceRef, AssistantPresentationSnapshot, ConnectionProfile, NodeContext,
     PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind, RemoteConnectError,
     RemoteConnectErrorKind, SdkError,
 };
@@ -60,15 +60,7 @@ impl AssistantPresentationClient {
         expected: &AssistantInstanceRef,
         cancellation: &ConnectCancellation,
     ) -> crate::Result<AssistantPresentationConnection> {
-        expected.validate().map_err(|_| {
-            SdkError::invalid("assistant", "invalid selected Assistant reference")
-        })?;
-        if expected.coordinator.node.as_str() != self.profile.node_id()
-            || node_key_fingerprint(self.profile.public_key())
-                != Some(expected.coordinator.key_fingerprint)
-        {
-            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied));
-        }
+        self.validate_target(expected)?;
         match &self.managed {
             Some(owner) => {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
@@ -83,6 +75,52 @@ impl AssistantPresentationClient {
                     .map_err(RemoteConnectError::from_remote)
             }
         }
+    }
+
+    fn validate_target(&self, expected: &AssistantInstanceRef) -> crate::Result<()> {
+        expected.validate().map_err(|_| {
+            SdkError::invalid("assistant", "invalid selected Assistant reference")
+        })?;
+        if expected.coordinator.node.as_str() != self.profile.node_id()
+            || node_key_fingerprint(self.profile.public_key())
+                != Some(expected.coordinator.key_fingerprint)
+        {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied));
+        }
+        Ok(())
+    }
+
+    /// Open a separate history connection for the already selected instance.
+    /// Each page is independently authorized by the coordinator. The reader
+    /// borrows the selection without changing its presentation or revision.
+    pub async fn open_history<'selection>(
+        &self,
+        selection: &'selection PersonalUiaSelection,
+    ) -> crate::Result<AssistantHistoryReader<'selection>> {
+        let selected = selection.presentation().ok_or_else(|| {
+            SdkError::invalid("assistant", "no selected Assistant")
+        })?;
+        self.validate_target(&selected.instance)?;
+        let cancellation = ConnectCancellation::new();
+        let stop = cancellation.clone().drop_guard();
+        let channel = match &self.managed {
+            Some(owner) => {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+                Box::pin(owner.connect_assistant_history(deadline, &cancellation))
+                    .await
+                    .map_err(SdkError::from_rollover)?
+            }
+            None => {
+                let connector = self.context.onion_connector().await?;
+                Box::pin(connector.connect_assistant_history(&self.profile.0, &cancellation))
+                    .await
+                    .map_err(RemoteConnectError::from_remote)?
+            }
+        };
+        if channel.coordinator_epoch() != selected.instance.coordinator.epoch.get() {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
+        }
+        Ok(AssistantHistoryReader::new(channel, selected, stop.disarm()))
     }
 
     /// Refresh the current selection and apply its existing revision rules.

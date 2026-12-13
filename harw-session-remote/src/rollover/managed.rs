@@ -598,13 +598,34 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<crate::AssistantPresentationConnection> {
+        self.connect_assistant(crate::assistant_presentation::connect_options(), deadline, cancellation).await
+    }
+
+    /// Connect the independently negotiated history lane with a unique visit on
+    /// the current signed and verified Client publication.
+    pub async fn connect_assistant_history(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantHistoryConnection> {
+        self.connect_assistant(crate::assistant_history::connect_options(), deadline, cancellation)
+            .await
+            .map(crate::AssistantHistoryConnection::new)
+    }
+
+    async fn connect_assistant(
+        self: &Arc<Self>,
+        options: ConnectOptions,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantPresentationConnection> {
         self.synchronize_channel_before(deadline, cancellation).await?;
         let purpose = harw_types::SessionId::new();
         let mut lease = None;
         let connection = self.acquire_visit(
             ClientChannel::Assistant,
             purpose.as_str().as_bytes(),
-            crate::assistant_presentation::connect_options(),
+            options,
             deadline,
             cancellation,
             &mut lease,

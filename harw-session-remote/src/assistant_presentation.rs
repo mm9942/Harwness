@@ -14,6 +14,7 @@ use harw_protocol::methods::METHOD_ASSISTANT_PRESENTATION;
 use harw_protocol::session_wire::{ClientCaps, HelloAck};
 use harw_protocol::uia::{AssistantCapability, AssistantInstanceRef, AssistantPresentationSnapshot};
 use harw_types::NodeId;
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{ConnectCancellation, ConnectOptions, RemoteConnection, conn::Effect};
 
@@ -72,6 +73,31 @@ impl AssistantPresentationConnection {
         expected: &AssistantInstanceRef,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantPresentationSnapshot, PortError> {
+        let query = AssistantPresentationRequest {
+            instance_id: expected.key.instance_id.clone(),
+        };
+        let snapshot = self.call_assistant(
+            expected,
+            METHOD_ASSISTANT_PRESENTATION,
+            &query,
+            cancellation,
+        ).await?;
+        validate_reply(expected, &snapshot)?;
+        self.require_live()?;
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn call_assistant<Q, R>(
+        &self,
+        expected: &AssistantInstanceRef,
+        method: &'static str,
+        query: &Q,
+        cancellation: &ConnectCancellation,
+    ) -> Result<R, PortError>
+    where
+        Q: Serialize,
+        R: DeserializeOwned,
+    {
         require_target(
             expected,
             &self.node,
@@ -79,28 +105,22 @@ impl AssistantPresentationConnection {
             self.connection.hello_ack().host_epoch,
         )?;
         self.require_live()?;
-        let query = AssistantPresentationRequest {
-            instance_id: expected.key.instance_id.clone(),
-        };
-        let read = self.connection.call(METHOD_ASSISTANT_PRESENTATION, &query, Effect::None);
+        let read = self.connection.call(method, query, Effect::None);
         let response = tokio::select! {
             biased;
-            () = cancellation.cancelled() => return Err(PortError::Transport("Assistant presentation cancelled".into())),
+            () = cancellation.cancelled() => return Err(PortError::Transport("Assistant read cancelled".into())),
             result = tokio::time::timeout(READ_TIMEOUT, read) => {
-                result.map_err(|_| PortError::Transport("Assistant presentation timed out".into()))?
+                result.map_err(|_| PortError::Transport("Assistant read timed out".into()))?
             }
         };
         self.require_live()?;
-        let snapshot = response?;
-        validate_reply(expected, &snapshot)?;
-        self.require_live()?;
         if cancellation.is_cancelled() {
-            return Err(PortError::Transport("Assistant presentation cancelled".into()));
+            return Err(PortError::Transport("Assistant read cancelled".into()));
         }
-        Ok(snapshot)
+        response
     }
 
-    fn require_live(&self) -> Result<(), PortError> {
+    pub(crate) fn require_live(&self) -> Result<(), PortError> {
         let live = self.connection.require_live();
         if self.connection.peer_revoked() {
             return Err(PortError::Revoked);
@@ -142,21 +162,33 @@ impl Drop for AssistantPresentationConnection {
 }
 
 pub(crate) fn connect_options() -> ConnectOptions {
-    let mut options = ConnectOptions::new("Harwness Assistant presentation");
+    read_connect_options(
+        "Harwness Assistant presentation",
+        ASSISTANT_PRESENTATION_FEATURE,
+        MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+    )
+}
+
+pub(crate) fn read_connect_options(
+    label: &'static str,
+    feature: &'static str,
+    message_bytes: usize,
+) -> ConnectOptions {
+    let mut options = ConnectOptions::new(label);
     options.requested_caps = Some(ClientCaps::OBSERVE);
-    options.features = vec![ASSISTANT_PRESENTATION_FEATURE.into()];
-    options.limits.max_message_bytes = MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
-    options.limits.max_frame_bytes = MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+    options.features = vec![feature.into()];
+    options.limits.max_message_bytes = message_bytes;
+    options.limits.max_frame_bytes = message_bytes;
     options.limits.hello_timeout = Duration::from_secs(30);
     options.limits.max_in_flight = 1;
     options
 }
 
-pub(crate) fn negotiated(ack: &HelloAck) -> bool {
+pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     ack.host_epoch != 0
         && ack.granted == ClientCaps::OBSERVE
         && ack.features.len() == 1
-        && ack.features[0] == ASSISTANT_PRESENTATION_FEATURE
+        && ack.features == offered.features
 }
 
 fn require_target(
@@ -265,7 +297,7 @@ mod tests {
                 host_epoch: 2,
                 granted: ClientCaps::OBSERVE,
             };
-            assert!(negotiated(&ack));
+            assert!(negotiated(&ack, &connect_options()));
             let reply = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "ack")?);
             server.send(encode_response(&reply).map_err(|_| "encode hello ack")?)
                 .await.map_err(|_| "send hello ack")?;

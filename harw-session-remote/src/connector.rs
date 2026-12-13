@@ -50,7 +50,10 @@ use crate::{ConnectOptions, ConnectionProfile, NodeEndpoint, RemoteConnection};
 #[cfg(feature = "onion")]
 use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
 #[cfg(feature = "onion-files")]
-use crate::{AssistantPresentationConnection, assistant_presentation};
+use crate::{
+    AssistantHistoryConnection, AssistantPresentationConnection, assistant_history,
+    assistant_presentation,
+};
 
 /// Cancellation of an individual connect attempt. Clones cancel each other.
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
@@ -475,6 +478,26 @@ impl OnionConnector {
         profile: &ConnectionProfile,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantPresentationConnection, ConnectFailure> {
+        self.connect_assistant(profile, assistant_presentation::connect_options(), cancellation).await
+    }
+
+    /// Connect to the exact pinned Client Onion on its independent history lane.
+    pub async fn connect_assistant_history(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantHistoryConnection, ConnectFailure> {
+        self.connect_assistant(profile, assistant_history::connect_options(), cancellation)
+            .await
+            .map(AssistantHistoryConnection::new)
+    }
+
+    async fn connect_assistant(
+        &self,
+        profile: &ConnectionProfile,
+        options: ConnectOptions,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantPresentationConnection, ConnectFailure> {
         let peer = self.node.profile_peer(profile)?;
         let node = peer.node.clone();
         let fingerprint = peer.fingerprint.ok_or_else(missing_route)?;
@@ -484,7 +507,7 @@ impl OnionConnector {
             peer,
             OnionPurpose::Assistant,
             LocatorGeneration::FIRST,
-            assistant_presentation::connect_options(),
+            options,
             cancellation,
         ).await?;
         Ok(AssistantPresentationConnection::new(connection, node, fingerprint))
@@ -1070,6 +1093,42 @@ pub async fn connect_assistant_presentation_over(
     cancellation: &ConnectCancellation,
     lifetime: crate::ChannelLiveness,
 ) -> Result<AssistantPresentationConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream, target, local, verifier, assistant_presentation::connect_options(),
+        transport, cancellation, lifetime,
+    ).await
+}
+
+/// Authenticate an already-dialed sealed Client Onion Assistant stream and
+/// negotiate only the selected history capability.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_history_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantHistoryConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream, target, local, verifier, assistant_history::connect_options(),
+        transport, cancellation, lifetime,
+    ).await.map(AssistantHistoryConnection::new)
+}
+
+#[cfg(feature = "onion-files")]
+#[allow(clippy::too_many_arguments)]
+async fn connect_assistant_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    options: ConnectOptions,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantPresentationConnection, ConnectFailure> {
     let node = target.node.clone();
     let fingerprint = target.key_fingerprint;
     let locator = stream.locator().clone();
@@ -1080,7 +1139,7 @@ pub async fn connect_assistant_presentation_over(
         target,
         local,
         verifier,
-        assistant_presentation::connect_options(),
+        options,
         transport,
         cancellation,
         lifetime,
@@ -1257,7 +1316,7 @@ async fn finish(
     }
     #[cfg(feature = "onion-files")]
     if channel == ClientChannel::Assistant
-        && !assistant_presentation::negotiated(connection.hello_ack())
+        && !assistant_presentation::negotiated(connection.hello_ack(), options)
     {
         connection.abort_transport();
         return Err(ConnectFailure::new(
