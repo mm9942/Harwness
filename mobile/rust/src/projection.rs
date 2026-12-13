@@ -966,7 +966,12 @@ impl SessionState {
         has_payload: bool,
     ) -> Result<ApprovalResponseAttempt, MobileError> {
         self.require_live()?;
-        if !self.can_approve() {
+        if !self.can_approve()
+            || self
+                .approvals
+                .get(id)
+                .is_some_and(|request| !mobile_review_allows(request, decision))
+        {
             return Err(MobileError::Denied {
                 detail: "This device is not allowed to resolve approvals".into(),
             });
@@ -993,6 +998,7 @@ impl SessionState {
         }
         if self.can_approve() && self.approvals.get(id).is_some_and(|request| {
             allows_response(request, decision, has_payload, jiff::Timestamp::now())
+                && mobile_review_allows(request, decision)
         }) && !self.approvals.is_deciding(id) {
             return Ok(self.approval_visit.clone());
         }
@@ -1036,6 +1042,11 @@ impl SessionState {
         request: &ApprovalRequestIdentity,
     ) {
         if self.closed || self.attached_session.as_ref() != Some(session) {
+            return;
+        }
+        // The caller has already released its own attempt. A newer decision
+        // on a reattached visit owns its own acknowledgement and refresh.
+        if self.approvals.is_deciding(request.id()) {
             return;
         }
         match self.approvals.get(request.id()) {
@@ -1205,9 +1216,21 @@ fn project_entry(entry: &harw_mobile_core::Entry) -> TranscriptEntry {
     }
 }
 
-fn project_approval(request: &ApprovalRequest) -> MobileApproval {
-    let question_arguments = request.kind.question_arguments();
-    let questions = question_arguments
+struct ApprovalPreview {
+    details: Option<String>,
+    questions: Vec<MobileApprovalQuestion>,
+    complete: bool,
+}
+
+// Preserve the exact request for identity and replay. A missing form or
+// cut-off preview may only be rejected, and only if the host offers it.
+fn mobile_review_allows(request: &ApprovalRequest, decision: ReviewDecision) -> bool {
+    decision == ReviewDecision::Rejected || approval_preview(&request.kind).complete
+}
+
+fn approval_preview(kind: &harw_protocol::ApprovalKind) -> ApprovalPreview {
+    let questions = kind
+        .question_arguments()
         .and_then(|arguments| arguments.get("questions"))
         .and_then(serde_json::Value::as_array)
         .filter(|questions| (1..=4).contains(&questions.len()))
@@ -1218,9 +1241,27 @@ fn project_approval(request: &ApprovalRequest) -> MobileApproval {
             }).collect::<Option<Vec<_>>>()
         })
         .unwrap_or_default();
+    let (details, complete) = if kind.question_arguments().is_some() {
+        (None, !questions.is_empty())
+    } else {
+        approval_details(kind).map_or((None, false), |(text, complete)| (Some(text), complete))
+    };
+    ApprovalPreview {
+        details,
+        questions,
+        complete,
+    }
+}
+
+fn project_approval(request: &ApprovalRequest) -> MobileApproval {
+    let ApprovalPreview {
+        details,
+        questions,
+        complete,
+    } = approval_preview(&request.kind);
     MobileApproval {
-        is_question: question_arguments.is_some(),
-        details: approval_details(&request.kind),
+        is_question: request.kind.question_arguments().is_some(),
+        details,
         questions,
         id: request.id.to_string(),
         summary: request.summary.clone(),
@@ -1235,17 +1276,16 @@ fn project_approval(request: &ApprovalRequest) -> MobileApproval {
         decisions: request
             .decisions
             .iter()
-            .map(|decision| (*decision).into())
+            .copied()
+            .filter(|decision| complete || *decision == ReviewDecision::Rejected)
+            .map(Into::into)
             .collect(),
     }
 }
 
-fn approval_details(kind: &harw_protocol::ApprovalKind) -> Option<String> {
+fn approval_details(kind: &harw_protocol::ApprovalKind) -> Option<(String, bool)> {
     use harw_protocol::ApprovalKind;
     const MAX_DETAILS_CHARS: usize = 8_000;
-    if kind.question_arguments().is_some() {
-        return None;
-    }
     let details = match kind {
         ApprovalKind::DynamicTool { arguments, .. } => serde_json::to_string_pretty(arguments).ok()?,
         ApprovalKind::Exec { command, cwd, reasoning, .. } => {
@@ -1259,10 +1299,11 @@ fn approval_details(kind: &harw_protocol::ApprovalKind) -> Option<String> {
     };
     let mut chars = details.chars();
     let mut visible: String = chars.by_ref().take(MAX_DETAILS_CHARS).collect();
-    if chars.next().is_some() {
+    let complete = chars.next().is_none();
+    if !complete {
         visible.push_str("\n…");
     }
-    Some(visible)
+    Some((visible, complete))
 }
 
 impl From<ReviewDecision> for ApprovalDecision {
@@ -1568,6 +1609,109 @@ mod tests {
     }
 
     #[test]
+    fn partial_permissions_and_unreadable_forms_never_grant_a_positive_decision() -> TestResult {
+        use harw_protocol::{ApprovalKind, ApprovalRequest};
+        use harw_types::{ApprovalId, ReviewDecision, RiskLevel, WorkId};
+        use crate::ApprovalDecision;
+
+        let mut attachment = ack(HostedState::WaitingForApproval, at(0));
+        attachment.granted.approve = true;
+        let requested_at = jiff::Timestamp::now();
+        let mut request = ApprovalRequest {
+            id: ApprovalId::new(),
+            work_id: WorkId::new(),
+            kind: ApprovalKind::DynamicTool {
+                turn_id: TurnId::new(),
+                tool_name: "fixture".into(),
+                // A JSON string adds two quotes. Exactly 8,000 characters is complete.
+                arguments: serde_json::Value::String("ü".repeat(7_998)),
+            },
+            summary: "Review this request".into(),
+            risk: RiskLevel::Medium,
+            requested_at,
+            timeout_at: ApprovalRequest::default_timeout_at(requested_at),
+            decisions: vec![
+                ReviewDecision::Approved,
+                ReviewDecision::ApprovedOnce,
+                ReviewDecision::Rejected,
+            ],
+        };
+        assert_eq!(super::project_approval(&request).decisions.len(), 3);
+        for (name, arguments) in [
+            ("fixture", serde_json::Value::String("ü".repeat(7_999))),
+            (
+                "ask_user",
+                serde_json::json!({"questions": [{"question": "Missing options"}]}),
+            ),
+        ] {
+            let question = name == "ask_user";
+            request.kind = ApprovalKind::DynamicTool {
+                turn_id: TurnId::new(),
+                tool_name: name.into(),
+                arguments,
+            };
+            let mut state = SessionState::default();
+            state.attached(&attachment, true);
+            feed(
+                &mut state,
+                0,
+                SessionFrame::ApprovalRequested(request.clone()),
+            );
+            feed(&mut state, 0, presence());
+            let shown = snapshot(&state);
+            let approval = shown.approvals.first().ok_or("missing request")?;
+            assert_eq!(approval.is_question, question);
+            assert_eq!(approval.decisions, [ApprovalDecision::Rejected]);
+            if !question {
+                assert!(
+                    approval
+                        .details
+                        .as_deref()
+                        .is_some_and(|text| text.ends_with("\n…"))
+                );
+            }
+            let visit = shown.approval_visit.ok_or("no current visit")?;
+            for decision in [ReviewDecision::Approved, ReviewDecision::ApprovedOnce] {
+                assert!(
+                    state
+                        .pin_approval_visit(&request.id, decision, question, &visit)
+                        .is_err()
+                );
+                assert!(
+                    state
+                        .begin_decision(&request.id, decision, question)
+                        .is_err()
+                );
+            }
+            if question {
+                assert!(
+                    state
+                        .begin_decision(&request.id, ReviewDecision::Rejected, true)
+                        .is_err()
+                );
+            }
+            state.pin_approval_visit(&request.id, ReviewDecision::Rejected, false, &visit)?;
+            state.begin_decision(&request.id, ReviewDecision::Rejected, false)?;
+        }
+        request.decisions = vec![ReviewDecision::Approved];
+        assert!(super::project_approval(&request).decisions.is_empty());
+        let mut state = SessionState::default();
+        state.attached(&attachment, true);
+        feed(
+            &mut state,
+            0,
+            SessionFrame::ApprovalRequested(request.clone()),
+        );
+        feed(&mut state, 0, presence());
+        assert!(
+            state
+                .begin_decision(&request.id, ReviewDecision::Rejected, false)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_replayed_question_requires_the_new_visit_even_at_the_same_head() -> TestResult {
         use harw_protocol::{ApprovalKind, ApprovalRequest};
         use harw_types::{ApprovalId, ReviewDecision, RiskLevel, WorkId};
@@ -1605,8 +1749,15 @@ mod tests {
         assert_eq!(form.options[1].description.as_deref(), Some("Stable"));
         let first_id = first.approval_visit.ok_or("first visit missing")?;
         let first_visit = state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &first_id)?;
+        let identity = super::ApprovalRequestIdentity::from_request(&request).ok_or("request identity")?;
+        let old_attempt = state.begin_decision(&request.id, ReviewDecision::Approved, true)?;
 
         state.recover_stream();
+        assert!(
+            state
+                .begin_decision(&request.id, ReviewDecision::Rejected, false)
+                .is_err()
+        );
         assert!(first_visit.is_cancelled());
         assert!(snapshot(&state).approval_visit.is_none());
         state.attached(&attachment, false);
@@ -1617,7 +1768,37 @@ mod tests {
         assert!(state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &first_id).is_err());
         assert!(state.pin_approval_visit(&request.id, ReviewDecision::Approved, false, &current_id).is_err());
         let current = state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &current_id)?;
+        let retry = state.begin_decision(&request.id, ReviewDecision::Approved, true)?;
+        let resolution = SessionFrame::ApprovalResolved {
+            request_id: request.id.clone(),
+            decision: ReviewDecision::Approved,
+            by: "reviewer".into(),
+        };
+        state.observe(&FrameEnvelope {
+            session_id: SessionId::from_str("other"),
+            cursor: at(0),
+            frame: resolution.clone(),
+        });
+        // A late ambiguous result from the old attempt cannot cancel the
+        // newly reviewed response, nor allow a third decision in parallel.
+        state.release_decision(&request.id, &old_attempt);
+        state.reconcile_uncertain_approval(&attachment.session.session_id, &identity);
         assert!(!current.is_cancelled());
+        assert_eq!(snapshot(&state).approvals.len(), 1);
+        assert!(
+            state
+                .begin_decision(&request.id, ReviewDecision::Rejected, false)
+                .is_err()
+        );
+
+        state.release_decision(&request.id, &retry);
+        state.reconcile_uncertain_approval(&attachment.session.session_id, &identity);
+        assert!(current.is_cancelled());
+        state.attached(&attachment, true);
+        feed(&mut state, 0, resolution);
+        feed(&mut state, 0, SessionFrame::ApprovalRequested(request));
+        feed(&mut state, 0, presence());
+        assert!(snapshot(&state).approvals.is_empty());
         Ok(())
     }
 

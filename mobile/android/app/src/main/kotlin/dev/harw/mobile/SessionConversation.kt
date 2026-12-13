@@ -679,9 +679,10 @@ internal fun SessionConversation(
             )
             if (approvals.isNotEmpty()) {
                 ApprovalStrip(
-                    approvals.size,
-                    question = approvals.singleOrNull()?.isQuestion == true,
-                    canDecide = active && snapshotCanApprove,
+                    approvals,
+                    canDecide = active && snapshotCanApprove && !approvalReplayIncomplete &&
+                        (if (onRespond != null) snapshot?.approvalVisit != null
+                        else onDecide != null && approvals.singleOrNull()?.isQuestion == false),
                     onClick = {
                         if (approvals.size == 1) approvalId = approvals.first().id
                         else approvalListOpen = true
@@ -2235,8 +2236,21 @@ internal fun WorkspaceState.canRetryApprovalReplay(sessionId: String, generation
         pendingActions.none { it.sessionId == sessionId }
 }
 
+internal fun approvalStripAction(approvals: List<MobileApproval>, canDecide: Boolean): Int {
+    val request = approvals.singleOrNull() ?: return R.string.chat_approval_open_list
+    return when {
+        !canDecide || request.decisions.isEmpty() -> R.string.chat_approval_action_view
+        !request.isQuestion -> R.string.chat_approval_action_review
+        request.questionFormReplyDecision() != null -> R.string.chat_question_reply
+        ApprovalDecision.REJECTED in request.decisions -> R.string.chat_approval_action_skip_only
+        else -> R.string.chat_approval_action_view
+    }
+}
+
 @Composable
-private fun ApprovalStrip(count: Int, question: Boolean, canDecide: Boolean, onClick: () -> Unit, modifier: Modifier) {
+private fun ApprovalStrip(approvals: List<MobileApproval>, canDecide: Boolean, onClick: () -> Unit, modifier: Modifier) {
+    val count = approvals.size
+    val question = approvals.singleOrNull()?.isQuestion == true
     val colors = MaterialTheme.colorScheme
     Surface(
         onClick = onClick,
@@ -2259,12 +2273,7 @@ private fun ApprovalStrip(count: Int, question: Boolean, canDecide: Boolean, onC
                 },
                 modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
             )
-            val action = when {
-                count > 1 -> R.string.chat_approval_open_list
-                !canDecide -> R.string.chat_approval_action_view
-                question -> R.string.chat_question_reply
-                else -> R.string.chat_approval_action_review
-            }
+            val action = approvalStripAction(approvals, canDecide)
             Text(stringResource(action), style = MaterialTheme.typography.labelMedium)
         }
     }
@@ -2408,7 +2417,7 @@ private fun QuestionScreen(
                     } else if (!allowed || (questions.isNotEmpty() && replyDecision == null && !canSkip)) {
                         item { StatusMessage(stringResource(R.string.chat_question_read_only)) }
                     }
-                    if (allowed && questions.isNotEmpty() && replyDecision == null && canSkip) {
+                    if (allowed && replyDecision == null && canSkip) {
                         item { StatusMessage(stringResource(R.string.chat_approval_action_skip_only)) }
                     }
                     if (questions.isEmpty()) item { StatusMessage(stringResource(R.string.chat_question_unavailable)) }
@@ -2583,7 +2592,9 @@ private fun ApprovalScreen(
                             }
                         }
                     }
-                    if (!allowed) item { StatusMessage("Dieses Gerät kann diese Freigabe in der aktuellen Verbindung nicht entscheiden.") }
+                    if (!allowed || approval.decisions.isEmpty()) {
+                        item { StatusMessage("Dieses Gerät kann diese Freigabe in der aktuellen Verbindung nicht entscheiden.") }
+                    }
                     failure?.let { failureText -> item { StatusMessage(failureText, error = true) } }
                     item {
                         Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(7.dp)) {

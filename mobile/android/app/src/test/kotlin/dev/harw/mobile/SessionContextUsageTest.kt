@@ -90,6 +90,28 @@ class SessionContextUsageTest {
     }
 
     @Test
+    fun onlyOffersAReplyForAnAvailableQuestionFormOnTheCurrentAttachment() {
+        val skip = MobileApproval(
+            id = "question", summary = "Choose", risk = ApprovalRisk.LOW,
+            requestedAt = "2026-01-01T00:00:00Z", timeoutAt = "2027-01-01T00:00:00Z",
+            decisions = listOf(ApprovalDecision.REJECTED),
+            isQuestion = true, questions = emptyList(), details = null,
+        )
+        val options = listOf("Daily", "Weekly").map { MobileApprovalQuestionOption(label = it, description = null) }
+        val form = skip.copy(questions = listOf(MobileApprovalQuestion(
+            question = "Which report?", header = null, multiSelect = false, options = options,
+        )))
+        val reply = form.copy(decisions = listOf(ApprovalDecision.APPROVED_ONCE, ApprovalDecision.REJECTED))
+        fun action(request: MobileApproval, allowed: Boolean = true) = approvalStripAction(listOf(request), allowed)
+        assertEquals(R.string.chat_approval_action_skip_only, action(skip))
+        assertEquals(R.string.chat_approval_action_skip_only, action(form))
+        assertEquals(R.string.chat_approval_action_view, action(skip.copy(decisions = emptyList())))
+        assertEquals(R.string.chat_approval_action_view, action(reply, allowed = false))
+        assertEquals(R.string.chat_question_reply, action(reply))
+        assertEquals(R.string.chat_approval_open_list, approvalStripAction(listOf(skip, reply.copy(id = "other")), false))
+    }
+
+    @Test
     fun questionDraftUsesReviewedOptionsAndBindsSubmissionToItsVisit() {
         val form = listOf(MobileApprovalQuestion(
             question = "Which file?", header = null, multiSelect = false,
