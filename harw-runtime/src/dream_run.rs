@@ -307,6 +307,44 @@ impl ProviderDreamReasoner {
     }
 }
 
+/// Keep unrequested actions out of the general turn loop. An empty registry
+/// alone still lets a provider submit tool arguments for persistence and
+/// trigger a follow-up round. Dream's only output is a reviewable text reply.
+struct DreamModel(Arc<dyn ModelProvider>);
+
+impl ModelProvider for DreamModel {
+    fn respond<'a>(&'a self, mut request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+        Box::pin(async move {
+            if !request.tools.is_empty() {
+                return Err(harw_core::ModelError::RequestFailed(
+                    "Dream cannot advertise tools".into(),
+                ));
+            }
+            request.stream = None;
+            let mut reply = self.0.respond(request).await?;
+            if !reply.tool_calls.is_empty() || reply.stop == harw_core::model::StopReason::ToolUse {
+                return Err(harw_core::ModelError::RequestFailed(
+                    "Dream cannot request tools".into(),
+                ));
+            }
+            reply.reasoning = None;
+            Ok(reply)
+        })
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        self.0.pinned_model_id()
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        self.0.pinned_provider_id()
+    }
+
+    fn pacing_wait(&self) -> Option<std::time::Duration> {
+        self.0.pacing_wait()
+    }
+}
+
 impl DreamReasoner for ProviderDreamReasoner {
     fn reflect<'a>(
         &'a self,
@@ -323,10 +361,10 @@ impl DreamReasoner for ProviderDreamReasoner {
                 empty_extension_registry(),
                 event_tx,
             );
-            let provider = self.effective_provider();
+            let provider = DreamModel(self.effective_provider());
             match run_turn(
                 &mut session,
-                provider.as_ref(),
+                &provider,
                 &store,
                 TurnInput::user(prompt),
             )

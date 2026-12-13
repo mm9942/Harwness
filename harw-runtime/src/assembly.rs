@@ -8675,6 +8675,7 @@ impl RuntimeAssembly {
 
 #[cfg(test)]
 mod tests {
+    mod dream_authority;
     mod personal_recall_dispatch;
 
     use super::*;
