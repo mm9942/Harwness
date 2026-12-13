@@ -262,7 +262,6 @@ impl TriggerAdmissionStore {
         let Some(occurrence) = observed_occurrence(&before, expected, work_id, require_ack) else {
             return Ok(None);
         };
-        let observed_at = Timestamp::now();
         let job = match jobs.get(work_id) {
             Ok(job) => job,
             Err(SessionStoreError::JobNotFound { .. }) => return Ok(None),
@@ -284,7 +283,8 @@ impl TriggerAdmissionStore {
         if still_current.is_none_or(|current| current.payload != occurrence.payload) {
             return Ok(None);
         }
-        let mut status = TriggerJobStatus::observe(&job, observed_at);
+        // Reading the job and rechecking the outbox may cross the lease deadline.
+        let mut status = TriggerJobStatus::observe(&job, Timestamp::now());
         if observation == Observation::SingleAttempt
             && status.state == TriggerJobState::Ready
             && (job.lease_epoch != 0 || job.job.attempts != 0)
@@ -420,8 +420,13 @@ mod tests {
             },
         )?;
         let stored = jobs.get(work)?;
+        let just_before_expiry = claim
+            .lease
+            .expires_at
+            .checked_sub(SignedDuration::from_nanos(1))
+            .map_err(ctx("timestamp just before lease expiry"))?;
         assert_eq!(
-            TriggerJobStatus::observe(&stored, now).state,
+            TriggerJobStatus::observe(&stored, just_before_expiry).state,
             TriggerJobState::Running
         );
         assert_eq!(
