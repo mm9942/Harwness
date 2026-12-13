@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 
-use harw_types::{ContentDigest, ItemId};
+use harw_types::{ContentDigest, InvalidId, ItemId};
 use serde::{Deserialize, Serialize};
 
 use super::{AssistantInstanceId, UiaProtocolError};
@@ -11,6 +11,30 @@ pub const MAX_ASSISTANT_SUBMIT_TEXT_BYTES: usize = 4 * 1024;
 /// Upper bound for an encoded submit request, including JSON escaping.
 pub const MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_ID_BYTES: usize = 96;
+const PERSONAL_AUTHOR_ITEM_PREFIX: &str = "personal-";
+
+/// Encode the coordinator-derived source digest for a canonical user item.
+/// The digest must come from the trusted coordinator's provenance check.
+///
+/// # Errors
+/// Returns the item identifier validation error if the encoding is invalid.
+pub fn personal_author_item_id(digest: ContentDigest) -> Result<ItemId, InvalidId> {
+    ItemId::try_from_str(format!("{PERSONAL_AUTHOR_ITEM_PREFIX}{digest}"))
+}
+
+/// Detect the reserved Personal UIA author identifier format for exclusion
+/// from generic transcript projections. Matching supplies no authority.
+#[must_use]
+pub fn is_personal_author_item_id(id: &ItemId) -> bool {
+    id.as_str()
+        .strip_prefix(PERSONAL_AUTHOR_ITEM_PREFIX)
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
 
 /// Single-use handle to the exact newest history horizon viewed on this carrier.
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]

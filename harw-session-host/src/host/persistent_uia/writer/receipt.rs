@@ -4,7 +4,9 @@ use std::{num::NonZeroU64, sync::Arc};
 
 use harw_protocol::{
     items::{ContentPart, TurnItem},
-    uia::{AssistantCapability, AssistantInstanceKey, AssistantInstanceRef},
+    uia::{
+        AssistantCapability, AssistantInstanceKey, AssistantInstanceRef, personal_author_item_id,
+    },
 };
 use harw_session_store::{RecordKind, SessionStoreError, TranscriptRecord};
 use harw_types::{
@@ -133,8 +135,7 @@ fn canonical_device_message_id(
         scoped.extend_from_slice(&(field.len() as u64).to_be_bytes());
         scoped.extend_from_slice(field);
     }
-    ItemId::try_from_str(format!("personal-{}", ContentDigest::of(&scoped)))
-        .map_err(|_| invalid_message_identity())
+    personal_author_item_id(ContentDigest::of(&scoped)).map_err(|_| invalid_message_identity())
 }
 
 fn invalid_message_identity() -> HostError {

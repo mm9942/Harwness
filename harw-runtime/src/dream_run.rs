@@ -8,8 +8,9 @@
 //! - [`build_recent_dream_context`]: gedeckelte, deterministische Sicht auf
 //!   die jüngsten dauerhaften Gespräche des Profils (fail-closed bei
 //!   Symlinks, Provenienz-Brüchen oder Fehlern; Größenlimits beenden den Scan
-//!   Traum-Transkripte sind ausgeschlossen, damit kein Bericht rekursiv
-//!   Input wird).
+//!   Traum-Transkripte sind zur Vermeidung rekursiver Berichte ausgeschlossen.
+//!   Kanonische Personal-UIA-Transkripte bleiben auch bei einem falsch
+//!   gewählten Profilpfad außerhalb dieser Projektion).
 //! - [`ProviderDreamReasoner`]: ein werkzeugloser Reflexions-Turn über
 //!   `harw_core::run_turn` mit eigener Transkript-Provenienz
 //!   (`gateway-dream:<job-id>`) und der internen Modellstelle
@@ -34,6 +35,7 @@ use harw_ops::dream_run::{
     DreamFuture, DreamLauncher, DreamReasoner, DreamRunError, DreamRunOutcome, DreamRunRequest,
     DreamSettings, DreamTrigger, run_dream,
 };
+use harw_protocol::{items::TurnItem, uia::is_personal_author_item_id};
 use harw_session_store::{JobStore, RecordKind, SessionPurpose, TranscriptStore};
 use harw_types::{AgentRole, SessionId, ThreadRef};
 use jiff::Timestamp;
@@ -97,8 +99,9 @@ pub fn transcript_root_for_profile(profile_dir: &Path, config: &ResolvedConfig) 
 /// Transkript-Inhalte sind untrusted historische Daten. Defekte oder
 /// unlesbare reguläre Dateien werden als fremdes Rauschen ignoriert; ein
 /// Symlink oder ein Provenienz-Bruch ist eine Sicherheitsverletzung und
-/// lässt den ganzen Lauf fail-closed scheitern. Traum-eigene Transkripte
-/// werden als ganze Session ausgeschlossen.
+/// lässt den ganzen Lauf fail-closed scheitern. Dream-Transkripte und
+/// kanonische Personal-UIA-Verläufe werden als ganze Session ausgeschlossen,
+/// auch wenn letztere im konfigurierten Profilverzeichnis liegen.
 ///
 /// # Fehler
 /// Gibt [`DREAM_CONTEXT_SAFETY_VIOLATION`] zurück, wenn ein Transkript ein
@@ -191,7 +194,13 @@ pub fn build_recent_dream_context(transcript_root: &Path) -> Result<String, Stri
             if record.kind != RecordKind::Item {
                 continue;
             }
-            match serde_json::from_value(record.payload) {
+            match serde_json::from_value::<TurnItem>(record.payload) {
+                // The coordinator assigns this identifier before the first
+                // user item is persisted, so an incomplete turn is private too.
+                Ok(TurnItem::UserMessage(message)) if is_personal_author_item_id(&message.id) => {
+                    discard_session = true;
+                    break;
+                }
                 Ok(item) => history.push(item),
                 Err(_) => {
                     discard_session = true;
@@ -522,6 +531,64 @@ mod tests {
         let context = build_recent_dream_context(tmp.path()).map_err(ctx("build context"))?;
         assert!(context.contains("offener Faden: sichere Transkripte"));
         assert!(!context.contains("DIESER TRAUM DARF NICHT ZURUECK IN DEN PROMPT"));
+        Ok(())
+    }
+
+    #[test]
+    fn dream_context_ignores_an_entire_personal_thread_even_without_a_receipt() -> TestResult {
+        use harw_protocol::{
+            items::{ContentPart, UserMessageItem},
+            uia::personal_author_item_id,
+        };
+        use harw_types::ContentDigest;
+
+        let tmp = tempfile::tempdir().map_err(ctx("profile directory"))?;
+        let named = tmp
+            .path()
+            .join("session-host/remote/personal-uia/instances/fixture/transcripts");
+        fs::create_dir_all(&named).map_err(ctx("private transcript directory"))?;
+        let mut config = ResolvedConfig::default();
+        config.harness.session.store_dir =
+            "session-host/remote/personal-uia/instances/fixture/transcripts".to_owned();
+        let selected = transcript_root_for_profile(tmp.path(), &config);
+        assert_eq!(selected, named);
+        let personal = SessionId::from_str("personal-canonical-session");
+        let thread = ThreadRef::from_str(personal.as_str());
+        // Accidental imports may mix records. A receipt can be absent while
+        // composing or after an interrupted turn.
+        append_user_transcript_item(&named, &personal, thread.clone(), 0, "private earlier item")?;
+        let id = personal_author_item_id(ContentDigest::of(b"fixture scoped author"))
+            .map_err(ctx("canonical author ID"))?;
+        let item = TurnItem::UserMessage(UserMessageItem {
+            id,
+            content: vec![ContentPart::Text {
+                text: "private incomplete item".to_owned(),
+            }],
+            files: Vec::new(),
+            file_context: String::new(),
+        });
+        let record = harw_session_store::TranscriptRecord::new(
+            personal,
+            thread,
+            1,
+            Timestamp::now(),
+            RecordKind::Item,
+            serde_json::to_value(item).map_err(ctx("serialize canonical author item"))?,
+        );
+        TranscriptStore::new(&selected)
+            .append(&record)
+            .map_err(ctx("append selected item"))?;
+        append_user_transcript_item(
+            &named,
+            &SessionId::from_str("ordinary-session"),
+            ThreadRef::from_str("cli:ordinary-session"),
+            0,
+            "ordinary conversation",
+        )?;
+        let context = build_recent_dream_context(&selected).map_err(ctx("build context"))?;
+        assert!(context.contains("ordinary conversation"));
+        assert!(!context.contains("private earlier item"));
+        assert!(!context.contains("private incomplete item"));
         Ok(())
     }
 
