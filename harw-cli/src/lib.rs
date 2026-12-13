@@ -963,6 +963,7 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
             }
             | Command::Provider { .. }
             | Command::Setup { .. }
+            | Command::Features
             // PL-97 D3: jede `harw dod`-Aktion liefert eine JSON-Form.
             | Command::Dod { .. }
             // PL-97 B2: `harw tool list|describe` ebenso.
@@ -1123,10 +1124,9 @@ fn dispatch(cli: Cli) -> Result<(), String> {
     match command {
         None => run_chat_entry(&global, root_chat),
         Some(Command::Features) => {
-            for name in compiled_features() {
-                println!("{name}");
-            }
-            Ok(())
+            let names: Vec<_> = compiled_features().collect();
+            Printer::new(global.output())
+                .value(&names.join("\n"), serde_json::json!({ "features": names }))
         }
         Some(Command::Chat(args)) => run_chat_entry(&global, args),
         Some(Command::Exec(args)) => run_chat_entry_with_workspace(

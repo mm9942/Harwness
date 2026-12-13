@@ -178,7 +178,10 @@ Linux source installs and native Linux release builds default to the
 `linux-product` CLI feature profile. It includes Onion Fleet and owner placement,
 pinned Onion sessions, terminal and fixed operator commands, Cloud Files and DoD
 client surfaces, and the EOP client. Run `harw features` to see which optional
-capabilities are compiled into the installed executable. The client entry points
+capabilities are compiled into the installed executable. For scripts, run
+`harw --json features` to get the same names in the `features` array. The list
+describes the build. Check the host setup and device grants separately.
+The client entry points
 include `harw attach --host <alias>` from an interactive terminal,
 `harw terminal`, `harw command` and `harw cloud fleet`.
 
