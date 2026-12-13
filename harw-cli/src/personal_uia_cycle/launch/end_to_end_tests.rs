@@ -3,12 +3,14 @@
 use std::{
     cell::{Cell, RefCell},
     fs::{self, DirBuilder},
+    io,
     net::SocketAddr,
     num::NonZeroU64,
     os::unix::fs::DirBuilderExt as _,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -16,11 +18,13 @@ use std::{
 };
 
 use clap::Parser as _;
-use harw_job_runtime::JobOutcome;
+use harw_job_runtime::{JobOutcome, JobState, detached::LOCAL_CYCLE_TICKET};
 use harw_protocol::uia::AssistantCapability;
-use harw_session_host::{record::RecordStore as HostRecords, uia_grants::PersonalUiaGrantStore};
-use harw_session_store::JobListQuery;
-use harw_types::{DeviceId, TenantId};
+use harw_session_host::{
+    HostError, record::RecordStore as HostRecords, uia_grants::PersonalUiaGrantStore,
+};
+use harw_session_store::{JobListQuery, JobStore};
+use harw_types::{ContentDigest, DeviceId, TenantId, WorkId};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::{
@@ -29,9 +33,13 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
-use super::*;
+use super::{
+    LaunchOutcome, Phase, launch_store, read_state, run_detached_in_scope, start_with_spawner,
+    ticket_digest,
+};
 use crate::{
     cli::{Cli, Command as CliCommand, UiaAction},
     personal_uia_cycle::{
@@ -42,6 +50,7 @@ use crate::{
         },
         run_json_with_launcher,
     },
+    personal_uia_grant::Target,
     personal_uia_provision::{STORE, open_private},
     session_serve::STATE_DIR_NAME,
 };

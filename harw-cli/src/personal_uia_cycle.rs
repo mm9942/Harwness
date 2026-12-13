@@ -158,11 +158,7 @@ fn run_json_with_launcher(
     let target = runtime.block_on(Target::open(&home, &device, args.instance.as_deref()))?;
     let profile =
         harw_home::profile_dir(&home, target.profile_name()).map_err(|error| error.to_string())?;
-    let instance_dir = target.instance_dir();
-    let approvals = ApprovalStore::new(&instance_dir);
-    let triggers = TriggerAdmissionStore::new(&instance_dir);
     let jobs = JobStore::new(&profile);
-    let cycles = PersonalTriggerCycles::new(&approvals, &triggers, &jobs);
     require_local_writer(&target).map_err(|error| error.to_string())?;
     let records = RecordStore::new(&target.remote_dir().join("host"));
     let exporting = matches!(&args.command, CycleCommand::Export { .. });
@@ -173,6 +169,10 @@ fn run_json_with_launcher(
             spec,
             confirm,
         } => {
+            let instance_dir = target.instance_dir();
+            let approvals = ApprovalStore::new(&instance_dir);
+            let triggers = TriggerAdmissionStore::new(&instance_dir);
+            let cycles = PersonalTriggerCycles::new(&approvals, &triggers, &jobs);
             let source = read_source(&source)?;
             let spec = read_spec(&spec)?;
             let (mut output, launch) = target
@@ -255,19 +255,9 @@ fn run_json_with_launcher(
                                 review.schedule().key.trigger.clone(),
                                 work.clone(),
                             )?;
-                            if triggers
-                                .get(&review.schedule().key)
-                                .map_err(as_host_error)?
-                                .as_ref()
-                                .is_some_and(|existing| existing != review.schedule())
-                            {
-                                return Err(HostError::Busy(INVALID_CONFIRMATION.into()));
-                            }
-                            let token = digest(&(
-                                "harw.personal-uia.cycle-confirm/v1",
-                                review.approval_payload(),
-                            ))?;
-                            let Some(confirmed) = confirm.as_deref() else {
+                            let (token, confirmed_at) =
+                                review_confirmation(&triggers, &review, confirm.as_deref())?;
+                            let Some(now) = confirmed_at else {
                                 return Ok((json!({
                                     "state": "preview",
                                     "review": review.approval_payload(),
@@ -277,16 +267,6 @@ fn run_json_with_launcher(
                                     "confirmation": token,
                                 }), None));
                             };
-                            if confirmed != token.to_string() {
-                                return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
-                            }
-                            let now = Timestamp::now();
-                            if now < review.request().due_at || now >= review.request().expires_at {
-                                return Err(HostError::Denied(
-                                    "Personal-UIA-Freigabe ist noch nicht oder nicht mehr gültig."
-                                        .into(),
-                                ));
-                            }
                             revalidate_workspace(
                                 &home,
                                 &workspace,
@@ -346,24 +326,84 @@ fn run_json_with_launcher(
         CycleCommand::Recover { trigger, work } | CycleCommand::Export { trigger, work } => {
             let trigger = WorkId::try_from_str(trigger).map_err(|_| "Ungültige Trigger-ID.")?;
             let work = WorkId::try_from_str(work).map_err(|_| "Ungültige Work-ID.")?;
-            target.with_current_catalog(|catalog, record| {
-                let epoch = records.durable_epoch()?;
-                records.with_stable_epoch(epoch.get(), || catalog.with_exact_records(&[record], || {
-                    require_local_writer(&target)?;
-                    let selector = selector(record, epoch, trigger, work)?;
-                    let key = trigger_key(record, selector.trigger_id.clone())?;
-                    let owned = recover_owner_status(&home, &cycles, &triggers, &jobs, &key, &selector.work_id)?;
-                    if exporting {
-                        serde_json::to_value(selector).map_err(as_host_error)
-                    } else {
-                        let result = crate::personal_uia_result::verified(&jobs, &owned)?;
-                        Ok(json!({"activity": selector, "status": owned, "result": result}))
-                    }
-                })).ok_or_else(unavailable)?
-            }).map_err(|error| error.to_string())?
+            observe_cycle(&home, &target, &records, &jobs, trigger, work, exporting)
+                .map_err(|error| error.to_string())?
         }
     };
     Ok(output)
+}
+
+fn review_confirmation(
+    triggers: &TriggerAdmissionStore,
+    review: &TriggerCycleReview,
+    confirmation: Option<&str>,
+) -> Result<(ContentDigest, Option<Timestamp>), HostError> {
+    if triggers
+        .get(&review.schedule().key)
+        .map_err(as_host_error)?
+        .as_ref()
+        .is_some_and(|existing| existing != review.schedule())
+    {
+        return Err(HostError::Busy(INVALID_CONFIRMATION.into()));
+    }
+    let token = digest(&(
+        "harw.personal-uia.cycle-confirm/v1",
+        review.approval_payload(),
+    ))?;
+    let Some(confirmed) = confirmation else {
+        return Ok((token, None));
+    };
+    if confirmed != token.to_string() {
+        return Err(HostError::Denied(INVALID_CONFIRMATION.into()));
+    }
+    let now = Timestamp::now();
+    if now < review.request().due_at || now >= review.request().expires_at {
+        return Err(HostError::Denied(
+            "Personal-UIA-Freigabe ist noch nicht oder nicht mehr gültig.".into(),
+        ));
+    }
+    Ok((token, Some(now)))
+}
+
+fn observe_cycle(
+    home: &Path,
+    target: &Target,
+    records: &RecordStore,
+    jobs: &JobStore,
+    trigger: WorkId,
+    work: WorkId,
+    exporting: bool,
+) -> Result<Value, HostError> {
+    let instance_dir = target.instance_dir();
+    let approvals = ApprovalStore::new(&instance_dir);
+    let triggers = TriggerAdmissionStore::new(&instance_dir);
+    let cycles = PersonalTriggerCycles::new(&approvals, &triggers, jobs);
+    target.with_current_catalog(|catalog, record| {
+        let epoch = records.durable_epoch()?;
+        records
+            .with_stable_epoch(epoch.get(), || {
+                catalog.with_exact_records(&[record], || {
+                    require_local_writer(target)?;
+                    let selector = selector(record, epoch, trigger, work)?;
+                    let key = trigger_key(record, selector.trigger_id.clone())?;
+                    let owned = recover_owner_status(
+                        home,
+                        &cycles,
+                        &triggers,
+                        jobs,
+                        &key,
+                        &selector.work_id,
+                    )?;
+                    if exporting {
+                        serde_json::to_value(selector).map_err(as_host_error)
+                    } else {
+                        let result = crate::personal_uia_result::verified(jobs, &owned)?;
+                        Ok(json!({"activity": selector, "status": owned, "result": result}))
+                    }
+                })
+            })
+            .ok_or_else(unavailable)?
+    })
 }
 
 #[cfg(test)]

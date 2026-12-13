@@ -3,43 +3,62 @@
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::Write as _,
-    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+    num::NonZeroU64,
+    os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use clap::Parser as _;
+use harw_fsutil::OpenMode;
 use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_node_transport::node_key_fingerprint;
+use harw_plan_bridge::{
+    cycle_job::IntentCycleJobInput,
+    trigger_cycle::{TriggerCycleRequest, TriggerCycleReview},
+};
 use harw_protocol::{
     ClientCaps,
     items::{AssistantMessageItem, ContentPart, TurnItem, UserMessageItem},
     uia::{
-        AssistantCapability, AssistantInstanceId, AssistantInstanceKey, AssistantScope,
-        DefinitionRef,
+        AssistantCapability, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
+        AssistantJobStatusRequest, AssistantOwnerWorkReference, AssistantScope, DefinitionRef,
     },
 };
 use harw_session_host::{
-    AssistantGrantAuthority, canonical_persistent_uia_user_message_id,
+    AssistantGrantAuthority, HostError, PersonalUiaReceiptRequest,
+    canonical_persistent_uia_user_message_id, read_persistent_uia_completed_receipt,
     identity::{ClientIdentity, ConnectionId},
     membership::VerifiedUserMembership,
-    uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute},
+    record::RecordStore,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute, PersonalUiaRecord},
     uia_grants::PersonalUiaGrantStore,
 };
-use harw_session_store::{ClaimRequest, JobListQuery, RecordKind, TranscriptRecord};
+use harw_session_store::{
+    ApprovalStore, ClaimRequest, JobListQuery, JobStore, RecordKind, SessionStoreError,
+    TranscriptRecord, TranscriptStore, TriggerAdmissionStore,
+};
 use harw_types::{
-    AuthStrength, MessagePhase, ModelId, NodeId, ProviderId, SessionId, ThreadRef, TrustZone,
+    ApprovalActor, AuthStrength, ContentDigest, DeviceId, IngressSurface, ItemId, MessagePhase,
+    ModelId, NodeId, PermissionTier, Principal, PrincipalKind, ProviderId, SessionId, TenantId,
+    ThreadRef, TrustZone, WorkId,
 };
 use http_body_util::Full;
 use hyper::{StatusCode, body::Bytes, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{Value, json};
 
-use super::*;
+use super::{
+    approve_once, as_host_error, execution, instance, local_owner, resolve_workspace, run_json,
+    trigger_key,
+};
 use crate::{
     admin::membership::Registry,
     cli::{Cli, Command, UiaAction},
-    personal_uia_provision::STORE,
+    personal_uia_grant::Target,
+    personal_uia_provision::{INVALID_CONFIRMATION, STORE, open_private},
     session_listener::PEERS_FILE,
     session_serve::STATE_DIR_NAME,
     session_serve_remote::personal_uia::{CONFIG_FILE, Config, FLEET_FILE, StoreSlot},

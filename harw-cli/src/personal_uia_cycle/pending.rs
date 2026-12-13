@@ -1,8 +1,28 @@
 //! Explicit local Owner inspection of a handoff interrupted before admission.
 
-use harw_session_host::uia_catalog::PersonalUiaCatalog;
+use std::{
+    num::NonZeroU64,
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+};
 
-use super::*;
+use clap::Args;
+use harw_plan_bridge::trigger_cycle::{PersonalTriggerCycles, TriggerCycleRequest, TriggerCycleReview};
+use harw_protocol::uia::AssistantOwnerWorkReference;
+use harw_session_host::{
+    HostError, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
+    record::RecordStore,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
+};
+use harw_session_store::{ApprovalStore, JobStore, TranscriptStore, TriggerAdmissionStore, TriggerKey};
+use harw_types::{ItemId, WorkId};
+use serde_json::{Value, json};
+
+use super::{
+    OwnerObservation, as_host_error, execution, local_owner, read_source, require_local_writer,
+    resolve_workspace, trigger_key, validate_source,
+};
+use crate::personal_uia_grant::Target;
 
 #[derive(Args, Debug)]
 pub(super) struct RecoverPendingArgs {
