@@ -1542,6 +1542,9 @@ mod tests {
     }
 
     fn assert_xai_reply_is_uncapped(request: &serde_json::Value) {
+        let messages = request["messages"].to_string();
+        assert!(!messages.contains("Keep your reasoning and answers short"));
+        assert!(!messages.contains("Keep answers short."));
         for field in ["max_completion_tokens", "max_tokens", "max_output_tokens"] {
             assert!(request.get(field).is_none(), "unexpected xAI output ceiling in {field}");
         }

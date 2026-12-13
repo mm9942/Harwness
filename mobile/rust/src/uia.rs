@@ -583,6 +583,96 @@ fn preview_create_and_local_lists_share_the_ui_name_policy()
     Ok(())
 }
 
+#[cfg(test)]
+mod phone_length_tests {
+    use super::*;
+    use crate::home::PHONE_UIA_DIR;
+    use std::fs;
+
+    const OLD_SCREEN: &str = "- Keep your reasoning and answers short. The screen is small.";
+    const OLD_SCOPE: &str = "- Keep answers short. Prefer a few sentences or a short list.";
+    const CURRENT: &str = "- Match the length and depth of your answer to the user's request. Answer simple questions directly and include steps or examples when helpful.";
+
+    fn legacy(text: &str) -> String {
+        text.replacen(
+            "\n\n## Approvals",
+            &format!("\n{OLD_SCREEN}\n\n## Approvals"),
+            1,
+        )
+        .replacen(CURRENT, OLD_SCOPE, 1)
+    }
+
+    #[test]
+    fn phone_default_is_adaptive_on_install_and_after_reopen()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let root = tempfile::tempdir()?;
+        let home = AppHome::open(root.path())?;
+        let path = home
+            .profile_dir()
+            .join("agents")
+            .join(PHONE_UIA_DIR)
+            .join("system.md");
+        let installed = fs::read_to_string(&path)?;
+        assert!(installed.contains(CURRENT));
+        assert!(!installed.contains(OLD_SCREEN));
+        assert!(!installed.contains(OLD_SCOPE));
+        fs::write(&path, legacy(&installed))?;
+        AppHome::open(root.path())?;
+        assert_eq!(fs::read_to_string(&path)?, installed);
+        assert!(upgrade_phone_template(OsStr::new(PHONE_UIA_DIR), &installed).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn generated_profile_preserves_explicit_short_answers_and_freeform_text()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let root = tempfile::tempdir()?;
+        let store = UiaStore::new(root.path().to_string_lossy().into_owned())?;
+        let setup = UiaSetup {
+            name: "Quinn".into(),
+            identity: "Ich bin Quinn.".into(),
+            personality: format!("Antworte kurz.\n{OLD_SCOPE}"),
+            user_name: "Mia".into(),
+            user_context: format!("Meine persönliche Notiz\n{OLD_SCREEN}"),
+        };
+        let expected = store.preview_uia(setup.clone())?;
+        let profile = store.create_uia(setup)?;
+        let (dir, _, _) = store
+            .scan()
+            .into_iter()
+            .find(|(_, id, _)| id == &profile.id)
+            .ok_or_else(|| std::io::Error::other("missing generated UIA"))?;
+        let path = dir.join("system.md");
+        let old = legacy(&expected);
+        let unanchored = old.replacen(&format!("{}\n", persona_block("Quinn")), "", 1);
+        for previous in [old, unanchored] {
+            fs::write(&path, previous)?;
+            AppHome::open(root.path())?;
+            let actual = fs::read_to_string(&path)?;
+            assert_eq!(actual, expected);
+            assert_eq!(actual.matches(OLD_SCOPE).count(), 1);
+            assert_eq!(actual.matches(OLD_SCREEN).count(), 1);
+            assert!(actual.contains("Antworte kurz."));
+            AppHome::open(root.path())?;
+            assert_eq!(fs::read_to_string(&path)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edited_boilerplate_and_unrelated_prompts_are_untouched() {
+        let old = legacy(TEMPLATE_SYSTEM);
+        let edited = old.replace("## Context", "## My context");
+        assert!(upgrade_phone_template(OsStr::new(PHONE_UIA_DIR), &edited).is_none());
+        assert!(upgrade_phone_template(OsStr::new("other"), &old).is_none());
+        let custom = format!(
+            "# Quinn\n\n{}\n\n## Identität\n\nQuinn\n\n## Persönlichkeit\n\n{OLD_SCOPE}\n",
+            edited.trim_start_matches("# Harw Phone\n\n").trim_end()
+        );
+        assert!(upgrade_phone_template(OsStr::new("uia-quinn"), &custom).is_none());
+    }
+}
+
 #[cfg(all(test, feature = "local-host"))]
 #[test]
 fn lean_persona_preserves_identity_and_personality_without_host_tools() {
@@ -745,17 +835,67 @@ fn with_persona_anchor(text: &str) -> Option<String> {
     Some(format!("{first}\n\n{}\n{}", persona_block(&name), rest.trim_start_matches('\n')))
 }
 
-/// Rüstet vorhandene UIA-Systemanweisungen beim Öffnen des App-Homes um den Namensanker nach (idempotent).
+/// Nur die unveränderte Telefonvorlage von Beta 74 ersetzen. Der Fingerabdruck
+/// umfasst die gesamte frühere system.md einschließlich Titel und letztem LF.
+fn upgrade_phone_template(directory: &OsStr, text: &str) -> Option<String> {
+    const LEGACY: &str = "013b48f02f9becb3c0f9777ee2876980d6ad741feaf1cc2b731c78e5bb44bc7f";
+    const IDENTITY: &str = "\n\n## Identität\n\n";
+
+    let legacy = |body: &str| blake3::hash(body.as_bytes()).to_hex().as_str() == LEGACY;
+    let directory = directory.to_str()?;
+    if directory == crate::home::PHONE_UIA_DIR {
+        return legacy(text).then(|| TEMPLATE_SYSTEM.to_owned());
+    }
+    if !directory.starts_with(DIR_PREFIX) {
+        return None;
+    }
+
+    // render_system ersetzt den Titel, ergänzt ggf. den Namensanker und
+    // hängt die persönlichen Felder an. Diese bleiben bytegenau erhalten.
+    let (base, fields) = text.split_once(IDENTITY)?;
+    if !fields.contains("\n\n## Persönlichkeit\n\n") {
+        return None;
+    }
+    let name = clean_name(base.lines().next()?.strip_prefix("# ")?).ok()?;
+    let title = format!("# {name}\n\n");
+    let anchored = with_persona_anchor(&title).unwrap_or_else(|| title.clone());
+    let body = base
+        .strip_prefix(&anchored)
+        .or_else(|| base.strip_prefix(&title))?;
+    if !legacy(&format!("{TEMPLATE_TITLE}\n\n{body}\n")) {
+        return None;
+    }
+    let (_, current) = TEMPLATE_SYSTEM.split_once("\n\n")?;
+    Some(format!(
+        "{anchored}{}{IDENTITY}{fields}",
+        current.trim_end()
+    ))
+}
+
+/// Eigene Systemtexte bleiben auf der Platte unverändert. Einen fehlenden
+/// Namensanker ergänzt effective_session_persona weiterhin beim Lesen.
 pub(crate) fn upgrade_personas(profile_dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(profile_dir.join("agents")) else {
         return;
     };
-    for dir in entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_dir()).take(MAX_PROFILES * 2) {
+    for entry in entries.filter_map(Result::ok).take(MAX_PROFILES * 2) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
         let path = dir.join("system.md");
+        if !std::fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_DEFINITION_BYTES)
+        {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if let Some(upgraded) = with_persona_anchor(&text) {
+        let Some(directory) = dir.file_name() else {
+            continue;
+        };
+        if let Some(upgraded) = upgrade_phone_template(directory, &text) {
             let _ = write_private_atomic(&path, upgraded.as_bytes());
         }
     }
