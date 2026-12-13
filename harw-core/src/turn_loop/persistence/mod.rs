@@ -75,7 +75,10 @@ pub(super) fn model_failure_notice(error: &CoreError) -> Option<&'static str> {
         ModelError::EmptyResponse => "The model returned no visible answer.",
         ModelError::Auth { .. } => "The provider rejected the credentials for this request.",
         ModelError::QuotaExceeded { .. } => "The provider reported that the quota is exhausted.",
-        ModelError::RateLimited { .. } => "The provider temporarily limited requests.",
+        ModelError::RateLimited { .. }
+        | ModelError::Transient {
+            status: Some(429), ..
+        } => "The provider temporarily limited requests.",
         ModelError::Timeout { .. } => "The model request timed out.",
         _ => "The model request failed before a complete reply was available.",
     })

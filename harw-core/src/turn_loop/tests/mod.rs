@@ -8466,6 +8466,19 @@ async fn a_request_that_cannot_fit_ends_with_context_exhausted_before_sending() 
     Ok(())
 }
 
+#[test]
+fn openai_compatible_rate_limit_uses_the_fixed_rate_limit_notice() {
+    let error = CoreError::Model(crate::model::ModelError::Transient {
+        status: Some(429),
+        retry_after_secs: None,
+        message: "provider diagnostic".to_owned(),
+    });
+    assert_eq!(
+        model_failure_notice(&error),
+        Some("The provider temporarily limited requests.")
+    );
+}
+
 #[tokio::test]
 async fn durable_failure_notices_are_opt_in_and_never_store_provider_text() -> TestResult {
     for persist in [false, true] {
