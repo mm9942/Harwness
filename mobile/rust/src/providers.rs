@@ -1138,7 +1138,28 @@ fn discover_blocking(
         .enable_all()
         .build()
         .map_err(|_| internal("could not start the validation runtime"))?;
-    Ok(runtime.block_on(discover(id, provider, key)))
+    // Model discovery may issue several individually timed requests. Keep
+    // the whole Mobile settings operation bounded before committing a route.
+    Ok(runtime.block_on(discover_before(
+        std::time::Duration::from_secs(30),
+        discover(id, provider, key),
+    )))
+}
+
+#[cfg(feature = "local-host")]
+async fn discover_before(
+    deadline: std::time::Duration,
+    probe: impl std::future::Future<Output = ProviderValidation>,
+) -> ProviderValidation {
+    tokio::time::timeout(deadline, probe)
+        .await
+        .unwrap_or_else(|_| {
+            outcome_only(
+                ValidationOutcome::Unreachable,
+                None,
+                "provider model discovery timed out",
+            )
+        })
 }
 
 #[cfg(feature = "local-host")]
@@ -1493,6 +1514,26 @@ mod tests {
             "qwen3-max"
         );
         assert!(provider_defaults(ProviderKind::Anthropic).secret_required);
+    }
+
+    #[cfg(feature = "local-host")]
+    #[tokio::test]
+    async fn whole_discovery_timeout_cannot_commit_a_provider_route() -> TestResult {
+        let timed_out = discover_before(
+            std::time::Duration::ZERO,
+            std::future::pending::<ProviderValidation>(),
+        )
+        .await;
+        assert_eq!(timed_out.outcome, ValidationOutcome::Unreachable);
+        assert!(timed_out.models.is_empty());
+        assert!(!timed_out.saved);
+        assert!(!persists(timed_out.outcome));
+
+        let reply = outcome_only(ValidationOutcome::Rejected, Some(401), "fixture rejection");
+        let rejected = discover_before(std::time::Duration::ZERO, std::future::ready(reply)).await;
+        assert_eq!(rejected.outcome, ValidationOutcome::Rejected);
+        assert_eq!(rejected.http_status, Some(401));
+        Ok(())
     }
 
     #[test]
