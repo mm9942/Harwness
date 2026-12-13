@@ -2,8 +2,10 @@ package dev.harw.mobile
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VpnProfileSettingsTest {
@@ -64,5 +66,48 @@ class VpnProfileSettingsTest {
         assertThrows(IllegalArgumentException::class.java) {
             resolveVpnSettings(settings) { VpnAppIdentity(1234, "a") }
         }
+    }
+
+    @Test
+    fun publicInternetBlockRequiresAnAppliedReadyPolicy() {
+        val applied = resolveVpnSettings(VpnProfileSettings(deviceWide = true)) { null }
+        assertFalse(activeVpnBlocksPublicInternetForUid(null, uid = 1234, ready = true))
+        assertFalse(activeVpnBlocksPublicInternetForUid(applied, uid = 1234, ready = false))
+        assertTrue(activeVpnBlocksPublicInternetForUid(applied, uid = 1234, ready = true))
+    }
+
+    @Test
+    fun publicInternetBlockUsesSignerCheckedUidRulesAndDeviceWideDefault() {
+        val selected = VpnProfileSettings(
+            rules = listOf(
+                VpnAppRule("first", "a", VpnRoute.OnionOnly),
+                VpnAppRule("second", "b", VpnRoute.InternetAndOnion),
+                VpnAppRule("resigned", "old", VpnRoute.OnionOnly),
+            ),
+        )
+        val identity: (String) -> VpnAppIdentity? = {
+            when (it) {
+                "first" -> VpnAppIdentity(1234, "a")
+                "second" -> VpnAppIdentity(2345, "b")
+                "resigned" -> VpnAppIdentity(3456, "new")
+                else -> null
+            }
+        }
+        val applied = resolveVpnSettings(selected, identity)
+        assertTrue(activeVpnBlocksPublicInternetForUid(applied, uid = 1234, ready = true))
+        assertFalse(activeVpnBlocksPublicInternetForUid(applied, uid = 2345, ready = true))
+        assertFalse(activeVpnBlocksPublicInternetForUid(applied, uid = 3456, ready = true))
+        assertFalse(activeVpnBlocksPublicInternetForUid(applied, uid = 4567, ready = true))
+
+        val deviceWide = resolveVpnSettings(selected.copy(deviceWide = true), identity)
+        assertFalse(activeVpnBlocksPublicInternetForUid(deviceWide, uid = 2345, ready = true))
+        assertTrue(activeVpnBlocksPublicInternetForUid(deviceWide, uid = 4567, ready = true))
+
+        val deviceWideInternet = resolveVpnSettings(
+            selected.copy(deviceWide = true, defaultRoute = VpnRoute.InternetAndOnion),
+            identity,
+        )
+        assertTrue(activeVpnBlocksPublicInternetForUid(deviceWideInternet, uid = 1234, ready = true))
+        assertFalse(activeVpnBlocksPublicInternetForUid(deviceWideInternet, uid = 4567, ready = true))
     }
 }

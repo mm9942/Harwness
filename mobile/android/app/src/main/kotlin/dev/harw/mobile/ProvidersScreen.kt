@@ -53,6 +53,8 @@ import uniffi.harw_mobile_ffi.providerDefaults
 private const val MAX_SHOWN_MODELS = 50
 private const val CHATGPT_DIRECT_LABEL = "ChatGPT direkt"
 
+private data class RouteValidation(val route: ProviderRoute, val result: ProviderValidation)
+
 private val KIND_CHOICES = listOf(
     ProviderKind.ANTHROPIC to "Claude (Anthropic)",
     ProviderKind.OPEN_AI to "OpenAI",
@@ -100,8 +102,7 @@ internal fun ProvidersScreen(
     var routes by remember { mutableStateOf<List<ProviderRoute>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
-    var result by remember { mutableStateOf<ProviderValidation?>(null) }
-    var resultRouteId by remember { mutableStateOf("") }
+    var result by remember { mutableStateOf<RouteValidation?>(null) }
     var pendingDelete by remember { mutableStateOf<ProviderRoute?>(null) }
 
     var kind by remember { mutableStateOf(ProviderKind.ANTHROPIC) }
@@ -221,8 +222,7 @@ internal fun ProvidersScreen(
                                 onClick = {
                                     run {
                                         val v = withContext(Dispatchers.IO) { store.validateRoute(route.id) }
-                                        result = v
-                                        resultRouteId = route.id
+                                        result = RouteValidation(route, v)
                                     }
                                 },
                             ) { Text("Prüfen") }
@@ -374,8 +374,7 @@ internal fun ProvidersScreen(
                     run {
                         try {
                             val v = withContext(Dispatchers.IO) { store.saveRoute(newRoute, bytes) }
-                            result = v
-                            resultRouteId = newRoute.id
+                            result = RouteValidation(newRoute, v)
                         } finally {
                             bytes.fill(0)
                         }
@@ -384,7 +383,7 @@ internal fun ProvidersScreen(
                 },
             ) { Text("Prüfen und speichern") }
 
-            result?.let { v ->
+            result?.let { (route, v) ->
                 Surface(
                     tonalElevation = 2.dp,
                     shape = MaterialTheme.shapes.medium,
@@ -392,6 +391,7 @@ internal fun ProvidersScreen(
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(friendlyProviderError(validationText(v)))
+                        XaiVpnHint(v.outcome, route.baseUrl)
                         Text(if (v.saved) "Gespeichert" else "Nicht gespeichert", style = MaterialTheme.typography.labelMedium)
                         if (v.models.isNotEmpty()) {
                             Text("Modell antippen, um es zu aktivieren", style = MaterialTheme.typography.labelMedium)
@@ -408,7 +408,7 @@ internal fun ProvidersScreen(
                                 TextButton(
                                     enabled = !busy,
                                     onClick = {
-                                        run { withContext(Dispatchers.IO) { store.activateRoute(resultRouteId, m) } }
+                                        run { withContext(Dispatchers.IO) { store.activateRoute(route.id, m) } }
                                     },
                                 ) { Text(m) }
                             }

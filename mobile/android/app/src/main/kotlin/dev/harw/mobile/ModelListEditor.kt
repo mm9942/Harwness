@@ -181,6 +181,7 @@ internal fun ModelListDialog(store: ProviderStore, route: ProviderRoute, onDone:
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall,
                         )
+                        XaiVpnHint(result.outcome, route.baseUrl)
                         Text(
                             "Manche Anbieter (z. B. Azure) listen nur eigene Bereitstellungen oder gar keine Modelle. Trage den Namen dann von Hand ein.",
                             style = MaterialTheme.typography.bodySmall,

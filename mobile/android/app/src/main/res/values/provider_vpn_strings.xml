@@ -1,0 +1,3 @@
+<resources>
+    <string name="provider_xai_vpn_onion_only">Harw VPN currently allows only Onion connections for this app. This route blocks access to xAI.</string>
+</resources>

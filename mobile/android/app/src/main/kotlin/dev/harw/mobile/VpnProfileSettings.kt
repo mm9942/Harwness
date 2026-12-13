@@ -173,6 +173,21 @@ internal data class ResolvedVpnSettings(
     }
 }
 
+internal fun activeVpnBlocksPublicInternetForUid(
+    applied: ResolvedVpnSettings?,
+    uid: Int,
+    ready: Boolean,
+): Boolean {
+    if (!ready || applied == null) return false
+    // The signer-checked rules and TUN allowlist are derived from the same packages.
+    val route = applied.rules[uid]
+    return if (route != null) {
+        route == VpnRoute.OnionOnly
+    } else {
+        applied.deviceWide && applied.mode == VpnRoute.OnionOnly.code
+    }
+}
+
 internal fun resolveVpnSettings(
     settings: VpnProfileSettings,
     identity: (String) -> VpnAppIdentity?,

@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
 import android.system.OsConstants
 import androidx.annotation.Keep
@@ -270,6 +271,7 @@ internal class HarwVpnService : VpnService() {
     }
 
     private fun stopWorker() {
+        mutablePublicInternetBlocked.value = false
         relayNetwork = null
         if (worker != 0L && !stoppingWorker) {
             stoppingWorker = true
@@ -432,6 +434,11 @@ internal class HarwVpnService : VpnService() {
 
     private fun publish(state: VpnPhase) {
         lockdownEnabled.value = isLockdownEnabled
+        mutablePublicInternetBlocked.value = activeVpnBlocksPublicInternetForUid(
+            applied = applied?.settings,
+            uid = Process.myUid(),
+            ready = state == VpnPhase.TorReady && !destroyed && !stoppingWorker && tun != null && worker != 0L,
+        )
         mutablePhase.value = state
         notifications.notify(NOTIFICATION, notification(state))
     }
@@ -520,6 +527,8 @@ internal class HarwVpnService : VpnService() {
 
         private val mutablePhase = MutableStateFlow(VpnPhase.Off)
         val phase = mutablePhase.asStateFlow()
+        private val mutablePublicInternetBlocked = MutableStateFlow(false)
+        val publicInternetBlocked = mutablePublicInternetBlocked.asStateFlow()
         private val lockdownEnabled = MutableStateFlow(false)
         val lockdown = lockdownEnabled.asStateFlow()
 
