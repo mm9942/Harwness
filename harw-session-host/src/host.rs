@@ -5826,6 +5826,8 @@ pub use endpoint_diagnostics::{
 pub use persistent_uia::{
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
     AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
+    AssistantHistoryRole, MAX_ASSISTANT_HISTORY_MESSAGES,
 };
 pub use fleet_turn::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
 pub use owner_relay::{

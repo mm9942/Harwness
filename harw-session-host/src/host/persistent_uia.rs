@@ -1,10 +1,16 @@
 //! Point-in-time admission for a separately mounted persistent UIA authority.
 
-use std::{num::NonZeroU64, sync::{Arc, OnceLock}};
+use std::{
+    num::NonZeroU64,
+    sync::{Arc, OnceLock},
+};
 
 mod writer;
-pub use writer::{AssistantSendGate, AssistantTurnTarget, AssistantTurnWriter};
-
+pub use writer::{
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
+    AssistantHistoryRole, AssistantSendGate, AssistantTurnTarget, AssistantTurnWriter,
+    MAX_ASSISTANT_HISTORY_MESSAGES,
+};
 
 use harw_protocol::{
     ClientCaps,
@@ -175,7 +181,19 @@ impl SessionHost {
     #[must_use]
     pub fn persistent_uia_presentation_available(&self) -> bool {
         self.inner.persistent_uia.get().is_some_and(|authority| {
-            authority.presentation.get().is_some() && self.admits_owner_epoch(authority.coordinator.epoch)
+            authority.presentation.get().is_some()
+                && self.admits_owner_epoch(authority.coordinator.epoch)
+        })
+    }
+
+    /// Whether the dedicated listener can advertise read-only history.
+    /// Each request still requires its own live ReadConversation grant.
+    #[must_use]
+    pub fn persistent_uia_history_available(&self) -> bool {
+        self.inner.persistent_uia.get().is_some_and(|authority| {
+            authority.presentation.get().is_some()
+                && authority.writer.get().is_some()
+                && self.admits_owner_epoch(authority.coordinator.epoch)
         })
     }
 
@@ -189,7 +207,10 @@ impl SessionHost {
             return Err(unavailable());
         }
         let authority = self.inner.persistent_uia.get().ok_or_else(unavailable)?;
-        authority.presentation.set(provider).map_err(|_| unavailable())
+        authority
+            .presentation
+            .set(provider)
+            .map_err(|_| unavailable())
     }
 }
 
@@ -207,7 +228,10 @@ impl HostConnection {
 
         let mounted = self.host.persistent_uia.get().is_some_and(|authority| {
             authority.presentation.get().is_some()
-                && self.host.records.is_current_epoch(authority.coordinator.epoch.get())
+                && self
+                    .host
+                    .records
+                    .is_current_epoch(authority.coordinator.epoch.get())
         });
         if !mounted
             || self.host.is_draining()
@@ -237,10 +261,13 @@ impl HostConnection {
             && identity.agent.is_none()
             && identity.tenant.is_some()
             && identity.authenticated_node.is_some()
-            && identity.device.as_ref().is_some_and(|device| {
-                identity.principal.id() == format!("device:{device}")
-            })
-            && identity.authenticated_key_fingerprint.is_some_and(|pin| pin != [0; 32])
+            && identity
+                .device
+                .as_ref()
+                .is_some_and(|device| identity.principal.id() == format!("device:{device}"))
+            && identity
+                .authenticated_key_fingerprint
+                .is_some_and(|pin| pin != [0; 32])
     }
 
     fn persistent_uia_authority(
@@ -254,8 +281,14 @@ impl HostConnection {
         let authority = self.host.persistent_uia.get().ok_or_else(unavailable)?;
         if self.host.is_draining()
             || self.transport_admission.is_none()
-            || !self.persistent_uia_client.as_ref().is_some_and(|current| current())
-            || !self.host.records.is_current_epoch(authority.coordinator.epoch.get())
+            || !self
+                .persistent_uia_client
+                .as_ref()
+                .is_some_and(|current| current())
+            || !self
+                .host
+                .records
+                .is_current_epoch(authority.coordinator.epoch.get())
         {
             return Err(HostError::Revoked);
         }
@@ -270,7 +303,10 @@ impl HostConnection {
         capability: AssistantCapability,
     ) -> Result<AssistantAdmission, HostError> {
         let authority = self.persistent_uia_authority(capability)?;
-        let member = self.authenticated_membership().await?.ok_or(HostError::NotFound)?;
+        let member = self
+            .authenticated_membership()
+            .await?
+            .ok_or(HostError::NotFound)?;
         let instance = AssistantInstanceRef {
             key: AssistantInstanceKey {
                 scope: AssistantScope {
@@ -356,17 +392,20 @@ impl HostConnection {
         if snapshot.instance != admission.instance {
             return Err(HostError::NotFound);
         }
-        snapshot.capabilities.retain(|capability| {
-            admission.effective_capabilities.contains(capability)
-        });
-        if !snapshot.capabilities.contains(&AssistantCapability::ReadConversation) {
+        snapshot
+            .capabilities
+            .retain(|capability| admission.effective_capabilities.contains(capability));
+        if !snapshot
+            .capabilities
+            .contains(&AssistantCapability::ReadConversation)
+        {
             snapshot.unread_count = None;
         }
         // No exact avatar retrieval authority is attached to this reader.
         snapshot.avatar = None;
-        snapshot.validate().map_err(|_| {
-            HostError::Protocol("invalid persistent UIA presentation".into())
-        })?;
+        snapshot
+            .validate()
+            .map_err(|_| HostError::Protocol("invalid persistent UIA presentation".into()))?;
         self.revalidate_persistent_uia(&admission).await?;
         Ok(snapshot)
     }

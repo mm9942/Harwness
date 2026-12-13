@@ -1,5 +1,11 @@
 //! An exclusive personal transcript writer with ordered per-append authority.
 
+mod history;
+pub use history::{
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
+    AssistantHistoryRole, MAX_ASSISTANT_HISTORY_MESSAGES,
+};
+
 use std::{
     collections::HashMap,
     fs::File,
@@ -10,7 +16,8 @@ use std::{
 
 use harw_fsutil::{ensure_owned_directory, open_dir_nofollow};
 use harw_protocol::{
-    Cursor, items::{ContentPart, TurnItem},
+    Cursor,
+    items::{ContentPart, TurnItem},
     uia::{AssistantCapability, AssistantInstanceRef, DefinitionRef},
 };
 use harw_session_store::{
@@ -21,13 +28,15 @@ use harw_types::{SessionId, ThreadRef};
 use jiff::Timestamp;
 
 use super::{AssistantAdmission, HostConnection, SessionHost, unavailable};
-use crate::{HostError, uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute}};
+use crate::{
+    HostError,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute},
+};
 
 /// A trusted listener orders one synchronous effect with connection,
 /// publication and listener retirement. A liveness callback is insufficient.
-pub type AssistantSendGate = Arc<
-    dyn Fn(&mut dyn FnMut() -> Result<(), HostError>) -> Result<(), HostError> + Send + Sync,
->;
+pub type AssistantSendGate =
+    Arc<dyn Fn(&mut dyn FnMut() -> Result<(), HostError>) -> Result<(), HostError> + Send + Sync>;
 
 /// The runtime's configured target. The host checks it against its catalog.
 /// No client-provided path, identity or transcript store is accepted.
@@ -77,12 +86,15 @@ impl SessionHost {
             return Err(unavailable());
         }
         let authority = self.inner.persistent_uia.get().ok_or_else(unavailable)?;
-        authority.writer.set(Arc::new(WriterMount {
-            catalog,
-            transcripts,
-            directory,
-            claimed: Mutex::new(HashMap::new()),
-        })).map_err(|_| unavailable())
+        authority
+            .writer
+            .set(Arc::new(WriterMount {
+                catalog,
+                transcripts,
+                directory,
+                claimed: Mutex::new(HashMap::new()),
+            }))
+            .map_err(|_| unavailable())
     }
 }
 
@@ -90,7 +102,10 @@ impl HostConnection {
     /// Bind the exact dedicated client carrier's ordered mutation gate before
     /// hello. Route composition supplies the gate only after Client admission.
     #[doc(hidden)]
-    pub fn bind_persistent_uia_send_gate(&mut self, gate: AssistantSendGate) -> Result<(), HostError> {
+    pub fn bind_persistent_uia_send_gate(
+        &mut self,
+        gate: AssistantSendGate,
+    ) -> Result<(), HostError> {
         if self.wire_minor.load(Ordering::Acquire) != 0
             || self.persistent_uia_client.is_none()
             || self.transport_admission.is_none()
@@ -111,17 +126,25 @@ impl HostConnection {
         target: AssistantTurnTarget,
     ) -> Result<AssistantTurnWriter, HostError> {
         if target.expected_head.generation != 0 || target.expected_head.live != 0 {
-            return Err(HostError::Protocol("invalid personal UIA durable cursor".into()));
+            return Err(HostError::Protocol(
+                "invalid personal UIA durable cursor".into(),
+            ));
         }
-        let mount = self.persistent_uia_authority(AssistantCapability::SendMessage)?
-            .writer.get().cloned().ok_or_else(unavailable)?;
+        let mount = self
+            .persistent_uia_authority(AssistantCapability::SendMessage)?
+            .writer
+            .get()
+            .cloned()
+            .ok_or_else(unavailable)?;
         let session = &target.canonical_session;
         let (claim, session_lock) = self.with_personal_send(&admission, &target, &mount, || {
             let mut active = mount.claimed.lock().map_err(|_| unavailable())?;
             active.retain(|_, claim| claim.strong_count() != 0);
             let root = mount.transcripts.root();
             if active.contains_key(session) || SessionLease::held_here(root, session).is_some() {
-                return Err(HostError::Busy("personal UIA transcript already has a writer".into()));
+                return Err(HostError::Busy(
+                    "personal UIA transcript already has a writer".into(),
+                ));
             }
             let session_lock = SessionLease::acquire(root, session, HolderKind::Gateway)?;
             mount.horizon(session, target.expected_head.durable, u64::MAX)?;
@@ -150,48 +173,62 @@ impl HostConnection {
     ) -> Result<T, HostError> {
         if admission.connection != self.identity.connection
             || admission.capability != AssistantCapability::SendMessage
-            || !admission.effective_capabilities.contains(&AssistantCapability::ReadConversation)
+            || !admission
+                .effective_capabilities
+                .contains(&AssistantCapability::ReadConversation)
             || admission.instance != target.instance
         {
             return Err(HostError::Revoked);
         }
         let authority = self.persistent_uia_authority(AssistantCapability::SendMessage)?;
-        let carrier = self.persistent_uia_send.as_ref().ok_or(HostError::Revoked)?;
+        let carrier = self
+            .persistent_uia_send
+            .as_ref()
+            .ok_or(HostError::Revoked)?;
         let mut action = Some(action);
         let mut outcome = None;
-        self.host.with_current_human(&self.identity, || {
-            carrier(&mut || {
-                authority.grants.with_current_send(
-                    &admission.instance,
-                    &admission.member,
-                    admission.grant_revision,
-                    admission.expires_at,
-                    &mut || {
-                        if Timestamp::now() >= admission.expires_at {
-                            return Err(HostError::Revoked);
-                        }
-                        let operation = action.take().ok_or(HostError::Revoked)?;
-                        // Same order as host drain: human decision before
-                        // owner epoch. Catalog CAS precedes transcript IO.
-                        let _owner = self.host.owner_epoch_effect.lock().map_err(|_| HostError::Revoked)?;
-                        mount.confirm_directory()?;
-                        let result = self.host.records.with_current_epoch(
-                            target.instance.coordinator.epoch.get(),
-                            || mount.catalog.with_current_turn(
-                                &target.instance,
-                                target.config_revision,
-                                &target.canonical_session,
-                                &target.definition,
-                                &target.model_route,
-                                operation,
-                            ),
-                        ).ok_or(HostError::Revoked)?;
-                        outcome = Some(result);
-                        Ok(())
-                    },
-                )
+        self.host
+            .with_current_human(&self.identity, || {
+                carrier(&mut || {
+                    authority.grants.with_current_send(
+                        &admission.instance,
+                        &admission.member,
+                        admission.grant_revision,
+                        admission.expires_at,
+                        &mut || {
+                            if Timestamp::now() >= admission.expires_at {
+                                return Err(HostError::Revoked);
+                            }
+                            let operation = action.take().ok_or(HostError::Revoked)?;
+                            // Same order as host drain: human decision before
+                            // owner epoch. Catalog CAS precedes transcript IO.
+                            let _owner = self
+                                .host
+                                .owner_epoch_effect
+                                .lock()
+                                .map_err(|_| HostError::Revoked)?;
+                            mount.confirm_directory()?;
+                            let result = self
+                                .host
+                                .records
+                                .with_current_epoch(target.instance.coordinator.epoch.get(), || {
+                                    mount.catalog.with_current_turn(
+                                        &target.instance,
+                                        target.config_revision,
+                                        &target.canonical_session,
+                                        &target.definition,
+                                        &target.model_route,
+                                        operation,
+                                    )
+                                })
+                                .ok_or(HostError::Revoked)?;
+                            outcome = Some(result);
+                            Ok(())
+                        },
+                    )
+                })
             })
-        }).ok_or(HostError::Revoked)??;
+            .ok_or(HostError::Revoked)??;
         outcome.ok_or(HostError::Revoked)?
     }
 }
@@ -230,7 +267,9 @@ impl WriterMount {
                 None => observed.len != 0,
             }
         {
-            return Err(HostError::Busy("personal UIA transcript head changed".into()));
+            return Err(HostError::Busy(
+                "personal UIA transcript head changed".into(),
+            ));
         }
         Ok(snapshot)
     }
@@ -242,10 +281,10 @@ impl AssistantTurnWriter {
         let session = &self.target.canonical_session;
         let head = self.head.lock().map_err(|_| unavailable())?;
         let expected = head.ok_or(HostError::Revoked)?;
-        self.connection.with_personal_send(
-            &self.admission, &self.target, &self.mount,
-            || self.mount.horizon(session, expected, u64::MAX).map(|_| ()),
-        )
+        self.connection
+            .with_personal_send(&self.admission, &self.target, &self.mount, || {
+                self.mount.horizon(session, expected, u64::MAX).map(|_| ())
+            })
     }
 
     /// Read the already pinned writer's canonical text history. Replay
@@ -256,7 +295,9 @@ impl AssistantTurnWriter {
         let head = self.head.lock().map_err(|_| unavailable())?;
         let expected = head.ok_or(HostError::Revoked)?;
         let snapshot = self.connection.with_personal_send(
-            &self.admission, &self.target, &self.mount,
+            &self.admission,
+            &self.target,
+            &self.mount,
             || self.mount.horizon(session, expected, max_bytes.get()),
         )?;
         let mut history = Vec::new();
@@ -269,12 +310,16 @@ impl AssistantTurnWriter {
                     || record.sequence != next
                     || record.kind != RecordKind::Item
                 {
-                    return Err(HostError::Storage("invalid personal UIA history record".into()));
+                    return Err(HostError::Storage(
+                        "invalid personal UIA history record".into(),
+                    ));
                 }
                 let item: TurnItem = serde_json::from_value(record.payload)
                     .map_err(|_| HostError::Storage("invalid personal UIA history item".into()))?;
                 if !valid_item(&item) {
-                    return Err(HostError::Storage("invalid personal UIA history item".into()));
+                    return Err(HostError::Storage(
+                        "invalid personal UIA history item".into(),
+                    ));
                 }
                 next += 1;
                 history.push(item);
@@ -283,10 +328,12 @@ impl AssistantTurnWriter {
         if next != expected {
             return Err(HostError::Storage("incomplete personal UIA history".into()));
         }
-        self.connection.with_personal_send(
-            &self.admission, &self.target, &self.mount,
-            || self.mount.horizon(session, expected, max_bytes.get()).map(|_| ()),
-        )?;
+        self.connection
+            .with_personal_send(&self.admission, &self.target, &self.mount, || {
+                self.mount
+                    .horizon(session, expected, max_bytes.get())
+                    .map(|_| ())
+            })?;
         Ok(history)
     }
 
@@ -301,34 +348,45 @@ impl AssistantTurnWriter {
         let session = &self.target.canonical_session;
         let mut head = self.head.lock().map_err(|_| unavailable())?;
         let sequence = head.take().ok_or(HostError::Revoked)?;
-        let next = sequence.checked_add(1)
+        let next = sequence
+            .checked_add(1)
             .ok_or_else(|| HostError::Storage("personal UIA transcript exhausted".into()))?;
-        self.connection.with_personal_send(&self.admission, &self.target, &self.mount, || {
-            let snapshot = self.mount.horizon(session, sequence, u64::MAX)?;
-            self.mount.transcripts.append_after_snapshot(&TranscriptRecord {
-                session_id: session.clone(),
-                thread: ThreadRef::try_from_str(session.as_str())
-                    .map_err(|_| HostError::Storage("invalid personal UIA thread".into()))?,
-                sequence,
-                recorded_at: Timestamp::now(),
-                kind: RecordKind::Item,
-                payload,
-            }, snapshot.as_ref())?;
-            Ok(())
-        })?;
+        self.connection
+            .with_personal_send(&self.admission, &self.target, &self.mount, || {
+                let snapshot = self.mount.horizon(session, sequence, u64::MAX)?;
+                self.mount.transcripts.append_after_snapshot(
+                    &TranscriptRecord {
+                        session_id: session.clone(),
+                        thread: ThreadRef::try_from_str(session.as_str()).map_err(|_| {
+                            HostError::Storage("invalid personal UIA thread".into())
+                        })?,
+                        sequence,
+                        recorded_at: Timestamp::now(),
+                        kind: RecordKind::Item,
+                        payload,
+                    },
+                    snapshot.as_ref(),
+                )?;
+                Ok(())
+            })?;
         *head = Some(next);
         Ok(())
     }
 }
 
-
 fn valid_item(item: &TurnItem) -> bool {
     let text_only = |content: &[ContentPart]| {
-        !content.is_empty() && content.iter().all(|part| matches!(part, ContentPart::Text { .. }))
+        !content.is_empty()
+            && content
+                .iter()
+                .all(|part| matches!(part, ContentPart::Text { .. }))
     };
     match item {
-        TurnItem::UserMessage(message) => message.files.is_empty()
-            && message.file_context.is_empty() && text_only(&message.content),
+        TurnItem::UserMessage(message) => {
+            message.files.is_empty()
+                && message.file_context.is_empty()
+                && text_only(&message.content)
+        }
         TurnItem::AssistantMessage(message) => text_only(&message.content),
         TurnItem::Error(_) => true,
         _ => false,

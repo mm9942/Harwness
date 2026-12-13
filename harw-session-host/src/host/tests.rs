@@ -2078,7 +2078,7 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     };
     use crate::{
         AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider, AssistantTrust,
-        AssistantTurnTarget,
+        AssistantHistoryRequest, AssistantHistoryRole, AssistantTurnTarget,
     };
     use crate::membership::{UserMembershipResolver, VerifiedUserMembership};
 
@@ -2329,7 +2329,9 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         .tempdir()?;
     let catalog = Arc::new(PersonalUiaCatalog::open(catalog_dir.path())?);
     let transcripts = Arc::new(harw_session_store::TranscriptStore::new(transcript_dir.path()));
+    assert!(!fx.host.persistent_uia_history_available());
     fx.host.install_persistent_uia_writer(Arc::clone(&catalog), Arc::clone(&transcripts))?;
+    assert!(fx.host.persistent_uia_history_available());
     let route = PersonalUiaModelRoute {
         provider: ProviderId::try_from_str("approved-provider")?,
         model: ModelId::try_from_str("approved-model")?,
@@ -2397,8 +2399,28 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     });
     writer.append_turn(&input)?;
     assert_eq!(writer.read_history(NonZeroU64::new(4096).ok_or("history budget")?)?.len(), 1);
+    let history = || AssistantHistoryRequest {
+        instance_id: instance.clone(),
+        config_revision: NonZeroU64::MIN,
+        before: None,
+        limit: std::num::NonZeroU16::MIN,
+    };
+    let page = client.read_persistent_uia_history(history()).await?;
+    assert!(page.instance == *admitted.instance());
+    assert_eq!(page.config_revision, NonZeroU64::MIN);
+    assert_eq!(page.messages.len(), 1);
+    assert!(page.messages[0].role == AssistantHistoryRole::User);
+    assert_eq!(page.messages[0].text, "hello");
+    assert!(page.next.is_none());
+    grants.read_conversation.store(false, Ordering::Release);
+    assert!(client.read_persistent_uia_history(history()).await.is_err());
+    assert!(client.revalidate_persistent_uia_history(&page).await.is_err());
+    grants.read_conversation.store(true, Ordering::Release);
+
     record.config_revision = NonZeroU64::MIN.checked_add(1).ok_or("catalog revision")?;
     catalog.compare_and_set(Some(NonZeroU64::MIN), &record)?;
+    assert!(client.read_persistent_uia_history(history()).await.is_err());
+    assert!(client.revalidate_persistent_uia_history(&page).await.is_err());
     assert!(writer.append_turn(&reply).is_err());
     drop(writer);
     let renewed = client.acquire_persistent_uia_writer(
