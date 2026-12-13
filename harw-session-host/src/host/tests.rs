@@ -1,6 +1,8 @@
 //! Host integration tests against the W00 test matrix (§9): identity,
 //! tenancy, approvals, arbitration, replay, restart and revocation.
 
+mod personal_uia_restart;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
