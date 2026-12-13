@@ -140,7 +140,7 @@
     <string name="personal_uia_receipt_completed_without_export">Nachricht und Antwort wurden bestätigt. Mit diesem Beleg lässt sich keine Arbeitsreferenz exportieren.</string>
     <string name="personal_uia_receipt_failed">Der Nachrichtenstatus konnte nicht geprüft werden.</string>
     <string name="personal_uia_receipt_forget">Nachrichtenstatus verwerfen</string>
-    <string name="personal_uia_saved_recovery_available">Prüfe zuerst die gespeicherte Auswahl, um den Status einer ausstehenden Nachricht wiederherzustellen.</string>
+    <string name="personal_uia_saved_recovery_available">Prüfe die gespeicherte UIA, um sie erneut zu öffnen und bei Bedarf den Status einer ausstehenden Nachricht abzurufen.</string>
     <string name="personal_uia_discard_saved_recovery">Gespeicherte Auswahl und Nachrichtenstatus verwerfen</string>
     <string name="personal_uia_receipt_selection_held">Prüfe oder verwirf den ausstehenden Nachrichtenstatus, bevor du einen anderen Assistenten auswählst.</string>
     <string name="personal_uia_submit_not_started">Die Nachricht wurde nicht gesendet. Prüfe die Auswahl und versuche es erneut.</string>

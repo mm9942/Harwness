@@ -1264,6 +1264,11 @@ internal open class MainActivity : HarwLocaleActivity() {
                     }
                 }
                 val fileSlot = ChatFileSlot(ChatFileOwner.of(targetState), draft.draftId, newChat = true)
+                fun currentDraft(): Boolean {
+                    val live = target.state.value
+                    return !live.creating && draft.targets(live.local) &&
+                        window.newChat?.draftId == draft.draftId && ChatFileOwner.of(live) == fileSlot.owner
+                }
                 NewChatScreen(
                     window = window,
                     fileSlot = fileSlot,
@@ -1271,29 +1276,29 @@ internal open class MainActivity : HarwLocaleActivity() {
                     targetState = targetState,
                     cloudState = cloudState,
                     connection = target,
-                    onBack = window::closeNewChat,
-                    onSwitch = window::newChatBackend,
-                    onProject = window::newChatProject,
-                    onModel = window::newChatModel,
-                    onUia = window::newChatUia,
-                    onEdit = window::newChatEdit,
-                    onAttach = window::newChatAttach,
-                    onDetach = window::newChatDetach,
-                    onImageError = window::newChatError,
+                    onBack = { if (currentDraft()) window.closeNewChat() },
+                    onSwitch = { if (currentDraft()) window.newChatBackend(it) },
+                    onProject = { if (currentDraft()) window.newChatProject(it) },
+                    onModel = { if (currentDraft()) window.newChatModel(it) },
+                    onUia = { if (currentDraft()) window.newChatUia(it) },
+                    onEdit = { if (currentDraft()) window.newChatEdit(it) },
+                    onAttach = { if (currentDraft()) window.newChatAttach(it) },
+                    onDetach = { if (currentDraft()) window.newChatDetach(it) },
+                    onImageError = { if (currentDraft()) window.newChatError(it) },
                     onStartLocal = { startLocalChatHost() },
                     onSend = {
                         val message = draft.text.trim()
                         val images = draft.images
                         val files = window.chatFiles[fileSlot]
                         val epoch = targetState.generation
-                        if (window.newChat == draft && ChatFileOwner.of(target.state.value) == fileSlot.owner &&
+                        if (currentDraft() && window.newChat == draft &&
                             (draft.operatorCommandOwner == null || draft.operatorCommandOwner == fileSlot.owner) &&
                             epoch != null && epoch == target.state.value.generation && files.readyFor(epoch) &&
                             (message.isNotBlank() || images.isNotEmpty() || files.isNotEmpty())) {
                             target.startChat(
                                 projectKey = draft.projectKey,
                                 model = draft.model,
-                                uiaId = draft.uiaId.takeIf { draft.local },
+                                uiaId = draft.uiaId,
                                 opened = opened@{ id, assigned ->
                                     if (window.newChat != draft || window.chatFiles[fileSlot] != files) return@opened
                                     val sessionSlot = ChatFileSlot(fileSlot.owner, id)
@@ -1306,6 +1311,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                                 notice = { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() },
                                 onConfigurationFailed = failed@{ id, assigned ->
                                     if (window.newChat != draft || window.chatFiles[fileSlot] != files) return@failed
+                                    // startChat reports the configuration error. Keep this explicit
+                                    // choice and its attachments out of the unconfigured session.
+                                    if (draft.uiaId != null) return@failed
                                     val sessionSlot = ChatFileSlot(fileSlot.owner, id)
                                     window.chatFiles.move(fileSlot, sessionSlot)
                                     viewChosen = true
@@ -1503,7 +1511,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                                         create = { newProjectOpen = true },
                                         newSession = { key ->
                                             connection.createInProject(key) { id ->
-                                                applyProjectAgent(this@MainActivity, key, id)
+                                                if (connection === onDevice) applyProjectAgent(this@MainActivity, key, id)
                                                 window.openLink(DeepLink(key, id))
                                             }
                                         },
@@ -1900,8 +1908,9 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     /** Ungesendeter neuer Chat (Entwurf ohne Session); `null` = keiner offen. */
     var newChat by mutableStateOf<NewChatDraft?>(null)
         private set
-    private var lastLocalNewChatText = ""
-    private var lastCloudNewChatText = ""
+    // One in-memory draft per backend. Switching tabs never transfers a
+    // prompt, files or an explicit local selection to the other connection.
+    private val parkedNewChats = mutableMapOf<Boolean, NewChatDraft>()
 
     private fun clearNewChatFiles(id: String) {
         chatFileRequests.discardWhere { it.newChat && it.id == id }
@@ -1909,9 +1918,9 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     fun openNewChat(local: Boolean, projectKey: String?) {
-        newChat?.let { clearNewChatFiles(it.draftId) }
-        val retainedText = if (local) lastLocalNewChatText else lastCloudNewChatText
-        newChat = NewChatDraft(local = local, projectKey = projectKey, text = retainedText)
+        if (newChat != null) return
+        val draft = parkedNewChats.remove(local) ?: NewChatDraft(local = local)
+        newChat = draft.copy(projectKey = projectKey)
     }
 
     // A definition can belong to many chats. Leave the home tab and its project
@@ -1931,9 +1940,12 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
 
     /** Verwirft den Entwurf; der getippte Text bleibt fuer den naechsten neuen Chat erhalten. */
     fun closeNewChat() {
-        newChat?.let { clearNewChatFiles(it.draftId) }
-        newChat?.takeIf { it.operatorCommandOwner == null }?.let {
-            retainNewChatText(it.local, it.text)
+        val draft = newChat ?: return
+        clearNewChatFiles(draft.draftId)
+        if (draft.operatorCommandOwner == null && draft.text.isNotEmpty()) {
+            parkedNewChats[draft.local] = NewChatDraft(
+                local = draft.local, text = draft.text, uiaId = draft.uiaId, model = draft.model,
+            )
         }
         newChat = null
     }
@@ -1941,9 +1953,6 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     /** Die Session ist angelegt: der Entwurf geht in der echten Unterhaltung auf. */
     fun finishNewChat(id: String, assigned: String?) {
         newChat?.let { clearNewChatFiles(it.draftId) }
-        newChat?.takeIf { it.operatorCommandOwner == null }?.let {
-            retainNewChatText(it.local, "")
-        }
         newChat = null
         // Unlike a partial deep link, a new chat has an exact project assignment.
         // Null must also clear any project from the previously visible backend.
@@ -1951,21 +1960,21 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         select(id)
     }
 
-    private fun retainNewChatText(local: Boolean, text: String) {
-        if (local) lastLocalNewChatText = text else lastCloudNewChatText = text
-    }
-
     fun newChatBackend(local: Boolean) {
-        if (newChat?.operatorCommandOwner != null) return
-        newChat?.takeIf { it.local != local }?.let { clearNewChatFiles(it.draftId) }
-        newChat = newChat?.let { if (it.local == local) it else it.copy(local = local, draftId = UUID.randomUUID().toString(), projectKey = null, model = null, uiaId = null, error = null) }
+        val current = newChat ?: return
+        if (current.operatorCommandOwner != null || current.local == local) return
+        parkedNewChats[current.local] = current
+        newChat = parkedNewChats.remove(local) ?: NewChatDraft(local = local)
     }
 
     fun newChatProject(key: String?) { newChat = newChat?.copy(projectKey = key) }
 
     fun newChatModel(model: String?) { newChat = newChat?.copy(model = model) }
 
-    fun newChatUia(uiaId: String?) { newChat = newChat?.copy(uiaId = uiaId) }
+    fun newChatUia(uiaId: String?) {
+        val draft = newChat ?: return
+        if (draft.local && (uiaId == null || uiaId.isNotBlank())) newChat = draft.copy(uiaId = uiaId)
+    }
 
     fun newChatEdit(text: String) { newChat = newChat?.copy(text = text, error = null) }
 
@@ -2011,7 +2020,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
             clearNewChatFiles(it.draftId)
             newChat = null
         }
-        lastCloudNewChatText = ""
+        parkedNewChats.remove(false)
         firstMessages = firstMessages.filterKeys { it.owner.local }
         drafts = drafts.filterKeys { it.owner.local }
         chatFileRequests.discardWhere { !it.owner.local }

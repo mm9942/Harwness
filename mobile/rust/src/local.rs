@@ -122,7 +122,7 @@ async fn open_local_home(
     // activation is picked up by the next turn (see `SwitchingModel`).
     let model = Arc::new(SwitchingModel {
         home: home.clone(),
-        baseline_persona: crate::uia::effective_session_persona(&home, None),
+        baseline_persona: crate::uia::effective_session_persona(&home, None)?,
         resolver,
         current: tokio::sync::Mutex::new(current),
     });
@@ -874,9 +874,11 @@ impl harw_core::ModelProvider for SwitchingModel {
     fn respond<'a>(&'a self, mut request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
         Box::pin(async move {
             let session = harw_core::current_session_id();
-            let persona = session.as_ref().and_then(|id| {
-                crate::uia::effective_session_persona(&self.home, Some(id.as_str()))
-            });
+            let persona = match session.as_ref() {
+                Some(id) => crate::uia::effective_session_persona(&self.home, Some(id.as_str()))
+                    .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?,
+                None => None,
+            };
             if let Some(chosen) = persona.as_deref() {
                 request.system_prompt = with_session_persona(
                     &request.system_prompt, chosen, self.baseline_persona.as_deref(),

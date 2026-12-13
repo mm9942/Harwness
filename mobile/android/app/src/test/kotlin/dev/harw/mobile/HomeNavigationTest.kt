@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.ConnectionPhase
+import uniffi.harw_mobile_ffi.PromptImage
 import uniffi.harw_mobile_ffi.ServerProfile
 import uniffi.harw_mobile_ffi.UiaProfile
 
@@ -165,6 +166,56 @@ class HomeNavigationTest {
         assertFalse(window.openLocalUiaDraft("second"))
         assertEquals("local-chat", window.sessionId)
         assertNull(window.newChat)
+    }
+
+    @Test
+    fun switchingBackRestoresTheWholeLocalDraftEvenAfterCloudProfileReplacement() {
+        val window = HarwWindowModel(SavedStateHandle())
+        assertTrue(window.openLocalUiaDraft("local-definition"))
+        window.newChatEdit("Local only")
+        window.newChatAttach(DraftImage("img", PromptImage("image/jpeg", "YQ=="), 1))
+        window.newChatModel("local-choice")
+        val original = checkNotNull(window.newChat)
+        window.newChatBackend(local = false)
+        val cloud = checkNotNull(window.newChat)
+        assertTrue(cloud.text.isEmpty() && cloud.images.isEmpty())
+        assertNull(cloud.model)
+        assertFalse(cloud.draftId == original.draftId)
+        window.newChatUia("stale-choice")
+        assertNull(window.newChat?.uiaId)
+        window.newChatEdit("Old cloud")
+        window.newChatBackend(local = true)
+        assertEquals(original, window.newChat)
+        window.observeSessionReset(1L, keepLocalSession = true)
+        window.newChatBackend(local = false)
+        assertEquals("", window.newChat?.text)
+        window.newChatEdit("Other cloud")
+        window.observeSessionReset(2L, keepLocalSession = false)
+        assertNull(window.newChat)
+        window.openNewChat(local = true, projectKey = null)
+        assertEquals(original, window.newChat)
+    }
+
+    @Test
+    fun reopeningLocalTextKeepsItsUiaUntilTheOwnerExplicitlyChangesIt() {
+        val window = HarwWindowModel(SavedStateHandle())
+        assertTrue(window.openLocalUiaDraft("chosen"))
+        window.newChatEdit("Private text")
+        window.closeNewChat()
+        window.openNewChat(local = true, projectKey = null)
+        val draft = checkNotNull(window.newChat)
+        assertEquals("Private text", draft.text)
+        assertEquals("chosen", draft.uiaId)
+        val default = UiaProfile("active", "Default", true)
+        assertFalse(draft.uiaReady(null))
+        assertFalse(draft.uiaReady(listOf(default)))
+        assertTrue(draft.uiaReady(listOf(default, UiaProfile("chosen", "Quinn", false))))
+        assertTrue(draft.targets(localBackend = true))
+        assertFalse(draft.targets(localBackend = false))
+        assertFalse(draft.copy(local = false).targets(localBackend = false))
+        window.newChatUia(null)
+        assertTrue(checkNotNull(window.newChat).uiaReady(listOf(default)))
+        assertEquals("Private text", window.newChat?.text)
     }
 
     @Test

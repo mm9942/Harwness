@@ -119,31 +119,17 @@ impl UiaStore {
         if existing.len() >= MAX_PROFILES {
             return Err(rejected("Es gibt bereits zu viele Agenten-Profile."));
         }
-        let slug = slug_of(&clean.name);
-        let mut suffix = 1_u32;
-        let (dir_name, id) = loop {
-            let tail = if suffix == 1 {
-                slug.clone()
-            } else {
-                format!("{slug}-{suffix}")
-            };
-            let dir_name = format!("{DIR_PREFIX}{tail}");
-            let id = format!("{ID_PREFIX}{tail}@1");
-            if !self.agents_dir().join(&dir_name).exists()
-                && !existing
-                    .iter()
-                    .any(|(_, existing_id, _)| *existing_id == id)
-            {
-                break (dir_name, id);
-            }
-            suffix += 1;
-            if suffix > 999 {
-                return Err(rejected("Es gibt bereits zu viele Agenten-Profile."));
-            }
-        };
-
+        // A later assistant with the same name must not inherit the deleted
+        // assistant's chats, project defaults or unsent picker selections.
+        // Existing human-readable IDs on disk remain valid.
+        let nonce = harw_types::SessionId::new();
+        let id = format!("{ID_PREFIX}{}@1", nonce.as_str());
+        let dir = self.agents_dir().join(format!(
+            "{DIR_PREFIX}{}-{}",
+            slug_of(&clean.name),
+            nonce.as_str()
+        ));
         let definition = render_definition(&id, &clean.name)?;
-        let dir = self.agents_dir().join(&dir_name);
         create_private_dir(&dir)?;
         write_private_atomic(&dir.join("system.md"), render_system(&clean).as_bytes())?;
         write_private_atomic(&dir.join("definition.toml"), definition.as_bytes())?;
@@ -159,7 +145,9 @@ impl UiaStore {
     pub fn uia_for_session(&self, session_id: String) -> Result<Option<UiaProfile>, MobileError> {
         check_key(&session_id)?;
         let assigned = read_assign_checked(&self.home)?.sessions.get(&session_id).cloned();
-        Ok(assigned.and_then(|id| self.profile_by_id(&id)))
+        assigned
+            .map(|id| self.profile_by_id(&id).ok_or_else(missing_chat_uia))
+            .transpose()
     }
 
     /// Legt die UIA eines Chats fest (`None` = aktive UIA). Gilt ab der nächsten Antwort in diesem Chat.
@@ -172,13 +160,18 @@ impl UiaStore {
                 if self.profile_by_id(&id).is_none() {
                     return Err(rejected("Dieses Agenten-Profil gibt es nicht."));
                 }
+                if !assign.sessions.contains_key(&session_id)
+                    && assign.sessions.len() >= MAX_ASSIGNMENTS
+                {
+                    return Err(rejected("Zu viele Chat-UIA-Zuordnungen."));
+                }
                 assign.sessions.insert(session_id, id);
             }
             None => {
                 assign.sessions.remove(&session_id);
             }
         }
-        write_assign(&self.home, &mut assign)
+        write_assign(&self.home, &assign)
     }
 
     /// Standard-UIA eines Projekts; neue Chats in diesem Projekt starten damit. `None` = keine eigene.
@@ -204,7 +197,7 @@ impl UiaStore {
                 assign.projects.remove(&project_key);
             }
         }
-        write_assign(&self.home, &mut assign)
+        write_assign(&self.home, &assign)
     }
 
     /// Macht eine vorhandene UIA zur aktiven.
@@ -307,6 +300,13 @@ impl UiaStore {
                 break;
             }
         }
+        // An imported backup can contain more than one directory with the
+        // same ID. Never route a chat by directory ordering.
+        let mut counts = BTreeMap::new();
+        for (_, id, _) in &found {
+            *counts.entry(id.clone()).or_insert(0_u32) += 1;
+        }
+        found.retain(|(_, id, _)| !id.trim().is_empty() && counts.get(id) == Some(&1));
         found
     }
 }
@@ -347,8 +347,10 @@ fn read_assign_checked(home: &AppHome) -> Result<Assignments, MobileError> {
         .map_err(|_| rejected("Chat-Zuordnungen sind beschädigt; nicht überschrieben."))
 }
 
-fn read_assign(home: &AppHome) -> Assignments {
-    read_assign_checked(home).unwrap_or_default()
+fn missing_chat_uia() -> MobileError {
+    rejected(
+        "Die gewählte lokale UIA ist nicht verfügbar. Stelle sie wieder her oder wähle im Chat eine andere UIA.",
+    )
 }
 
 pub(crate) fn chat_model(home: &AppHome, session_id: &str) -> Result<Option<String>, MobileError> {
@@ -375,7 +377,7 @@ pub(crate) fn set_chat_model(
         }
         None => { assign.models.remove(session_id); }
     }
-    write_assign(home, &mut assign)
+    write_assign(home, &assign)
 }
 
 pub(crate) fn chat_direct_vision(home: &AppHome, session_id: &str) -> Result<bool, MobileError> {
@@ -395,7 +397,7 @@ pub(crate) fn set_chat_direct_vision(home: &AppHome, session_id: &str, direct: b
         }
         assign.caption_chats.insert(session_id.to_owned());
     }
-    write_assign(home, &mut assign)
+    write_assign(home, &assign)
 }
 
 #[cfg(test)]
@@ -415,11 +417,7 @@ fn direct_vision_default_and_caption_override_are_independent() -> Result<(), Bo
     Ok(())
 }
 
-fn write_assign(home: &AppHome, assign: &mut Assignments) -> Result<(), MobileError> {
-    while assign.sessions.len() > MAX_ASSIGNMENTS {
-        let Some(first) = assign.sessions.keys().next().cloned() else { break };
-        assign.sessions.remove(&first);
-    }
+fn write_assign(home: &AppHome, assign: &Assignments) -> Result<(), MobileError> {
     let bytes = serde_json::to_vec(assign).map_err(|_| rejected("Zuordnung konnte nicht gespeichert werden."))?;
     if bytes.len() as u64 > MAX_ASSIGNMENT_BYTES {
         return Err(rejected("Chat-Zuordnungen sind zu groß."));
@@ -459,6 +457,102 @@ fn corrupt_assignment_file_is_not_overwritten() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn full_uia_map_rejects_new_bindings_without_evicting_any_chat()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let dir = tempfile::tempdir()?;
+    let store = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
+    let mut assignments = Assignments::default();
+    for index in 0..MAX_ASSIGNMENTS {
+        assignments
+            .sessions
+            .insert(format!("session-{index}"), PHONE_UIA_ID.into());
+    }
+    write_assign(&store.home, &assignments)?;
+    let before = std::fs::read(assign_path(&store.home))?;
+    for id in ["aaa", "zzz"] {
+        assert!(
+            store
+                .set_session_uia(id.into(), Some(PHONE_UIA_ID.into()))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(assign_path(&store.home))?, before);
+    }
+    store.set_session_uia("session-0".into(), Some(PHONE_UIA_ID.into()))?;
+    store.set_session_uia("session-0".into(), None)?;
+    store.set_session_uia("aaa".into(), Some(PHONE_UIA_ID.into()))?;
+    assert_eq!(
+        read_assign_checked(&store.home)?.sessions.len(),
+        MAX_ASSIGNMENTS
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "local-host"))]
+#[test]
+fn missing_explicit_uia_blocks_only_that_chat_and_can_be_restored_or_reselected()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let dir = tempfile::tempdir()?;
+    let store = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
+    let setup = UiaSetup {
+        name: "Quinn".into(),
+        identity: String::new(),
+        personality: String::new(),
+        user_name: String::new(),
+        user_context: String::new(),
+    };
+    let chosen = store.create_uia(setup.clone())?;
+    store.set_session_uia("bound".into(), Some(chosen.id.clone()))?;
+    store.activate_uia(PHONE_UIA_ID.into())?;
+    let home = AppHome::open(dir.path())?;
+    let persona = |id| effective_session_persona(&home, Some(id));
+    let expected = persona("bound")?;
+    assert!(
+        expected
+            .as_deref()
+            .is_some_and(|text| text.contains("Du bist Quinn."))
+    );
+    assert_eq!(persona("unbound")?, effective_session_persona(&home, None)?);
+    let agent = store
+        .scan()
+        .into_iter()
+        .find(|(_, id, _)| id == &chosen.id)
+        .ok_or_else(|| std::io::Error::other("missing test UIA"))?
+        .0;
+    let system = agent.join("system.md");
+    let original = std::fs::read(&system)?;
+    std::fs::write(&system, b" \n")?;
+    assert!(persona("bound").is_err());
+    std::fs::remove_file(&system)?;
+    assert!(persona("bound").is_err());
+    std::fs::write(&system, original)?;
+    assert_eq!(persona("bound")?, expected);
+    let alias = store.agents_dir().join("uia-copy");
+    std::fs::create_dir(&alias)?;
+    std::fs::copy(agent.join("definition.toml"), alias.join("definition.toml"))?;
+    std::fs::write(alias.join("system.md"), b"unrelated profile")?;
+    assert!(persona("bound").is_err());
+    assert!(store.uia_for_session("bound".into()).is_err());
+    std::fs::remove_dir_all(alias)?;
+    store.delete_uia(chosen.id.clone())?;
+    let replacement = store.create_uia(setup)?;
+    assert_ne!(chosen.id, replacement.id);
+    assert!(persona("bound").is_err());
+    store.activate_uia(PHONE_UIA_ID.into())?;
+    assert!(store.uia_for_session("bound".into()).is_err());
+    assert!(persona("bound").is_err());
+    assert!(store.uia_for_session("unbound".into())?.is_none());
+    assert!(persona("unbound")?.is_some());
+    store.set_session_uia("bound".into(), Some(PHONE_UIA_ID.into()))?;
+    assert_eq!(persona("bound")?, persona("unbound")?);
+    store.set_session_uia("bound".into(), None)?;
+    assert_eq!(persona("bound")?, persona("unbound")?);
+    std::fs::write(assign_path(&home), b"invalid")?;
+    assert!(persona("bound").is_err());
+    Ok(())
+}
+
 fn check_key(key: &str) -> Result<(), MobileError> {
     if key.is_empty() || key.len() > 160 || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(rejected("Ungültige Chat- oder Projekt-Id."));
@@ -466,11 +560,17 @@ fn check_key(key: &str) -> Result<(), MobileError> {
     Ok(())
 }
 
-/// Loads the configured persona for a single turn, including the profile fallback.
+/// Only an unbound chat inherits the active profile. Keep a broken binding
+/// so restoring the definition or explicitly choosing another UIA can recover it.
 #[cfg(feature = "local-host")]
-pub(crate) fn effective_session_persona(home: &AppHome, session_id: Option<&str>) -> Option<String> {
-    let active = home.info().ok()?.active_uia;
-    let assigned = session_id.and_then(|id| read_assign(home).sessions.get(id).cloned());
+pub(crate) fn effective_session_persona(
+    home: &AppHome,
+    session_id: Option<&str>,
+) -> Result<Option<String>, MobileError> {
+    let assigned = match session_id {
+        Some(id) => read_assign_checked(home)?.sessions.get(id).cloned(),
+        None => None,
+    };
     let store = UiaStore { home: home.clone(), lock: Mutex::new(()) };
     let found = store.scan();
     let read = |id: &str| -> Option<String> {
@@ -491,7 +591,14 @@ pub(crate) fn effective_session_persona(home: &AppHome, session_id: Option<&str>
                 .unwrap_or(text),
         )
     };
-    assigned.as_deref().and_then(read).or_else(|| active.as_deref().and_then(read))
+    if let Some(id) = assigned {
+        return read(&id)
+            .filter(|text| !text.trim().is_empty())
+            .map(Some)
+            .ok_or_else(missing_chat_uia);
+    }
+    let active = home.info().ok().and_then(|info| info.active_uia);
+    Ok(active.as_deref().and_then(read))
 }
 
 /// Preserve the user-configured sections in lean GGUF chats, without importing
@@ -648,14 +755,14 @@ mod phone_length_tests {
         fs::create_dir(&blocked)?;
         let reopened = AppHome::open(root.path())?;
         assert_eq!(
-            effective_session_persona(&reopened, Some("chat")).as_deref(),
+            effective_session_persona(&reopened, Some("chat"))?.as_deref(),
             Some(TEMPLATE_SYSTEM)
         );
         assert_eq!(fs::read_to_string(&path)?, old);
 
         let edited = old.replace("## Context", "## My context");
         fs::write(&path, &edited)?;
-        assert_eq!(effective_session_persona(&reopened, None), Some(edited));
+        assert_eq!(effective_session_persona(&reopened, None)?, Some(edited));
         fs::remove_dir(blocked)?;
         Ok(())
     }

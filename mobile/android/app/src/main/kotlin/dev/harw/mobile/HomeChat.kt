@@ -39,6 +39,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -364,7 +367,13 @@ internal data class NewChatDraft(
     val error: String? = null,
     val draftId: String = java.util.UUID.randomUUID().toString(),
     val operatorCommandOwner: ChatFileOwner? = null,
-)
+) {
+    fun targets(localBackend: Boolean): Boolean =
+        local == localBackend && (uiaId == null || (local && uiaId.isNotBlank()))
+
+    fun uiaReady(profiles: List<uniffi.harw_mobile_ffi.UiaProfile>?): Boolean =
+        uiaId == null || (local && profiles?.any { it.id == uiaId } == true)
+}
 
 /**
  * Neuer Chat: die normale Unterhaltungsansicht als Entwurf. Oben Lokal|Cloud und Modell, in der Mitte die
@@ -397,17 +406,25 @@ internal fun NewChatScreen(
     val context = androidx.compose.ui.platform.LocalContext.current
     val busy = targetState.creating
     val localLabel by rememberLocalModelLabel(0, pendingSelection = draft.model.takeIf { draft.local })
-    val agents by produceState<Pair<List<uniffi.harw_mobile_ffi.UiaProfile>, String?>?>(null, draft.local, draft.projectKey, targetState.generation) {
-        value = if (draft.local) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runCatching {
-                val store = uniffi.harw_mobile_ffi.UiaStore(context.filesDir.path)
-                val profiles = store.listUias()
-                val inherited = draft.projectKey?.takeIf { it != NoProjectKey }
-                    ?.let { store.projectDefaultUia(it)?.id } ?: profiles.firstOrNull { it.active }?.id
-                profiles to inherited
-            }.getOrNull()
-        } else null
+    var refreshUias by remember(draft.draftId) { mutableIntStateOf(0) }
+    val agents by key(draft.draftId, draft.projectKey, draft.uiaId, targetState.generation, refreshUias) {
+        produceState<Pair<List<uniffi.harw_mobile_ffi.UiaProfile>, String?>?>(null) {
+            if (draft.local) value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    uniffi.harw_mobile_ffi.UiaStore(context.filesDir.path).use { store ->
+                        val profiles = store.listUias()
+                        val inherited = if (draft.uiaId != null) null else {
+                            draft.projectKey?.takeIf { it != NoProjectKey }?.let { store.projectDefaultUia(it)?.id }
+                                ?: profiles.firstOrNull { it.active }?.id
+                        }
+                        profiles to inherited
+                    }
+                }.getOrElse { emptyList<uniffi.harw_mobile_ffi.UiaProfile>() to null }
+            }
+        }
     }
+    val uiaReady = draft.uiaReady(agents?.first)
+    val missingUia = !uiaReady && agents != null
     val real = targetState.projects.filter { it.projectKey != NoProjectKey }
     val choice = draft.projectKey
     val topicMode = choice == null
@@ -437,10 +454,16 @@ internal fun NewChatScreen(
                 Box {
                     AssistChip(
                         onClick = { agentsOpen = true },
-                        enabled = !busy && agents?.first?.isNotEmpty() == true,
+                        enabled = !busy && (missingUia || agents?.first?.isNotEmpty() == true),
                         label = { Text(selectedAgent?.displayName(unnamed)?.let { "UIA · $it" } ?: "UIA") },
                     )
                     DropdownMenu(expanded = agentsOpen && draft.local, onDismissRequest = { agentsOpen = false }) {
+                        if (missingUia) {
+                            DropdownMenuItem(text = { Text(stringResource(R.string.unified_home_refresh)) }, onClick = {
+                                agentsOpen = false
+                                refreshUias++
+                            })
+                        }
                         DropdownMenuItem(text = { Text("Projekt-/Profil-Standard") }, onClick = {
                             onUia(null)
                             agentsOpen = false
@@ -453,6 +476,7 @@ internal fun NewChatScreen(
                         }
                     }
                 }
+                if (missingUia) StatusMessage(stringResource(R.string.chat_local_uia_missing), error = true)
             } else {
                 val block = modelChipBlock(manage.support, true)
                 AssistChip(
@@ -557,7 +581,7 @@ internal fun NewChatScreen(
             galleryOwnerCurrent = fileComposer.current,
             draft = SessionDraft(text = draft.text, images = draft.images, error = draft.error, sending = busy),
             enabled = !busy,
-            canSend = targetState.online && targetState.canCreate && !busy &&
+            canSend = targetState.online && targetState.canCreate && !busy && draft.targets(targetState.local) && uiaReady &&
                 (draft.operatorCommandOwner == null || draft.operatorCommandOwner == ChatFileOwner.of(targetState)),
             busy = busy,
             hint = stringResource(R.string.directory_first_message),

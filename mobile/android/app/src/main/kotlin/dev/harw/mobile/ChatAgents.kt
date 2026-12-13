@@ -68,18 +68,23 @@ internal fun rememberChatAgentControl(
     val scope = rememberCoroutineScope()
     var reload by remember { mutableIntStateOf(0) }
     var saving by remember(sessionId, projectKey) { mutableStateOf(false) }
-    val data by produceState<Triple<List<UiaProfile>, UiaProfile?, UiaProfile?>?>(null, sessionId, projectKey, version, reload) {
+    val data by produceState<Triple<List<UiaProfile>, Result<UiaProfile?>, UiaProfile?>?>(null, sessionId, projectKey, version, reload) {
         value = withContext(Dispatchers.IO) {
             runCatching {
                 val uias = store(context)
                 val all = uias.listUias()
-                val current = uias.uiaForSession(sessionId) ?: all.firstOrNull { it.active }
+                // An unavailable explicit assignment must not look like the
+                // default. Keep the picker usable to repair or clear it.
+                val current = runCatching {
+                    uias.uiaForSession(sessionId) ?: all.firstOrNull { it.active }
+                }
                 val projectDefault = projectKey?.takeIf { it != NoProjectKey }?.let { uias.projectDefaultUia(it) }
                 Triple(all, current, projectDefault)
             }.getOrNull()
         }
     }
-    val (all, current, projectDefault) = data ?: return null
+    val (all, selected, projectDefault) = data ?: return null
+    val current = selected.getOrNull()
     val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
     fun save(close: () -> Unit, notifyChat: Boolean, update: (UiaStore) -> Unit) {
         if (saving || !canChange()) return
@@ -103,7 +108,17 @@ internal fun rememberChatAgentControl(
             }
         }
     }
-    return ChatAgentControl(current?.displayName(unnamed), all.isNotEmpty() || projectDefault != null) { close ->
+    val label = if (selected.isFailure) stringResource(R.string.chat_local_uia_missing) else current?.displayName(unnamed)
+    return ChatAgentControl(label, selected.isFailure || all.isNotEmpty() || projectDefault != null) { close ->
+        if (selected.isFailure) {
+            DropdownMenuItem(text = { Text(stringResource(R.string.unified_home_refresh)) }, onClick = {
+                if (canChange()) {
+                    close()
+                    reload++
+                    onChanged()
+                }
+            })
+        }
         DropdownMenuItem(
             text = { Text("Aktive Profil-UIA verwenden") },
             onClick = {
