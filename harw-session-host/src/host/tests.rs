@@ -52,6 +52,7 @@ struct FakeDriver {
     park: bool,
     expire_immediately: bool,
     approval_resumes: AtomicUsize,
+    approval_resume_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     settings: std::sync::Mutex<Vec<Setting>>,
     admissions: std::sync::Mutex<Vec<crate::driver::ExecutionAdmission>>,
     /// Results returned (in order) instead of running a normal turn.
@@ -73,6 +74,7 @@ impl FakeDriver {
             park: false,
             expire_immediately: false,
             approval_resumes: AtomicUsize::new(0),
+            approval_resume_gate: None,
             settings: std::sync::Mutex::new(Vec::new()),
             admissions: std::sync::Mutex::new(Vec::new()),
             failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -229,7 +231,13 @@ impl TurnDriver for FakeDriver {
         _: Arc<dyn EventSink>,
     ) -> DriverFuture<'_, TurnOutcome> {
         self.approval_resumes.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(TurnOutcome::Completed) })
+        Box::pin(async move {
+            if let Some((started, release)) = &self.approval_resume_gate {
+                started.notify_one();
+                release.notified().await;
+            }
+            Ok(TurnOutcome::Completed)
+        })
     }
 
     fn apply_setting(&self, _: &SessionId, setting: Setting) -> DriverFuture<'_, ()> {
@@ -869,6 +877,101 @@ async fn lost_approval_reply_keeps_one_durable_decision_and_the_other_chat_attac
         assert!(matches!(resolved.frame, SessionFrame::ApprovalResolved { request_id, .. } if request_id == request.id));
         wait_idle(&phone, &sibling).await?;
         assert_eq!(driver.approval_resumes.load(Ordering::SeqCst), 2);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restart_preserves_committed_approval_without_resuming_or_settling_a_retired_turn() -> TestResult {
+    for already_running in [false, true] {
+        let root = tempfile::tempdir()?;
+        let identity = local(1, PermissionTier::Operator);
+        let transcripts = Arc::new(MemoryTranscripts::new());
+        let backend = Arc::new(crate::DurableApprovals::open(root.path())?);
+        let mut driver = FakeDriver::new(Arc::clone(&transcripts), Arc::new(MemoryApprovals::new()));
+        driver.park = true;
+        driver.durable_approvals = Some((Arc::clone(&backend), identity.actor.clone()));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        driver.approval_resume_gate = Some((Arc::clone(&started), Arc::clone(&release)));
+        let driver = Arc::new(driver);
+        let host = SessionHost::open(
+            HostConfig::new(root.path().to_path_buf()),
+            driver.clone(),
+            transcripts.clone(),
+            backend,
+        )?;
+        let phone = connect(&host, identity.clone()).await?;
+        let session = phone.create(CreateParams::default()).await?.session_id;
+        let (_, mut frames) = phone.attach(attach(&session, None)).await?;
+        let prompt = if already_running { "permission request" } else { "structured question" };
+        phone.submit(submit(&session, prompt, "before-restart", Cursor::default())).await?;
+        let frame = wait_for(&mut frames, |frame| matches!(frame, SessionFrame::ApprovalRequested(_))).await?;
+        let SessionFrame::ApprovalRequested(request) = frame.frame else {
+            return Err("missing parked approval".into());
+        };
+        let id = ItemId::try_from_str(request.id.as_str())?;
+        let ledger = harw_session_store::ApprovalStore::new(root.path());
+        ledger.mark_hosted_turn(&session, &id)?;
+        let params = ApprovalRespondParams {
+            request_id: request.id.clone(),
+            decision: if already_running { ReviewDecision::Rejected } else { ReviewDecision::Approved },
+            reason: (!already_running).then(|| serde_json::json!({
+                "answers": [{"question": "Which report?", "selected": ["Weekly"]}]
+            }).to_string()),
+        };
+
+        // Take the same handoff as SessionPort::respond, keeping the task
+        // handle so the test observes every write by the retiring host.
+        let (result, slot) = phone.respond_sync(&params)?;
+        assert_eq!(result, RespondResult::Resolved);
+        let committed = ledger.resolution(&session, &id)?.ok_or("missing durable decision")?;
+        assert_eq!(committed.actor, identity.actor);
+        assert_eq!(committed.decision, params.decision);
+        assert_eq!(committed.comment, params.reason);
+        let task = super::resume_parked(
+            Arc::clone(&host.inner),
+            slot.ok_or("missing approval continuation")?,
+            request.id,
+        );
+        // On this single-thread runtime the first case cannot poll the
+        // spawned task before the synchronous restart. The other pauses
+        // inside the driver and completes only after recovery.
+        if already_running {
+            tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
+            // A paused driver must not hold the epoch across its await.
+            host.inner.records.with_current_epoch(host.epoch(), || ())
+                .ok_or("approval continuation blocked host recovery")?;
+        }
+        let fresh = Arc::new(FakeDriver::new(
+            Arc::clone(&transcripts),
+            Arc::new(MemoryApprovals::new()),
+        ));
+        let restarted = SessionHost::open(
+            HostConfig::new(root.path().to_path_buf()),
+            fresh.clone(),
+            transcripts,
+            Arc::new(crate::DurableApprovals::open(root.path())?),
+        )?;
+        assert!(restarted.epoch() > host.epoch());
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), task).await??;
+        let expected_resumes = if already_running { 1 } else { 0 };
+        assert_eq!(driver.approval_resumes.load(Ordering::SeqCst), expected_resumes);
+        let recovered = restarted.inner.records.load(&session)?.ok_or("missing recovered session")?;
+        assert_eq!(recovered.host_epoch, restarted.epoch());
+        assert_eq!(recovered.state, HostedState::Interrupted);
+
+        let peer = connect(&restarted, identity).await?;
+        let (ack, mut replay) = peer.attach(attach(&session, None)).await?;
+        assert_eq!(ack.session.state, HostedState::Interrupted);
+        let frame = wait_for(&mut replay, |frame| matches!(
+            frame, SessionFrame::ApprovalRequested(_) | SessionFrame::Presence { .. }
+        )).await?;
+        assert!(matches!(frame.frame, SessionFrame::Presence { .. }));
+        assert!(matches!(peer.respond(params).await?, RespondResult::AlreadyResolved { .. }));
+        assert_eq!(ledger.resolution(&session, &id)?, Some(committed));
+        assert_eq!(fresh.approval_resumes.load(Ordering::SeqCst), 0);
     }
     Ok(())
 }

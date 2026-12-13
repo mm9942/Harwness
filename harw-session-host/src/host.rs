@@ -1995,7 +1995,7 @@ fn schedule_approval_deadline(
             let (Some(host), Some(slot)) = (host.upgrade(), slot.upgrade()) else { return };
             match expire_parked_approval(&host, &slot, &request, now) {
                 Ok(true) => {
-                    resume_parked(host, slot, request.id);
+                    drop(resume_parked(host, slot, request.id));
                     return;
                 }
                 Ok(false) => return,
@@ -2037,16 +2037,52 @@ fn expire_parked_approval(
     Ok(true)
 }
 
+/// A committed decision can outlive the host that parked the turn. Retry
+/// contention only before the synchronous step runs. Never hold the epoch
+/// while waiting for the driver.
+async fn in_resume_epoch<T>(
+    host: &HostInner,
+    slot: &Slot,
+    step: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let mut pending = Some(step);
+    let mut delay = Duration::from_millis(10);
+    while !host.is_draining() {
+        match host.with_approval_epoch(|| Ok(pending.take().and_then(|run| run()))) {
+            Ok(result) => return result,
+            Err(HostError::Busy(_)) => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+            Err(HostError::Revoked) => break,
+            Err(error) => {
+                tracing::warn!(%error, session = %slot.id, "could not verify approval continuation epoch");
+                break;
+            }
+        }
+    }
+    // Leave the durable record to recovery. Release only this process's
+    // lease without publishing an origin, settling the turn or pumping input.
+    if let Ok(mut state) = slot.lock() {
+        host.release_lease(&slot.id, &mut state, false);
+    }
+    None
+}
+
 /// Resume a parked turn after its approval was resolved.
-fn resume_parked(host: Arc<HostInner>, slot: Arc<Slot>, request_id: ApprovalId) {
+fn resume_parked(
+    host: Arc<HostInner>,
+    slot: Arc<Slot>,
+    request_id: ApprovalId,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let cancel_rx = {
-            let Ok(mut state) = slot.lock() else { return };
+        let Some(cancel_rx) = in_resume_epoch(&host, &slot, || {
+            let mut state = slot.lock().ok()?;
             if !state.parked
                 || state.record.state.is_terminal()
                 || !state.driver_approval.as_ref().is_some_and(|request| request.id == request_id)
             {
-                return;
+                return None;
             }
             state.parked = false;
             state.driver_approval = None;
@@ -2059,28 +2095,30 @@ fn resume_parked(host: Arc<HostInner>, slot: Arc<Slot>, request_id: ApprovalId) 
             if let Err(error) = host.ensure_lease(&slot.id, &mut state) {
                 drop(state);
                 settle(&host, &slot, &TurnOutcome::Failed(error.to_string()));
-                return;
+                return None;
             }
-            cancel_rx
-        };
+            Some(cancel_rx)
+        }).await else { return };
         let sink: Arc<dyn EventSink> = Arc::new(SlotSink {
             host: Arc::downgrade(&host),
             slot: Arc::clone(&slot),
             rewrite_receipt: None,
         });
         if let Err(error) = host.prepare_execution(&slot).await {
-            settle(&host, &slot, &TurnOutcome::Failed(error.to_string()));
+            let _ = in_resume_epoch(&host, &slot, || {
+                settle(&host, &slot, &TurnOutcome::Failed(error.to_string()));
+                Some(())
+            }).await;
             return;
         }
-        let outcome = host
-            .driver
-            .resume_after_approval(&slot.id, cancel_rx, sink)
-            .await
-            .unwrap_or_else(|error| TurnOutcome::Failed(error.to_string()));
-        if settle(&host, &slot, &outcome) {
+        let Some(resume) = in_resume_epoch(&host, &slot, || {
+            Some(host.driver.resume_after_approval(&slot.id, cancel_rx, sink))
+        }).await else { return };
+        let outcome = resume.await.unwrap_or_else(|error| TurnOutcome::Failed(error.to_string()));
+        if in_resume_epoch(&host, &slot, || Some(settle(&host, &slot, &outcome))).await == Some(true) {
             pump(host, slot);
         }
-    });
+    })
 }
 
 /// Synchronous rollback also runs when a caller drops the create future.
@@ -5662,7 +5700,7 @@ impl SessionPort for HostConnection {
     fn respond(&self, params: ApprovalRespondParams) -> PortFuture<'_, RespondResult> {
         let result = self.respond_sync(&params).map(|(result, resume)| {
             if let Some(slot) = resume {
-                resume_parked(Arc::clone(&self.host), slot, params.request_id);
+                drop(resume_parked(Arc::clone(&self.host), slot, params.request_id));
             }
             result
         });
