@@ -18,6 +18,9 @@ use tokio::sync::{Mutex, oneshot};
 
 use super::*;
 
+#[path = "live_internal_rollover.rs"]
+mod signed_rollover;
+
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(300);
 const TASK_TIMEOUT: Duration = Duration::from_secs(5);
 
