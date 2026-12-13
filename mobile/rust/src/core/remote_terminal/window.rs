@@ -337,6 +337,13 @@ impl Command {
     fn matches_input_view(&self, current: u64, resizing: bool) -> bool {
         !matches!(self, Self::Scroll { display_epoch, .. } if resizing || *display_epoch != current)
     }
+
+    fn follows_live_output(&self) -> bool {
+        matches!(
+            self,
+            Self::Input { keyboard: true, .. } | Self::CursorKey { .. } | Self::Paste { .. }
+        )
+    }
 }
 
 async fn deferred_focus_revoked(focus: Option<&CancellationToken>) {
@@ -1037,6 +1044,7 @@ impl Worker {
             }
             Command::Detach => Pending::Detach,
         };
+        let follow_live = command.follows_live_output();
         let sent = tokio::select! { biased;
             () = self.control.retired() => return Err(Error::Unknown),
             result = send_while_focused(&focus, async {
@@ -1069,6 +1077,13 @@ impl Worker {
         self.sending_input = false;
         if sent {
             self.pending.push_back(pending);
+            // Return to the live viewport on send. A later receipt must never
+            // undo a newer scroll, and only PTY output can supply the echo.
+            if follow_live && !focus.is_cancelled() && self.parser.return_to_live() {
+                self.control.advance_display_epoch()?;
+                self.screen_dirty = true;
+                self.dirty = true;
+            }
         } else if let Pending::Resize { request, size } = pending {
             self.resize_completed(request, size, None);
         }
@@ -1269,6 +1284,32 @@ mod tests {
             keyboard: true,
         };
         assert!(key.matches_input_view(8, true));
+    }
+
+    #[test]
+    fn typing_and_pasting_follow_live_output_but_encoded_scroll_does_not() {
+        let input = |keyboard| Command::Input {
+            lease: 1,
+            epoch: 1,
+            bytes: b"\x1b[A".to_vec(),
+            keyboard,
+        };
+        let cursor = Command::CursorKey {
+            lease: 1,
+            epoch: 1,
+            key: MobileTerminalCursorKey::Up,
+        };
+        let paste = Command::Paste {
+            lease: 1,
+            epoch: 1,
+            bytes: vec![b'x'],
+        };
+
+        assert!(input(true).follows_live_output());
+        assert!(!input(false).follows_live_output());
+        assert!(cursor.follows_live_output());
+        assert!(paste.follows_live_output());
+        assert!(!Command::Detach.follows_live_output());
     }
 
     #[test]

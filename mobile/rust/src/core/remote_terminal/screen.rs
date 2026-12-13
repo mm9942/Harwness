@@ -119,6 +119,14 @@ impl VtBuffer {
         self.parser.set_scrollback(next.min(SCROLLBACK));
     }
 
+    pub(super) fn return_to_live(&mut self) -> bool {
+        if self.parser.screen().scrollback() == 0 {
+            return false;
+        }
+        self.parser.set_scrollback(0);
+        true
+    }
+
     pub(super) fn bracketed_paste(&self) -> bool {
         self.parser.screen().bracketed_paste()
     }

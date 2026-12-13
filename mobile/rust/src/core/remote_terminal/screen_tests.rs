@@ -72,6 +72,30 @@ fn output_gaps_reset_the_parser_and_stale_offsets_are_rejected() {
 }
 
 #[test]
+fn returning_from_scrollback_exposes_the_prompt_and_only_the_remote_echo() {
+    let mut buffer = VtBuffer::new(2, 12, 0);
+    assert!(buffer.push(0, b"old\r\nnew\r\n$ "));
+    let confirmed = buffer.offset;
+    buffer.scroll(1);
+    let history = buffer.project();
+    assert_eq!(history.scrollback, 1);
+    assert_eq!(history.rows[1].text.trim_end(), "new");
+
+    assert!(buffer.return_to_live());
+    let live = buffer.project();
+    assert_eq!(live.scrollback, 0);
+    assert_eq!(live.rows[1].text.trim_end(), "$");
+    assert_eq!(buffer.offset, confirmed);
+    assert!(!buffer.return_to_live());
+
+    assert!(buffer.push(confirmed, b"x"));
+    assert_eq!(buffer.project().rows[1].text.trim_end(), "$ x");
+    buffer.scroll(1);
+    assert!(buffer.push(buffer.offset, b"y"));
+    assert_eq!(buffer.project().scrollback, 1);
+}
+
+#[test]
 fn echo_reuses_unchanged_rows_but_reprojects_moved_cursor_and_new_geometry() {
     let mut buffer = VtBuffer::new(4, 12, 0);
     let initial = buffer.project();
