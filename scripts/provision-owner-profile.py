@@ -25,13 +25,14 @@ PHONE = "phone-efce17fa6e840442e9c895ba3a853990"
 TENANT = "mobile"
 NODE = "gateway-mobile"
 PROFILE = "owner-root"
-HOME = Path("/root/.harw")
-DEFAULT_INPUT_ROOT = Path("/root")
+ROOT_HOME = Path("/root")
+HOME = ROOT_HOME / ".harw"
+DEFAULT_INPUT_ROOT = ROOT_HOME
 REGISTRY = HOME / "profiles/default/session-host/remote/node-devices.conf"
 PEERS = REGISTRY.with_name("node-peers.conf")
-GATEWAY = Path("/root/.local/bin/harw")
+GATEWAY = ROOT_HOME / ".local/bin/harw"
 SENTINEL = Path("/usr/local/libexec/harw-dod/harw-sentinel")
-GATEWAY_DROPIN = Path("/root/.config/systemd/user/harw-gateway.service.d/zz-phone-owner-profile.conf")
+GATEWAY_DROPIN = ROOT_HOME / ".config/systemd/user/harw-gateway.service.d/zz-phone-owner-profile.conf"
 SYSTEM_UNITS = Path("/etc/systemd/system")
 CONFIG = Path("/etc/harw-owner-profile")
 EXEC_STATE = Path("/var/lib/harw-owner-execution")
@@ -172,7 +173,7 @@ def live_pin():
         check_peer_pins(peers.read(POLICY_MAX_BYTES + 1))
         report = subprocess.run(
             [str(GATEWAY), "--home", str(HOME), "--profile", "default", "device", "list", "--json"],
-            env={"HOME": "/root", "PATH": "/usr/bin:/bin"}, cwd=HOME,
+            env={"HOME": str(ROOT_HOME), "PATH": "/usr/bin:/bin"}, cwd=HOME,
             capture_output=True, check=True, timeout=30,
         )
         if (fingerprint_stamp(REGISTRY.lstat()) != fingerprint_stamp(registry)
@@ -306,10 +307,11 @@ def dod_account():
     owner = pwd.getpwnam("harw-dod-owner")
     owner_group = grp.getgrnam("harw-dod-owner")
     readers = grp.getgrnam("harw-dod-readers")
-    sentinel = pwd.getpwnam("harw-sentinel")
+    sentinel_account = pwd.getpwnam("harw-sentinel")
     aliases = [account for account in pwd.getpwall() if account.pw_name != owner.pw_name
                and (account.pw_uid == owner.pw_uid or account.pw_gid == owner_group.gr_gid)]
-    if (owner.pw_uid in (0, sentinel.pw_uid) or owner_group.gr_gid in (0, sentinel.pw_gid, readers.gr_gid)
+    if (owner.pw_uid in (0, sentinel_account.pw_uid)
+            or owner_group.gr_gid in (0, sentinel_account.pw_gid, readers.gr_gid)
             or owner.pw_gid != owner_group.gr_gid or owner.pw_shell != "/usr/sbin/nologin"
             or aliases or set(owner_group.gr_mem) - {owner.pw_name}
             or set(os.getgrouplist(owner.pw_name, owner.pw_gid)) != {owner.pw_gid, readers.gr_gid}):
@@ -319,21 +321,20 @@ def dod_account():
 
 def check_sentinel_layout():
     with read_protected(SENTINEL, executable=True):
-        pass
-    sentinel = pwd.getpwnam("harw-sentinel")
+        sentinel_account = pwd.getpwnam("harw-sentinel")
     readers = grp.getgrnam("harw-dod-readers")
-    if sentinel.pw_uid == 0 or readers.gr_gid == 0:
+    if sentinel_account.pw_uid == 0 or readers.gr_gid == 0:
         raise Refused("Sentinel exports require dedicated nonroot ownership")
     protected_parents(SENTINEL_STATE)
-    protected_dir(SENTINEL_STATE, sentinel.pw_uid, readers.gr_gid, 0o710)
+    protected_dir(SENTINEL_STATE, sentinel_account.pw_uid, readers.gr_gid, 0o710)
     export = SENTINEL_STATE / "export"
-    protected_dir(export, sentinel.pw_uid, readers.gr_gid, 0o2750)
+    protected_dir(export, sentinel_account.pw_uid, readers.gr_gid, 0o2750)
     for path in (export / "findings.jsonl", export / "health.json"):
         try:
             metadata = path.lstat()
         except FileNotFoundError:
             continue
-        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != sentinel.pw_uid
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != sentinel_account.pw_uid
                 or metadata.st_gid != readers.gr_gid or stat.S_IMODE(metadata.st_mode) != 0o640
                 or metadata.st_nlink != 1):
             raise Refused(f"Unsafe Sentinel export {path}")
@@ -375,12 +376,11 @@ def owner_terminal_shell():
             continue
         # The launcher requires a canonical, protected executable path.
         with read_protected(executable, executable=True):
-            pass
-        return {
-            "program": str(executable),
-            "args": [*startup_flags, "-i"],
-            "probe_args": [*probe_flags, "-c", 'test "${UID}:${PWD}" = 0:/root'],
-        }
+            return {
+                "program": str(executable),
+                "args": [*startup_flags, "-i"],
+                "probe_args": [*probe_flags, "-c", 'test "${UID}:${PWD}" = 0:/root'],
+            }
     raise Refused("The Owner terminal requires /bin/zsh or /bin/bash")
 
 
@@ -389,7 +389,7 @@ def deployment_files(pin, revision, expires, release, directory_ids, owner_uid):
     identity = {"tenant": TENANT, "device": PHONE, "peer_node": PHONE, "node": NODE,
                 "key_fingerprint": list(bytes.fromhex(pin))}
     grant = {"identity": identity, "profile": PROFILE, "expires_unix_secs": expires}
-    command = {"id": PROFILE, "account": "root", "cwd": "/root", "argv": ["/usr/bin/id"]}
+    command = {"id": PROFILE, "account": "root", "cwd": str(ROOT_HOME), "argv": ["/usr/bin/id"]}
     files = {}
     for name, capability in (("terminal", "terminal"), ("commands", "operator_command")):
         grant_path = CONFIG / f"{name}-grant.json"
@@ -462,6 +462,22 @@ def save_rollback(changes, provenance):
     return receipt
 
 
+def prepare_rollback_entry(path, row, backup):
+    """Verify one rollback target and its protected backup before mutating either."""
+    try:
+        current = file_snapshot(path)
+    except FileNotFoundError:
+        current = None
+    before = row["before"]
+    if current == before:
+        return None
+    if current != row["after"]:
+        raise Refused(f"Refusing to overwrite an independent change to {path}")
+    if before and file_hash(backup, mode=0o600) != before["sha256"]:
+        raise Refused(f"Rollback backup digest mismatch for {path}")
+    return path, before, backup
+
+
 def rollback(receipt):
     if receipt.parent.parent != ROLLBACKS or receipt.name != "receipt.json":
         raise Refused("Expected a rollback receipt from this installation")
@@ -471,19 +487,9 @@ def rollback(receipt):
         raise Refused("Unexpected rollback destinations")
     pending = []
     for slot, (path, row) in enumerate(zip(paths, rows)):
-        try:
-            current = file_snapshot(path)
-        except FileNotFoundError:
-            current = None
-        before = row["before"]
-        if current == before:
-            continue
-        if current != row["after"]:
-            raise Refused(f"Refusing to overwrite an independent change to {path}")
-        backup = receipt.parent / str(slot)
-        if before and file_hash(backup, mode=0o600) != before["sha256"]:
-            raise Refused(f"Rollback backup digest mismatch for {path}")
-        pending.append((path, before, backup))
+        entry = prepare_rollback_entry(path, row, receipt.parent / str(slot))
+        if entry is not None:
+            pending.append(entry)
     for path, before, backup in reversed(pending):
         if before:
             with read_protected(backup, mode=0o600) as (file, _):

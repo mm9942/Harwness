@@ -127,6 +127,7 @@ class PeerPinPolicyTests(unittest.TestCase):
                 self.assertEqual(profile["args"], args)
                 self.assertEqual(profile["probe_args"][:-1], probe_flags + ["-c"])
                 protected.assert_called_once_with(Path("/usr/bin") / name, executable=True)
+                protected.return_value.__enter__.assert_called_once_with()
 
     def test_valid_unrelated_pin_and_comments_leave_phone_eligible(self):
         report = f"# peers\r\n {PHONE} | {'ab' * 1952}\r\nother|{'CD' * 1952}\r\n"
@@ -141,9 +142,9 @@ class PeerPinPolicyTests(unittest.TestCase):
             "phone key reused": "other|" + "AB" * 1952 + "\n",
         }.items():
             with self.subTest(case=case):
-                peers = f"{PHONE}|{'ab' * 1952}\n{other}"
+                peers = f"{PHONE}|{'ab' * 1952}\n{other}".encode()
                 with self.assertRaisesRegex(self.provisioner.Refused, "Owner identity refused"):
-                    self.provisioner.check_peer_pins(peers.encode())
+                    self.provisioner.check_peer_pins(peers)
 
 
 class ProtectedBuildInputTests(unittest.TestCase):
@@ -185,6 +186,10 @@ class ProtectedBuildInputTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "inside"):
                     self.paths.input_relative_path(selected, path)
 
+    def require_open_refusal(self, opener, *args, **kwargs):
+        with opener(*args, **kwargs):
+            self.fail("Opened refused protected input")
+
     def test_refuses_symlinked_paths_and_group_writable_directories(self):
         with self.fixture_tree() as fixture:
             root = fixture / "authorized"
@@ -200,12 +205,10 @@ class ProtectedBuildInputTests(unittest.TestCase):
             for path in (root / "alias" / source.name, root / source.name):
                 with self.subTest(path=path):
                     with self.assertRaises(OSError):
-                        with self.paths.open_input(root, path):
-                            self.fail("Opened a symlink")
+                        self.require_open_refusal(self.paths.open_input, root, path)
             actual.chmod(0o770)
             with self.assertRaisesRegex(ValueError, "protected"):
-                with self.paths.open_input(root, source):
-                    self.fail("Opened input through a group-writable directory")
+                self.require_open_refusal(self.paths.open_input, root, source)
 
     def test_build_and_installed_reads_refuse_untrusted_entries_before_open(self):
         with self.fixture_tree() as root:
@@ -230,8 +233,7 @@ class ProtectedBuildInputTests(unittest.TestCase):
                     for bounds in ({}, {"input_root": root}):
                         with self.subTest(path=path, bounds=bounds):
                             with self.assertRaises((ValueError, OSError)):
-                                with self.provisioner.read_protected(path, **bounds):
-                                    self.fail("Untrusted leaf accepted")
+                                self.require_open_refusal(self.provisioner.read_protected, path, **bounds)
 
     def test_entry_replaced_after_selection_is_refused_even_when_protected(self):
         with self.fixture_tree() as root:
@@ -251,9 +253,45 @@ class ProtectedBuildInputTests(unittest.TestCase):
 
                 with self.subTest(bounds=bounds), patch.object(os, "open", change_entry):
                     with self.assertRaisesRegex(ValueError, "changed"):
-                        with self.provisioner.read_protected(actual, **bounds):
-                            self.fail("Read a replacement file")
+                        self.require_open_refusal(self.provisioner.read_protected, actual, **bounds)
                     self.assertEqual(swapped, [actual.name])
+
+    def test_rollback_preflights_every_destination_and_backup_before_mutation(self):
+        for fault in ("changed destination", "corrupt backup"):
+            with self.subTest(fault=fault), self.fixture_tree() as fixture:
+                rollbacks = fixture / "rollbacks"
+                directory = rollbacks / "deployment-fixture"
+                directory.mkdir(parents=True, mode=0o700)
+                destinations = (fixture / "first", fixture / "last")
+                rows = []
+                for slot, path in enumerate(destinations):
+                    previous = b"original"
+                    backup = directory / str(slot)
+                    backup.write_bytes(previous)
+                    backup.chmod(0o600)
+                    path.write_bytes(b"installed")
+                    path.chmod(0o600)
+                    rows.append({
+                        "path": str(path),
+                        "before": self.provisioner.file_snapshot(backup),
+                        "after": self.provisioner.file_snapshot(path),
+                    })
+                receipt = directory / "receipt.json"
+                receipt.write_text(json.dumps({"files": rows}))
+                receipt.chmod(0o600)
+                if fault == "changed destination":
+                    destinations[-1].write_bytes(b"independent")
+                    expected_error = "independent change"
+                else:
+                    (directory / "1").write_bytes(b"corrupt")
+                    expected_error = "backup digest mismatch"
+                final_bytes = destinations[-1].read_bytes()
+                with (patch.object(self.provisioner, "ROLLBACKS", rollbacks),
+                      patch.object(self.provisioner, "DESTINATIONS", destinations)):
+                    with self.assertRaisesRegex(self.provisioner.Refused, expected_error):
+                        self.provisioner.rollback(receipt)
+                self.assertEqual(destinations[0].read_bytes(), b"installed")
+                self.assertEqual(destinations[-1].read_bytes(), final_bytes)
 
     def test_installed_read_uses_the_same_anchored_walk(self):
         with self.fixture_tree() as root:

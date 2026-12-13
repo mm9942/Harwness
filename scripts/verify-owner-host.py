@@ -22,6 +22,7 @@ from owner_profile_input import input_relative_path, is_protected_file, open_inp
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 CGROUP_MOUNT = Path("/sys/fs/cgroup")
+CGROUP_SUBTREE_CONTROL = "cgroup.subtree_control"
 CGROUP_CONTROLLERS = ("cpu", "memory", "pids")
 CGROUP_LIMITS = {"pids.max": "256", "memory.max": "2147483648", "memory.swap.max": "0"}
 ROOT_HOME = Path("/root")
@@ -36,7 +37,7 @@ BOOTSTRAP = {"version": 1, "tenant": "fixture-owner-tenant", "owner_device": "fi
              "owner_node": "fixture-owner", "target_node": "fixture-owner-host"}
 SCOPE = {"execution_scope": "owner_host"}
 PROFILE = "owner-root"
-COMMAND = {"id": PROFILE, "account": "root", "cwd": "/root", "argv": ["/usr/bin/id"]}
+COMMAND = {"id": PROFILE, "account": "root", "cwd": str(ROOT_HOME), "argv": ["/usr/bin/id"]}
 LOCAL_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 JOIN_AND_EXEC = """
 import os
@@ -93,7 +94,7 @@ def identity(path):
 
 def git(*args):
     return subprocess.check_output(
-        ["/usr/bin/git", "-C", str(CHECKOUT), *args], env={**LOCAL_ENV, "HOME": "/root"},
+        ["/usr/bin/git", "-C", str(CHECKOUT), *args], env={**LOCAL_ENV, "HOME": str(ROOT_HOME)},
         text=True, timeout=30,
     ).strip()
 
@@ -224,7 +225,7 @@ class Fixture:
     def setup(self):
         self.home_fd = os.open(ROOT_HOME, DIR_FLAGS)
         self.parent_fd = os.open(self.parent, DIR_FLAGS)
-        parent_controls = read_at(self.parent_fd, "cgroup.subtree_control", 4096)[0].decode().split()
+        parent_controls = read_at(self.parent_fd, CGROUP_SUBTREE_CONTROL, 4096)[0].decode().split()
         require(set(CGROUP_CONTROLLERS) <= set(parent_controls),
                 "Delegated parent must provide cpu, memory, and pids controllers")
         os.mkdir(self.name, 0o700, dir_fd=self.home_fd)
@@ -242,8 +243,8 @@ class Fixture:
             require(read_at(self.group_fd, control, 4096)[0].decode().strip() == value,
                     f"The kernel did not apply the fixture limit for {control}")
         controllers = " ".join(f"+{name}" for name in CGROUP_CONTROLLERS)
-        write_at(self.group_fd, "cgroup.subtree_control", f"{controllers}\n".encode())
-        enabled = read_at(self.group_fd, "cgroup.subtree_control", 4096)[0].decode().split()
+        write_at(self.group_fd, CGROUP_SUBTREE_CONTROL, f"{controllers}\n".encode())
+        enabled = read_at(self.group_fd, CGROUP_SUBTREE_CONTROL, 4096)[0].decode().split()
         require(set(CGROUP_CONTROLLERS) <= set(enabled), "Fixture controller enablement failed")
         for name in ("launcher", "listener", "terminal", "commands"):
             os.mkdir(name, 0o700, dir_fd=self.group_fd)
@@ -406,7 +407,7 @@ def run_case(fixture, manifest, proof, input_root):
     fixture.setup()
     proof["directory_identity"] = identity(fixture.root)
     proof["cgroup_identity"] = identity(fixture.group)
-    proof["parent_controllers"] = read_at(fixture.parent_fd, "cgroup.subtree_control", 4096)[0].decode().strip()
+    proof["parent_controllers"] = read_at(fixture.parent_fd, CGROUP_SUBTREE_CONTROL, 4096)[0].decode().strip()
     proof["fixture_limits"] = CGROUP_LIMITS
     assets = {}
     for role, record in manifest["assets"].items():
@@ -473,7 +474,7 @@ def main():
             fixture.cleanup_groups()
             fixture.cleanup_files()
             if "parent_controllers" in proof:
-                final = read_at(fixture.parent_fd, "cgroup.subtree_control", 4096)[0].decode().strip()
+                final = read_at(fixture.parent_fd, CGROUP_SUBTREE_CONTROL, 4096)[0].decode().strip()
                 require(final == proof["parent_controllers"], "Parent cgroup controllers changed during acceptance")
             proof["cleanup_confirmed"] = True
         except Exception as error:
