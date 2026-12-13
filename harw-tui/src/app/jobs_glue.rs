@@ -76,7 +76,7 @@ pub(crate) struct PendingStop {
 pub(crate) struct JobsUi {
     /// Zeitpunkt des letzten Nachführens der Jobs-Gruppe.
     last_refresh: Option<Instant>,
-    work_driver: Option<WorkDriverActivity>,
+    pub(super) work_driver: Option<WorkDriverActivity>,
     work_driver_last_refresh: Option<Instant>,
     work_driver_read: Option<oneshot::Receiver<Option<WorkDriverActivity>>>,
     /// PL-97 C4: zum Stoppen bestätigter Job (siehe [`note_stop_requested`]).
@@ -138,8 +138,7 @@ pub(crate) fn needs_refresh(app: &ChatApp) -> bool {
     has_running(app) || work_driver_runtime(app).is_some()
 }
 
-pub(crate) fn work_driver_line(app: &ChatApp) -> Option<String> {
-    let activity = app.jobs_ui.work_driver.as_ref()?;
+pub(super) fn work_driver_line(activity: &WorkDriverActivity) -> String {
     let mut line = format!("WorkDriver · {}", activity.state_label());
     if let Some(round) = activity.round {
         line.push_str(&format!(" · round {round}"));
@@ -154,7 +153,7 @@ pub(crate) fn work_driver_line(app: &ChatApp) -> Option<String> {
         line.push_str(" · ");
         line.push_str(&crate::sanitize::sanitize_inline(detail));
     }
-    Some(line)
+    line
 }
 
 fn refresh_work_driver(app: &mut ChatApp) -> bool {

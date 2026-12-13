@@ -124,6 +124,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 mod personal_uia;
 use personal_uia::PersonalAssemblySelection;
+pub use personal_uia::recall as personal_recall;
 pub use personal_uia::{
     PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
     PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer,
@@ -1534,7 +1535,12 @@ impl RuntimeAssemblyBuilder {
         provider: ProviderId,
         model: ModelId,
     ) -> Self {
-        self.personal_selection = Some(PersonalAssemblySelection { binding, provider, model });
+        self.personal_selection = Some(PersonalAssemblySelection {
+            binding,
+            provider,
+            model,
+            exact_http_backend: false,
+        });
         self
     }
 
@@ -1858,7 +1864,7 @@ impl RuntimeAssemblyBuilder {
     pub fn build(self) -> RuntimeResult<RuntimeAssembly> {
         let Self {
             spec,
-            personal_selection,
+            mut personal_selection,
             deployment_profile,
             embedded_transport,
             model,
@@ -2956,6 +2962,9 @@ impl RuntimeAssemblyBuilder {
         //    HTTP-Client bauen darf (siehe dessen Doku und
         //    [`crate::model::build_uia_model_with_resolver`]).
         let source_is_configured = matches!(&model_source, ModelSource::Configured);
+        if let Some(selection) = personal_selection.as_mut() {
+            selection.exact_http_backend = source_is_configured;
+        }
         // Der Offline-Echo ist kein echtes Modell: Wurzel und Kinder bekommen
         // ohne bekanntes Fenster [`OFFLINE_ECHO_CONTEXT_WINDOW_TOKENS`] statt
         // des 32k-Rückfalls für unbekannte echte Modelle

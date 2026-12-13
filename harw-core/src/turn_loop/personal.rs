@@ -28,6 +28,7 @@ pub(super) struct PersonalTurn {
     session_id: SessionId,
     purpose: PersonalTurnPurpose,
     pub(super) message_id: Option<ItemId>,
+    pub(super) recall: Option<Fragment>,
 }
 
 impl PersonalTurn {
@@ -39,6 +40,7 @@ impl PersonalTurn {
             session_id: session.id().clone(),
             purpose,
             message_id: None,
+            recall: None,
         };
         selected.check_session(session)?;
         Ok(selected)

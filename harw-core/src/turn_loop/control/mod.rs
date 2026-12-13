@@ -244,6 +244,12 @@ impl Default for TurnControl {
 }
 
 impl TurnControl {
+    /// Dedicated context section for an explicitly admitted personal fact.
+    pub const PERSONAL_RECALL_SECTION: &'static str = "personal.recall";
+
+    /// Maximum bytes in one personal fact before context admission.
+    pub const MAX_PERSONAL_RECALL_BYTES: usize = 4096;
+
     pub(super) fn rewind_media(&self) -> Option<Arc<RewindMediaCheck>> {
         self.rewind_media.clone()
     }
@@ -347,6 +353,33 @@ impl TurnControl {
 
     pub(super) fn personal_turn(&self) -> Option<&super::personal::PersonalTurn> {
         self.personal_turn.as_ref()
+    }
+
+    /// Supplies a fact already admitted by the trusted personal coordinator.
+    /// The caller must enforce source, selector and processor grants, including
+    /// revalidation before model dispatch. The ordinary turn has no recall slot.
+    ///
+    /// # Errors
+    /// Rejects missing personal message admission or an invalid Data fragment.
+    pub fn with_personal_recall(mut self, fragment: harw_context::Fragment) -> CoreResult<Self> {
+        let personal = self.personal_turn.as_mut().ok_or_else(|| {
+            CoreError::TurnRejected("personal recall requires a personal turn".to_owned())
+        })?;
+        if personal.message_id.is_none()
+            || personal.recall.is_some()
+            || fragment.label.as_str() != Self::PERSONAL_RECALL_SECTION
+            || fragment.section.as_str() != Self::PERSONAL_RECALL_SECTION
+            || fragment.trust != harw_context::TrustClass::Data
+            || fragment.body.is_empty()
+            || fragment.body.len() > Self::MAX_PERSONAL_RECALL_BYTES
+            || fragment.digest != harw_types::ContentDigest::of(fragment.body.as_bytes())
+        {
+            return Err(CoreError::TurnRejected(
+                "invalid personal recall fragment".to_owned(),
+            ));
+        }
+        personal.recall = Some(fragment);
+        Ok(self)
     }
 
     /// Mark the origin of an actual hosted user input. The durable store still

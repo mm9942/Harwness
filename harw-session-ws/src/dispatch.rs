@@ -72,12 +72,16 @@ use harw_protocol::{
 };
 use harw_protocol::channel::{
     ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
-    AssistantPresentationRequest,
+    ASSISTANT_SUBMIT_STATUS_FEATURE, AssistantPresentationRequest,
 };
-use harw_protocol::methods::{METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT};
+use harw_protocol::methods::{
+    METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
+    METHOD_ASSISTANT_SUBMIT_STATUS,
+};
 use harw_protocol::uia::{
     AssistantCapability, AssistantHistoryPage, AssistantHistoryRequest, AssistantInstanceId,
     AssistantPresentationSnapshot, AssistantSubmitOutcome, AssistantSubmitReply, AssistantSubmitRequest,
+    AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
 };
 use harw_types::{ItemId, SessionId};
 use serde::Serialize;
@@ -150,6 +154,17 @@ pub trait AssistantPresentationPort: Send + Sync {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
+    fn submit_status_available(&self) -> bool {
+        false
+    }
+
+    fn submit_status(
+        &self,
+        _request: AssistantSubmitStatusRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantSubmitStatusReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
     fn submit_available(&self) -> bool {
         false
     }
@@ -183,6 +198,7 @@ pub struct AssistantCarrier {
 struct AssistantFeatures {
     presentation: bool,
     history: bool,
+    submit_status: bool,
     submit: bool,
 }
 
@@ -428,9 +444,11 @@ async fn dispatch_assistant(
                 let mut features = AssistantFeatures {
                     presentation: requested(ASSISTANT_PRESENTATION_FEATURE),
                     history: requested(ASSISTANT_HISTORY_FEATURE) && carrier.reader.history_available(),
+                    submit_status: requested(ASSISTANT_SUBMIT_STATUS_FEATURE)
+                        && carrier.bind_gate.is_some() && carrier.reader.submit_status_available(),
                     submit: false,
                 };
-                if (!features.presentation && !features.history)
+                if (!features.presentation && !features.history && !features.submit_status)
                     || params.requested_caps.is_some_and(|caps| !caps.observe) {
                     return Err(PortError::Denied("Assistant feature unavailable".into()));
                 }
@@ -450,6 +468,7 @@ async fn dispatch_assistant(
                 ack.features = [
                     (features.presentation, ASSISTANT_PRESENTATION_FEATURE),
                     (features.history, ASSISTANT_HISTORY_FEATURE),
+                    (features.submit_status, ASSISTANT_SUBMIT_STATUS_FEATURE),
                     (features.submit, ASSISTANT_SUBMIT_FEATURE),
                 ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
                 Ok(ack)
@@ -515,6 +534,33 @@ async fn dispatch_assistant(
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
+        METHOD_ASSISTANT_SUBMIT_STATUS if granted.observe && negotiated.submit_status
+            && carrier.reader.submit_status_available() => {
+            let Ok(request) = serde_json::from_value::<AssistantSubmitStatusRequest>(params) else {
+                return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant status request");
+            };
+            if request.validate().is_err() {
+                return rejected(id, error_codes::INVALID_PARAMS, "invalid Assistant status request");
+            }
+            let expected = request.clone();
+            let response = carrier.reader.submit_status(request).await.and_then(|private| {
+                let reply = &private.value;
+                if reply.instance != expected.instance || reply.config_revision != expected.config_revision
+                    || reply.request_id != expected.request_id
+                {
+                    return Err(PortError::NotFound);
+                }
+                reply.validate().map_err(|_| PortError::Protocol("invalid Assistant status reply".into()))?;
+                Ok(private)
+            });
+            match response {
+                Ok(PrivateResponse { value, guard }) => Dispatched::GuardedResponse {
+                    response: encode(id, Ok(value)),
+                    guard,
+                },
+                Err(error) => Dispatched::Response(port_error(id, &error)),
+            }
+        }
         METHOD_ASSISTANT_SUBMIT if granted == ASSISTANT_SUBMIT_CAPS && negotiated.submit
             && carrier.reader.submit_available() => {
             let Ok(request) = serde_json::from_value::<AssistantSubmitRequest>(params) else {
@@ -543,7 +589,8 @@ async fn dispatch_assistant(
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
-        METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY | METHOD_ASSISTANT_SUBMIT => {
+        METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY | METHOD_ASSISTANT_SUBMIT
+        | METHOD_ASSISTANT_SUBMIT_STATUS => {
             rejected(id, error_codes::DENIED, "Assistant method unavailable")
         }
         _ => rejected(id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel"),
@@ -1762,6 +1809,27 @@ mod tests {
                 true
             }
 
+            fn submit_status_available(&self) -> bool {
+                true
+            }
+
+            fn submit_status(
+                &self,
+                request: AssistantSubmitStatusRequest,
+            ) -> PortFuture<'_, PrivateResponse<AssistantSubmitStatusReply>> {
+                Box::pin(async move {
+                    Ok(PrivateResponse {
+                        value: AssistantSubmitStatusReply {
+                            instance: self.snapshot.instance.clone(),
+                            config_revision: self.snapshot.config_revision,
+                            request_id: request.request_id,
+                            status: harw_protocol::uia::AssistantSubmitStatus::Unknown,
+                        },
+                        guard: PrivateResponseGuard::new(|transmit| transmit()),
+                    })
+                })
+            }
+
             fn history(&self, _: AssistantHistoryRequest, _: bool) -> PortFuture<'_, PrivateResponse<AssistantHistoryPage>> {
                 self.history_calls.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async {
@@ -1890,6 +1958,43 @@ mod tests {
         let dispatched = dispatch_ports(&history_carrier, ack.granted, history()).await;
         assert!(matches!(dispatched, Dispatched::GuardedResponse { response, .. } if response.error.is_none()));
         assert_eq!(reader.history_calls.load(Ordering::Relaxed), 2);
+
+        let status_request = AssistantSubmitStatusRequest {
+            instance: reader.snapshot.instance.clone(),
+            config_revision: NonZeroU64::MIN,
+            request_id: "original-user-request".into(),
+        };
+        let request_value = ctx(serde_json::to_value(&status_request), "encode receipt query")?;
+        let reply = plain(dispatch_ports(
+            &regular, ClientCaps::OBSERVE, call(METHOD_ASSISTANT_SUBMIT_STATUS, request_value.clone()),
+        ).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
+        let reply = plain(dispatch_ports(
+            &history_carrier, ack.granted, call(METHOD_ASSISTANT_SUBMIT_STATUS, request_value.clone()),
+        ).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+
+        let receipt_carrier = Ports::assistant_with_carrier_gate(
+            Arc::new(FakePort::new(false)?), reader.clone(), |_| {},
+        );
+        let hello = call(METHOD_SESSION_HELLO, json!({
+            "client_label": "fixture", "wire_minor": 1, "features": [ASSISTANT_SUBMIT_STATUS_FEATURE],
+        }));
+        let reply = plain(dispatch_ports(&receipt_carrier, ClientCaps::NONE, hello).await)?;
+        let ack: HelloAck = ctx(serde_json::from_value(reply.result.ok_or("missing hello")?), "hello")?;
+        assert_eq!(ack.features, vec![ASSISTANT_SUBMIT_STATUS_FEATURE]);
+        assert_eq!(ack.granted, ClientCaps::OBSERVE);
+        let dispatched = dispatch_ports(
+            &receipt_carrier, ack.granted, call(METHOD_ASSISTANT_SUBMIT_STATUS, request_value),
+        ).await;
+        let Dispatched::GuardedResponse { response, .. } = dispatched else {
+            return Err("status reply must remain private".into());
+        };
+        let reply: AssistantSubmitStatusReply = ctx(
+            serde_json::from_value(response.result.ok_or("missing status")?), "decode receipt reply",
+        )?;
+        assert_eq!(reply.request_id, status_request.request_id);
+        assert!(matches!(reply.status, harw_protocol::uia::AssistantSubmitStatus::Unknown));
         Ok(())
     }
 

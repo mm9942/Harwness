@@ -10,7 +10,8 @@ use harw_session_remote::{
 
 use crate::{
     AssistantConversation, AssistantHistoryReader, AssistantInstanceRef,
-    AssistantPresentationSnapshot, ConnectionProfile, NodeContext,
+    AssistantPresentationSnapshot, AssistantSubmitReceipt, AssistantSubmitStatus,
+    ConnectionProfile, NodeContext,
     PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind, RemoteConnectError,
     RemoteConnectErrorKind, SdkError,
 };
@@ -153,7 +154,60 @@ impl AssistantPresentationClient {
         if channel.coordinator_epoch() != selected.instance.coordinator.epoch.get() {
             return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
         }
-        Ok(AssistantConversation::new(channel, selected, stop.disarm()))
+        Ok(AssistantConversation::new(channel, selected, selection.receipt_selection(), stop.disarm()))
+    }
+
+    /// Look up the retained request after an ambiguous reply, on a fresh
+    /// read-only visit to the same selected and enrolled coordinator.
+    pub async fn lookup_submit_receipt(
+        &self,
+        selection: &PersonalUiaSelection,
+        receipt: &AssistantSubmitReceipt,
+    ) -> crate::Result<AssistantSubmitStatus> {
+        let denied = || SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied);
+        if !selection.receipt_selection().contains(receipt) {
+            receipt.purge();
+            return Err(denied());
+        }
+        if !receipt.is_recoverable() {
+            return Err(denied());
+        }
+        let selected = selection.presentation().ok_or_else(denied)?;
+        if let Err(error) = self.validate_target(&selected.instance) {
+            receipt.purge();
+            return Err(error);
+        }
+        let cancellation = ConnectCancellation::new();
+        let _stop = cancellation.clone().drop_guard();
+        let result = match &self.managed {
+            Some(owner) => {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+                Box::pin(owner.connect_assistant_submit_status(deadline, &cancellation))
+                    .await
+                    .map_err(SdkError::from_rollover)
+            }
+            None => {
+                let connector = self.context.onion_connector().await?;
+                Box::pin(connector.connect_assistant_submit_status(&self.profile.0, &cancellation))
+                    .await
+                    .map_err(RemoteConnectError::from_remote)
+            }
+        };
+        let channel = match result {
+            Ok(channel) => channel,
+            Err(error) => {
+                if loses_selection(&error) {
+                    receipt.purge();
+                }
+                return Err(error);
+            }
+        };
+        channel.lookup_receipt(
+            &selected.instance,
+            selected.config_revision,
+            receipt.remote(),
+            &cancellation,
+        ).await.map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
     /// Refresh the current selection and apply its existing revision rules.

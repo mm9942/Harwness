@@ -2420,18 +2420,31 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         target(Cursor::default()),
     ).is_err());
     assert!(writer.read_history(NonZeroU64::MIN)?.is_empty());
+    let request_id = ItemId::try_from_str("receipt-reconnect-test")?;
+    let user_id = canonical_persistent_uia_user_message_id(
+        &record.instance, client.identity(), &request_id,
+    )?;
+    assert_eq!(
+        other.read_persistent_uia_submit_status(admitted.instance(), record.config_revision, &request_id).await?,
+        AssistantSubmitStatus::Unknown,
+    );
     let input = TurnItem::UserMessage(UserMessageItem {
-        id: ItemId::new(),
+        id: user_id.clone(),
         content: vec![ContentPart::Text { text: "hello".into() }],
         files: Vec::new(),
         file_context: String::new(),
     });
+    let reply_id = ItemId::new();
     let reply = TurnItem::AssistantMessage(AssistantMessageItem {
-        id: ItemId::new(),
+        id: reply_id.clone(),
         content: vec![ContentPart::Text { text: "hello back".into() }],
-        phase: None,
+        phase: Some(harw_types::MessagePhase::FinalAnswer),
     });
     writer.append_turn(&input)?;
+    assert_eq!(
+        other.read_persistent_uia_submit_status(admitted.instance(), record.config_revision, &request_id).await?,
+        AssistantSubmitStatus::UserCommitted { user_message: user_id.clone() },
+    );
     assert!(client.resolve_persistent_uia_submit_horizon(&empty).await.is_err());
     assert_eq!(writer.read_history(NonZeroU64::new(4096).ok_or("history budget")?)?.len(), 1);
     let page = client.read_persistent_uia_history(history()).await?;
@@ -2470,6 +2483,18 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     assert!(client.revalidate_persistent_uia_history(&page).await.is_err());
     grants.read_conversation.store(true, Ordering::Release);
 
+    writer.append_turn(&reply)?;
+    assert_eq!(
+        other.read_persistent_uia_submit_status(admitted.instance(), record.config_revision, &request_id).await?,
+        AssistantSubmitStatus::UserCommitted { user_message: user_id.clone() },
+    );
+    writer.complete_foreground_receipt(&user_id, &reply_id, harw_types::ContentDigest::of(b"hello"))?;
+    assert_eq!(
+        other.read_persistent_uia_submit_status(admitted.instance(), record.config_revision, &request_id).await?,
+        AssistantSubmitStatus::Completed { user_message: user_id, assistant_message: reply_id },
+    );
+    assert_eq!(writer.read_history(NonZeroU64::new(4096).ok_or("history budget")?)?.len(), 2);
+
     record.config_revision = NonZeroU64::MIN.checked_add(1).ok_or("catalog revision")?;
     catalog.compare_and_set(Some(NonZeroU64::MIN), &record)?;
     assert!(client.read_persistent_uia_history(history()).await.is_err());
@@ -2490,7 +2515,7 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
             definition: record.definition.clone(),
             config_revision: record.config_revision,
             model_route: route,
-            expected_head: stale,
+            expected_head: Cursor { durable: 3, ..Cursor::default() },
         },
     )?;
     {
@@ -2498,7 +2523,7 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         *current = false;
     }
     assert!(matches!(renewed.append_turn(&reply), Err(HostError::Revoked)));
-    assert_eq!(harw_session_store::head(&transcripts, &record.canonical_session)?.next_sequence, 1);
+    assert_eq!(harw_session_store::head(&transcripts, &record.canonical_session)?.next_sequence, 3);
 
     live.store(false, Ordering::Release);
     assert!(client.admit_persistent_uia(instance.clone(), read).await.is_err());

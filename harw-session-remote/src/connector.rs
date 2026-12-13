@@ -52,7 +52,8 @@ use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
 #[cfg(feature = "onion-files")]
 use crate::{
     AssistantConversationConnection, AssistantHistoryConnection, AssistantPresentationConnection,
-    assistant_conversation, assistant_history, assistant_presentation,
+    AssistantSubmitStatusConnection, assistant_conversation, assistant_history, assistant_presentation,
+    assistant_submit_receipt::{self, AssistantReceiptSource},
 };
 
 /// Cancellation of an individual connect attempt. Clones cancel each other.
@@ -505,6 +506,17 @@ impl OnionConnector {
             .map(AssistantConversationConnection::new)
     }
 
+    /// Connect to the exact pinned Client Onion for a read-only submit receipt.
+    pub async fn connect_assistant_submit_status(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantSubmitStatusConnection, ConnectFailure> {
+        self.connect_assistant(profile, assistant_submit_receipt::connect_options(), cancellation)
+            .await
+            .map(AssistantSubmitStatusConnection::new)
+    }
+
     async fn connect_assistant(
         &self,
         profile: &ConnectionProfile,
@@ -523,7 +535,8 @@ impl OnionConnector {
             options,
             cancellation,
         ).await?;
-        Ok(AssistantPresentationConnection::new(connection, node, fingerprint))
+        let source = AssistantReceiptSource::pinned(&self.node.local.identity, locator);
+        Ok(AssistantPresentationConnection::new(connection, node, fingerprint, source))
     }
 
     /// Use the same acquisition owner for isolated domain channels. The
@@ -1151,6 +1164,26 @@ pub async fn connect_assistant_conversation_over(
     .map(AssistantConversationConnection::new)
 }
 
+/// Authenticate a platform's sealed Assistant stream for an OBSERVE-only
+/// submit status lookup on its exact pinned Client publication.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_submit_status_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantSubmitStatusConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream, target, local, verifier, assistant_submit_receipt::connect_options(),
+        transport, cancellation, lifetime,
+    )
+    .await
+    .map(AssistantSubmitStatusConnection::new)
+}
+
 #[cfg(feature = "onion-files")]
 #[allow(clippy::too_many_arguments)]
 async fn connect_assistant_over(
@@ -1179,7 +1212,8 @@ async fn connect_assistant_over(
         lifetime,
     )
     .await?;
-    Ok(AssistantPresentationConnection::new(connection, node, fingerprint))
+    let source = AssistantReceiptSource::pinned(&local.identity, &locator);
+    Ok(AssistantPresentationConnection::new(connection, node, fingerprint, source))
 }
 
 #[cfg(feature = "onion-files")]

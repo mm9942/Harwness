@@ -11,7 +11,7 @@ pub use writer::{
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
     AssistantHistoryRole, AssistantSendGate, AssistantSubmitHorizon, AssistantTurnTarget,
     AssistantTurnWriter,
-    MAX_ASSISTANT_HISTORY_MESSAGES,
+    AssistantSubmitStatus, MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
 };
 
 use harw_protocol::{

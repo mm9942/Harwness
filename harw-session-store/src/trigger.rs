@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::durability::sync_parent_directory;
 use crate::{JobStore, SessionStoreError};
 
+mod status;
+pub use status::TriggerJobStatus;
+
 const OUTBOX: &str = "admission";
 
 /// Stable tenant, assistant instance and trigger identity.
@@ -493,7 +496,7 @@ mod tests {
     use jiff::SignedDuration;
     use serde_json::json;
 
-    fn schedule() -> TriggerSchedule {
+    pub(super) fn schedule() -> TriggerSchedule {
         TriggerSchedule {
             key: TriggerKey {
                 tenant: TenantId::from_str("tenant"),
@@ -512,7 +515,7 @@ mod tests {
         }
     }
 
-    fn job(schedule: &TriggerSchedule) -> TestResult<StoredJob> {
+    pub(super) fn job(schedule: &TriggerSchedule) -> TestResult<StoredJob> {
         let due = schedule.due_at.ok_or(TestError::Missing("due time"))?;
         let mut job = Job::new(
             schedule.occurrence_id().ok_or(TestError::Missing("work ID"))?,

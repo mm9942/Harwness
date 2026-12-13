@@ -4,7 +4,10 @@ use std::num::NonZeroU16;
 
 use harw_session_remote::{AssistantConversationConnection, ConnectCancellation};
 
-use crate::{AssistantHistoryCursor, AssistantPresentationSnapshot, RemoteCallErrorKind, SdkError};
+use crate::{
+    AssistantHistoryCursor, AssistantPresentationSnapshot, AssistantSubmitIntent, RemoteCallErrorKind,
+    SdkError, assistant_submit_receipt::AssistantReceiptSelection,
+};
 
 pub use harw_session_remote::{
     AssistantConversationPage, AssistantSubmissionError, AssistantSubmitOutcome,
@@ -16,6 +19,7 @@ pub use harw_session_remote::{
 pub struct AssistantConversation<'selection> {
     channel: AssistantConversationConnection,
     selection: &'selection AssistantPresentationSnapshot,
+    receipts: &'selection AssistantReceiptSelection,
     cancellation: ConnectCancellation,
 }
 
@@ -23,9 +27,10 @@ impl<'selection> AssistantConversation<'selection> {
     pub(crate) fn new(
         channel: AssistantConversationConnection,
         selection: &'selection AssistantPresentationSnapshot,
+        receipts: &'selection AssistantReceiptSelection,
         cancellation: ConnectCancellation,
     ) -> Self {
-        Self { channel, selection, cancellation }
+        Self { channel, selection, receipts, cancellation }
     }
 
     /// Fetch history. Only a newest-page fetch can establish permission for
@@ -48,6 +53,25 @@ impl<'selection> AssistantConversation<'selection> {
     #[must_use]
     pub fn can_submit(&self) -> bool {
         !self.cancellation.is_cancelled() && self.channel.can_submit()
+    }
+
+    /// Prepare one message. Keep its receipt handle before dispatch if the
+    /// caller needs to recover the result after a disconnected reply.
+    pub fn prepare_submit(&self, text: &str) -> crate::Result<AssistantSubmitIntent, AssistantSubmissionError> {
+        let intent = self.channel.prepare_submit(
+            &self.selection.instance,
+            self.selection.config_revision,
+            text,
+        )?;
+        AssistantSubmitIntent::new(intent, self.receipts)
+    }
+
+    /// Attempt this exact prepared request once.
+    pub async fn submit_prepared(
+        &mut self,
+        intent: AssistantSubmitIntent,
+    ) -> crate::Result<AssistantSubmitOutcome, AssistantSubmissionError> {
+        self.channel.submit_prepared(intent.inner, &self.cancellation).await
     }
 
     /// Attempt exactly one explicit send. A RefreshRequired outcome leaves

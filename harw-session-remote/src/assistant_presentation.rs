@@ -8,7 +8,7 @@ use std::time::Duration;
 use harw_protocol::PortError;
 use harw_protocol::channel::{
     ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
-    AssistantPresentationRequest,
+    ASSISTANT_SUBMIT_STATUS_FEATURE, AssistantPresentationRequest,
     MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
 use harw_protocol::methods::METHOD_ASSISTANT_PRESENTATION;
@@ -18,6 +18,7 @@ use harw_types::NodeId;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{ConnectCancellation, ConnectOptions, RemoteConnection, conn::Effect};
+use crate::assistant_submit_receipt::AssistantReceiptSource;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -26,6 +27,7 @@ pub struct AssistantPresentationConnection {
     connection: Arc<RemoteConnection>,
     node: NodeId,
     key_fingerprint: [u8; 32],
+    receipt_source: AssistantReceiptSource,
     #[cfg(feature = "onion")]
     _managed: Option<ManagedVisit>,
 }
@@ -41,11 +43,13 @@ impl AssistantPresentationConnection {
         connection: RemoteConnection,
         node: NodeId,
         key_fingerprint: [u8; 32],
+        receipt_source: AssistantReceiptSource,
     ) -> Self {
         Self {
             connection: Arc::new(connection),
             node,
             key_fingerprint,
+            receipt_source,
             #[cfg(feature = "onion")]
             _managed: None,
         }
@@ -56,6 +60,7 @@ impl AssistantPresentationConnection {
         connection: Arc<RemoteConnection>,
         node: NodeId,
         key_fingerprint: [u8; 32],
+        receipt_source: AssistantReceiptSource,
         lease: crate::channel_manager::UniqueChannelLease<RemoteConnection>,
         owner: Arc<crate::rollover::MountedRollover>,
     ) -> Self {
@@ -63,6 +68,7 @@ impl AssistantPresentationConnection {
             connection,
             node,
             key_fingerprint,
+            receipt_source,
             _managed: Some(ManagedVisit { _lease: lease, _owner: owner }),
         }
     }
@@ -140,6 +146,10 @@ impl AssistantPresentationConnection {
         self.require_live()
     }
 
+    pub(crate) fn receipt_source(&self) -> &AssistantReceiptSource {
+        &self.receipt_source
+    }
+
     pub(crate) fn retire(&self) {
         self.connection.abort_transport();
     }
@@ -210,7 +220,11 @@ pub(crate) fn read_connect_options(
 
 pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     let required = match offered.features.as_slice() {
-        [feature] if feature == ASSISTANT_PRESENTATION_FEATURE || feature == ASSISTANT_HISTORY_FEATURE => {
+        [feature]
+            if feature == ASSISTANT_PRESENTATION_FEATURE
+                || feature == ASSISTANT_HISTORY_FEATURE
+                || feature == ASSISTANT_SUBMIT_STATUS_FEATURE =>
+        {
             ClientCaps::OBSERVE
         }
         [history, submit] if history == ASSISTANT_HISTORY_FEATURE && submit == ASSISTANT_SUBMIT_FEATURE => {
@@ -359,7 +373,9 @@ mod tests {
         let options = connect_options();
         let node = expected.coordinator.node.clone();
         let connection = crate::conn::start(ws, &options, Some(node.clone()), false).await?;
-        let channel = AssistantPresentationConnection::new(connection, node, [2; 32]);
+        let channel = AssistantPresentationConnection::new(
+            connection, node, [2; 32], AssistantReceiptSource::fixture(),
+        );
         let cancel = ConnectCancellation::new();
         let mut wrong_epoch = expected.clone();
         wrong_epoch.coordinator.epoch = NonZeroU64::new(3).ok_or("test epoch")?;

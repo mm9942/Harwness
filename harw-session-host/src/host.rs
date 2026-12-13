@@ -5830,7 +5830,8 @@ pub use persistent_uia::{
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
     AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
-    AssistantHistoryRole, AssistantSubmitHorizon, MAX_ASSISTANT_HISTORY_MESSAGES,
+    AssistantHistoryRole, AssistantSubmitHorizon, AssistantSubmitStatus,
+    MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
 };
 pub use fleet_turn::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
 pub use owner_relay::{

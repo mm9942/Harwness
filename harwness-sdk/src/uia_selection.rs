@@ -33,6 +33,8 @@ pub struct PersonalUiaRefresh(u64);
 #[derive(Default)]
 pub struct PersonalUiaSelection {
     presentation: Option<AssistantPresentationSnapshot>,
+    #[cfg(feature = "onion")]
+    receipts: crate::assistant_submit_receipt::AssistantReceiptSelection,
     last_request: u64,
     pending: Option<u64>,
 }
@@ -47,6 +49,7 @@ impl PersonalUiaSelection {
         presentation: AssistantPresentationSnapshot,
     ) -> Result<(), UiaProtocolError> {
         presentation.validate()?;
+        self.update_receipt_selection(&presentation);
         self.presentation = Some(presentation);
         self.pending = None;
         Ok(())
@@ -147,14 +150,35 @@ impl PersonalUiaSelection {
         {
             return Ok(PersonalUiaUpdate::ConflictingRevision);
         }
+        self.update_receipt_selection(&next);
         self.presentation = Some(next);
         Ok(PersonalUiaUpdate::Applied)
     }
 
     /// Drop presentation state after logout, profile switch or revocation.
     pub fn clear(&mut self) {
+        #[cfg(feature = "onion")]
+        {
+            self.receipts = Default::default();
+        }
         self.presentation = None;
         self.pending = None;
+    }
+
+    fn update_receipt_selection(&mut self, next: &AssistantPresentationSnapshot) {
+        #[cfg(feature = "onion")]
+        if self.presentation.as_ref().is_none_or(|current| {
+            current.instance != next.instance || current.config_revision != next.config_revision
+        }) {
+            self.receipts = Default::default();
+        }
+        #[cfg(not(feature = "onion"))]
+        let _ = next;
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn receipt_selection(&self) -> &crate::assistant_submit_receipt::AssistantReceiptSelection {
+        &self.receipts
     }
 }
 

@@ -84,11 +84,11 @@ impl AssistantSubmitReply {
     }
 }
 
-fn valid_request_id(value: &str) -> bool {
+pub(super) fn valid_request_id(value: &str) -> bool {
     value.len() <= MAX_REQUEST_ID_BYTES && super::opaque_token(value)
 }
 
-fn valid_item(value: &ItemId) -> bool {
+pub(super) fn valid_item(value: &ItemId) -> bool {
     let value = value.as_str();
     !value.is_empty()
         && value.len() <= 128

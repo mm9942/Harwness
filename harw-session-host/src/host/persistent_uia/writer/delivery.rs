@@ -5,9 +5,9 @@ use std::{sync::Arc, sync::atomic::Ordering};
 use harw_protocol::{PortError, uia::AssistantCapability};
 use jiff::Timestamp;
 
+use super::super::{AssistantAdmission, HostConnection, unavailable};
 use super::{AssistantSendGate, AssistantSubmitHorizon};
-use super::super::{HostConnection, unavailable};
-use crate::HostError;
+use crate::{HostError, uia_catalog::PersonalUiaRecord};
 
 /// The authority needed for one response. A turn confirmation still
 /// requires both conversation read and send rights.
@@ -30,7 +30,8 @@ impl AssistantDeliveryScope {
 /// transferable grant. Current authority is checked again on every release.
 pub struct AssistantDeliveryGuard {
     connection: Arc<HostConnection>,
-    proof: AssistantSubmitHorizon,
+    admission: AssistantAdmission,
+    binding: PersonalUiaRecord,
     scope: AssistantDeliveryScope,
 }
 
@@ -62,14 +63,44 @@ impl HostConnection {
         proof: AssistantSubmitHorizon,
         scope: AssistantDeliveryScope,
     ) -> Result<AssistantDeliveryGuard, HostError> {
-        if proof.admission.connection != self.identity.connection
-            || proof.admission.capability != AssistantCapability::ReadConversation
+        let AssistantSubmitHorizon {
+            admission, binding, ..
+        } = proof;
+        self.delivery_guard(admission, binding, scope)
+    }
+
+    /// Retain the current read binding established by an authorized receipt
+    /// lookup on this connection, independently of any earlier send carrier.
+    pub(super) fn persistent_uia_delivery_guard_for_read(
+        self: &Arc<Self>,
+        admission: AssistantAdmission,
+        binding: PersonalUiaRecord,
+    ) -> Result<AssistantDeliveryGuard, HostError> {
+        self.delivery_guard(admission, binding, AssistantDeliveryScope::History)
+    }
+
+    fn delivery_guard(
+        self: &Arc<Self>,
+        admission: AssistantAdmission,
+        binding: PersonalUiaRecord,
+        scope: AssistantDeliveryScope,
+    ) -> Result<AssistantDeliveryGuard, HostError> {
+        if admission.connection != self.identity.connection
+            || admission.capability != AssistantCapability::ReadConversation
+            || binding.instance != admission.instance.key
+            || binding.coordinator_node != admission.instance.coordinator.node
+            || binding.coordinator_key != admission.instance.coordinator.key_fingerprint
             || self.persistent_uia_delivery.is_none()
         {
             return Err(HostError::Revoked);
         }
         self.persistent_uia_authority(scope.capability())?;
-        Ok(AssistantDeliveryGuard { connection: Arc::clone(self), proof, scope })
+        Ok(AssistantDeliveryGuard {
+            connection: Arc::clone(self),
+            admission,
+            binding,
+            scope,
+        })
     }
 }
 
@@ -82,13 +113,19 @@ impl AssistantDeliveryGuard {
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError> {
         let connection = &self.connection;
-        let admission = &self.proof.admission;
+        let admission = &self.admission;
         let capability = self.scope.capability();
         let authority = connection.persistent_uia_authority(capability)?;
         let mount = authority.writer.get().ok_or(HostError::Revoked)?;
-        let carrier = connection.persistent_uia_delivery.as_ref().ok_or(HostError::Revoked)?;
+        let carrier = connection
+            .persistent_uia_delivery
+            .as_ref()
+            .ok_or(HostError::Revoked)?;
         let host = &connection.host;
-        let _decision = host.human_decision.try_lock().map_err(|_| HostError::Revoked)?;
+        let _decision = host
+            .human_decision
+            .try_lock()
+            .map_err(|_| HostError::Revoked)?;
         if !connection.identity_is_current() || host.is_draining() {
             return Err(PortError::Revoked);
         }
@@ -105,22 +142,26 @@ impl AssistantDeliveryGuard {
                 admission.expires_at,
                 capability,
                 &mut || {
-                    let _owner = host.owner_epoch_effect.try_lock().map_err(|_| HostError::Revoked)?;
-                    host.records.with_current_epoch(
-                        admission.instance.coordinator.epoch.get(),
-                        || mount.catalog.with_current_delivery(
-                            &admission.instance,
-                            &self.proof.binding,
-                            || {
-                                if Timestamp::now() >= admission.expires_at {
-                                    return Err(HostError::Revoked);
-                                }
-                                let transmit = transmit.take().ok_or(HostError::Revoked)?;
-                                outcome = Some(transmit());
-                                Ok(())
-                            },
-                        ),
-                    ).ok_or(HostError::Revoked)?
+                    let _owner = host
+                        .owner_epoch_effect
+                        .try_lock()
+                        .map_err(|_| HostError::Revoked)?;
+                    host.records
+                        .with_current_epoch(admission.instance.coordinator.epoch.get(), || {
+                            mount.catalog.with_current_delivery(
+                                &admission.instance,
+                                &self.binding,
+                                || {
+                                    if Timestamp::now() >= admission.expires_at {
+                                        return Err(HostError::Revoked);
+                                    }
+                                    let transmit = transmit.take().ok_or(HostError::Revoked)?;
+                                    outcome = Some(transmit());
+                                    Ok(())
+                                },
+                            )
+                        })
+                        .ok_or(HostError::Revoked)?
                 },
             )
         })?;

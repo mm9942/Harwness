@@ -56,6 +56,8 @@ mod assistant_conversation;
 mod assistant_history;
 #[cfg(feature = "onion")]
 mod assistant_presentation;
+#[cfg(feature = "onion")]
+mod assistant_submit_receipt;
 mod builder;
 #[cfg(feature = "cloud-files")]
 mod cloud_files;
@@ -127,6 +129,8 @@ pub use assistant_history::{
 };
 #[cfg(feature = "onion")]
 pub use assistant_presentation::AssistantPresentationClient;
+#[cfg(feature = "onion")]
+pub use assistant_submit_receipt::{AssistantSubmitIntent, AssistantSubmitReceipt, AssistantSubmitStatus};
 pub use harw_protocol::uia::{
     AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,
     AssistantInstanceRef, AssistantPresentationSnapshot, AssistantScope, CoordinatorRef,

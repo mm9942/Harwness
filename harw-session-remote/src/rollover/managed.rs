@@ -626,6 +626,18 @@ impl MountedRollover {
             .map(crate::AssistantConversationConnection::new)
     }
 
+    /// Read one submit status on the current publication of this exact
+    /// signed Client enrollment, using a distinct OBSERVE-only visit.
+    pub async fn connect_assistant_submit_status(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantSubmitStatusConnection> {
+        self.connect_assistant(crate::assistant_submit_receipt::connect_options(), deadline, cancellation)
+            .await
+            .map(crate::AssistantSubmitStatusConnection::new)
+    }
+
     async fn connect_assistant(
         self: &Arc<Self>,
         options: ConnectOptions,
@@ -645,10 +657,16 @@ impl MountedRollover {
         ).await?;
         let lease = lease.ok_or(RolloverError::Stale)?;
         let enrollment = self.store.enrollment();
+        let source = crate::assistant_submit_receipt::AssistantReceiptSource::managed(
+            &enrollment.scope.recipient_node,
+            &enrollment.recipient_key,
+            self.enrollment_digest(),
+        );
         Ok(crate::AssistantPresentationConnection::managed(
             connection,
             enrollment.peer.clone(),
             enrollment.scope.transport_fingerprint,
+            source,
             lease,
             Arc::clone(self),
         ))

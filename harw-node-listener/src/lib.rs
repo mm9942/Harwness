@@ -19,6 +19,8 @@
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
 mod assistant;
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
+mod assistant_receipt;
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
 mod assistant_submission;
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
 mod persistent_uia_send;

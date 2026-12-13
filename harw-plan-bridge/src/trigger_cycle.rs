@@ -27,6 +27,9 @@ use crate::cycle_job::{
 };
 use crate::{CycleSpecError, ReadOnlyCycleSpec};
 
+mod observation;
+pub use observation::{TriggerJobObservationAuthority, observe_admitted_job};
+
 const REVIEW_PURPOSE: &str = "harw.trigger.read-only-intent-cycle.once/v1";
 
 /// Exact identity of the durable human review.
@@ -296,6 +299,34 @@ mod tests {
         }
     }
 
+    struct Observation<'a> {
+        origin: &'a Authority,
+        triggers: &'a TriggerAdmissionStore,
+        allowed: bool,
+    }
+
+    impl TriggerJobObservationAuthority for Observation<'_> {
+        fn with_current_job_observation<T>(
+            &self,
+            key: &TriggerKey,
+            work_id: &WorkId,
+            operation: impl FnOnce(
+                &TriggerSchedule,
+                &WorkspaceBinding,
+                &Principal,
+            ) -> TriggerCycleResult<T>,
+        ) -> TriggerCycleResult<T> {
+            if !self.allowed || !self.origin.active {
+                return Err(TriggerCycleError::Authority);
+            }
+            let schedule = self.triggers.get(key)?.ok_or(TriggerCycleError::Authority)?;
+            if schedule.occurrence_id().as_ref() != Some(work_id) {
+                return Err(TriggerCycleError::Authority);
+            }
+            operation(&schedule, &self.origin.workspace, &self.origin.principal)
+        }
+    }
+
     #[test]
     fn one_shot_requires_exact_durable_review_and_current_coordinator_authority() -> TestResult {
         let root = tempfile::tempdir().map_err(ctx("fixture root"))?;
@@ -441,6 +472,20 @@ mod tests {
         assert_eq!(job.not_before, review.request().due_at);
         assert_eq!(job.job.budget.max_tokens, Some(1));
         assert!(input.learning_root.is_none());
+
+        let reopened = TriggerAdmissionStore::new(root.path());
+        let mut observation = Observation { origin: &authority, triggers: &reopened, allowed: false };
+        let key = &review.schedule().key;
+        assert!(matches!(
+            observe_admitted_job(&observation, key, &work_id, &reopened, &jobs),
+            Err(TriggerCycleError::Authority)
+        ));
+        observation.allowed = true;
+        let status = observe_admitted_job(&observation, key, &work_id, &reopened, &jobs)
+            .map_err(ctx("read separately authorized job"))?
+            .ok_or(TestError::Missing("acknowledged job status"))?;
+        assert_eq!(status.work_id, work_id);
+        assert_eq!(status.revision, job.revision);
         Ok(())
     }
 }

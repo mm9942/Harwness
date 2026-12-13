@@ -1,0 +1,493 @@
+//! Explicit, bounded recall from one verified personal-instance fact mount.
+
+use std::sync::Arc;
+
+use harw_context::{Fragment, FragmentLabel, FragmentOrigin, SectionName, Stability, TrustClass};
+use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl};
+use harw_lens_types::CostEstimate;
+use harw_memory::routing::mounted_facts::{
+    CurrentFactAccess, FactProcessingRequest, MountedFactSource,
+};
+use harw_memory::routing::{
+    MemoryProcessingMode, MemorySpaceRef, MemoryStorageScope, ProcessorDestination,
+};
+use harw_memory::{FactScope, FactStore};
+use harw_protocol::{Cursor, uia::AssistantInstanceKey};
+use harw_types::{ContentDigest, ItemId, ModelId, ProviderId};
+
+use super::{PersonalTurnCheck, PersonalUiaBinding};
+use crate::{RuntimeError, RuntimeResult};
+
+pub const PERSONAL_RECALL_SECTION: &str = TurnControl::PERSONAL_RECALL_SECTION;
+const MAX_FACT_BYTES: usize = TurnControl::MAX_PERSONAL_RECALL_BYTES;
+
+pub type PersonalRecallSendCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Stable mount names for this authenticated owner and personal instance.
+/// A coordinator epoch change leaves the owned memory namespace intact.
+pub struct PersonalFactNamespace {
+    pub owner: String,
+    pub space: String,
+}
+
+impl PersonalFactNamespace {
+    #[must_use]
+    pub fn from_instance(instance: &AssistantInstanceKey) -> Self {
+        let scope = &instance.scope;
+        let mut identity = b"harw.personal-uia.fact-mount.v1\0".to_vec();
+        for field in [
+            scope.issuer.as_str().as_bytes(),
+            scope.issuer_key_fingerprint.as_slice(),
+            scope.tenant.as_str().as_bytes(),
+            scope.user_id.as_bytes(),
+        ] {
+            append_field(&mut identity, field);
+        }
+        let owner = format!("personal-owner-{}", ContentDigest::of(&identity));
+        append_field(&mut identity, instance.instance_id.as_str().as_bytes());
+        let space = format!("personal-instance-{}", ContentDigest::of(&identity));
+        Self { owner, space }
+    }
+}
+
+fn append_field(identity: &mut Vec<u8>, field: &[u8]) {
+    identity.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    identity.extend_from_slice(field);
+}
+
+pub(super) fn processor_route_id(
+    provider: &ProviderId,
+    model: &ModelId,
+    config_revision: u64,
+    api: &str,
+    endpoint: &str,
+) -> String {
+    let mut identity = b"harw.personal-uia.recall-processor.v1\0".to_vec();
+    for field in [provider.as_str(), model.as_str(), api, endpoint] {
+        append_field(&mut identity, field.as_bytes());
+    }
+    identity.extend_from_slice(&config_revision.to_be_bytes());
+    ContentDigest::of(&identity).to_string()
+}
+
+/// A concrete inference route from trusted provider configuration. The route
+/// ID changes if its destination or custody changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PersonalRecallRoute<'a> {
+    pub route: &'a str,
+    pub provider: &'a ProviderId,
+    pub model: &'a ModelId,
+    pub destination: ProcessorDestination<'a>,
+}
+
+/// Read-only access to the already mounted, dedicated store for one UIA.
+pub struct PersonalRecallMount<'store> {
+    binding: &'store PersonalUiaBinding,
+    source: MemorySpaceRef<'store>,
+    facts: MountedFactSource<'store>,
+}
+
+/// Exact memory source, record and destination for one authenticated turn.
+pub struct PersonalRecallCheck<'a> {
+    pub turn: &'a PersonalTurnCheck<'a>,
+    pub source: MemorySpaceRef<'a>,
+    pub name: &'a str,
+    pub route: PersonalRecallRoute<'a>,
+}
+
+/// Independent authority for reading and disclosing a personal fact.
+/// A transcript grant alone cannot construct this proof.
+pub trait PersonalRecallAuthority: Send + Sync {
+    /// Returns current read and, where required, processor evidence.
+    fn current_access<'a>(
+        &self,
+        check: &PersonalRecallCheck<'a>,
+    ) -> Option<CurrentFactAccess<'a>>;
+
+    /// Returns a currentness check for this exact fact version and route.
+    /// The callback must revalidate source, selector, fact revision, device,
+    /// purpose, destination and disclosure grant at actual provider dispatch.
+    fn provider_pre_send(
+        &self,
+        check: &PersonalRecallCheck<'_>,
+        fact_digest: ContentDigest,
+    ) -> Option<PersonalRecallSendCheck>;
+}
+
+/// One private fact projection admitted against the exact foreground message.
+/// The runtime consumes it on that message only.
+pub struct PreparedPersonalRecall {
+    binding: PersonalUiaBinding,
+    expected_head: Cursor,
+    message_id: ItemId,
+    message_digest: ContentDigest,
+    provider: ProviderId,
+    model: ModelId,
+    purpose: PersonalTurnPurpose,
+    remote_route: Option<String>,
+    fragment: Fragment,
+    provider_check: PersonalRecallSendCheck,
+}
+
+impl PreparedPersonalRecall {
+    pub(super) fn for_turn(
+        self,
+        turn: &PersonalTurnCheck<'_>,
+        processor_route: &str,
+    ) -> RuntimeResult<(Fragment, PersonalRecallSendCheck)> {
+        if &self.binding != turn.binding
+            || self.expected_head != turn.expected_head
+            || &self.message_id != turn.message_id
+            || self.message_digest != turn.message_digest
+            || &self.provider != turn.provider
+            || &self.model != turn.model
+            || self.purpose != turn.purpose
+            || self.remote_route.as_deref() != Some(processor_route)
+        {
+            return Err(denied());
+        }
+        Ok((self.fragment, self.provider_check))
+    }
+}
+
+impl<'store> PersonalRecallMount<'store> {
+    /// Accepts a durable FactStore supplied by the trusted mount resolver.
+    /// The resolver must retain control of the private directory ancestry;
+    /// the FactStore is the existing plaintext Markdown format.
+    ///
+    /// # Errors
+    /// Rejects different owners, instances, nodes, namespaces and shared stores.
+    pub fn from_verified_mount(
+        binding: &'store PersonalUiaBinding,
+        source: MemorySpaceRef<'store>,
+        store: &'store FactStore,
+    ) -> RuntimeResult<Self> {
+        binding.instance.validate().map_err(|_| denied())?;
+        let namespace = PersonalFactNamespace::from_instance(&binding.instance.key);
+        if source.owner != namespace.owner
+            || source.space != namespace.space
+            || source.storage_node != binding.instance.coordinator.node.as_str()
+            || source.scope != MemoryStorageScope::LegacyFacts(FactScope::Project)
+        {
+            return Err(denied());
+        }
+        let probe = store.path_for("personal-recall-mount").map_err(|_| denied())?;
+        let facts_directory = probe.parent().ok_or_else(denied)?;
+        let mount = facts_directory.parent().ok_or_else(denied)?;
+        if mount.file_name().and_then(|name| name.to_str()) != Some(source.space)
+            || !facts_directory.is_absolute()
+            || !std::fs::canonicalize(facts_directory).is_ok_and(|path| path == facts_directory)
+        {
+            return Err(denied());
+        }
+        let facts = MountedFactSource::from_verified_mount(source, store).map_err(|_| denied())?;
+        Ok(Self { binding, source, facts })
+    }
+
+    /// Prepares one explicitly requested fact. Perform this synchronous disk
+    /// operation off the async executor when composing from a hosted request.
+    ///
+    /// # Errors
+    /// Denies unauthorized reads, unavailable facts and absent dispatch grants.
+    pub fn prepare<'turn>(
+        &'turn self,
+        turn: &'turn PersonalTurnCheck<'turn>,
+        route: PersonalRecallRoute<'turn>,
+        name: &'turn str,
+        authority: &dyn PersonalRecallAuthority,
+    ) -> RuntimeResult<PreparedPersonalRecall> {
+        let check = PersonalRecallCheck { turn, source: self.source, name, route };
+        let fragment = self.read_for_processing(turn, route, name, |_, _, _, _| {
+            authority.current_access(&check)
+        })?.ok_or_else(denied)?;
+        let provider_check = authority
+            .provider_pre_send(&check, fragment.digest)
+            .ok_or_else(denied)?;
+        Ok(PreparedPersonalRecall {
+            binding: turn.binding.clone(),
+            expected_head: turn.expected_head,
+            message_id: turn.message_id.clone(),
+            message_digest: turn.message_digest,
+            provider: turn.provider.clone(),
+            model: turn.model.clone(),
+            purpose: turn.purpose,
+            remote_route: match route.destination {
+                ProcessorDestination::RemoteInference(processor) => Some(processor.route.to_owned()),
+                ProcessorDestination::InProcess => None,
+            },
+            fragment,
+            provider_check,
+        })
+    }
+
+    /// Reads one explicitly selected fact with current read and disclosure
+    /// grants for the particular turn and destination. The authority callback
+    /// must verify the exact caller, source, selector and processing route.
+    /// A caller must still admit the returned fragment and recheck disclosure
+    /// at actual inference dispatch.
+    ///
+    /// # Errors
+    /// Fails closed for stale grants, unsupported routes and over-limit facts.
+    pub fn read_for_processing<'turn>(
+        &'turn self,
+        turn: &'turn PersonalTurnCheck<'turn>,
+        route: PersonalRecallRoute<'turn>,
+        name: &str,
+        mut current_access: impl FnMut(
+            &PersonalTurnCheck<'turn>,
+            MemorySpaceRef<'turn>,
+            &str,
+            PersonalRecallRoute<'turn>,
+        ) -> Option<CurrentFactAccess<'turn>>,
+    ) -> RuntimeResult<Option<Fragment>> {
+        if turn.binding != self.binding
+            || turn.provider != route.provider
+            || turn.model != route.model
+            || route.route.is_empty()
+            || route.route.len() > 256
+            || route.route.trim() != route.route
+            || route.route.chars().any(char::is_control)
+        {
+            return Err(denied());
+        }
+        let mode = match route.destination {
+            ProcessorDestination::InProcess => MemoryProcessingMode::LocalOnly,
+            ProcessorDestination::RemoteInference(processor)
+                if processor.route == route.route
+                    && processor.provider == route.provider
+                    && processor.model == route.model =>
+            {
+                MemoryProcessingMode::PermitAuthorizedRemoteInference
+            }
+            ProcessorDestination::RemoteInference(_) => return Err(denied()),
+        };
+        let text = self
+            .facts
+            .read_for_processing(
+                name,
+                FactProcessingRequest {
+                    execution_node: self.binding.instance.coordinator.node.as_str(),
+                    mode,
+                    destination: route.destination,
+                    max_fact_bytes: MAX_FACT_BYTES,
+                },
+                |source, name| current_access(turn, source, name, route),
+            )
+            .map_err(|_| denied())?;
+        let Some(text) = text else {
+            return Ok(None);
+        };
+        let body = format!("{}\n{}", text.description, text.body);
+        if body.len() > MAX_FACT_BYTES {
+            return Err(denied());
+        }
+        Ok(Some(Fragment {
+            label: FragmentLabel::try_new(PERSONAL_RECALL_SECTION).map_err(|_| denied())?,
+            section: SectionName::try_new(PERSONAL_RECALL_SECTION).map_err(|_| denied())?,
+            trust: TrustClass::Data,
+            stability: Stability::Fresh,
+            origin: FragmentOrigin {
+                provider: "runtime.personal-recall".to_owned(),
+                namespace: PersonalFactNamespace::from_instance(&self.binding.instance.key).space,
+                produced_at: jiff::Timestamp::now(),
+            },
+            cost: CostEstimate((body.len() as u32).div_ceil(4)),
+            digest: ContentDigest::of(body.as_bytes()),
+            body,
+        }))
+    }
+}
+
+fn denied() -> RuntimeError {
+    RuntimeError::Trust {
+        detail: "personal recall is unavailable for this source and processing route".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use harw_core::turn_loop::PersonalTurnPurpose;
+    use harw_memory::routing::{RemoteProcessingAuthority, RemoteProcessor};
+    use harw_memory::{Fact, FactType};
+    use harw_protocol::session_wire::Cursor;
+    use harw_protocol::uia::{
+        AssistantInstanceId, AssistantInstanceRef, AssistantScope, CoordinatorRef, DefinitionRef,
+    };
+    use harw_types::{ItemId, NodeId, SessionId, TenantId};
+    use time::OffsetDateTime;
+
+    use super::*;
+
+    struct FixtureAuthority {
+        live: Arc<AtomicBool>,
+        digest: ContentDigest,
+    }
+
+    impl PersonalRecallAuthority for FixtureAuthority {
+        fn current_access<'a>(
+            &self,
+            check: &PersonalRecallCheck<'a>,
+        ) -> Option<CurrentFactAccess<'a>> {
+            let ProcessorDestination::RemoteInference(processor) = check.route.destination else {
+                return None;
+            };
+            if check.name != "approved-fact"
+                || processor.route != "approved-route"
+                || !self.live.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            Some(CurrentFactAccess {
+                processor: Some(RemoteProcessingAuthority::from_verified_route(
+                    check.source, check.source.storage_node, processor,
+                )),
+            })
+        }
+
+        fn provider_pre_send(
+            &self,
+            _check: &PersonalRecallCheck<'_>,
+            fact_digest: ContentDigest,
+        ) -> Option<PersonalRecallSendCheck> {
+            if self.digest != fact_digest {
+                return None;
+            }
+            let live = Arc::clone(&self.live);
+            Some(Arc::new(move || live.load(Ordering::Acquire)))
+        }
+    }
+
+    #[test]
+    fn personal_recall_reads_only_a_currently_approved_bounded_fact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let node = NodeId::try_from_str("recall-node")?;
+        let binding = PersonalUiaBinding {
+            instance: AssistantInstanceRef {
+                key: AssistantInstanceKey {
+                    scope: AssistantScope {
+                        issuer: node.clone(),
+                        issuer_key_fingerprint: [1; 32],
+                        tenant: TenantId::from_str("recall-tenant"),
+                        user_id: "recall-owner".to_owned(),
+                    },
+                    instance_id: AssistantInstanceId::parse("recall-instance")?,
+                },
+                coordinator: CoordinatorRef {
+                    node,
+                    key_fingerprint: [2; 32],
+                    epoch: NonZeroU64::MIN,
+                },
+            },
+            canonical_session: SessionId::new(),
+            definition: DefinitionRef {
+                id: "recall-definition".to_owned(),
+                revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"definition"),
+            },
+            config_revision: NonZeroU64::MIN,
+        };
+        let namespace = PersonalFactNamespace::from_instance(&binding.instance.key);
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?.join(&namespace.space);
+        let store = FactStore::open(root, FactScope::Project)?;
+        let mut fact = Fact {
+            name: "approved-fact".to_owned(),
+            description: "Approved description".to_owned(),
+            fact_type: FactType::Fact,
+            scope: FactScope::Project,
+            created: OffsetDateTime::UNIX_EPOCH,
+            updated: OffsetDateTime::UNIX_EPOCH,
+            confidence: 1.0,
+            sources: vec!["local-only provenance".to_owned()],
+            tags: vec!["local-only tag".to_owned()],
+            body: "A durable personal fact".to_owned(),
+        };
+        store.write(&fact)?;
+        fact.name = "oversized-fact".to_owned();
+        fact.body = "x".repeat(MAX_FACT_BYTES + 1);
+        store.write(&fact)?;
+
+        let space = MemorySpaceRef {
+            scope: MemoryStorageScope::LegacyFacts(FactScope::Project),
+            owner: &namespace.owner,
+            space: &namespace.space,
+            storage_node: binding.instance.coordinator.node.as_str(),
+        };
+        let mount = PersonalRecallMount::from_verified_mount(&binding, space, &store)?;
+        let foreign = FactStore::open(directory.path().join("foreign"), FactScope::Project)?;
+        assert!(PersonalRecallMount::from_verified_mount(&binding, space, &foreign).is_err());
+        let mut other = binding.clone();
+        other.instance.key.instance_id = AssistantInstanceId::parse("other-instance")?;
+        assert!(PersonalRecallMount::from_verified_mount(&other, space, &store).is_err());
+        let provider = ProviderId::from("recall-provider");
+        let model = ModelId::from("recall-model");
+        let message = ItemId::new();
+        let turn = PersonalTurnCheck {
+            binding: &binding,
+            expected_head: Cursor::start(1),
+            message_id: &message,
+            message_digest: ContentDigest::of(b"recall this"),
+            provider: &provider,
+            model: &model,
+            purpose: PersonalTurnPurpose::Converse,
+        };
+        let processor = RemoteProcessor { route: "approved-route", provider: &provider, model: &model };
+        let route = PersonalRecallRoute {
+            route: processor.route,
+            provider: &provider,
+            model: &model,
+            destination: ProcessorDestination::RemoteInference(processor),
+        };
+        assert!(mount.read_for_processing(&turn, route, "approved-fact", |_, _, _, _| None).is_err());
+        assert!(mount.read_for_processing(&turn, route, "approved-fact", |_, _, _, _| {
+            Some(CurrentFactAccess { processor: None })
+        }).is_err());
+
+        let approve = |source| CurrentFactAccess {
+            processor: Some(RemoteProcessingAuthority::from_verified_route(
+                source, space.storage_node, processor,
+            )),
+        };
+        let mut checks = 0;
+        let revoked = mount.read_for_processing(&turn, route, "approved-fact", |_, source, _, _| {
+            checks += 1;
+            (checks == 1).then(|| approve(source))
+        });
+        assert!(revoked.is_err());
+        assert_eq!(checks, 2);
+
+        let selected = |_: &PersonalTurnCheck<'_>, source, name: &str, requested| {
+            (source == space && name == "approved-fact" && requested == route).then(|| approve(source))
+        };
+        let wrong_route = PersonalRecallRoute { route: "another-route", ..route };
+        assert!(mount.read_for_processing(&turn, wrong_route, "approved-fact", selected).is_err());
+        assert!(mount.read_for_processing(&turn, route, "oversized-fact", |_, source, _, _| {
+            Some(approve(source))
+        }).is_err());
+
+        let fragment = mount.read_for_processing(&turn, route, "approved-fact", selected)?
+            .ok_or("approved fact missing")?;
+        assert_eq!(fragment.trust, TrustClass::Data);
+        assert_eq!(fragment.section.as_str(), PERSONAL_RECALL_SECTION);
+        assert!(fragment.body.contains("A durable personal fact"));
+        assert!(!fragment.body.contains("local-only"));
+
+        let live = Arc::new(AtomicBool::new(true));
+        let authority = FixtureAuthority { live: Arc::clone(&live), digest: fragment.digest };
+        let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
+        let moved = PersonalTurnCheck { expected_head: Cursor::start(2), ..turn };
+        assert!(requested.for_turn(&moved, "approved-route").is_err());
+        let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
+        assert!(requested.for_turn(&turn, "other-route").is_err());
+        let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
+        let (fact, dispatch) = requested.for_turn(&turn, "approved-route")?;
+        assert_eq!(fact.digest, fragment.digest);
+        assert!(dispatch());
+        live.store(false, Ordering::Release);
+        assert!(!dispatch());
+        Ok(())
+    }
+}

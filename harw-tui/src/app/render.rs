@@ -109,7 +109,11 @@ struct MissionContent<'a> {
     live: live_window::LiveView,
     /// Finished / Failed aggregate rows.
     finished: Vec<TerminalRow>,
+    /// Compact status retained for agent overrides and shallow layouts.
     work_driver: Option<String>,
+    /// Whether `live` holds the active WorkDriver body.
+    work_driver_body: bool,
+    work_driver_pause: Option<String>,
     /// Reference time of the frame.
     now: Instant,
 }
@@ -118,7 +122,16 @@ impl<'a> MissionContent<'a> {
     fn new(app: &'a ChatApp, width: u16, now: Instant) -> Self {
         let source = app.mission.live_source(&app.agent_monitor, now);
         let tool_started = source.and_then(|(live, _)| app.mission.tool_started(live));
-        let live = live_window::view(source, tool_started, &app.recency, width, app.theme, now);
+        let activity = app.jobs_ui.work_driver.as_ref();
+        let active_work_driver = activity.filter(|activity| {
+            activity.is_active()
+                && !source.is_some_and(|(_, pinned)| pinned)
+                && app.mission.live_detail_agent().is_none()
+        });
+        let live = match active_work_driver {
+            Some(activity) => live_window::work_driver_view(activity, app.theme),
+            None => live_window::view(source, tool_started, &app.recency, width, app.theme, now),
+        };
         let mut finished =
             projection::terminal_aggregate(&app.agent_monitor, app.agent_monitor.jobs());
         // PL-97 M3: die Fehlschlag-Bursts des Reducers speisen das NEW-Abzeichen.
@@ -131,9 +144,30 @@ impl<'a> MissionContent<'a> {
             tool_started,
             live,
             finished,
-            work_driver: super::jobs_glue::work_driver_line(app),
+            work_driver: activity.map(super::jobs_glue::work_driver_line),
+            work_driver_body: active_work_driver.is_some(),
+            work_driver_pause: active_work_driver
+                .filter(|activity| activity.is_blocked())
+                .and_then(|activity| activity.reason.as_deref())
+                .map(crate::sanitize::sanitize_inline),
             now,
         }
+    }
+
+    fn render_work_driver(&self, app: &ChatApp, area: Rect, buf: &mut Buffer, focused: bool) -> bool {
+        if !self.work_driver_body {
+            return false;
+        }
+        live_window::render_window(
+            &self.live,
+            area,
+            buf,
+            app.theme,
+            &app.mission.live_scroll,
+            focused,
+            self.work_driver_pause.as_deref().filter(|_| area.height > 3),
+        );
+        true
     }
 
     /// Geometry input: the reserved bottom rows plus what LIVE and
@@ -357,7 +391,9 @@ fn compose_portrait(
         frame.buffer_mut(),
         theme,
     );
-    if let Some(live_area) = areas.live {
+    if let Some(live_area) = areas.live
+        && !content.render_work_driver(app, live_area, frame.buffer_mut(), focus == PaneFocus::Live)
+    {
         render_reasoning_window(
             frame,
             app,
@@ -642,6 +678,9 @@ fn render_live_window(
             &app.mission.live_scroll,
             app.mission.live_detail_reasoning,
         );
+        return;
+    }
+    if content.render_work_driver(app, area, buf, focused) {
         return;
     }
     // Die Zeilen für die Innenbreite des Fensters aufbereiten (der Rahmen

@@ -86,6 +86,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1986,6 +1987,8 @@ pub struct WorkDriverActivity {
     pub work_id: WorkId,
     pub state: JobState,
     pub round: Option<u32>,
+    /// Observed wave limit when the worker narrowed its configured maximum.
+    pub effective_parallel: Option<NonZeroU32>,
     pub verification: Option<&'static str>,
     pub work_scope: Option<String>,
     pub reason: Option<String>,
@@ -2072,6 +2075,9 @@ fn project_activity(jobs: &JobStore, record: &StoredJob) -> WorkDriverActivity {
         work_id: record.job.id.clone(),
         state,
         round: checkpoint.as_ref().map(|checkpoint| checkpoint.iteration),
+        effective_parallel: checkpoint.as_ref()
+            .and_then(|checkpoint| checkpoint.effective_parallel)
+            .and_then(NonZeroU32::new),
         verification: checkpoint.as_ref().map(|checkpoint| match &checkpoint.verification {
             VerificationState::NotRun => "verification pending",
             VerificationState::Passed => "verification passed",
@@ -2097,6 +2103,11 @@ impl WorkDriverActivity {
     #[must_use]
     pub fn is_active(&self) -> bool {
         activity_is_active(self.state)
+    }
+
+    #[must_use]
+    pub fn is_blocked(&self) -> bool {
+        self.state == JobState::Blocked
     }
 
     #[must_use]
@@ -3250,6 +3261,14 @@ judge_role = "critic"
         .map_err(ctx("status before a round"))?;
         assert!(before.text.contains("no driver round recorded yet"));
 
+        let claim = fx.jobs.claim(
+            &work_id,
+            &harw_session_store::ClaimRequest {
+                worker_id: "sidecar-test".to_owned(),
+                lease_ttl: SignedDuration::from_secs(60),
+                now: Timestamp::now(),
+            },
+        ).map_err(ctx("claim sidecar writer"))?;
         let state = WorkDriverState {
             schema_version: WORK_DRIVER_STATE_SCHEMA_VERSION,
             work_id: work_id.clone(),
@@ -3292,24 +3311,14 @@ judge_role = "critic"
             plan_progress: None,
             updated_at: Timestamp::now(),
         };
-        write_state_sidecar(
-            &fx.jobs,
-            &fx.jobs
-                .claim(
-                    &work_id,
-                    &harw_session_store::ClaimRequest {
-                        worker_id: "sidecar-test".to_owned(),
-                        lease_ttl: SignedDuration::from_secs(60),
-                        now: Timestamp::now(),
-                    },
-                )
-                .map_err(ctx("claim sidecar writer"))?
-                .token,
-            &state,
-        )
-        .map_err(ctx("write sidecar"))?;
+        write_state_sidecar(&fx.jobs, &claim.token, &state).map_err(ctx("write sidecar"))?;
         let read_back = read_state_sidecar(&fx.jobs, &work_id).map_err(ctx("read sidecar"))?;
         assert_eq!(read_back.as_ref(), Some(&state));
+        let stored = fx.jobs.get(&work_id).map_err(ctx("read WorkDriver job"))?;
+        let activity = project_activity(&fx.jobs, &stored);
+        assert_eq!(activity.round, Some(2));
+        assert_eq!(activity.effective_parallel.map(NonZeroU32::get), Some(3));
+        assert_eq!(activity.verification, Some("verification failed"));
 
         let after = run_model(
             &WorkDriverStatusOperation,

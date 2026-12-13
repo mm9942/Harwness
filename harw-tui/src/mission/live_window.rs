@@ -1,7 +1,9 @@
-//! LIVE window: a small read-only projection of one selected agent
+//! LIVE window: a read-only projection of WorkDriver activity or one selected agent
 //! (PL-94 W02 "Live source and selection", PL-97 §3.3.3).
 //!
-//! Source: [`super::MissionUi::live_source`] (pinned agent, else the active
+//! An active WorkDriver supplies the default body. Explicit agent pinning or
+//! detail takes precedence. The agent source comes from
+//! [`super::MissionUi::live_source`] (pinned agent, else the active
 //! root orchestrator, else the top ranked candidate). Content comes from the
 //! agent's [`AgentLive`] only, in this order, each line sanitized and clipped
 //! to one row:
@@ -31,6 +33,7 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use harw_ops::work_driver::WorkDriverActivity;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -136,6 +139,27 @@ impl LiveView {
         u16::try_from(self.lines.len())
             .unwrap_or(u16::MAX)
             .min(harw_tui_layout::MINI_LIVE_MAX_BODY_LINES)
+    }
+}
+
+/// A bounded status view of the selected job's trusted checkpoint.
+pub(crate) fn work_driver_view(activity: &WorkDriverActivity, theme: Theme) -> LiveView {
+    let style = style::dim_style(theme);
+    let status = |text| LiveLine { kind: LineKind::Status, text, style };
+    let mut lines = vec![status(format!("phase: {}", activity.state_label()))];
+    if let Some(round) = activity.round {
+        lines.push(status(format!("round {round}")));
+    }
+    if let Some(parallel) = activity.effective_parallel {
+        lines.push(status(format!("wave limit {parallel}")));
+    }
+    if let Some(verification) = activity.verification {
+        lines.push(status(verification.to_owned()));
+    }
+    LiveView {
+        label: Some("WorkDriver".to_owned()),
+        lines,
+        reasoning: String::new(),
     }
 }
 

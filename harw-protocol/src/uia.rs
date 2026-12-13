@@ -12,11 +12,15 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use crate::MediaRef;
 
 mod history_wire;
+mod receipt_wire;
 mod submit_wire;
 pub use history_wire::{
     AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
     AssistantHistoryToken, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
     MAX_ASSISTANT_HISTORY_TEXT_BYTES,
+};
+pub use receipt_wire::{
+    AssistantSubmitStatus, AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
 };
 pub use submit_wire::{
     AssistantSubmitOutcome, AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,

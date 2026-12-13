@@ -280,8 +280,15 @@ pub(super) async fn assemble_round_request(
         revisions,
     } = if let Some(personal) = personal {
         personal.check_session(session)?;
+        let mut fragments = vec![personal.role_fragment()?];
+        if let Some(recall) = personal.recall.as_ref() {
+            if !session.activation().is_context_enabled(recall.label.as_str()) {
+                return Err(CoreError::TurnRejected("personal recall context is disabled".to_owned()));
+            }
+            fragments.push(recall.clone());
+        }
         retrieval::Gathered {
-            fragments: vec![personal.role_fragment()?],
+            fragments,
             revisions: retrieval::ContextRevisions::default(),
         }
     } else {
@@ -452,10 +459,16 @@ pub(super) async fn assemble_round_request(
         program,
         ceiling,
     )?;
-    if personal.is_some() {
-        super::personal::PersonalTurn::check_assembled_role(
-            &assembled.request.context_assembly.included_fragment_labels,
-        )?;
+    if let Some(personal) = personal {
+        let labels = &assembled.request.context_assembly.included_fragment_labels;
+        super::personal::PersonalTurn::check_assembled_role(labels)?;
+        if personal.recall.is_some()
+            && !labels.iter().any(|label| label == TurnControl::PERSONAL_RECALL_SECTION)
+        {
+            return Err(CoreError::TurnRejected(
+                "personal recall did not fit the admitted context".to_owned(),
+            ));
+        }
     }
     let request = assembled.request
     .with_reasoning_effort(session.reasoning_effort())

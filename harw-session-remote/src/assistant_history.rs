@@ -254,7 +254,10 @@ mod tests {
         let node = expected.coordinator.node.clone();
         let connection = crate::conn::start(ws, &connect_options(), Some(node.clone()), false).await?;
         let history = AssistantHistoryConnection::new(
-            AssistantPresentationConnection::new(connection, node, [2; 32]),
+            AssistantPresentationConnection::new(
+                connection, node, [2; 32],
+                crate::assistant_submit_receipt::AssistantReceiptSource::fixture(),
+            ),
         );
         let cancellation = ConnectCancellation::new();
         let foreign = AssistantHistoryCursor {

@@ -22,6 +22,9 @@ use harw_types::{AgentRole, ContentDigest, ItemId, ModelId, ProviderId, SessionI
 use super::{RuntimeAssembly, context_budget_for_window, session_model_limits};
 use crate::{RuntimeError, RuntimeResult};
 
+pub mod recall;
+use recall::{PersonalRecallSendCheck, PreparedPersonalRecall};
+
 /// Exact identity metadata from the trusted coordinator's personal catalog.
 /// The definition digest is the digest of the lowered executable snapshot.
 /// This value describes the target. Admission is acquired separately.
@@ -37,6 +40,7 @@ pub(super) struct PersonalAssemblySelection {
     pub binding: PersonalUiaBinding,
     pub provider: ProviderId,
     pub model: ModelId,
+    pub exact_http_backend: bool,
 }
 
 /// One foreground message bound to its coordinator-derived transcript ID.
@@ -46,6 +50,7 @@ pub struct PersonalTurnMessage {
 }
 
 /// The entire scope whose current authority the coordinator must validate.
+#[derive(Clone, Copy)]
 pub struct PersonalTurnCheck<'a> {
     pub binding: &'a PersonalUiaBinding,
     pub expected_head: Cursor,
@@ -100,6 +105,7 @@ pub struct PersonalUiaComposer {
     provider_id: ProviderId,
     model_id: ModelId,
     binding: PersonalUiaBinding,
+    recall_route_id: Option<String>,
 }
 
 impl RuntimeAssembly {
@@ -131,7 +137,10 @@ impl RuntimeAssembly {
 
         let mut spawn = self.spawn_context.clone();
         let ceiling = spawn.ceiling.as_mut().ok_or_else(unbound)?;
-        ceiling.sections = [SectionName::try_new("personal.role").map_err(|_| unbound())?].into();
+        ceiling.sections = [
+            SectionName::try_new("personal.role").map_err(|_| unbound())?,
+            SectionName::try_new(TurnControl::PERSONAL_RECALL_SECTION).map_err(|_| unbound())?,
+        ].into();
         spawn.allowed_child_orchestrators.clear();
         spawn.approval_actor = None;
         spawn.trace = None;
@@ -151,6 +160,20 @@ impl RuntimeAssembly {
         );
         let provider_id = selection.provider.clone();
         let model_id = selection.model.clone();
+        let recall_route_id = if selection.exact_http_backend {
+            let configured = self.config.providers.get(provider).ok_or_else(unbound)?;
+            let endpoint = harw_provider_http::one_shot_effective_endpoint(configured)
+                .map_err(|_| unbound())?;
+            Some(recall::processor_route_id(
+                &provider_id,
+                &model_id,
+                binding.config_revision.get(),
+                &configured.api,
+                &endpoint,
+            ))
+        } else {
+            None
+        };
         let (events, _) = tokio::sync::mpsc::unbounded_channel();
         let mut session = AgentSession::new_with_id(
             binding.canonical_session.clone(),
@@ -184,6 +207,7 @@ impl RuntimeAssembly {
             provider_id,
             model_id,
             binding,
+            recall_route_id,
         })
     }
 }
@@ -193,6 +217,13 @@ impl PersonalUiaComposer {
     #[must_use]
     pub const fn binding(&self) -> &PersonalUiaBinding {
         &self.binding
+    }
+
+    /// Opaque processing route to present to the separate memory authority.
+    /// Overrides without a verified HTTP dispatch gate have no such route.
+    #[must_use]
+    pub fn recall_processor_route(&self) -> Option<&str> {
+        self.recall_route_id.as_deref()
     }
 
     /// Compose one authorized foreground reply in the canonical transcript.
@@ -210,26 +241,68 @@ impl PersonalUiaComposer {
         message: PersonalTurnMessage,
         cancel: CancelToken,
     ) -> CoreResult<TurnOutcome> {
+        self.compose_inner(authority, expected_head, purpose, message, cancel, None).await
+    }
+
+    /// Compose using one explicitly admitted fact. The prepared recall must
+    /// match this exact message, transcript head and HTTP processor route.
+    /// Its own currentness check also gates the final model send.
+    ///
+    /// # Errors
+    /// Rejects different or stale recall authority, unsupported providers,
+    /// and any ordinary personal-turn admission or execution failure.
+    pub async fn compose_with_recall(
+        &mut self,
+        authority: &dyn PersonalTurnAuthority,
+        expected_head: Cursor,
+        purpose: PersonalTurnPurpose,
+        message: PersonalTurnMessage,
+        cancel: CancelToken,
+        recall: PreparedPersonalRecall,
+    ) -> CoreResult<TurnOutcome> {
+        self.compose_inner(authority, expected_head, purpose, message, cancel, Some(recall)).await
+    }
+
+    async fn compose_inner(
+        &mut self,
+        authority: &dyn PersonalTurnAuthority,
+        expected_head: Cursor,
+        purpose: PersonalTurnPurpose,
+        message: PersonalTurnMessage,
+        cancel: CancelToken,
+        recall: Option<PreparedPersonalRecall>,
+    ) -> CoreResult<TurnOutcome> {
         if expected_head.live != 0 || message.text.trim().is_empty() {
             return Err(CoreError::TurnRejected(
                 "personal compose requires a foreground message and durable transcript head"
                     .to_owned(),
             ));
         }
-        let control = TurnControl::new()
+        let mut control = TurnControl::new()
             .with_cancel(cancel)
             .with_personal_message(&self.session, purpose, message.id.clone())?;
         let message_digest = ContentDigest::of(message.text.as_bytes());
+        let check = PersonalTurnCheck {
+            binding: &self.binding,
+            expected_head,
+            message_id: &message.id,
+            message_digest,
+            provider: &self.provider_id,
+            model: &self.model_id,
+            purpose,
+        };
+        let recall_provider_check = if let Some(recall) = recall {
+            let processor = self.recall_processor_route().ok_or_else(recall_unavailable)?;
+            let (fragment, recall_check) = recall
+                .for_turn(&check, processor)
+                .map_err(|_| recall_unavailable())?;
+            control = control.with_personal_recall(fragment)?;
+            Some(recall_check)
+        } else {
+            None
+        };
         let lease = authority
-            .acquire(PersonalTurnCheck {
-                binding: &self.binding,
-                expected_head,
-                message_id: &message.id,
-                message_digest,
-                provider: &self.provider_id,
-                model: &self.model_id,
-                purpose,
-            })
+            .acquire(check)
             .await
             .map_err(|_| unavailable())?;
         lease.revalidate().await.map_err(|_| unavailable())?;
@@ -244,6 +317,7 @@ impl PersonalUiaComposer {
             lease: lease.as_ref(),
             provider: &self.provider_id,
             model: &self.model_id,
+            recall_provider_check,
         };
         run_turn(
             &mut self.session,
@@ -321,6 +395,7 @@ struct AdmittedModel<'a> {
     lease: &'a dyn PersonalTurnLease,
     provider: &'a ProviderId,
     model: &'a ModelId,
+    recall_provider_check: Option<PersonalRecallSendCheck>,
 }
 
 impl ModelProvider for AdmittedModel<'_> {
@@ -332,9 +407,13 @@ impl ModelProvider for AdmittedModel<'_> {
             request.stream = None;
             request.identity = None;
             let check = self.lease.provider_pre_send().ok_or_else(model_revoked)?;
-            let response = ExactRequestAdmission::with_scope(move || check(), async {
+            let recall_check = self.recall_provider_check.clone();
+            let response = ExactRequestAdmission::with_scope(
+                move || check() && recall_check.as_ref().is_none_or(|check| check()),
+                async {
                 self.inner.respond(request).await
-            }).await;
+                },
+            ).await;
             let mut response = response.map_err(|error| {
                 if ExactRequestAdmission::is_denied(&error) {
                     model_revoked()
@@ -357,6 +436,10 @@ fn unbound() -> RuntimeError {
 
 fn unavailable() -> CoreError {
     CoreError::TurnRejected("personal UIA turn admission unavailable".to_owned())
+}
+
+fn recall_unavailable() -> CoreError {
+    CoreError::TurnRejected("personal recall processor admission unavailable".to_owned())
 }
 
 fn denied_transcript_operation() -> SessionStoreError {

@@ -2,6 +2,8 @@
 
 mod delivery;
 mod history;
+mod receipt;
+pub use receipt::{AssistantSubmitStatus, canonical_persistent_uia_user_message_id};
 pub use delivery::{AssistantDeliveryGuard, AssistantDeliveryScope};
 mod submit_horizon;
 pub use submit_horizon::AssistantSubmitHorizon;
@@ -339,11 +341,18 @@ impl AssistantTurnWriter {
                 if record.session_id != *session
                     || record.thread.as_str() != session.as_str()
                     || record.sequence != next
-                    || record.kind != RecordKind::Item
                 {
                     return Err(HostError::Storage(
                         "invalid personal UIA history record".into(),
                     ));
+                }
+                next += 1;
+                if record.kind == RecordKind::Lifecycle {
+                    receipt::validate_lifecycle_record(&record)?;
+                    continue;
+                }
+                if record.kind != RecordKind::Item {
+                    return Err(HostError::Storage("invalid personal UIA history kind".into()));
                 }
                 let item: TurnItem = serde_json::from_value(record.payload)
                     .map_err(|_| HostError::Storage("invalid personal UIA history item".into()))?;
@@ -352,7 +361,6 @@ impl AssistantTurnWriter {
                         "invalid personal UIA history item".into(),
                     ));
                 }
-                next += 1;
                 history.push(item);
             }
         }

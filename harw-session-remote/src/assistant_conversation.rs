@@ -1,6 +1,7 @@
 //! Explicitly admitted, one-shot submission on the selected history carrier.
 
 use std::num::{NonZeroU16, NonZeroU64};
+use std::sync::Arc;
 use std::time::Duration;
 
 use harw_protocol::PortError;
@@ -14,8 +15,8 @@ use harw_types::SessionId;
 use tokio::time::Instant;
 
 use crate::{
-    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryPage, ConnectCancellation,
-    ConnectOptions,
+    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryPage,
+    AssistantSubmitReceiptHandle, ConnectCancellation, ConnectOptions,
 };
 
 pub use harw_protocol::uia::{AssistantSubmitOutcome, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
@@ -40,6 +41,28 @@ pub struct AssistantConversationPage {
     pub can_submit: bool,
 }
 
+/// One message bound to the exact currently reviewed newest-page proof.
+/// The request identity can be retained separately for recovery.
+pub struct AssistantSubmitIntent {
+    instance: AssistantInstanceRef,
+    request: AssistantSubmitRequest,
+    proof: Arc<()>,
+    receipt: AssistantSubmitReceiptHandle,
+}
+
+impl AssistantSubmitIntent {
+    #[must_use]
+    pub fn receipt_handle(&self) -> AssistantSubmitReceiptHandle {
+        self.receipt.clone()
+    }
+}
+
+impl Drop for AssistantSubmitIntent {
+    fn drop(&mut self) {
+        self.receipt.purge_if_unsent();
+    }
+}
+
 /// A locally confirmed refusal before attempting to send an Assistant turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -57,6 +80,7 @@ struct LatestHistory {
     config_revision: NonZeroU64,
     expires: Instant,
     token: AssistantSubmitProof,
+    generation: Arc<()>,
 }
 
 impl LatestHistory {
@@ -117,29 +141,27 @@ impl AssistantConversationConnection {
                 config_revision,
                 expires: started + PROOF_TTL,
                 token,
+                generation: Arc::new(()),
             });
         }
         Ok(AssistantConversationPage { history, can_submit: self.can_submit() })
     }
 
-    /// Attempt exactly one explicit send. After dispatch, a failed or
-    /// uncorrelated response yields RefreshRequired. Read the newest history
-    /// before making a new submission, reopening this exact route if it closed.
-    pub async fn submit(
-        &mut self,
+    /// Prepare one reviewed message and its recoverable request identity.
+    /// Preparing does not consume the proof or send anything.
+    pub fn prepare_submit(
+        &self,
         expected: &AssistantInstanceRef,
         config_revision: NonZeroU64,
         text: &str,
-        cancellation: &ConnectCancellation,
-    ) -> Result<AssistantSubmitOutcome, AssistantSubmissionError> {
-        if cancellation.is_cancelled() || self.history.channel().require_target(expected).is_err() {
-            self.proof = None;
+    ) -> Result<AssistantSubmitIntent, AssistantSubmissionError> {
+        let channel = self.history.channel();
+        if channel.require_target(expected).is_err() {
             return Err(AssistantSubmissionError::Unavailable);
         }
         let Some(proof) = self.proof.as_ref().filter(|proof| {
             proof.matches(expected, config_revision) && proof.live()
         }) else {
-            self.proof = None;
             return Err(AssistantSubmissionError::HistoryRequired);
         };
         let request = AssistantSubmitRequest {
@@ -150,21 +172,80 @@ impl AssistantConversationConnection {
             text: text.to_owned(),
         };
         request.validate().map_err(|_| AssistantSubmissionError::InvalidMessage)?;
+        let receipt = AssistantSubmitReceiptHandle::new(
+            channel.receipt_source().clone(),
+            expected.clone(),
+            config_revision,
+            request.request_id.clone(),
+        );
+        Ok(AssistantSubmitIntent {
+            instance: expected.clone(),
+            request,
+            proof: Arc::clone(&proof.generation),
+            receipt,
+        })
+    }
+
+    /// Attempt the exact prepared message once. A failed or uncorrelated
+    /// response yields RefreshRequired while the receipt identity is retained.
+    pub async fn submit_prepared(
+        &mut self,
+        intent: AssistantSubmitIntent,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantSubmitOutcome, AssistantSubmissionError> {
+        let channel = self.history.channel();
+        if cancellation.is_cancelled() || channel.require_target(&intent.instance).is_err() {
+            return Err(AssistantSubmissionError::Unavailable);
+        }
+        if !self.proof.as_ref().is_some_and(|proof| {
+            proof.matches(&intent.instance, intent.request.config_revision)
+                && proof.live()
+                && Arc::ptr_eq(&proof.generation, &intent.proof)
+        }) {
+            return Err(AssistantSubmissionError::HistoryRequired);
+        }
+        if !intent.receipt.begin_attempt() {
+            return Err(AssistantSubmissionError::Unavailable);
+        }
         self.proof = None;
 
-        let channel = self.history.channel();
         let mut attempt = SubmissionAttempt { channel, valid_reply: false };
-        let result: Result<AssistantSubmitReply, PortError> = channel.call_assistant_with_timeout(
-            expected, METHOD_ASSISTANT_SUBMIT, &request, SUBMIT_TIMEOUT, cancellation,
-        ).await;
-        let Ok(reply) = result else {
-            return Ok(AssistantSubmitOutcome::RefreshRequired);
+        let result: Result<AssistantSubmitReply, PortError> = tokio::select! {
+            biased;
+            () = intent.receipt.retired() => return Ok(AssistantSubmitOutcome::RefreshRequired),
+            reply = channel.call_assistant_with_timeout(
+                &intent.instance, METHOD_ASSISTANT_SUBMIT, &intent.request, SUBMIT_TIMEOUT, cancellation,
+            ) => reply,
         };
-        if reply.request_id != request.request_id || reply.validate().is_err() {
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                if matches!(error, PortError::Denied(_) | PortError::Revoked | PortError::NotFound) {
+                    intent.receipt.purge();
+                }
+                return Ok(AssistantSubmitOutcome::RefreshRequired);
+            }
+        };
+        if !intent.receipt.is_recoverable()
+            || reply.request_id != intent.request.request_id
+            || reply.validate().is_err()
+        {
             return Ok(AssistantSubmitOutcome::RefreshRequired);
         }
         attempt.valid_reply = true;
         Ok(reply.outcome)
+    }
+
+    /// Convenience for callers that do not need to retain a recovery handle.
+    pub async fn submit(
+        &mut self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        text: &str,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantSubmitOutcome, AssistantSubmissionError> {
+        let intent = self.prepare_submit(expected, config_revision, text)?;
+        self.submit_prepared(intent, cancellation).await
     }
 }
 
@@ -313,7 +394,9 @@ mod tests {
         let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
         let node = expected.coordinator.node.clone();
         let remote = crate::conn::start(ws, &connect_options(), Some(node.clone()), false).await?;
-        let channel = crate::AssistantPresentationConnection::new(remote, node, [2; 32]);
+        let channel = crate::AssistantPresentationConnection::new(
+            remote, node, [2; 32], crate::assistant_submit_receipt::AssistantReceiptSource::fixture(),
+        );
         let mut conversation = AssistantConversationConnection::new(AssistantHistoryConnection::new(channel));
         let cancellation = ConnectCancellation::new();
         assert!(matches!(

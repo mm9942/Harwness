@@ -1,7 +1,11 @@
 //! Host-to-runtime composition for one admitted personal conversation turn.
 //! The caller owns transport admission, response replay, and delivery policy.
 
-use std::{io, num::NonZeroU64, sync::{Arc, Mutex}};
+use std::{
+    io,
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
+};
 
 use harw_core::{
     ConversationHistory, CoreResult, TurnOutcome,
@@ -16,8 +20,8 @@ use harw_runtime::{
     PersonalTurnMessage, PersonalUiaComposer, RuntimeError,
 };
 use harw_session_host::{
-    AssistantSubmitHorizon, AssistantTurnTarget, AssistantTurnWriter, ClientIdentity, HostConnection,
-    uia_catalog::PersonalUiaModelRoute,
+    AssistantSubmitHorizon, AssistantTurnTarget, AssistantTurnWriter, HostConnection,
+    canonical_persistent_uia_user_message_id, uia_catalog::PersonalUiaModelRoute,
 };
 use harw_session_store::SessionStoreError;
 use harw_types::{ContentDigest, ItemId};
@@ -38,6 +42,7 @@ pub struct PersonalForegroundReceipt {
 
 #[derive(Default)]
 struct DurableMessages {
+    writer: Option<Arc<AssistantTurnWriter>>,
     user: Option<ItemId>,
     assistant: Option<ItemId>,
 }
@@ -56,7 +61,16 @@ pub async fn compose_personal_message(
     max_history_bytes: NonZeroU64,
     cancel: CancelToken,
 ) -> CoreResult<TurnOutcome> {
-    compose_message(composer, connection, message, None, None, max_history_bytes, cancel).await
+    compose_message(
+        composer,
+        connection,
+        message,
+        None,
+        None,
+        max_history_bytes,
+        cancel,
+    )
+    .await
 }
 
 /// Compose from the authenticated history horizon supplied by the same device
@@ -70,19 +84,46 @@ pub async fn compose_personal_message_with_horizon(
     cancel: CancelToken,
 ) -> CoreResult<Option<PersonalForegroundReceipt>> {
     let messages = Arc::new(Mutex::new(DurableMessages::default()));
+    let text_digest = ContentDigest::of(message.text.as_bytes());
     let outcome = compose_message(
-        composer, connection, message, Some(horizon), Some(Arc::clone(&messages)),
-        max_history_bytes, cancel,
-    ).await?;
+        composer,
+        connection,
+        message,
+        Some(horizon),
+        Some(Arc::clone(&messages)),
+        max_history_bytes,
+        cancel,
+    )
+    .await?;
     if !matches!(outcome, TurnOutcome::Completed) {
         return Ok(None);
     }
-    let mut messages = messages.lock().map_err(|_| {
-        harw_core::CoreError::TurnRejected("personal UIA transcript requires reconciliation".into())
-    })?;
-    Ok(messages.user.take().zip(messages.assistant.take()).map(
-        |(user_message, assistant_message)| PersonalForegroundReceipt { user_message, assistant_message },
-    ))
+    let (writer, pair) = {
+        let mut messages = messages.lock().map_err(|_| {
+            harw_core::CoreError::TurnRejected(
+                "personal UIA transcript requires reconciliation".into(),
+            )
+        })?;
+        (
+            messages.writer.take(),
+            messages.user.take().zip(messages.assistant.take()),
+        )
+    };
+    let (Some(writer), Some((user_message, assistant_message))) = (writer, pair) else {
+        return Ok(None);
+    };
+    Ok(tokio::task::spawn_blocking(move || {
+        writer
+            .complete_foreground_receipt(&user_message, &assistant_message, text_digest)
+            .ok()?;
+        Some(PersonalForegroundReceipt {
+            user_message,
+            assistant_message,
+        })
+    })
+    .await
+    .ok()
+    .flatten())
 }
 
 async fn compose_message(
@@ -94,11 +135,12 @@ async fn compose_message(
     max_history_bytes: NonZeroU64,
     cancel: CancelToken,
 ) -> CoreResult<TurnOutcome> {
-    let id = canonical_message_id(
+    let id = canonical_persistent_uia_user_message_id(
         &composer.binding().instance.key,
         connection.identity(),
         &message.client_message_id,
-    )?;
+    )
+    .map_err(|_| harw_core::CoreError::TurnRejected("invalid personal message identity".into()))?;
     composer
         .compose(
             &HostTurnAuthority {
@@ -116,46 +158,6 @@ async fn compose_message(
             cancel,
         )
         .await
-}
-
-fn canonical_message_id(
-    instance: &harw_protocol::uia::AssistantInstanceKey,
-    identity: &ClientIdentity,
-    client_id: &ItemId,
-) -> CoreResult<ItemId> {
-    let reject = || harw_core::CoreError::TurnRejected("invalid personal message identity".into());
-    if !(1..=96).contains(&client_id.as_str().len())
-        || !client_id
-            .as_str()
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
-        || identity.tenant.as_ref() != Some(&instance.scope.tenant)
-    {
-        return Err(reject());
-    }
-    let device = identity.device.as_ref().ok_or_else(reject)?;
-    let node = identity.authenticated_node.as_ref().ok_or_else(reject)?;
-    let fingerprint = identity
-        .authenticated_key_fingerprint
-        .filter(|value| *value != [0; 32])
-        .ok_or_else(reject)?;
-    let scope = &instance.scope;
-    let mut scoped = b"harw.personal-uia.user-message.v1\0".to_vec();
-    for field in [
-        scope.issuer.as_str().as_bytes(),
-        &scope.issuer_key_fingerprint,
-        scope.tenant.as_str().as_bytes(),
-        scope.user_id.as_bytes(),
-        instance.instance_id.as_str().as_bytes(),
-        device.as_str().as_bytes(),
-        node.as_str().as_bytes(),
-        &fingerprint,
-        client_id.as_str().as_bytes(),
-    ] {
-        scoped.extend_from_slice(&(field.len() as u64).to_be_bytes());
-        scoped.extend_from_slice(field);
-    }
-    ItemId::try_from_str(format!("personal-{}", ContentDigest::of(&scoped))).map_err(|_| reject())
 }
 
 struct HostTurnAuthority {
@@ -193,19 +195,20 @@ impl PersonalTurnAuthority for HostTurnAuthority {
             };
             let connection = Arc::clone(&self.connection);
             let horizon = self.horizon.clone();
-            let writer = tokio::task::spawn_blocking(move || {
-                match horizon {
-                    Some(horizon) => connection.acquire_persistent_uia_writer_with_horizon(
-                        admission, target, &horizon,
-                    ),
-                    None => connection.acquire_persistent_uia_writer(admission, target),
-                }
+            let writer = tokio::task::spawn_blocking(move || match horizon {
+                Some(horizon) => connection
+                    .acquire_persistent_uia_writer_with_horizon(admission, target, &horizon),
+                None => connection.acquire_persistent_uia_writer(admission, target),
             })
             .await
             .map_err(|_| admission_failed())?
             .map_err(|_| admission_failed())?;
+            let writer = Arc::new(writer);
+            if let Some(messages) = &self.messages {
+                messages.lock().map_err(|_| admission_failed())?.writer = Some(Arc::clone(&writer));
+            }
             let lease: Box<dyn PersonalTurnLease> = Box::new(HostTurnLease {
-                writer: Arc::new(writer),
+                writer,
                 messages: self.messages.clone(),
                 max_history_bytes: self.max_history_bytes,
             });
@@ -234,7 +237,9 @@ impl PersonalTurnLease for HostTurnLease {
     fn provider_pre_send(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
         let writer = Arc::downgrade(&self.writer);
         Some(Arc::new(move || {
-            writer.upgrade().is_some_and(|writer| writer.revalidate().is_ok())
+            writer
+                .upgrade()
+                .is_some_and(|writer| writer.revalidate().is_ok())
         }))
     }
 
@@ -261,12 +266,16 @@ impl PersonalTurnLease for HostTurnLease {
                     let mut messages = messages.lock().map_err(|_| transcript_failed())?;
                     match item {
                         TurnItem::UserMessage(user) => messages.user = Some(user.id),
-                        TurnItem::AssistantMessage(assistant) => messages.assistant = Some(assistant.id),
+                        TurnItem::AssistantMessage(assistant) => {
+                            messages.assistant = Some(assistant.id)
+                        }
                         _ => {}
                     }
                 }
                 Ok(())
-            }).await.map_err(|_| transcript_failed())?
+            })
+            .await
+            .map_err(|_| transcript_failed())?
         })
     }
 }

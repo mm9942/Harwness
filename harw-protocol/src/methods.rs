@@ -8,6 +8,7 @@ pub const METHOD_SESSION_HELLO: &str = "session.hello";
 pub const METHOD_ASSISTANT_PRESENTATION: &str = "assistant.presentation.get";
 pub const METHOD_ASSISTANT_HISTORY: &str = "assistant.history.get";
 pub const METHOD_ASSISTANT_SUBMIT: &str = "assistant.turn.submit";
+pub const METHOD_ASSISTANT_SUBMIT_STATUS: &str = "assistant.turn.status";
 pub const METHOD_SESSION_LIST: &str = "session.list";
 pub const METHOD_SESSION_CREATE: &str = "session.create";
 pub const METHOD_SESSION_ATTACH: &str = "session.attach";

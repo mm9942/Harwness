@@ -8,7 +8,7 @@ use harw_protocol::{
         AssistantCapability,
         AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
         AssistantHistoryToken, AssistantInstanceId, AssistantPresentationSnapshot,
-        AssistantSubmitOutcome, AssistantSubmitRequest,
+        AssistantSubmitOutcome, AssistantSubmitRequest, AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
     },
 };
 use harw_session_host::{
@@ -159,6 +159,22 @@ impl AssistantPresentationPort for Reader {
         })
     }
 
+    fn submit_status_available(&self) -> bool {
+        self.history_available()
+    }
+
+    fn submit_status(
+        &self,
+        request: AssistantSubmitStatusRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantSubmitStatusReply>> {
+        Box::pin(async move {
+            if !self.submit_status_available() {
+                return Err(PortError::Revoked);
+            }
+            super::assistant_receipt::read(&self.connection, request).await
+        })
+    }
+
     fn submit_available(&self) -> bool {
         self.history_available() && self.submission.is_some()
     }
@@ -188,7 +204,7 @@ impl AssistantPresentationPort for Reader {
     }
 }
 
-fn read_error(error: HostError) -> PortError {
+pub(super) fn read_error(error: HostError) -> PortError {
     match error {
         HostError::NotFound | HostError::Denied(_) => PortError::NotFound,
         HostError::Revoked => PortError::Revoked,
