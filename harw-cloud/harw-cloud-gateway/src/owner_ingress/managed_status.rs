@@ -71,6 +71,7 @@ impl ManagedStatusEvidence {
             return false;
         };
         self.scope.owner_node == reported.node_id
+            && self.client_scope.tenant == reported.tenant
             && owner.node_id.as_str() == reported.node_id
             && pin.matches_enrolled_node_key(&owner.public_key)
             && self.checkpoint.owner_route.locator == locator.to_string()
@@ -467,20 +468,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn managed_report_requires_the_signed_client_tenant() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = crate::owner_process_proof::managed_status::signed_status_fixture()?;
+        let trust = OwnerProcessTrustSet::new(vec![fixture.pin])?;
+        let link = ConfiguredOwnerDirectLink::new_onion(
+            fixture.checkpoint.owner_route.locator.parse()?,
+            harw_node_transport::NodeIdentity {
+                node_id: serde_json::from_value(serde_json::json!(&fixture.scope.owner_node))?,
+                public_key: fixture.node_key.to_vec(),
+                key_ref: String::new(),
+            },
+        )?;
+        let evidence = ManagedStatusEvidence {
+            client_authority: fixture.scope.client_authority_key,
+            checkpoint_id: fixture
+                .checkpoint
+                .commitment(&fixture.scope)
+                .map_err(|_| "invalid test checkpoint")?,
+            scope: fixture.scope,
+            client_scope: fixture.client_scope,
+            checkpoint: fixture.checkpoint,
+            observer_key: fixture.observer_public.into(),
+            observer_signature: fixture.observer_signature,
+        };
+        let mut report = OwnerFence {
+            tenant: evidence.client_scope.tenant.clone(),
+            session_id: "session".into(),
+            node_id: evidence.scope.owner_node.clone(),
+            host_instance: "instance".into(),
+            generation: NonZeroU64::MIN,
+            owner_epoch: 1,
+        };
+        assert!(evidence.matches_report(&report, &trust, Some(&link)));
+        report.tenant = "other-tenant".into();
+        assert!(!evidence.matches_report(&report, &trust, Some(&link)));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn withdrawn_observer_blocks_owner_reports_without_disrupting_static_reports()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = PrivateTestDir::create()?;
         let directory = OwnerDirectory::provision(&dir.0.join("owners"))?;
-        let assign = |node| directory.assign_initial(InitialOwner {
-            tenant: "tenant",
+        let assign = |node, tenant| directory.assign_initial(InitialOwner {
+            tenant,
             session_id: node,
             node_id: node,
             host_instance: "owner",
             owner_epoch: 1,
         });
-        let managed = assign("managed")?;
-        let plain = assign("static")?;
+        let managed = assign("managed", "tenant")?;
+        let plain = assign("static", "other-tenant")?;
         let routes = HubOwnerRoutes::new(directory, |_: &str| Some(NonZeroU64::MIN));
         let withdrawn = Arc::new(WithdrawnSource::default());
         let source: Arc<dyn ManagedStatusSource> = withdrawn.clone();

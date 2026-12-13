@@ -337,6 +337,9 @@ fn managed_transcript(
 }
 
 #[cfg(test)]
+pub(crate) use tests::signed_status_fixture;
+
+#[cfg(test)]
 mod tests {
     use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair};
     use harw_node_transport::{
@@ -349,9 +352,18 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn managed_proof_requires_current_signed_checkpoint_and_excludes_static_signature()
-    -> Result<(), ProcessProofError> {
+    pub(crate) struct SignedStatusFixture {
+        process_key: PqdsaKeyPair,
+        pub(crate) node_key: [u8; ML_DSA_65_PUBLIC_KEY_LEN],
+        pub(crate) pin: DestinationProcessKeyPin,
+        pub(crate) client_scope: RouteScope,
+        pub(crate) scope: HubObserverScope,
+        pub(crate) checkpoint: HubObserverCheckpoint,
+        pub(crate) observer_public: Vec<u8>,
+        pub(crate) observer_signature: Vec<u8>,
+    }
+
+    pub(crate) fn signed_status_fixture() -> Result<SignedStatusFixture, ProcessProofError> {
         let scope_error = |_| ProcessProofError::Scope;
         let process_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32])
             .map_err(|_| ProcessProofError::Unavailable)?;
@@ -406,13 +418,6 @@ mod tests {
             },
             client_record: [10; 32],
         };
-        let mut current = CurrentManagedStatus {
-            client_scope: &client_scope,
-            client_authority: scope.client_authority_key,
-            client_route: &checkpoint.owner_route,
-            client_commit: checkpoint.client_record,
-            expected_observer_checkpoint: checkpoint.commitment(&scope).map_err(scope_error)?,
-        };
         let mut observer_signature = [0; ML_DSA_87_SIGNATURE_BYTES];
         let written = observer_key
             .sign(
@@ -421,7 +426,41 @@ mod tests {
             )
             .map_err(|_| ProcessProofError::Unavailable)?;
         assert_eq!(written, observer_signature.len());
-        let observer_public = observer_key.public_key().as_ref();
+        Ok(SignedStatusFixture {
+            process_key,
+            node_key,
+            pin,
+            client_scope,
+            scope,
+            checkpoint,
+            observer_public: observer_key.public_key().as_ref().to_vec(),
+            observer_signature: observer_signature.to_vec(),
+        })
+    }
+
+    #[test]
+    fn managed_proof_requires_current_signed_checkpoint_and_excludes_static_signature()
+    -> Result<(), ProcessProofError> {
+        let SignedStatusFixture {
+            process_key,
+            pin,
+            client_scope,
+            scope,
+            checkpoint,
+            observer_public,
+            observer_signature,
+            ..
+        } = signed_status_fixture()?;
+        let observer_public = observer_public.as_slice();
+        let mut current = CurrentManagedStatus {
+            client_scope: &client_scope,
+            client_authority: scope.client_authority_key,
+            client_route: &checkpoint.owner_route,
+            client_commit: checkpoint.client_record,
+            expected_observer_checkpoint: checkpoint
+                .commitment(&scope)
+                .map_err(|_| ProcessProofError::Scope)?,
+        };
         assert!(matches!(
             VerifiedManagedStatusStamp::verify(
                 &pin,
