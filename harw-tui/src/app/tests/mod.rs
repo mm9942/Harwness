@@ -6154,16 +6154,79 @@ fn active_work_driver_takes_over_live_in_both_geometries() -> TestResult {
 }
 
 #[test]
+fn blocked_work_driver_reason_scrolls_without_consuming_the_foreground_chat() -> TestResult {
+    let mut app = mission_test_app()?;
+    let mut activity = work_driver_activity("blocked")?;
+    activity.reason = Some(format!(
+        "OWNER-ASK \u{1b}[31m{}\nCHOICE-B?",
+        "review first ".repeat(16)
+    ));
+    app.jobs_ui.work_driver = Some(activity);
+    app.input.insert_str("continue the chat");
+    let (bus, mut receiver) = harw_event_channel();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // At 32 columns the reason alone exceeds the seven rows below the phase.
+    let tail = mission_live_text(&app, 32, 78)?;
+    assert!(tail.contains("phase: blocked"), "{tail}");
+    assert!(tail.contains("CHOICE-B?"), "{tail}");
+    assert!(!tail.contains("OWNER-ASK"), "{tail}");
+    app.panels.focus = crate::panes::PaneFocus::Live;
+    assert!(handle_key(&mut app, key(KeyCode::Home), &bus));
+    let top = mission_live_text(&app, 32, 78)?;
+    assert!(top.contains("phase: blocked"), "{top}");
+    assert!(top.contains("OWNER-ASK"), "{top}");
+    assert!(top.contains(crate::sanitize::ESC_SEQUENCE_MARKER), "{top}");
+    assert!(!top.contains('\u{1b}'), "{top}");
+    assert!(handle_key(&mut app, key(KeyCode::End), &bus));
+    let resized = mission_live_text(&app, 150, 48)?;
+    assert!(resized.contains("phase: blocked"), "{resized}");
+    assert!(resized.contains("CHOICE-B?"), "{resized}");
+
+    assert!(handle_key(&mut app, key(KeyCode::Esc), &bus));
+    assert_eq!(app.panels.focus, crate::panes::PaneFocus::Chat);
+    assert_eq!(app.input.text(), "continue the chat");
+    assert!(app.pending_approval_dialog.is_none());
+    assert!(handle_key(&mut app, key(KeyCode::Enter), &bus));
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(HarwEvent::Submit(text)) if text == "continue the chat"
+    ));
+    assert!(receiver.try_recv().is_err());
+    assert!(
+        app.jobs_ui
+            .work_driver
+            .as_ref()
+            .is_some_and(|job| job.is_blocked())
+    );
+    Ok(())
+}
+
+#[test]
 fn active_work_driver_keeps_phase_in_a_one_row_live_body() -> TestResult {
     let mut app = mission_test_app()?;
     app.jobs_ui.work_driver = Some(work_driver_activity("running")?);
+    let status = one_row_work_driver_text(&app)?;
+    assert!(status.contains("phase: running"), "{status}");
+    let mut blocked = work_driver_activity("blocked")?;
+    blocked.reason = Some("owner input required".to_owned());
+    app.jobs_ui.work_driver = Some(blocked);
+    let status = one_row_work_driver_text(&app)?;
+    assert!(
+        status.contains("phase: blocked · owner input required"),
+        "{status}"
+    );
+    Ok(())
+}
+
+fn one_row_work_driver_text(app: &ChatApp) -> TestResult<String> {
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(46, 28))
         .map_err(ctx("test terminal"))?;
     terminal
         .draw(|frame| {
             let _ = render::compose_body(
                 frame,
-                &app,
+                app,
                 Vec::new(),
                 render::BodyRows {
                     top_rows: 0,
@@ -6186,8 +6249,7 @@ fn active_work_driver_keeps_phase_in_a_one_row_live_body() -> TestResult {
     let status: String = (live.x..live.right())
         .map(|x| buffer[(x, live.y + 1)].symbol())
         .collect();
-    assert!(status.contains("phase: running"), "{status}");
-    Ok(())
+    Ok(status)
 }
 
 #[test]

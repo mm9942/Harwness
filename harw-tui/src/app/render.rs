@@ -113,7 +113,6 @@ struct MissionContent<'a> {
     work_driver: Option<String>,
     /// Whether `live` holds the active WorkDriver body.
     work_driver_body: bool,
-    work_driver_pause: Option<String>,
     /// Reference time of the frame.
     now: Instant,
 }
@@ -146,10 +145,6 @@ impl<'a> MissionContent<'a> {
             finished,
             work_driver: activity.map(super::jobs_glue::work_driver_line),
             work_driver_body: active_work_driver.is_some(),
-            work_driver_pause: active_work_driver
-                .filter(|activity| activity.is_blocked())
-                .and_then(|activity| activity.reason.as_deref())
-                .map(crate::sanitize::sanitize_inline),
             now,
         }
     }
@@ -158,8 +153,7 @@ impl<'a> MissionContent<'a> {
         if !self.work_driver_body {
             return false;
         }
-        let pause = self.work_driver_pause.as_deref().filter(|_| area.height > 3);
-        let body_rows = area.height.saturating_sub(2 + u16::from(pause.is_some()));
+        let body_rows = area.height.saturating_sub(2);
         let mut limited;
         let view = if body_rows < self.live.body_lines_wanted() {
             limited = self.live.clone();
@@ -175,7 +169,7 @@ impl<'a> MissionContent<'a> {
             app.theme,
             &app.mission.live_scroll,
             focused,
-            pause,
+            None,
         );
         true
     }

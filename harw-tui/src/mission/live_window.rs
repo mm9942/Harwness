@@ -120,6 +120,8 @@ pub(crate) struct LiveView {
     /// The whole reasoning preview, sanitized with collapsed whitespace
     /// (the landscape window wraps it instead of showing its tail).
     reasoning: String,
+    /// Read-only WorkDriver context that can wrap and scroll below the phase.
+    blocked_reason: Option<String>,
 }
 
 impl LiveView {
@@ -132,9 +134,12 @@ impl LiveView {
             .or_else(|| self.lines.first())
     }
 
-    /// Keeps the highest-priority status rows when space is limited.
+    /// Keep the highest-priority status rows unless the phase is pinned
+    /// and the remaining checkpoint rows can scroll with a blocked reason.
     pub(crate) fn limit_body_rows(&mut self, max_rows: u16) {
-        self.lines.truncate(usize::from(max_rows));
+        if self.blocked_reason.is_none() {
+            self.lines.truncate(usize::from(max_rows));
+        }
     }
 
     /// Body lines this view can fill (geometry input; the geometry clamps it
@@ -165,6 +170,12 @@ pub(crate) fn work_driver_view(activity: &WorkDriverActivity, theme: Theme) -> L
         label: Some("WorkDriver".to_owned()),
         lines,
         reasoning: String::new(),
+        blocked_reason: activity
+            .reason
+            .as_deref()
+            .filter(|_| activity.is_blocked())
+            .map(|reason| collapse_whitespace(&sanitize_inline(reason)))
+            .filter(|reason| !reason.is_empty()),
     }
 }
 
@@ -347,6 +358,7 @@ pub(crate) fn view(
         label,
         lines,
         reasoning: full_reasoning,
+        blocked_reason: None,
     }
 }
 
@@ -493,12 +505,27 @@ pub(crate) fn render_window(
         .title(fit_width(&title, inner_width));
     let inner = block.inner(area);
     block.render(area, buf);
-    let inner = reserve_activity_row(inner, work_driver, buf, theme);
+    let mut inner = reserve_activity_row(inner, work_driver, buf, theme);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut body = view.lines.as_slice();
+    // Keep the phase visible even when the end of a long reason is in view.
+    // The compact footer is for agent overrides only and cannot scroll.
+    if let (Some(reason), Some((phase, details))) = (&view.blocked_reason, body.split_first()) {
+        if inner.height == 1 {
+            let summary = format!("{} · {reason}", phase.text);
+            let _ = scroll.sync_layout(1, 1, inner.width);
+            render_activity_row(&summary, inner, buf, theme);
+            return;
+        }
+        render_activity_row(&phase.text, Rect { height: 1, ..inner }, buf, theme);
+        inner.y = inner.y.saturating_add(1);
+        inner.height -= 1;
+        body = details;
+    }
     if !view.reasoning.is_empty() {
         lines.push(Line::styled(
             format!("∴ {}", view.reasoning),
@@ -506,11 +533,13 @@ pub(crate) fn render_window(
         ));
     }
     lines.extend(
-        view.lines
-            .iter()
+        body.iter()
             .filter(|line| line.kind != LineKind::Reasoning)
             .map(|line| Line::styled(fit_width(&line.text, inner_width), line.style)),
     );
+    if let Some(reason) = &view.blocked_reason {
+        lines.push(Line::styled(reason.clone(), style::dim_style(theme)));
+    }
     if lines.is_empty() {
         lines.push(Line::styled(
             fit_width(
