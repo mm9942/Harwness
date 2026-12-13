@@ -61,3 +61,22 @@ pub(super) fn state_store_error(error: StateStoreError, operation_name: &str) ->
         )),
     }
 }
+
+/// Keep the last failed prompt understandable after an embedded client restarts.
+/// Only fixed messages may enter the transcript. In particular, authentication
+/// failures can contain server-controlled text and transport diagnostics.
+pub(super) fn model_failure_notice(error: &CoreError) -> Option<&'static str> {
+    use crate::model::ModelError;
+    let CoreError::Model(failure) = error else {
+        return None;
+    };
+    Some(match failure {
+        ModelError::Cancelled => return None,
+        ModelError::EmptyResponse => "The model returned no visible answer.",
+        ModelError::Auth { .. } => "The provider rejected the credentials for this request.",
+        ModelError::QuotaExceeded { .. } => "The provider reported that the quota is exhausted.",
+        ModelError::RateLimited { .. } => "The provider temporarily limited requests.",
+        ModelError::Timeout { .. } => "The model request timed out.",
+        _ => "The model request failed before a complete reply was available.",
+    })
+}

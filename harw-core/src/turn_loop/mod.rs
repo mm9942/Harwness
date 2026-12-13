@@ -2507,7 +2507,7 @@ async fn run_turn_with_approvals(
             Ok(history) => history,
             Err(error) => {
                 let error = state_store_error(error, "history load");
-                transition_after_turn_failure(session, &ctx, &error);
+                transition_after_turn_failure(session, store, &ctx, &error).await;
                 return Err(error);
             }
         };
@@ -2559,7 +2559,7 @@ async fn run_turn_with_approvals(
             persist_last(session, store).await
         };
         if let Err(error) = persisted {
-            transition_after_turn_failure(session, &ctx, &error);
+            transition_after_turn_failure(session, store, &ctx, &error).await;
             return Err(error);
         }
     }
@@ -2570,7 +2570,7 @@ async fn run_turn_with_approvals(
         ).await {
             Ok(delivered) => delivered,
             Err(error) => {
-                transition_after_turn_failure(session, &ctx, &error);
+                transition_after_turn_failure(session, store, &ctx, &error).await;
                 return Err(error);
             }
         };
@@ -2601,26 +2601,17 @@ async fn run_turn_with_approvals(
     let result = drive_turn(session, model, store, approvals, &ctx, handle, control).await;
     if title_seed_pending { settle_title_seed_failure(store, &ctx, &result).await; }
     if let Err(error) = &result {
-        transition_after_turn_failure(session, &ctx, error);
+        transition_after_turn_failure(session, store, &ctx, error).await;
     }
     result
 }
 
-/// Returns the session to `Idle` after a provider-declared retryable failure,
-/// so a caller can submit the same valid session again. All other failures are
-/// terminal because they may indicate a broken invariant or unsafe execution
-/// boundary.
-///
-/// # Description
-/// Retryability is delegated to [`crate::model::ModelError::is_retryable`]
-/// rather than hardcoded here: any [`CoreError::Model`] whose inner
-/// [`crate::model::ModelError`] reports itself as retryable (currently
-/// `Transient`, `Timeout`, `RateLimited`) returns the session to `Idle`.
-/// Everything else — including non-`Model` `CoreError` variants and
-/// non-retryable `ModelError` variants such as `Refusal` or `Auth` — calls
-/// [`AgentSession::fail`], moving the session to the terminal `Failed` state.
-fn transition_after_turn_failure(
+/// A provider failure ends the current turn. A new user message is allowed
+/// even after a non-retryable response such as a rejected API key. Other
+/// failures remain terminal. No branch resubmits the failed prompt.
+async fn transition_after_turn_failure(
     session: &mut AgentSession,
+    store: &dyn StateStore,
     ctx: &TurnInputContext,
     error: &CoreError,
 ) {
@@ -2628,11 +2619,26 @@ fn transition_after_turn_failure(
         error,
         CoreError::Model(model_error) if model_error.is_retryable()
     );
-    // Jeder Modellfehler (auch HTTP 400/401) beendet nur diesen Turn: Die Session kehrt nach
-    // `Idle` zurück, damit die nächste Nachricht normal läuft, statt als „session not idle:
-    // Failed" abgewiesen zu werden. Die Fehlermeldung bleibt trotzdem sichtbar.
-    let recover_to_idle = retryable || matches!(error, CoreError::Model(_));
+    // A reattaching client can observe the terminal event immediately. Save
+    // the notice before that event, using the existing transcript sequence.
+    let notice = model_failure_notice(error).filter(|_| session.durable_model_notices());
+    if let Some(message) = notice {
+        session.history_mut().push_error(message, retryable);
+        if persist_last(session, store).await.is_err() {
+            // Preserve the model failure even when recording its notice failed.
+            tracing::warn!(turn_id = %ctx.turn_id, "turn.model_notice_not_saved");
+        } else if let Some(item) = session.history().last().cloned() {
+            emit(
+                session,
+                TurnEvent::ItemAdded {
+                    turn_id: ctx.turn_id.clone(),
+                    item,
+                },
+            );
+        }
+    }
 
+    let recover_to_idle = matches!(error, CoreError::Model(_));
     if recover_to_idle {
         // `transition_after_turn_failure` liefert `()` zurück, ein `?` ist
         // hier also nicht möglich — der Fehler wird stattdessen mit vollem
@@ -2658,11 +2664,11 @@ fn transition_after_turn_failure(
         session.fail(error.to_string());
     }
 
-    // Der Fehler wird Teil des Verlaufs (sichtbar in Export/Resume) und
-    // zusätzlich als Session-Ereignis gemeldet.
-    session
-        .history_mut()
-        .push_error(error.to_string(), retryable);
+    if notice.is_none() {
+        session
+            .history_mut()
+            .push_error(error.to_string(), retryable);
+    }
     session.report_error(error.to_string(), retryable);
 
     emit(
@@ -2774,7 +2780,7 @@ async fn resume_after_child_with_approvals(
         .history_mut()
         .push_tool_result(call_id, child_result, child_duration_ms);
     if let Err(error) = persist_last(session, store).await {
-        transition_after_turn_failure(session, &ctx, &error);
+        transition_after_turn_failure(session, store, &ctx, &error).await;
         return Err(error);
     }
     // Runde 5, Teil O: erst nach dem Persistieren melden (wie jedes andere
@@ -2813,7 +2819,7 @@ async fn resume_after_child_with_approvals(
                     reason: error.to_string(),
                 });
             if let Err(error) = completion {
-                transition_after_turn_failure(session, &ctx, &error);
+                transition_after_turn_failure(session, store, &ctx, &error).await;
                 return Err(error);
             }
         } else {
@@ -2840,7 +2846,7 @@ async fn resume_after_child_with_approvals(
     let result = drive_turn(session, model, store, approvals, &ctx, handle, control).await;
     if title_seed_pending { settle_title_seed_failure(store, &ctx, &result).await; }
     if let Err(error) = &result {
-        transition_after_turn_failure(session, &ctx, error);
+        transition_after_turn_failure(session, store, &ctx, error).await;
     }
     result
 }
@@ -3416,7 +3422,7 @@ async fn resume_after_approval_with_store(
 
     if title_seed_pending { settle_title_seed_failure(store, &ctx, &outcome).await; }
     if let Err(error) = &outcome {
-        transition_after_turn_failure(session, &ctx, error);
+        transition_after_turn_failure(session, store, &ctx, error).await;
     }
     outcome
 }

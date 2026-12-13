@@ -242,6 +242,7 @@ pub struct LocalCoreFactory {
     surface: Option<ToolSurface>,
     /// Working directory per session (project folder); `None` answer = `base_spec.cwd`.
     session_cwd: Option<SessionCwdResolver>,
+    durable_model_notices: bool,
 }
 
 /// Resolves the working directory of a hosted session (its project folder).
@@ -299,6 +300,7 @@ impl LocalCoreFactory {
             contributors: Vec::new(),
             surface: None,
             session_cwd: None,
+            durable_model_notices: false,
         }
     }
 
@@ -404,6 +406,9 @@ impl LocalCoreFactory {
             .or_else(|| admission.map(|admission| admission.approval_actor().clone()))
             .unwrap_or_else(|| self.owner_actor.clone());
         let mut session = with_operator_actor(root.session, actor)?;
+        if self.durable_model_notices {
+            session.enable_durable_model_notices();
+        }
         if let Some(surface) = &self.surface {
             let activation = session.activation_mut();
             activation.set_profile(harw_core::ToolProfile::Minimal);
@@ -714,7 +719,7 @@ impl LocalHost {
         contributors: Vec<Arc<dyn AssemblyContributor>>,
         surface: Option<ToolSurface>,
         projects_root: Option<PathBuf>,
-        phone_read_ops: bool,
+        embedded_phone: bool,
     ) -> Result<Self, LocalHostError> {
         std::fs::create_dir_all(&config.workspace).map_err(|error| {
             LocalHostError::Setup(format!("{}: {error}", config.workspace.display()))
@@ -727,6 +732,7 @@ impl LocalHost {
         let stores =
             open_durable_stores(&sessions_root, &host_state_dir).map_err(LocalHostError::Setup)?;
         let mut factory = config.core_factory(model);
+        factory.durable_model_notices = embedded_phone;
         for contributor in contributors {
             factory = factory.with_contributor(contributor);
         }
@@ -744,7 +750,7 @@ impl LocalHost {
                 harw_session_host::ProfileIndex::workdir(&*index, id).ok().flatten()
             }));
         }
-        let read_ops = phone_read_ops.then(|| {
+        let read_ops = embedded_phone.then(|| {
             read_ops::PhoneReadOps::new(
                 config.owner.actor(),
                 factory.base_spec.clone(),
@@ -758,7 +764,7 @@ impl LocalHost {
         .and_then(|driver| driver.with_media_root(&config.home.join("media")))
         .map_err(|error| LocalHostError::Setup(format!("session driver: {error}")))?;
         let mut host_config = HostConfig::new(host_state_dir);
-        host_config.defer_empty_local_chat_runtime = phone_read_ops;
+        host_config.defer_empty_local_chat_runtime = embedded_phone;
         let host = match index {
             None => SessionHost::open(
                 host_config,

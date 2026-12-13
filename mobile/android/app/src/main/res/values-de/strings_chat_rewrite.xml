@@ -8,6 +8,12 @@
     <string name="chat_rewrite_forget_confirm">Nicht mehr verfolgen</string>
     <string name="chat_rewrite_journal_unavailable">Das Handy konnte die vorherige Änderung nicht speichern oder löschen. Es wurde keine neue Änderung gesendet.</string>
     <string name="chat_rewrite_archive_only">Die alte Fassung war zu groß für den Handy-Cache. Öffne den gespeicherten Verlauf auf dem Host.</string>
+    <string name="chat_model_empty">Das Modell hat keinen sichtbaren Antworttext gesendet. Du kannst weiterschreiben oder das Modell wechseln.</string>
+    <string name="chat_model_credentials">Der Anbieter hat den Zugriff abgelehnt. Prüfe deinen API-Schlüssel oder melde dich erneut an.</string>
+    <string name="chat_model_quota">Dein Kontingent bei diesem Anbieter ist aufgebraucht. Prüfe dein Konto oder wechsle das Modell.</string>
+    <string name="chat_model_limited">Der Anbieter begrenzt gerade die Anfragen. Warte kurz, bevor du weiterschreibst.</string>
+    <string name="chat_model_timeout">Die Anfrage hat zu lange gedauert. Es ist keine vollständige Antwort eingetroffen.</string>
+    <string name="chat_model_failure">Die Modellanfrage ist fehlgeschlagen. Prüfe deine Verbindung und das gewählte Modell.</string>
     <string name="chat_reply_interrupted">Die Antwort wurde unterbrochen.</string>
     <string name="chat_reply_reload">Antwort nachladen</string>
     <string name="chat_reply_retry">Erneut versuchen</string>

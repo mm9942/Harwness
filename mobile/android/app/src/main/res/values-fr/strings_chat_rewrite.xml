@@ -8,6 +8,12 @@
     <string name="chat_rewrite_forget_confirm">Ne plus suivre</string>
     <string name="chat_rewrite_journal_unavailable">Le téléphone n’a pas pu enregistrer ou effacer la modification précédente. Aucune nouvelle modification n’a été envoyée.</string>
     <string name="chat_rewrite_archive_only">La version précédente était trop volumineuse pour le cache du téléphone. Consulte l’historique conservé sur le serveur.</string>
+    <string name="chat_model_empty">Le modèle n’a renvoyé aucun texte visible. Vous pouvez envoyer un autre message ou changer de modèle.</string>
+    <string name="chat_model_credentials">Le fournisseur a refusé l’accès. Vérifiez la clé API ou reconnectez-vous.</string>
+    <string name="chat_model_quota">Votre quota chez ce fournisseur est épuisé. Vérifiez votre compte ou changez de modèle.</string>
+    <string name="chat_model_limited">Le fournisseur limite les requêtes. Patientez avant d’envoyer un autre message.</string>
+    <string name="chat_model_timeout">Le délai est dépassé. La réponse complète n’est pas arrivée.</string>
+    <string name="chat_model_failure">La requête au modèle a échoué. Vérifiez votre connexion et le modèle choisi.</string>
     <string name="chat_reply_interrupted">La réponse a été interrompue.</string>
     <string name="chat_reply_reload">Recharger la réponse</string>
     <string name="chat_reply_retry">Réessayer</string>

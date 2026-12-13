@@ -11,6 +11,20 @@ import uniffi.harw_mobile_ffi.TranscriptKind
 
 class LocalChatProviderRecoveryTest {
     @Test
+    fun restoredLocalNoticesAreTranslatedOnlyForExactCategories() {
+        val missing = "The model returned no visible answer."
+        val generic = "The model request failed before a complete reply was available."
+        assertEquals(R.string.chat_model_empty, localFailureLabel(missing, null))
+        assertEquals(R.string.chat_model_empty, localFailureLabel(missing, "live provider diagnostic"))
+        assertEquals(R.string.chat_model_credentials,
+            localFailureLabel("The provider rejected the credentials for this request.", null))
+        assertNull(localFailureLabel("untrusted detail $missing", null))
+        assertNull(localFailureLabel(generic, "No model selected"))
+        assertEquals(R.string.chat_model_failure, localFailureLabel(generic, null))
+        assertNull(localFailureLabel(null, null))
+    }
+
+    @Test
     fun failedLocalReplyStaysVisibleAndChangingProviderDoesNotSendAgain() {
         val gate = SessionActionGate()
         val generation = gate.open()

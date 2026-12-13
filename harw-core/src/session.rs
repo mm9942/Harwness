@@ -322,6 +322,8 @@ pub struct AgentSession {
     /// (< 64k) — `collect_tools` liefert dann kompakte Werkzeugschemas
     /// (gekürzte Beschreibungen).
     compact_tool_schemas: bool,
+    /// Opt in per root session. This does not propagate to child sessions.
+    durable_model_notices: bool,
     progressive_tools: crate::turn_loop::discovery::ProgressiveTools,
     scoped_tool_model: Option<(String, BTreeSet<String>)>,
     /// The host detaches `AwaitingChild` pauses into its own in-process
@@ -645,6 +647,7 @@ impl AgentSession {
             pitfall_advisor: None,
             guard_state: crate::guard::SessionGuardState::default(),
             compact_tool_schemas: false,
+            durable_model_notices: false,
             progressive_tools: Default::default(),
             scoped_tool_model: None,
             host_background_launcher: false,
@@ -1283,6 +1286,16 @@ impl AgentSession {
     /// (siehe `turn_loop::collect_tools`).
     pub fn set_compact_tool_schemas(&mut self, compact: bool) {
         self.compact_tool_schemas = compact;
+    }
+
+    /// Record a fixed, provider-independent failure notice in the transcript.
+    /// No response body or transport diagnostic is included in this record.
+    pub fn enable_durable_model_notices(&mut self) {
+        self.durable_model_notices = true;
+    }
+
+    pub(crate) fn durable_model_notices(&self) -> bool {
+        self.durable_model_notices
     }
 
     /// Exposes registered tool schemas on demand when both discovery

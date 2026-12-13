@@ -1362,6 +1362,19 @@ mod tests {
                 .is_err()
         );
 
+        // A new local host must be able to explain a prompt with no visible
+        // reply even when the original error event was lost with the process.
+        drop(backend);
+        let backend =
+            open_local_home(home.clone(), keystore.clone(), Vec::new(), (None, None)).await?;
+        let port = backend.port();
+        assert_local_failure_notices(port, &selected).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+
         let (reply, completed) = run_fixture_api_turn(
             port,
             &listener,
@@ -1405,6 +1418,55 @@ mod tests {
             }
         })
         .await??;
+        Ok(())
+    }
+
+    const MODEL_FAILURE_NOTICES: [&str; 2] = [
+        "The provider rejected the credentials for this request.",
+        "The model returned no visible answer.",
+    ];
+
+    async fn assert_local_failure_notices(
+        port: &dyn SessionPort,
+        selected: &harw_types::SessionId,
+    ) -> TestResult {
+        let (_, mut replay) = port
+            .attach(AttachParams {
+                session_id: selected.clone(),
+                from: None,
+                profile: StreamProfile::Full,
+                tail_items: 32,
+            })
+            .await?;
+        let mut notices = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = replay.next().await? {
+                match frame.frame {
+                    SessionFrame::Turn(TurnEvent::ItemAdded {
+                        item: TurnItem::Error(error),
+                        ..
+                    }) => {
+                        notices.push(error.message);
+                    }
+                    SessionFrame::Turn(TurnEvent::ItemAdded {
+                        item: TurnItem::AssistantMessage(_),
+                        ..
+                    }) => {
+                        return Err(PortError::Protocol(
+                            "fixture received a fabricated reply".into(),
+                        ));
+                    }
+                    SessionFrame::Presence { .. } => return Ok::<(), PortError>(()),
+                    _ => {}
+                }
+            }
+            Err(PortError::Protocol(
+                "fixture replay ended before presence".into(),
+            ))
+        })
+        .await??;
+        assert_eq!(notices, MODEL_FAILURE_NOTICES);
+        port.detach(selected.clone()).await?;
         Ok(())
     }
 
@@ -1478,7 +1540,14 @@ mod tests {
         .await??;
         assert_eq!(request["model"], "grok-4.6");
         assert_eq!(request["stream"], true);
-        assert!(request["messages"].to_string().contains(prompt));
+        let sent = request["messages"].to_string();
+        assert!(sent.contains(prompt));
+        for notice in MODEL_FAILURE_NOTICES {
+            assert!(
+                !sent.contains(notice),
+                "a local failure notice entered the model context"
+            );
+        }
         Ok(result)
     }
 

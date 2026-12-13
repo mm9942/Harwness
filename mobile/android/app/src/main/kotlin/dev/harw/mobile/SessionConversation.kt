@@ -693,7 +693,11 @@ internal fun SessionConversation(
             // the failure of the latest run is surfaced, as a dismissible notice.
             titleFallback?.let { ChatTitleFallbackButton(it, Modifier.padding(horizontal = 15.dp)) }
             val detailedFailure = currentFailure?.text?.takeIf { !replyRunning && isIncompleteResponseNotice(it) }
-            val failure = view?.error ?: detailedFailure ?: snapshot?.lastFailure
+            val localNotice = if (state.local && !replyRunning) {
+                localFailureLabel(currentFailure?.text, snapshot?.lastFailure)
+            } else null
+            val failure = view?.error ?: detailedFailure ?: localNotice?.let { stringResource(it) }
+                ?: snapshot?.lastFailure
                 ?: attachDetail?.takeIf { preservingReply && !reloading }
                 ?: currentFailure?.text
             if (approvalReplayIncomplete) {
@@ -1488,6 +1492,18 @@ private val ReplyRunningSessionStates = setOf(
 internal fun latestReplyError(transcript: List<TranscriptEntry>): TranscriptEntry? =
     transcript.asReversed().takeWhile { it.kind != TranscriptKind.USER }
         .firstOrNull { it.kind == TranscriptKind.ERROR }
+
+/** Local transcript notices contain only fixed categories. Never match fragments of provider text. */
+internal fun localFailureLabel(notice: String?, liveDiagnostic: String?): Int? = when (notice) {
+    "The model returned no visible answer." -> R.string.chat_model_empty
+    "The provider rejected the credentials for this request." -> R.string.chat_model_credentials
+    "The provider reported that the quota is exhausted." -> R.string.chat_model_quota
+    "The provider temporarily limited requests." -> R.string.chat_model_limited
+    "The model request timed out." -> R.string.chat_model_timeout
+    "The model request failed before a complete reply was available." ->
+        if (liveDiagnostic.isNullOrBlank()) R.string.chat_model_failure else null
+    else -> null
+}
 
 internal fun conversationReplyRunning(turnId: String?, summary: MobileSessionState?, failedLocally: Boolean): Boolean =
     turnId != null || !failedLocally && summary?.let(ReplyRunningSessionStates::contains) == true

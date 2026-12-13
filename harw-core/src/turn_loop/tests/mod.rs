@@ -1537,8 +1537,8 @@ async fn refusal_is_non_retryable_but_the_session_accepts_a_new_turn() -> TestRe
 // the private function directly with a `TurnInputContext` whose
 // `turn_id` deliberately does not match the session's actual active
 // turn, forcing `complete_turn` to reject it.
-#[test]
-fn transition_after_turn_failure_logs_but_does_not_panic_when_complete_turn_itself_fails()
+#[tokio::test]
+async fn transition_after_turn_failure_logs_but_does_not_panic_when_complete_turn_itself_fails()
 -> TestResult {
     let provider = StubToolProvider::with_names(&[]);
     let mut session = make_session(provider, SessionActivation::new(ToolProfile::Full));
@@ -1563,7 +1563,8 @@ fn transition_after_turn_failure_logs_but_does_not_panic_when_complete_turn_itse
         message: "test provider limit".to_owned(),
     });
 
-    transition_after_turn_failure(&mut session, &stale_ctx, &retryable_error);
+    let store = crate::state_store::InMemoryStateStore::new();
+    transition_after_turn_failure(&mut session, &store, &stale_ctx, &retryable_error).await;
 
     // The original error was surfaced (via `tracing::error!` inside
     // `transition_after_turn_failure`, not asserted here directly), and
@@ -8462,6 +8463,47 @@ async fn a_request_that_cannot_fit_ends_with_context_exhausted_before_sending() 
         model.requests().is_empty(),
         "ein Request, der nicht passt, darf nie gesendet werden"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_failure_notices_are_opt_in_and_never_store_provider_text() -> TestResult {
+    for persist in [false, true] {
+        let mut session = make_session(
+            StubToolProvider::with_names(&[]),
+            SessionActivation::new(ToolProfile::Full),
+        );
+        if persist {
+            session.enable_durable_model_notices();
+        }
+        let store = crate::state_store::InMemoryStateStore::new();
+        let model = GuardModel::new(vec![Err(crate::model::ModelError::Auth {
+            message: "provider supplied secret in response".to_owned(),
+        })]);
+        assert!(matches!(
+            run_turn(&mut session, &model, &store, TurnInput::user("hello")).await,
+            Err(CoreError::Model(crate::model::ModelError::Auth { .. }))
+        ));
+        assert_eq!(model.requests().len(), 1);
+        assert!(matches!(
+            session.state(),
+            crate::session::SessionState::Idle
+        ));
+        let durable = store
+            .load_history(session.id())
+            .await
+            .map_err(ctx("reload failed turn"))?;
+        if persist {
+            assert!(matches!(
+                durable.items(),
+                [TurnItem::UserMessage(_), TurnItem::Error(notice)]
+                    if !notice.retryable
+                        && notice.message == "The provider rejected the credentials for this request."
+            ));
+        } else {
+            assert!(matches!(durable.items(), [TurnItem::UserMessage(_)]));
+        }
+    }
     Ok(())
 }
 

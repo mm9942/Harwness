@@ -8,6 +8,12 @@
     <string name="chat_rewrite_forget_confirm">Stop tracking</string>
     <string name="chat_rewrite_journal_unavailable">The phone could not save or clear the previous edit. No new edit was sent.</string>
     <string name="chat_rewrite_archive_only">The old version was too large for the phone cache. Use the retained history on the host.</string>
+    <string name="chat_model_empty">The model sent no visible answer. You can send another message or choose a different model.</string>
+    <string name="chat_model_credentials">The provider rejected access. Check the API key or sign in again.</string>
+    <string name="chat_model_quota">Your quota with this provider is exhausted. Check your account or choose a different model.</string>
+    <string name="chat_model_limited">The provider is limiting requests. Please wait before sending another message.</string>
+    <string name="chat_model_timeout">The request timed out. No complete reply was received.</string>
+    <string name="chat_model_failure">The model request failed. Check your connection and selected model.</string>
     <string name="chat_reply_interrupted">The reply was interrupted.</string>
     <string name="chat_reply_reload">Reload reply</string>
     <string name="chat_reply_retry">Retry reply</string>
