@@ -19,6 +19,13 @@ internal fun terminalZoomRequestAllowed(percent: Int?, target: Int, rejected: Te
     percent != null && percent in TerminalMinZoom..TerminalMaxZoom &&
         (percent != target || rejected?.zoomPercent == target)
 
+// This is only a temporary fit for the controls. Both axes and the hit
+// region share one transform. The displayed zoom and PTY size stay intact.
+internal fun terminalControlsScale(height: Float, top: Float): Float =
+    if (height > 0f && height.isFinite() && top.isFinite()) {
+        1f - (top / height).coerceIn(0f, 0.5f)
+    } else 1f
+
 internal class TerminalPinch(private val initialPercent: Int) {
     private var scale = initialPercent.toFloat()
 

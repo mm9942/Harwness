@@ -61,6 +61,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -118,6 +120,9 @@ internal fun RemoteTerminalScreen(
     val current = remember(visit, presenter) { { visit.isPresentedBy(presenter) } }
     if (!current()) return
     val tab = visit.active
+    // Keep the intended writer visible without covering the first line. Reserve
+    // this same strip on the Open receipt and after the writer is attached.
+    val targetBand = with(LocalDensity.current) { maxOf(16.dp, 16.sp.toDp()) + 8.dp }
     // Measure the opening grid in the same window geometry as an attached PTY.
     TerminalSystemBars()
     BackHandler(enabled = tab == null, onBack = onBack)
@@ -125,7 +130,10 @@ internal fun RemoteTerminalScreen(
         if (tab == null) {
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 val glyph = rememberTextMeasurer().measure(TerminalGlyphSample, style = terminalTextStyle(TerminalDefaultZoom))
-                val openingGrid = terminalGridForViewport(constraints.maxWidth, constraints.maxHeight, glyph)
+                val bandPixels = with(LocalDensity.current) { targetBand.roundToPx() }
+                val openingGrid = terminalGridForViewport(
+                    constraints.maxWidth, (constraints.maxHeight - bandPixels).coerceAtLeast(0), glyph,
+                )
                 Column(Modifier.fillMaxSize()) {
                     HarwHeader(title = stringResource(R.string.remote_terminal_title), onBack = onBack) {}
                     TerminalTabRow(visit, current, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
@@ -134,7 +142,9 @@ internal fun RemoteTerminalScreen(
                 visit.plan?.let { plan -> TerminalOpenDialog(visit, current, plan, openingGrid) }
             }
         } else {
-            key(tab.key) { TerminalWindow(visit, current, tab, volumeAction, onVolumeHandler, onBack, Modifier.weight(1f)) }
+            key(tab.key) {
+                TerminalWindow(visit, current, tab, volumeAction, onVolumeHandler, onBack, targetBand, Modifier.weight(1f))
+            }
         }
     }
     visit.ending?.let { choice ->
@@ -352,6 +362,7 @@ private fun TerminalWindow(
     volumeAction: (Int) -> TerminalVolumeAction,
     onVolumeHandler: (((Int) -> Boolean)?) -> Unit,
     onBack: () -> Unit,
+    targetBand: Dp,
     modifier: Modifier,
 ) {
     val ticket = visit.writer.takeIf { current() }
@@ -433,13 +444,26 @@ private fun TerminalWindow(
         onDispose { onVolumeHandler(null) }
     }
 
-    val targetInset = if (controls) 60.dp else 0.dp
-    val inset by animateDpAsState(targetInset, tween(durationMillis = 180), label = "terminal-controls")
     Column(modifier.fillMaxWidth().background(TerminalBackground)) {
-        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
-            // The transient controls overlay is separate from the measured PTY viewport.
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+            val available = (maxHeight - targetBand).coerceAtLeast(0.dp)
+            val limit = minOf(60.dp, available * 0.5f)
+            val animated by animateDpAsState(
+                if (controls) limit else 0.dp, tween(durationMillis = 180), label = "terminal-controls",
+            )
+            val inset = animated.coerceIn(0.dp, limit)
+            // Move the entire interactive surface, including selection and
+            // pointer input, together. The PTY always measures the same grid.
             TerminalViewport(
-                visit, current, tab, Modifier.fillMaxSize(),
+                visit, current, tab,
+                Modifier.fillMaxSize().padding(top = targetBand).graphicsLayer {
+                    val top = inset.toPx()
+                    val fit = terminalControlsScale(size.height, top)
+                    transformOrigin = TransformOrigin(0.5f, 0f)
+                    translationY = top
+                    scaleX = fit
+                    scaleY = fit
+                },
                 onTap = ::toggleControls,
                 onKeyboard = ::openTerminalKeyboard,
                 canType = ticket != null && visit.inputReady,

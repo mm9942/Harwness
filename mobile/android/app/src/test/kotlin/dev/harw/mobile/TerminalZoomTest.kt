@@ -72,6 +72,28 @@ class TerminalZoomTest : TestCase() {
         assertNull(terminalZoomStep(TerminalMaxZoom, increase = true))
     }
 
+    fun testControlsFitTheWholePtyAndPreservePointerCellsWithoutChangingZoom() {
+        val window = TerminalScrollViewport(7uL, TerminalGrid(44u, 57u), 410, 880, 20, 7.15f)
+        for (inset in listOf(0f, 10.5f, 37f, 60f, 180f, 440f, 0f)) {
+            val scale = terminalControlsScale(window.height.toFloat(), inset)
+            assertEquals(880f, inset + window.height * scale, 0.001f)
+            val left = (1f - scale) * window.width / 2f
+            for (row in listOf(0, 9, 43)) {
+                val hitY = inset + (row + 0.5f) * window.rowPixels * scale
+                assertTrue(hitY >= inset && hitY < window.height)
+                assertEquals(row.toUShort(), window.rowAt((hitY - inset) / scale))
+            }
+            for (col in listOf(0, 18, 56)) {
+                val hitX = left + (col + 0.5f) * window.colPixels * scale
+                assertTrue(hitX >= 0f && hitX < window.width)
+                assertEquals(col.toUShort(), window.colAt((hitX - left) / scale))
+            }
+        }
+        assertEquals(1f, terminalControlsScale(880f, 0f), 0f)
+        assertEquals(1f, terminalControlsScale(0f, 60f), 0f)
+        assertEquals(0.5f, terminalControlsScale(1f, 60f), 0f)
+    }
+
     fun testGridUsesWholeRowsAndFractionalCharacterAdvances() {
         assertEquals(TerminalGrid(88u, 57u), TerminalGrid.fit(410, 1060, 7.15f, 12))
         assertEquals(TerminalGrid(88u, 56u), TerminalGrid.fit(407, 1060, 7.15f, 12))
