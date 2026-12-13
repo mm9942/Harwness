@@ -628,6 +628,11 @@ pub enum WorkDriverLaunchPhase {
 pub type WorkDriverLauncher =
     Arc<dyn Fn(&WorkId, WorkDriverLaunchPhase) -> Result<(), String> + Send + Sync>;
 
+/// Restricts WorkDriver activity to rows belonging to the composed local work
+/// lane. The callback runs off the UI thread after principal/workspace checks.
+pub type WorkDriverActivityFilter =
+    Arc<dyn Fn(&harw_session_store::JobStore, &WorkId) -> bool + Send + Sync>;
+
 /// Runs the local TUI with an optional process launcher supplied by its CLI.
 ///
 /// The launcher binds the workspace after approval and starts the worker
@@ -647,6 +652,7 @@ pub fn run_tui_with_work_driver(
 #[derive(Default)]
 pub struct TuiClientSources {
     work_driver: Option<WorkDriverLauncher>,
+    work_driver_activity_filter: Option<WorkDriverActivityFilter>,
     #[cfg(all(unix, feature = "onion-terminal"))]
     pub(crate) terminal: Option<Arc<dyn crate::app::remote_terminal::TerminalConnectionFactory>>,
     #[cfg(all(unix, feature = "onion-operator-command"))]
@@ -658,6 +664,13 @@ impl TuiClientSources {
     #[must_use]
     pub fn with_work_driver(mut self, launcher: WorkDriverLauncher) -> Self {
         self.work_driver = Some(launcher);
+        self
+    }
+
+    /// Installs the local host's WorkDriver activity scope.
+    #[must_use]
+    pub fn with_work_driver_activity_filter(mut self, filter: WorkDriverActivityFilter) -> Self {
+        self.work_driver_activity_filter = Some(filter);
         self
     }
 
@@ -705,6 +718,7 @@ pub fn run_tui_with_sources(
     sources: TuiClientSources,
 ) -> Result<(), TuiError> {
     let work_driver_launcher = sources.work_driver.clone();
+    let work_driver_activity_filter = sources.work_driver_activity_filter.clone();
     let TuiRunOptions {
         wiring,
         resume,
@@ -748,6 +762,8 @@ pub fn run_tui_with_sources(
         resume.as_ref().map(|r| r.session_store_root.as_path()),
         verbose_tools,
     )?;
+    app.work_driver_activity_filter
+        .clone_from(&work_driver_activity_filter);
     // R10 Welle 3B: fixed-agent-Beschränkungen auf den frisch gebauten
     // Renderer-Zustand anwenden. `resume` ist für einen kompilierten Agenten
     // immer `None` (siehe `crate::fixed_agent::run_fixed_agent`), daher ist
@@ -1007,6 +1023,7 @@ pub fn run_tui_with_sources(
                                 workspace
                             });
                             app = next_runtime.app;
+                            app.work_driver_activity_filter.clone_from(&work_driver_activity_filter);
                             #[cfg(all(unix, feature = "onion-operator-command"))]
                             {
                                 app.command_workspace = commands;

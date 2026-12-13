@@ -325,7 +325,9 @@ pub fn run_chat(
                 }),
                 fixed_agent: None,
             };
-            let sources = harw_tui::TuiClientSources::default();
+            let sources = harw_tui::TuiClientSources::default().with_work_driver_activity_filter(
+                Arc::new(crate::chat_work_driver::ordinary_activity_matches),
+            );
             #[cfg(all(unix, feature = "onion-terminal-client"))]
             let sources = sources.with_terminals(Arc::new(
                 crate::terminal_cmd::WorkspaceSources::new(home.clone()),

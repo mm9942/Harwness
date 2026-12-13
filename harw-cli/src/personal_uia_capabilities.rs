@@ -142,20 +142,38 @@ pub(crate) fn work(
         .with_current_work_directory(|directory, record| origin::publish(directory, record, &work))
         .map_err(|error| error.to_string())?;
 
-    let mut sources = TuiClientSources::default();
-    if let Some(endpoint) = driver_endpoint(&mounted.assembly, target.record()) {
+    let endpoint = driver_endpoint(&mounted.assembly, target.record());
+    let workspace = mounted
+        .assembly
+        .sandbox()
+        .workspace()
+        .canonical_root()
+        .to_path_buf();
+    let activity_target = Arc::clone(&target);
+    let activity_home = home.clone();
+    let activity_workspace = workspace.clone();
+    let mut sources = TuiClientSources::default().with_work_driver_activity_filter(Arc::new(
+        move |jobs, id| {
+            let Some(endpoint) = endpoint else { return false };
+            let Some(route) =
+                crate::chat_work_driver::personal_activity_route(jobs, &activity_workspace, id)
+            else {
+                return false;
+            };
+            serde_json::from_slice::<DetachedOrigin>(&route).is_ok_and(|candidate| {
+                candidate.endpoint == endpoint
+                    && candidate.work.require_workspace(&activity_home, &activity_workspace)
+                    && candidate.check(&activity_target, id).is_ok()
+            })
+        },
+    ));
+    if let Some(endpoint) = endpoint {
         let launcher = crate::chat_work_driver::personal_launcher(
             &home,
             target.profile_name().to_owned(),
             mounted.assembly.sandbox().workspace().canonical_root(),
         );
         let detached_home = home.clone();
-        let workspace = mounted
-            .assembly
-            .sandbox()
-            .workspace()
-            .canonical_root()
-            .to_path_buf();
         let spec = runtime_spec(
             EntryKind::Tui,
             &home,

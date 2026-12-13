@@ -181,6 +181,7 @@ impl ChatApp {
             pending_quit: None,
             hard_quit_requested: false,
             jobs_ui: jobs_glue::JobsUi::default(),
+            work_driver_activity_filter: None,
             last_shell_command: None,
             needs_terminal_reassert: false,
             workbench: WorkbenchPane::new(),

@@ -27,7 +27,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use harw_ops::work_driver::{WorkDriverActivity, latest_owned_activity};
+use harw_ops::work_driver::{WorkDriverActivity, latest_owned_activity_matching};
 use harw_tool_job::{Caller, JobEvent, JobId, JobManager, JobState, JobStatus};
 use harw_types::SessionId;
 use tokio::sync::oneshot;
@@ -192,12 +192,18 @@ fn refresh_work_driver(app: &mut ChatApp) -> bool {
     {
         return changed;
     }
+    let filter = app.work_driver_activity_filter.clone();
     let (send, receive) = oneshot::channel();
     ui.work_driver_read = Some(receive);
     ui.work_driver_last_refresh = Some(Instant::now());
     tokio::task::spawn_blocking(move || {
         let activity = runtime.job_store().and_then(|store| {
-            latest_owned_activity(store, runtime.principal(), runtime.sandbox().workspace())
+            latest_owned_activity_matching(
+                store,
+                runtime.principal(),
+                runtime.sandbox().workspace(),
+                |work_id| filter.as_ref().is_none_or(|allows| allows(store, work_id)),
+            )
                 .unwrap_or_else(|error| {
                     tracing::debug!(%error, "could not refresh WorkDriver activity");
                     None

@@ -1264,6 +1264,7 @@ pub struct ChatApp {
     hard_quit_requested: bool,
     /// Plan R9, Teil F: Takt der Jobs-Gruppe und Wahl im Beenden-Dialog.
     jobs_ui: jobs_glue::JobsUi,
+    pub(crate) work_driver_activity_filter: Option<crate::WorkDriverActivityFilter>,
     /// Zuletzt in dieser Sitzung tatsächlich gestartete `!`-Befehl (ohne
     /// führendes `!`), für `!!` (Plan Teil F: `!`-Modus wie in Claude Code).
     /// `None`, solange noch kein `!`-Befehl gelaufen ist. Wird nach jedem

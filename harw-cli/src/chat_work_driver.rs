@@ -466,6 +466,26 @@ pub(crate) fn serve_can_claim(jobs: &JobStore, cwd: Option<&Path>, work_id: &Wor
     }
 }
 
+pub(crate) fn ordinary_activity_matches(jobs: &JobStore, work_id: &WorkId) -> bool {
+    launch_store(jobs)
+        .and_then(|store| {
+            store
+                .read_sidecar(PERSONAL_ROUTES, work_id.as_str())
+                .map_err(|error| error.to_string())
+        })
+        .is_ok_and(|route| route.is_none())
+}
+
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn personal_activity_route(
+    jobs: &JobStore,
+    cwd: &Path,
+    work_id: &WorkId,
+) -> Option<Vec<u8>> {
+    let store = launch_store(jobs).ok()?;
+    require_launch_binding(&store, cwd, work_id).ok().flatten()
+}
+
 fn require_launch_binding(
     metadata: &RecordStore<StoredJob>,
     cwd: &Path,
@@ -566,6 +586,7 @@ mod tests {
             ContentDigest::of(b"personal approved job")
         ));
         let route = serde_json::json!({"origin": "exact Personal UIA fixture"});
+        let ordinary = WorkId::from_str("ordinary-workdriver-fixture");
         bind_personal_route_in_profile(&root, &id, &route).map_err(TestError::Unexpected)?;
         assert!(!root.join(PERSONAL_ROUTES).exists());
         assert!(prepare(&jobs, &root, &id, false).is_err());
@@ -574,8 +595,13 @@ mod tests {
         let encoded = serde_json::to_vec(&route).map_err(ctx("route encoding"))?;
         assert_eq!(
             require_launch_binding(&metadata, &root, &id).map_err(TestError::Unexpected)?,
-            Some(encoded),
+            Some(encoded.clone()),
         );
+        assert!(!ordinary_activity_matches(&jobs, &id));
+        assert!(ordinary_activity_matches(&jobs, &ordinary));
+        assert_eq!(personal_activity_route(&jobs, &root, &id), Some(encoded));
+        assert!(personal_activity_route(&jobs, &root, &ordinary).is_none());
+        assert!(personal_activity_route(&jobs, &root.join("other-workspace"), &id).is_none());
         assert!(!serve_can_claim(&jobs, Some(&root), &id));
         assert!(
             bind_personal_route_in_profile(&root, &id, &serde_json::json!({"origin": "changed"}))

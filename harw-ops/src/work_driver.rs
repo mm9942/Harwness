@@ -2007,6 +2007,20 @@ pub fn latest_owned_activity(
     principal: &Principal,
     workspace: &WorkspaceBinding,
 ) -> Result<Option<WorkDriverActivity>, SessionStoreError> {
+    latest_owned_activity_matching(jobs, principal, workspace, |_| true)
+}
+
+/// Loads the same scoped activity, further restricted by the trusted local
+/// host's durable launch authority for each job.
+///
+/// # Errors
+/// Returns a store error when the job list could not be read.
+pub fn latest_owned_activity_matching(
+    jobs: &JobStore,
+    principal: &Principal,
+    workspace: &WorkspaceBinding,
+    matches_launch: impl Fn(&WorkId) -> bool,
+) -> Result<Option<WorkDriverActivity>, SessionStoreError> {
     if principal.kind() != PrincipalKind::Human {
         return Ok(None);
     }
@@ -2029,7 +2043,7 @@ pub fn latest_owned_activity(
             }
             if selected.as_ref().is_none_or(|current| {
                 activity_sort_key(&record) > activity_sort_key(current)
-            }) {
+            }) && matches_launch(&record.job.id) {
                 selected = Some(record);
             }
         }
@@ -3575,6 +3589,45 @@ judge_role = "critic"
             revision: 0,
             trace: None,
         }
+    }
+
+    #[test]
+    fn activity_only_projects_jobs_allowed_by_the_local_launch_authority() -> TestResult {
+        let fx = fixture(true, GoalStatus::Active)?;
+        let principal = Principal::trusted_ingress(
+            PrincipalKind::Human,
+            "test-operator",
+            IngressSurface::Tui,
+            PermissionTier::Operator,
+        );
+        let workspace = fx.ctx.sandbox().workspace();
+        let ordinary = foreign_active_job("ordinary-activity", workspace.tenant().as_str(), GOAL);
+        let mut personal =
+            foreign_active_job("personal-activity", workspace.tenant().as_str(), GOAL);
+        personal.job.updated_at = ordinary
+            .job
+            .updated_at
+            .checked_add(SignedDuration::from_secs(1))
+            .map_err(ctx("activity timestamps"))?;
+        fx.jobs.admit(&ordinary).map_err(ctx("ordinary job"))?;
+        fx.jobs.admit(&personal).map_err(ctx("personal job"))?;
+
+        let latest = latest_owned_activity(&fx.jobs, &principal, workspace)
+            .map_err(ctx("unfiltered activity"))?
+            .ok_or(TestError::Missing("unfiltered activity"))?;
+        assert_eq!(latest.work_id, personal.job.id);
+        let filtered = latest_owned_activity_matching(&fx.jobs, &principal, workspace, |id| {
+            id == &ordinary.job.id
+        })
+        .map_err(ctx("ordinary activity"))?
+        .ok_or(TestError::Missing("ordinary activity"))?;
+        assert_eq!(filtered.work_id, ordinary.job.id);
+        assert!(
+            latest_owned_activity_matching(&fx.jobs, &principal, workspace, |_| false)
+                .map_err(ctx("empty activity"))?
+                .is_none()
+        );
+        Ok(())
     }
 
     /// H12 regression for the active-run guard: a same-named goal of a
