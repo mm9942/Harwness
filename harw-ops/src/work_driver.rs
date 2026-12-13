@@ -64,8 +64,8 @@
 //! [`crate::job_tenant::admits_job`]: `goal_id` alone carries no tenant
 //! qualification, so without this a same-named goal of a foreign tenant
 //! could block a caller's own run and leak the foreign job's id. An
-//! unscoped (single-user) caller keeps seeing untenanted goals and every
-//! tenant's active runs unchanged.
+//! unscoped caller still checks all tenants for duplicates. Disclosing a
+//! conflicting job ID requires the same access as work_driver.status.
 //!
 //! # State sidecar
 //! The job worker publishes its round state as [`WorkDriverState`] under
@@ -237,8 +237,16 @@ fn admit_driver_job(
         }
         record.input[ADMITTED_LAUNCH] = serde_json::json!(digest);
     }
-    jobs.admit(&record).map_err(|error| {
-        OpError::Execution(format!("could not admit the work_driver job: {error}"))
+    // The final no-clobber write can race another admission or collide with
+    // a terminal proposal. Store errors name the ID for both Plan and Goal.
+    jobs.admit(&record).map_err(|error| match &error {
+        SessionStoreError::JobAlreadyExists { work_id }
+        | SessionStoreError::JobLockContended { work_id }
+            if load_driver_job(ctx, jobs, Some(work_id.as_str())).is_err() =>
+        {
+            OpError::Execution("WorkDriver admission conflict".to_owned())
+        }
+        _ => OpError::Execution(format!("could not admit the work_driver job: {error}")),
     })
 }
 
@@ -1535,6 +1543,13 @@ async fn work_driver_enqueue(
     };
 
     if let Some(existing) = active_run_for_goal(ctx, jobs, &goal_id)? {
+        // An invisible run still excludes a second driver. Only an authorized
+        // reader may receive its ID and a suggestion to stop it.
+        if load_driver_job(ctx, jobs, Some(existing.as_str())).is_err() {
+            return Err(OpError::Execution(format!(
+                "goal `{goal_id}` already has an active WorkDriver run"
+            )));
+        }
         return Err(OpError::Execution(format!(
             "goal `{goal_id}` is already driven by job `{existing}`; stop it first \
              (work_driver.stop)"
@@ -2169,12 +2184,9 @@ fn admission_record(
 /// The id of a non-terminal WorkDriver job on `goal_id`, if any.
 ///
 /// `goal_id` alone carries no tenant qualification (H12): without a tenant
-/// check a scoped caller could be blocked by — and learn the job id of — a
-/// same-named goal of a foreign tenant. This scan therefore applies the same
-/// visibility rule as every other job-reading path in this module
-/// (`crate::job_tenant::admits_job`): a scoped caller only ever sees, and is
-/// only ever blocked by, its own tenant's active runs; an unscoped
-/// (single-user) caller keeps seeing every tenant's runs unchanged.
+/// check a scoped caller could be blocked by a same-named foreign goal.
+/// An unscoped caller still checks all tenants. This is a duplicate check.
+/// The caller must pass the ID through `load_driver_job` before disclosure.
 fn active_run_for_goal(
     ctx: &OpContext,
     jobs: &JobStore,
@@ -4331,6 +4343,67 @@ judge_role = "critic"
         Ok(())
     }
 
+    #[tokio::test]
+    async fn duplicate_runs_keep_exclusion_but_only_disclose_visible_ids() -> TestResult {
+        for plan in [false, true] {
+            for hidden in [false, true] {
+                let fx = fixture(true, GoalStatus::Active)?;
+                let workspace = fx.ctx.sandbox().workspace();
+                let target = WorkDriverPlanTarget {
+                    plan_id: "p-duplicate".to_owned(),
+                    plan_revision: 3,
+                };
+                let id = if plan {
+                    plan_proposal_id(workspace, &target)
+                } else {
+                    proposal_id(workspace, GOAL, 1, None)
+                }
+                .map_err(ctx("proposal ID"))?;
+                let mut existing =
+                    foreign_active_job(id.as_str(), workspace.tenant().as_str(), GOAL);
+                let mut args = serde_json::json!({ "goal_id": GOAL });
+                if plan {
+                    // A Goal must not start a second driver on an independent Plan.
+                    args["plan_id"] = serde_json::json!(target.plan_id);
+                    existing.input = serde_json::json!({ "target": target });
+                }
+                let competing = existing.clone();
+                if hidden {
+                    // Same tenant and workspace, but the prepared launch was lost.
+                    existing.input[ADMITTED_LAUNCH] =
+                        serde_json::json!(ContentDigest::of(b"missing launch"));
+                }
+                fx.jobs.admit(&existing).map_err(ctx("existing job"))?;
+                assert_eq!(
+                    load_driver_job(&fx.ctx, &fx.jobs, Some(id.as_str())).is_err(),
+                    hidden
+                );
+
+                let result = run_model(&WorkDriverEnqueueOperation, &fx.ctx, args).await;
+                let Err(OpError::Execution(message)) = result else {
+                    return Err(TestError::Missing("active run conflict"));
+                };
+                // Plan conflicts have always used a generic message.
+                assert_eq!(message.contains(id.as_str()), !hidden && !plan);
+                assert_eq!(message.contains("work_driver.stop"), !hidden && !plan);
+
+                // Race past discovery into the shared atomic admission path.
+                let Err(OpError::Execution(message)) =
+                    admit_driver_job(&fx.ctx, &fx.jobs, competing)
+                else {
+                    return Err(TestError::Missing("duplicate proposal conflict"));
+                };
+                assert_eq!(message.contains(id.as_str()), !hidden);
+                let page = fx
+                    .jobs
+                    .list(&JobListQuery::default())
+                    .map_err(ctx("jobs"))?;
+                assert_eq!(page.jobs, vec![existing]);
+            }
+        }
+        Ok(())
+    }
+
     /// H12 regression for the active-run guard: a same-named goal of a
     /// foreign tenant must neither block a scoped caller's own run nor leak
     /// the foreign job's id — the same rule `load_driver_job` already
@@ -4362,9 +4435,8 @@ judge_role = "critic"
         Ok(())
     }
 
-    /// Unscoped (single-user) behaviour is unchanged by the H12 fix above:
-    /// without a tenant scope the caller still sees every tenant's active
-    /// runs and is still blocked by one on the same goal id.
+    /// An unscoped caller still cannot start a second driver for this goal.
+    /// The other tenant's ID is outside the bound workspace of status/stop.
     #[tokio::test]
     async fn an_unscoped_caller_is_still_blocked_by_any_tenants_active_run() -> TestResult {
         let fx = fixture(true, GoalStatus::Active)?;
@@ -4380,8 +4452,11 @@ judge_role = "critic"
         )
         .await;
         assert!(
-            matches!(result, Err(OpError::Execution(ref message)) if message.contains(existing_id)),
-            "expected an active-run refusal naming the existing job, got {result:?}"
+            matches!(result, Err(OpError::Execution(ref message))
+                if message.contains("active WorkDriver run")
+                    && !message.contains(existing_id)
+                    && !message.contains("work_driver.stop")),
+            "expected an active-run refusal without a foreign ID, got {result:?}"
         );
         Ok(())
     }
