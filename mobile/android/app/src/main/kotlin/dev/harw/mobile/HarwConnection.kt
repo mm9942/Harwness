@@ -16,7 +16,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -31,6 +33,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ApprovalDecision
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
+import uniffi.harw_mobile_ffi.MobilePersonalUiaChoice
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceipt
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceiptStatus
 import uniffi.harw_mobile_ffi.MobileApproval
@@ -2199,7 +2202,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val durable = personalUiaRecovery.next()
         val written = savePersonalUiaRecovery(
             expected, entry, existing?.handle ?: restored, durable,
-            requireEmpty = selections.entries.isEmpty() && access.recoveryTicket == null,
+            protectUnopened = selections.entries.isEmpty() && access.recoveryTicket == null,
         )
         if (written == PersonalUiaRecoveryWrite.Unchanged || durable != personalUiaRecovery.current() ||
             !personalUiaSourceCurrent(expected) || personalUiaReceipts.value !== receipts
@@ -2222,6 +2225,20 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     suspend fun personalUiaRecoveryAvailable(): Boolean = personalUiaRecovery.available()
+
+    suspend fun canSelectPersonalUia(expected: PersonalUiaSource): Boolean {
+        val native = core ?: return false
+        val ticket = personalUiaRecovery.current()
+        fun current() = core === native && personalUiaSourceCurrent(expected) &&
+            ticket == personalUiaRecovery.current() && personalUiaReceipts.value.isEmpty()
+        if (!current()) return false
+        if (personalUiaSelections.value.entries.isNotEmpty()) return true
+        val owner = state.value.personalUiaReceiptScope()?.recoveryOwner() ?: return false
+        val allowed = personalUiaRecovery.canReplaceUnopened(owner, ticket) { document ->
+            native.personalUiaRecoveryIsSelectionOnly(expected.profile, document)
+        }
+        return allowed && current()
+    }
 
     suspend fun discardUnopenedPersonalUiaRecovery(expected: PersonalUiaSource): Boolean {
         if (!personalUiaSourceCurrent(expected) || personalUiaSelections.value.entries.isNotEmpty()) return false
@@ -2264,19 +2281,24 @@ internal class HarwConnection(private val context: Context, private val localBac
         entry: PersonalUiaEntry,
         pending: MobilePersonalUiaReceipt?,
         ticket: Long,
-        requireEmpty: Boolean = false,
+        protectUnopened: Boolean = false,
         preserveOnFailure: Boolean = pending != null,
     ): PersonalUiaRecoveryWrite {
         if (!personalUiaSourceCurrent(expected) || state.value.personalUiaReceiptScope() != entry.scope) {
             return PersonalUiaRecoveryWrite.Unchanged
         }
+        val native = core
         val document = try {
-            core?.encodePersonalUiaRecovery(expected.profile, entry.reference, pending)
+            native?.encodePersonalUiaRecovery(expected.profile, entry.reference, pending)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         }
         if (pending != null && document == null) return PersonalUiaRecoveryWrite.Unchanged
-        return personalUiaRecovery.replace(entry.scope.recoveryOwner(), document, ticket, requireEmpty, preserveOnFailure)
+        return personalUiaRecovery.replace(
+            entry.scope.recoveryOwner(), document, ticket, protectUnopened, preserveOnFailure,
+        ) { previous -> native?.personalUiaRecoveryIsSelectionOnly(expected.profile, previous) == true }
     }
 
     suspend fun persistPendingPersonalUiaReceipt(expected: PersonalUiaSource, receipt: PersonalUiaReceiptEntry): Boolean {
@@ -2447,24 +2469,60 @@ internal class HarwConnection(private val context: Context, private val localBac
         return native.readPersonalUiaReceipt(expected.profile, entry.handle).takeIf { current() }
     }
 
-    suspend fun openPersonalUiaVisit(expected: PersonalUiaSource, uri: Uri): PersonalUiaAccess? {
+    suspend fun localPersonalUias(): List<LocalPersonalUiaChoice>? {
+        if (!localBackend) return null
+        val source = state.value.localPersonalUiaSource() ?: return null
+        val choices = try {
+            withContext(Dispatchers.IO) {
+                uniffi.harw_mobile_ffi.UiaStore(context.filesDir.path).use { store ->
+                    localPersonalUiaChoices(store.listUias())
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return null
+        }
+        return choices.takeIf { state.value.localPersonalUiaSource() == source }
+    }
+
+    suspend fun discoverPersonalUias(expected: PersonalUiaSource): List<MobilePersonalUiaChoice>? {
         val native = core ?: return null
         fun current() = core === native && personalUiaSourceCurrent(expected)
         if (!current()) return null
-        val selection = withContext(Dispatchers.IO) {
-            requireNotNull(context.contentResolver.openInputStream(uri)).use(::readPersonalUiaSelection)
-        }
-        val visit = try {
+        currentCoroutineContext().ensureActive()
+        val choices = native.discoverPersonalUias(expected.profile)
+        var delivered = false
+        try {
+            currentCoroutineContext().ensureActive()
             if (!current()) return null
-            native.openPersonalUiaVisit(expected.profile, selection)
+            delivered = true
+            return choices
         } finally {
-            selection.fill(0)
+            if (!delivered) choices.forEach { it.selection.close() }
         }
-        if (!current()) {
-            visit.retire()
-            return null
+    }
+
+    suspend fun openPersonalUiaVisit(
+        expected: PersonalUiaSource,
+        choice: MobilePersonalUiaChoice,
+    ): PersonalUiaAccess? {
+        val native = core ?: return null
+        fun current() = core === native && personalUiaSourceCurrent(expected)
+        fun canSelect() = current() && personalUiaReceipts.value.isEmpty()
+        if (!canSelect()) return null
+        currentCoroutineContext().ensureActive()
+        val visit = native.openDiscoveredPersonalUiaVisit(expected.profile, choice.selection)
+        var delivered = false
+        try {
+            currentCoroutineContext().ensureActive()
+            // Saved visits may be reauthorized after a change. A fresh picker
+            // choice must still match its exact configuration and owner.
+            if (!canSelect() || visit.selection()?.use { it.sameReference(choice.selection) } != true) return null
+            return PersonalUiaAccess(visit, ::current).also { delivered = true }
+        } finally {
+            if (!delivered) visit.retire()
         }
-        return PersonalUiaAccess(visit, ::current)
     }
 
     suspend fun reopenPersonalUiaVisit(

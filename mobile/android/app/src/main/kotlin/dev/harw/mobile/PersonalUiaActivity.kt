@@ -20,6 +20,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import java.io.InputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,6 +28,21 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityKind
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityState
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityStatus
+
+private const val MaxActivityReferenceBytes = 4096
+
+internal fun readPersonalUiaActivityReference(input: InputStream): ByteArray {
+    val bytes = ByteArray(MaxActivityReferenceBytes + 1)
+    var size = 0
+    while (size < bytes.size) {
+        val count = input.read(bytes, size, bytes.size - size)
+        if (count < 0) break
+        require(count > 0) { "Empty read from activity reference" }
+        size += count
+    }
+    require(size in 1..MaxActivityReferenceBytes) { "Invalid activity reference size" }
+    return bytes.copyOf(size)
+}
 
 private class ActivityRead(
     val source: PersonalUiaSource,
@@ -150,7 +166,7 @@ private suspend fun readActivity(
     return try {
         if (!current()) return null
         val document = withContext(Dispatchers.IO) {
-            requireNotNull(resolver.openInputStream(uri)).use(::readPersonalUiaSelection)
+            requireNotNull(resolver.openInputStream(uri)).use(::readPersonalUiaActivityReference)
         }
         val reference = try {
             if (!current()) return null

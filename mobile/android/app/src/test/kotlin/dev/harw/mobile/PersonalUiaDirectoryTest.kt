@@ -1,0 +1,77 @@
+package dev.harw.mobile
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PersonalUiaDirectoryTest {
+    @Test
+    fun onlyNamesRepeatedWithinOneSourceReceiveNumbers() {
+        assertEquals(
+            listOf(1, null, 2, 1, 2),
+            personalUiaNameOrdinals(listOf("Ari", "Zoe", "Ari", "Unnamed", "Unnamed")),
+        )
+        assertEquals(listOf<Int?>(null), personalUiaNameOrdinals(listOf("Ari")))
+    }
+
+    @Test
+    fun slowServerDoesNotBlockLocalChoicesOrShowRowsAfterLeaving() = runBlocking {
+        val delayed = CompletableDeferred<List<LocalPersonalUiaChoice>>()
+        val remote = PersonalUiaDirectoryRows<LocalPersonalUiaChoice>()
+        val phone = PersonalUiaDirectoryRows<LocalPersonalUiaChoice>()
+        val chosen = LocalPersonalUiaChoice("one", "Ari")
+        val released = mutableListOf<LocalPersonalUiaChoice>()
+        val serverVisit = launch(start = CoroutineStart.UNDISPATCHED) {
+            remote.show({ delayed.await() }) { released += it }
+        }
+        val phoneVisit = launch(start = CoroutineStart.UNDISPATCHED) {
+            phone.show({ listOf(chosen) }) { released += it }
+        }
+        assertTrue(remote.loading)
+        assertFalse(phone.loading)
+        assertTrue(phone.contains(chosen))
+        assertFalse(phone.contains(chosen.copy()))
+        phoneVisit.cancelAndJoin()
+        serverVisit.cancelAndJoin()
+        delayed.complete(listOf(chosen.copy()))
+        assertEquals(listOf(chosen), released)
+        assertNull(remote.entries)
+        assertNull(phone.entries)
+        assertFalse(phone.contains(chosen))
+    }
+
+    @Test
+    fun emptyAndUnavailableAreDistinctAndRetriedChoicesExpire() = runBlocking {
+        val rows = PersonalUiaDirectoryRows<LocalPersonalUiaChoice>()
+        val released = mutableListOf<LocalPersonalUiaChoice>()
+        val denied = launch(start = CoroutineStart.UNDISPATCHED) {
+            rows.show({ emptyList() }) { released += it }
+        }
+        assertFalse(rows.loading)
+        assertTrue(rows.entries!!.isEmpty())
+        denied.cancelAndJoin()
+        val failed = launch(start = CoroutineStart.UNDISPATCHED) {
+            rows.show({ error("unsupported") }) { released += it }
+        }
+        assertFalse(rows.loading)
+        assertNull(rows.entries)
+        failed.cancelAndJoin()
+        val first = LocalPersonalUiaChoice("one", "Ari")
+        val second = LocalPersonalUiaChoice("two", "Ari")
+        val next = launch(start = CoroutineStart.UNDISPATCHED) {
+            rows.show({ listOf(first, second) }) { released += it }
+        }
+        assertTrue(rows.contains(first))
+        assertTrue(rows.contains(second))
+        next.cancelAndJoin()
+        assertFalse(rows.contains(second))
+        assertEquals(listOf(first, second), released)
+    }
+}

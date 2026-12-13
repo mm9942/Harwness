@@ -978,8 +978,9 @@ internal open class MainActivity : HarwLocaleActivity() {
             startConnection()
         }
 
+        val localOnlyHome = localOnlyHomeAvailable(firstRunDone, localState, cloudState)
         val showSetup = settingsRoute == SettingsRoute.Connection || (
-            sessionId == null && state.sessions.isEmpty() && !state.sessionsLoaded && !state.online &&
+            !localOnlyHome && sessionId == null && state.sessions.isEmpty() && !state.sessionsLoaded && !state.online &&
                 state.phase != ConnectionPhase.RECONNECTING && !(state.local && cloudState.sessionsLoaded)
             )
         // Ohne Cloud-Profil beginnt die Ansicht bei Lokal; die Zuordnung einer geoeffneten Session folgt ihrem Besitzer.
@@ -1086,11 +1087,19 @@ internal open class MainActivity : HarwLocaleActivity() {
             settingsRoute == SettingsRoute.PersonalUia -> {
                 PersonalUiaScreen(
                     connection = cloud,
+                    localConnection = onDevice,
                     source = personalUiaSource(cloudState),
                     onProtectHistory = ::preparePrivateWindow,
                     viewingLocal = viewLocal,
                     privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
                     onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,
+                    onOpenLocalUia = selected@{ uiaId ->
+                        if (isFinishing || lifecycle.currentState != Lifecycle.State.RESUMED ||
+                            settingsRouteName != SettingsRoute.PersonalUia.name ||
+                            (startupPin != null && !startupAuthenticated)
+                        ) return@selected
+                        if (window.openLocalUiaDraft(uiaId)) openSettings(null)
+                    },
                     onBack = { openSettings(null) },
                 )
             }
@@ -1292,8 +1301,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                                     viewChosen = true
                                     viewLocal = draft.local
                                     window.queueFirstMessage(sessionSlot, message, images.map { it.image })
-                                    window.finishNewChat()
-                                    window.openLink(DeepLink(assigned, id))
+                                    window.finishNewChat(id, assigned)
                                 },
                                 notice = { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() },
                                 onConfigurationFailed = failed@{ id, assigned ->
@@ -1304,8 +1312,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                                     viewLocal = draft.local
                                     window.edit(sessionSlot, message)
                                     images.forEach { window.attachImage(sessionSlot, it) }
-                                    window.finishNewChat()
-                                    window.openLink(DeepLink(assigned, id))
+                                    window.finishNewChat(id, assigned)
                                 },
                             )
                         }
@@ -1326,7 +1333,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     localState = localState,
                     notificationDenied = notificationDenied,
                     canGoBack = settingsRoute == SettingsRoute.Connection &&
-                        (localState.online || cloudState.online || cloudState.sessions.isNotEmpty() || sessionId != null),
+                        (localOnlyHome || localState.online || cloudState.online || cloudState.sessions.isNotEmpty() || sessionId != null),
                     onBack = { openSettings(SettingsRoute.Hub) },
                     onImport = {
                         profilePicker.launch(serverProfileImportMimeTypes())
@@ -1907,6 +1914,15 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         newChat = NewChatDraft(local = local, projectKey = projectKey, text = retainedText)
     }
 
+    // A definition can belong to many chats. Leave the home tab and its project
+    // intact until the owner sends, and never replace a newer draft or session.
+    fun openLocalUiaDraft(uiaId: String): Boolean {
+        if (uiaId.isBlank() || newChat != null || sessionId != null) return false
+        openNewChat(local = true, projectKey = null)
+        newChatUia(uiaId)
+        return true
+    }
+
     fun openOperatorCommandDraft(owner: ChatFileOwner, text: String): Boolean {
         if (newChat != null || owner.local || owner.profile == null || owner.device == null) return false
         newChat = NewChatDraft(local = false, text = text, operatorCommandOwner = owner)
@@ -1923,12 +1939,16 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     /** Die Session ist angelegt: der Entwurf geht in der echten Unterhaltung auf. */
-    fun finishNewChat() {
+    fun finishNewChat(id: String, assigned: String?) {
         newChat?.let { clearNewChatFiles(it.draftId) }
         newChat?.takeIf { it.operatorCommandOwner == null }?.let {
             retainNewChatText(it.local, "")
         }
         newChat = null
+        // Unlike a partial deep link, a new chat has an exact project assignment.
+        // Null must also clear any project from the previously visible backend.
+        selectProject(assigned)
+        select(id)
     }
 
     private fun retainNewChatText(local: Boolean, text: String) {

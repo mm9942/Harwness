@@ -73,6 +73,16 @@ impl Checkpoint {
         Ok(checkpoint)
     }
 
+    fn selection_only(bytes: &[u8], profile: ContentDigest, device: ContentDigest) -> bool {
+        let Ok(checkpoint) = Self::decode(bytes, profile, device) else {
+            return false;
+        };
+        // Only the exact format emitted by the local encoder can be replaced
+        // without recovery. In particular, serde also maps a missing field to None.
+        checkpoint.pending.is_none()
+            && serde_json::to_vec(&checkpoint).is_ok_and(|encoded| encoded.as_slice() == bytes)
+    }
+
     fn permits_epoch_reauthorization(&self, instance: &AssistantInstanceRef) -> bool {
         instance.key == self.instance.key
             && instance.coordinator.node == self.instance.coordinator.node
@@ -113,6 +123,25 @@ fn profile_digest(profile: &ServerProfile) -> Result<ContentDigest, MobileError>
 
 #[uniffi::export]
 impl MobileCore {
+    /// Local inspection only. This never opens a visit or authorizes a request.
+    pub fn personal_uia_recovery_is_selection_only(
+        &self,
+        expected_profile: ServerProfile,
+        document: Vec<u8>,
+    ) -> bool {
+        #[cfg(feature = "onion")]
+        {
+            profile_digest(&expected_profile).is_ok_and(|profile| {
+                Checkpoint::selection_only(&document, profile, device_digest(&self.local))
+            })
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected_profile, document);
+            false
+        }
+    }
+
     /// Encode locally reviewed state. The caller must seal it for this
     /// installation before writing it to disk, prior to dispatch if possible.
     pub fn encode_personal_uia_recovery(
@@ -124,7 +153,10 @@ impl MobileCore {
         #[cfg(feature = "onion")]
         {
             let device = device_digest(&self.local);
-            if selection.profile != expected_profile || selection.recovery_device != device {
+            if selection.discovery_link.is_some()
+                || selection.profile != expected_profile
+                || selection.recovery_device != device
+            {
                 return Err(unavailable());
             }
             let pending = pending
@@ -357,6 +389,26 @@ mod tests {
             pending: None,
         };
         let bytes = serde_json::to_vec(&checkpoint)?;
+        assert!(Checkpoint::selection_only(&bytes, profile, device));
+        assert!(!Checkpoint::selection_only(&bytes, device, profile));
+        assert!(!Checkpoint::selection_only(
+            &bytes[..bytes.len() - 1],
+            profile,
+            device
+        ));
+        let mut protected = Checkpoint::decode(&bytes, profile, device)?;
+        protected.pending = Some("opaque-lookup".into());
+        assert!(!Checkpoint::selection_only(
+            &serde_json::to_vec(&protected)?,
+            profile,
+            device
+        ));
+        let missing = std::str::from_utf8(&bytes)?.replace(",\"pending\":null", "");
+        assert!(!Checkpoint::selection_only(
+            missing.as_bytes(),
+            profile,
+            device
+        ));
         let decoded = Checkpoint::decode(&bytes, profile, device)?;
         assert!(decoded.matches(
             &checkpoint.instance,

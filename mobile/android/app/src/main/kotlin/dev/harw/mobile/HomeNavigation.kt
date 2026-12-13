@@ -3,6 +3,12 @@ package dev.harw.mobile
 internal fun WorkspaceState.canStartLocalChatHost(): Boolean =
     local && !hasConnection && !stopping && canSetUp
 
+// A phone without a server can browse its definitions before starting a model.
+// Keep first-run and setup recovery ahead of the normal home screen.
+internal fun localOnlyHomeAvailable(firstRunDone: Boolean, local: WorkspaceState, cloud: WorkspaceState): Boolean =
+    firstRunDone && local.local && local.canSetUp && !local.stopping &&
+        cloud.profile == null && cloud.canSetUp && !cloud.forgetting && cloud.setupError == null
+
 internal enum class HomeAction {
     LocalAssistant,
     PersonalUia,
@@ -43,7 +49,8 @@ internal fun homeShortcuts(
     selectedPersonalUiaName: String? = null,
 ): List<HomeShortcut> = buildList {
     if (viewingLocal) add(HomeShortcut(HomeAction.LocalAssistant, enabled = localAssistant))
-    else add(HomeShortcut(HomeAction.PersonalUia, enabled = true, displayName = selectedPersonalUiaName))
+    // Discovery also lists this phone's definitions, even without an enrolled server.
+    add(HomeShortcut(HomeAction.PersonalUia, enabled = true, displayName = selectedPersonalUiaName))
     add(HomeShortcut(HomeAction.Settings, enabled = true))
     if (viewingLocal) add(HomeShortcut(HomeAction.Library, enabled = privateLibrary))
     else {

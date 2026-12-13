@@ -72,7 +72,17 @@
     <string name="personal_uia_private_cloud">Abrir el chat privado del servidor</string>
     <string name="personal_uia_local_definitions">Definiciones de UIA locales</string>
     <string name="personal_uia_unnamed_local_definition">UIA local sin nombre</string>
-    <string name="personal_uia_import_selection">Elegir referencia de UIA personal</string>
+    <string name="personal_uia_directory_phone">En este dispositivo</string>
+    <string name="personal_uia_directory_server">En el servidor</string>
+    <string name="personal_uia_directory_phone_empty">No hay UIA personales en este dispositivo. Puedes añadir una en Ajustes.</string>
+    <string name="personal_uia_directory_phone_failed">No se pudieron cargar las UIA de este dispositivo.</string>
+    <string name="personal_uia_directory_server_empty">No hay UIA personales compartidas con este dispositivo.</string>
+    <string name="personal_uia_directory_server_failed">No se pudo cargar la lista del servidor. Comprueba la conexión y si la puerta de enlace permite buscar UIA.</string>
+    <string name="personal_uia_directory_available">Disponible</string>
+    <string name="personal_uia_directory_loading">Cargando UIA…</string>
+    <string name="personal_uia_directory_switch">Cambiar de UIA</string>
+    <string name="personal_uia_directory_saved">Gestionar selecciones guardadas</string>
+    <string name="personal_uia_directory_work">Estado de las tareas y referencias de trabajo</string>
     <string name="personal_uia_verify_saved">Verificar el asistente guardado %1$d</string>
     <string name="personal_uia_distinct_saved">%1$s (selección %2$d)</string>
     <string name="personal_uia_remove_selection">Quitar</string>
@@ -100,7 +110,7 @@
     <string name="personal_uia_work_export">Exportar referencia del trabajo</string>
     <string name="personal_uia_work_export_done">Referencia del trabajo guardada.</string>
     <string name="personal_uia_work_export_failed">No se pudo exportar la referencia del trabajo.</string>
-    <string name="personal_uia_requires_onion">Conéctate al perfil Onion guardado para verificar una UIA personal.</string>
+    <string name="personal_uia_requires_onion">Conéctate a tu perfil Onion para ver las UIA del servidor.</string>
     <string name="personal_uia_checking">Verificando la UIA seleccionada…</string>
     <string name="personal_uia_check_failed">No se pudo verificar la UIA seleccionada.</string>
     <string name="personal_uia_presentation_available">Instancia verificada</string>

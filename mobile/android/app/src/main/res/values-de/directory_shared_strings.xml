@@ -72,7 +72,17 @@
     <string name="personal_uia_private_cloud">Privaten Server-Chat öffnen</string>
     <string name="personal_uia_local_definitions">Lokale UIA-Definitionen</string>
     <string name="personal_uia_unnamed_local_definition">Unbenannte lokale UIA</string>
-    <string name="personal_uia_import_selection">Referenz der persönlichen UIA auswählen</string>
+    <string name="personal_uia_directory_phone">Auf diesem Gerät</string>
+    <string name="personal_uia_directory_server">Auf dem Server</string>
+    <string name="personal_uia_directory_phone_empty">Auf diesem Gerät gibt es noch keine persönliche UIA. Du kannst sie in den Einstellungen anlegen.</string>
+    <string name="personal_uia_directory_phone_failed">Die UIAs auf diesem Gerät konnten nicht geladen werden.</string>
+    <string name="personal_uia_directory_server_empty">Für dieses Gerät ist keine persönliche UIA freigegeben.</string>
+    <string name="personal_uia_directory_server_failed">Die Serverliste konnte nicht geladen werden. Prüfe die Verbindung und ob das Gateway die UIA-Suche unterstützt.</string>
+    <string name="personal_uia_directory_available">Verfügbar</string>
+    <string name="personal_uia_directory_loading">UIAs werden geladen…</string>
+    <string name="personal_uia_directory_switch">UIA wechseln</string>
+    <string name="personal_uia_directory_saved">Gespeicherte Auswahlen verwalten</string>
+    <string name="personal_uia_directory_work">Jobstatus und Arbeitsreferenzen</string>
     <string name="personal_uia_verify_saved">Gespeicherten Assistenten %1$d prüfen</string>
     <string name="personal_uia_distinct_saved">%1$s (Auswahl %2$d)</string>
     <string name="personal_uia_remove_selection">Entfernen</string>
@@ -100,7 +110,7 @@
     <string name="personal_uia_work_export">Arbeitsreferenz exportieren</string>
     <string name="personal_uia_work_export_done">Arbeitsreferenz gespeichert.</string>
     <string name="personal_uia_work_export_failed">Die Arbeitsreferenz konnte nicht exportiert werden.</string>
-    <string name="personal_uia_requires_onion">Verbinde dich mit dem hinterlegten Onion-Profil, um eine persönliche UIA zu prüfen.</string>
+    <string name="personal_uia_requires_onion">Verbinde dich mit deinem Onion-Profil, um die UIAs auf dem Server zu sehen.</string>
     <string name="personal_uia_checking">Ausgewählte UIA wird geprüft…</string>
     <string name="personal_uia_check_failed">Die ausgewählte UIA konnte nicht bestätigt werden.</string>
     <string name="personal_uia_presentation_available">Instanz verifiziert</string>

@@ -1,5 +1,7 @@
 //! One bounded, read-only directory visit. No cursor crosses the native boundary.
 
+use std::sync::Weak;
+
 use harw_protocol::uia::{
     AssistantCapability, AssistantPresentationSnapshot, CoordinatorRef, DiscoveryCursor,
     DiscoveryLimit, DiscoveryPage, DiscoveryRequest,
@@ -7,8 +9,8 @@ use harw_protocol::uia::{
 use harw_types::ContentDigest;
 
 use super::{
-    Arc, Duration, MobileCore, MobileError, MobilePersonalUiaChoice, MobilePersonalUiaSelection,
-    NonZeroU64, PersonalUiaLane, ServerProfile, recovery, unavailable,
+    Arc, Duration, Link, MobileCore, MobileError, MobilePersonalUiaChoice,
+    MobilePersonalUiaSelection, NonZeroU64, PersonalUiaLane, ServerProfile, recovery, unavailable,
 };
 
 // The gateway mounts at most eight personal instances per profile.
@@ -67,6 +69,7 @@ pub(super) async fn read(
                     &reader.profile.profile,
                     scope.binding_digest(),
                     recovery::device_digest(&reader.local),
+                    Arc::downgrade(&reader.link),
                 ))
             },
         )
@@ -105,6 +108,7 @@ impl Pages {
                 || key.scope.issuer != coordinator.node
                 || key.scope.issuer_key_fingerprint != coordinator.key_fingerprint
                 || row.capabilities.as_slice() != [AssistantCapability::Discover]
+                || row.description.is_some()
                 || row.unread_count.is_some()
                 || row.avatar.is_some()
                 || self.rows.iter().any(|prior| {
@@ -127,6 +131,7 @@ impl Pages {
         profile: &ServerProfile,
         recovery_source: ContentDigest,
         recovery_device: ContentDigest,
+        link: Weak<Link>,
     ) -> Vec<MobilePersonalUiaChoice> {
         self.rows
             .into_iter()
@@ -141,6 +146,7 @@ impl Pages {
                     definition: row.definition,
                     recovery_source,
                     recovery_device,
+                    discovery_link: Some(link.clone()),
                 }),
             })
             .collect()
@@ -225,7 +231,7 @@ mod tests {
         let profile = profile()?;
         let source = ContentDigest::of(b"source");
         let device = ContentDigest::of(b"device");
-        let choices = pages.choices(&profile, source, device);
+        let choices = pages.choices(&profile, source, device, Weak::new());
         let [a, b] = choices.as_slice() else {
             return Err("expected two choices".into());
         };
@@ -255,7 +261,7 @@ mod tests {
                 .is_err()
         );
         assert!(pages.push(&pin, &request, page("first", None)?).is_err());
-        for mutation in 0..5 {
+        for mutation in 0..6 {
             let mut changed = page("third", None)?;
             let row = &mut changed.entries[0];
             match mutation {
@@ -266,10 +272,36 @@ mod tests {
                 }
                 2 => row.instance.coordinator.key_fingerprint = [2; 32],
                 3 => row.instance.key.scope.issuer_key_fingerprint = [2; 32],
-                _ => row.capabilities.push(AssistantCapability::ReadConversation),
+                4 => row.capabilities.push(AssistantCapability::ReadConversation),
+                _ => row.description = Some("unrequested".into()),
             }
             assert!(pages.push(&pin, &request, changed).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_digest_ids_and_cursors_survive_distinct_pages() -> TestResult {
+        let first = ContentDigest::of(b"instance-a").to_string();
+        let second = ContentDigest::of(b"instance-b").to_string();
+        let cursor = ContentDigest::of(b"visible membership").to_string();
+        let pin = snapshot(&first)?.instance.coordinator;
+        let mut pages = Pages::default();
+        let mut request = DiscoveryRequest::default();
+        request.cursor = pages.push(&pin, &request, page(&first, Some(&cursor))?)?;
+        assert_eq!(
+            request.cursor.as_ref().map(DiscoveryCursor::as_str),
+            Some(cursor.as_str())
+        );
+        assert!(pages.push(&pin, &request, page(&second, None)?).is_none());
+        let choices = pages.choices(
+            &profile()?,
+            ContentDigest::of(b"source"),
+            ContentDigest::of(b"device"),
+            Weak::new(),
+        );
+        assert_eq!(choices[0].instance_id, first);
+        assert_eq!(choices[1].instance_id, second);
         Ok(())
     }
 
@@ -303,6 +335,26 @@ mod tests {
             Err(MobileError::Disconnected)
         ));
         let row = snapshot("alpha")?;
+        let listing = Pages {
+            rows: vec![row.clone()],
+            ..Pages::default()
+        };
+        let choices = listing.choices(
+            &active,
+            ContentDigest::of(b"source"),
+            recovery::device_digest(&core.local),
+            Weak::new(),
+        );
+        let choice = &choices[0].selection;
+        assert!(
+            core.encode_personal_uia_recovery(active.clone(), Arc::clone(choice), None)
+                .is_err()
+        );
+        assert!(matches!(
+            core.reopen_personal_uia_visit(active.clone(), Arc::clone(choice))
+                .await,
+            Err(MobileError::Denied { .. })
+        ));
         let mut other = active.clone();
         other.label = "another-profile".into();
         for (profile, device) in [
@@ -313,10 +365,14 @@ mod tests {
                 rows: vec![row.clone()],
                 ..Pages::default()
             };
-            let selected = pages.choices(&active, ContentDigest::of(b"source"), device);
+            let selected =
+                pages.choices(&active, ContentDigest::of(b"source"), device, Weak::new());
             assert!(matches!(
-                core.reopen_personal_uia_visit(profile, Arc::clone(&selected[0].selection))
-                    .await,
+                core.open_discovered_personal_uia_visit(
+                    profile,
+                    Arc::clone(&selected[0].selection)
+                )
+                .await,
                 Err(MobileError::Denied { .. })
             ));
         }

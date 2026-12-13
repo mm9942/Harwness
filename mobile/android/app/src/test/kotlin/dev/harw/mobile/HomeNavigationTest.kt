@@ -1,11 +1,13 @@
 package dev.harw.mobile
 
+import androidx.lifecycle.SavedStateHandle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.ConnectionPhase
+import uniffi.harw_mobile_ffi.ServerProfile
 import uniffi.harw_mobile_ffi.UiaProfile
 
 class HomeNavigationTest {
@@ -34,7 +36,7 @@ class HomeNavigationTest {
     @Test
     fun homeShortcutsAreOrderedFromTopToBottom() {
         assertEquals(
-            listOf(HomeAction.LocalAssistant, HomeAction.Settings, HomeAction.Library, HomeAction.NewSession),
+            listOf(HomeAction.LocalAssistant, HomeAction.PersonalUia, HomeAction.Settings, HomeAction.Library, HomeAction.NewSession),
             homeShortcuts(online = true, canCreate = true, creating = false).map { it.action },
         )
     }
@@ -76,12 +78,15 @@ class HomeNavigationTest {
     }
 
     @Test
-    fun localShortcutUsesThePrivateRoomAndCloudShortcutUsesThePersonalUiaRoute() {
+    fun discoveryWorksOnEitherTabWithoutPrivateRoomOrChatCreationAccess() {
         for (online in listOf(false, true)) {
-            val local = homeShortcuts(online, false, false).first()
-            assertEquals(HomeShortcut(HomeAction.LocalAssistant, enabled = false), local)
-            val cloud = homeShortcuts(online, false, false, viewingLocal = false).first()
-            assertEquals(HomeShortcut(HomeAction.PersonalUia, enabled = true), cloud)
+            val local = homeShortcuts(online, false, false)
+            assertEquals(HomeShortcut(HomeAction.LocalAssistant, enabled = false), local.first())
+            val cloud = homeShortcuts(online, false, false, viewingLocal = false)
+            assertFalse(cloud.any { it.action == HomeAction.LocalAssistant })
+            for (shortcuts in listOf(local, cloud)) {
+                assertTrue(shortcuts.single { it.action == HomeAction.PersonalUia }.enabled)
+            }
         }
         assertNull(settingsParent(SettingsRoute.PersonalUia))
     }
@@ -104,6 +109,74 @@ class HomeNavigationTest {
         val local = homeShortcuts(true, true, false, localAssistant = true, selectedPersonalUiaName = "Ari")
         assertEquals("Ari", cloud.single { it.action == HomeAction.PersonalUia }.displayName)
         assertNull(local.single { it.action == HomeAction.LocalAssistant }.displayName)
+        assertEquals("Ari", local.single { it.action == HomeAction.PersonalUia }.displayName)
+    }
+
+    @Test
+    fun unpairedPhoneCanBrowseDefinitionsBeforeStartingAHostAfterOnboarding() {
+        val local = WorkspaceState(local = true, setupPending = false)
+        val cloud = WorkspaceState(setupPending = false)
+        val profile = ServerProfile(version = 1u, label = "Gateway", serverNodeId = "owner", serverPublicKeyHex = "pin")
+        assertTrue(localOnlyHomeAvailable(true, local, cloud))
+        assertFalse(localOnlyHomeAvailable(true, local, cloud.copy(profile = profile)))
+        assertFalse(localOnlyHomeAvailable(false, local, cloud))
+        assertFalse(localOnlyHomeAvailable(true, local, cloud.copy(setupPending = true)))
+        assertFalse(localOnlyHomeAvailable(true, local, cloud.copy(forgetRequired = true)))
+        assertFalse(localOnlyHomeAvailable(true, local, cloud.copy(setupError = "recovery")))
+        assertFalse(localOnlyHomeAvailable(true, local, cloud.copy(cleanupError = "cleanup")))
+    }
+
+    @Test
+    fun localDefinitionFromCloudOpensOnlyAnUnsentLocalDraft() {
+        val window = HarwWindowModel(SavedStateHandle())
+        window.selectProject("cloud-project")
+        window.openNewChat(local = false, projectKey = "cloud-project")
+        window.newChatEdit("Cloud draft")
+        window.closeNewChat()
+
+        assertTrue(window.openLocalUiaDraft("local-definition"))
+        val draft = checkNotNull(window.newChat)
+        assertTrue(draft.local)
+        assertEquals("local-definition", draft.uiaId)
+        assertEquals("", draft.text)
+        assertNull(draft.projectKey)
+        assertNull(window.sessionId)
+        assertEquals("cloud-project", window.projectKey)
+        window.closeNewChat()
+        assertEquals("cloud-project", window.projectKey)
+        window.openNewChat(local = false, projectKey = window.projectKey)
+        assertEquals("Cloud draft", window.newChat?.text)
+        assertNull(window.newChat?.uiaId)
+    }
+
+    @Test
+    fun staleLocalChoiceCannotReplaceADraftOrAnOpenedChat() {
+        val window = HarwWindowModel(SavedStateHandle())
+        assertFalse(window.openLocalUiaDraft(" "))
+        assertNull(window.newChat)
+        window.selectProject("cloud-project")
+        assertTrue(window.openLocalUiaDraft("first"))
+        window.newChatEdit("Local draft")
+        val edited = window.newChat
+        assertFalse(window.openLocalUiaDraft("second"))
+        assertEquals(edited, window.newChat)
+        window.finishNewChat("local-chat", assigned = null)
+        assertNull(window.projectKey)
+        assertFalse(window.openLocalUiaDraft("second"))
+        assertEquals("local-chat", window.sessionId)
+        assertNull(window.newChat)
+    }
+
+    @Test
+    fun switchingTheDraftToCloudDropsTheLocalDefinition() {
+        val window = HarwWindowModel(SavedStateHandle())
+        assertTrue(window.openLocalUiaDraft("local-definition"))
+        window.newChatBackend(local = false)
+        val cloud = checkNotNull(window.newChat)
+        assertFalse(cloud.local)
+        assertNull(cloud.uiaId)
+        window.finishNewChat("cloud-chat", assigned = "chosen-project")
+        assertEquals("chosen-project", window.projectKey)
     }
 
     @Test

@@ -251,6 +251,10 @@ pub struct MobilePersonalUiaSelection {
     recovery_source: harw_types::ContentDigest,
     #[cfg(feature = "onion")]
     recovery_device: harw_types::ContentDigest,
+    // Picker rows belong to one primary connection. Only an independently
+    // reopened visit may produce a durable selection.
+    #[cfg(feature = "onion")]
+    discovery_link: Option<std::sync::Weak<Link>>,
 }
 
 #[uniffi::export]
@@ -419,6 +423,40 @@ impl MobileCore {
         #[cfg(not(feature = "onion"))]
         {
             let _ = expected_profile;
+            Err(unavailable())
+        }
+    }
+
+    /// Verify a directory choice on the same live link. A new coordinator
+    /// or configuration requires a fresh list and a new explicit choice.
+    pub async fn open_discovered_personal_uia_visit(
+        &self,
+        expected_profile: ServerProfile,
+        selection: Arc<MobilePersonalUiaSelection>,
+    ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            if expected_profile != selection.profile
+                || recovery::device_digest(&self.local) != selection.recovery_device
+            {
+                return Err(unavailable());
+            }
+            let source = selection.discovery_link.as_ref().ok_or_else(unavailable)?;
+            let reader = self.personal_uia_reader(expected_profile, selection.expected.clone())?;
+            if !source.ptr_eq(&Arc::downgrade(&reader.link)) {
+                return Err(MobileError::Disconnected);
+            }
+            let visit =
+                Self::read_personal_uia_visit(reader, PersonalUiaLane::Conversation).await?;
+            let current = visit.selection().ok_or(MobileError::Disconnected)?;
+            if !current.same_reference(selection) {
+                return Err(unavailable());
+            }
+            Ok(visit)
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected_profile, selection);
             Err(unavailable())
         }
     }
@@ -635,7 +673,8 @@ impl MobileCore {
         selection: Arc<MobilePersonalUiaSelection>,
         lane: PersonalUiaLane,
     ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
-        if expected_profile != selection.profile
+        if selection.discovery_link.is_some()
+            || expected_profile != selection.profile
             || recovery::device_digest(&self.local) != selection.recovery_device
         {
             return Err(unavailable());
@@ -671,6 +710,13 @@ impl MobileCore {
         lane: PersonalUiaLane,
     ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
         let reader = self.personal_uia_reader(expected_profile, expected)?;
+        Self::read_personal_uia_visit(reader, lane).await
+    }
+
+    async fn read_personal_uia_visit(
+        reader: Arc<PersonalUiaReader>,
+        lane: PersonalUiaLane,
+    ) -> Result<Arc<MobilePersonalUiaVisit>, MobileError> {
         let (snapshot, recovery_scope) = reader
             .run_on(lane, Duration::from_secs(45), |reader, deadline, cancellation| async move {
                 let connection = reader.carrier(reader.shared.dialer.connect_assistant_presentation(
@@ -791,6 +837,7 @@ impl MobilePersonalUiaVisit {
                 definition: self.definition.clone(),
                 recovery_source: self.recovery_scope.binding_digest(),
                 recovery_device: recovery::device_digest(&self.reader.local),
+                discovery_link: None,
             }));
         }
         None
@@ -1292,6 +1339,7 @@ mod tests {
             },
             recovery_source: harw_types::ContentDigest::of(b"source"),
             recovery_device: harw_types::ContentDigest::of(b"device"),
+            discovery_link: None,
         };
         let selection = |expected: AssistantInstanceRef, config_revision| {
             Arc::new(MobilePersonalUiaSelection {
@@ -1301,6 +1349,7 @@ mod tests {
                 definition: saved.definition.clone(),
                 recovery_source: saved.recovery_source,
                 recovery_device: saved.recovery_device,
+                discovery_link: None,
             })
         };
 

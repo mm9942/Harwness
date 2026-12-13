@@ -47,6 +47,7 @@ class PersonalUiaSourceTest {
         assertNull(personalUiaSource(online.copy(activeRoute = ConnectionRoute.DIRECT)))
         assertNull(personalUiaSource(online.copy(phase = ConnectionPhase.REVOKED)))
         assertNull(personalUiaSource(online.copy(forgetting = true)))
+        assertNull(personalUiaSource(online.copy(stopping = true)))
         assertNull(personalUiaSource(online.copy(local = true)))
     }
 
@@ -112,14 +113,14 @@ class PersonalUiaSourceTest {
     }
 
     @Test
-    fun selectionImportPreservesBytesAndRefusesEmptyOrOversizeDocuments() {
+    fun activityReferenceImportPreservesBytesAndRefusesEmptyOrOversizeDocuments() {
         val selected = ByteArray(4096) { it.toByte() }
-        assertArrayEquals(selected, readPersonalUiaSelection(ByteArrayInputStream(selected)))
+        assertArrayEquals(selected, readPersonalUiaActivityReference(ByteArrayInputStream(selected)))
         assertThrows(IllegalArgumentException::class.java) {
-            readPersonalUiaSelection(ByteArrayInputStream(byteArrayOf()))
+            readPersonalUiaActivityReference(ByteArrayInputStream(byteArrayOf()))
         }
         assertThrows(IllegalArgumentException::class.java) {
-            readPersonalUiaSelection(ByteArrayInputStream(ByteArray(4097)))
+            readPersonalUiaActivityReference(ByteArrayInputStream(ByteArray(4097)))
         }
     }
 }

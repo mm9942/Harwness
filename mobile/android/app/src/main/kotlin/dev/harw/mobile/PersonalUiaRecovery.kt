@@ -6,6 +6,8 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -86,26 +88,59 @@ internal class PersonalUiaRecoveryStore(private val store: PersonalUiaRecoveryDi
         withContext(Dispatchers.IO) {
             storage.withLock {
                 if (ticket != current() || store.hasPendingReset()) return@withLock null
-                val bytes = store.readPersonalUiaRecovery() ?: return@withLock null
-                try { PersonalUiaRecoveryEnvelope.decode(bytes, owner) } finally { bytes.fill(0) }
+                readLocked(owner)
             }
         }
     }
+
+    private fun readLocked(owner: PersonalUiaRecoveryOwner): ByteArray? {
+        val bytes = store.readPersonalUiaRecovery() ?: return null
+        return try { PersonalUiaRecoveryEnvelope.decode(bytes, owner) } finally { bytes.fill(0) }
+    }
+
+    private fun selectionOnlyLocked(owner: PersonalUiaRecoveryOwner, inspect: (ByteArray) -> Boolean): Boolean {
+        val native = readLocked(owner) ?: return false
+        return try { inspect(native) } finally { native.fill(0) }
+    }
+
+    /** A hint for the picker. The actual write checks the current record again. */
+    suspend fun canReplaceUnopened(
+        owner: PersonalUiaRecoveryOwner,
+        ticket: Long,
+        inspect: (ByteArray) -> Boolean,
+    ): Boolean = runOrNull {
+        withContext(Dispatchers.IO) {
+            storage.withLock {
+                ticket == current() && !store.hasPendingReset() &&
+                    (!store.hasPersonalUiaRecovery() || selectionOnlyLocked(owner, inspect)) &&
+                    ticket == current()
+            }
+        }
+    } == true
 
     suspend fun replace(
         owner: PersonalUiaRecoveryOwner,
         native: ByteArray?,
         ticket: Long,
-        requireEmpty: Boolean = false,
+        protectUnopened: Boolean = false,
         preserveOnFailure: Boolean = false,
+        selectionOnly: ((ByteArray) -> Boolean)? = null,
     ): PersonalUiaRecoveryWrite {
         try {
             return runOrNull {
                 withContext(Dispatchers.IO) {
                     storage.withLock {
-                        if (ticket != current() || store.hasPendingReset() ||
-                            requireEmpty && store.hasPersonalUiaRecovery()
-                        ) return@withLock PersonalUiaRecoveryWrite.Unchanged
+                        if (ticket != current() || store.hasPendingReset()) {
+                            return@withLock PersonalUiaRecoveryWrite.Unchanged
+                        }
+                        val replacing = protectUnopened && store.hasPersonalUiaRecovery()
+                        if (replacing) {
+                            if (native == null || selectionOnly == null || !selectionOnlyLocked(owner, selectionOnly)) {
+                                return@withLock PersonalUiaRecoveryWrite.Unchanged
+                            }
+                            currentCoroutineContext().ensureActive()
+                            if (ticket != current()) return@withLock PersonalUiaRecoveryWrite.Unchanged
+                        }
                         if (native == null) {
                             store.clearPersonalUiaRecovery()
                             return@withLock PersonalUiaRecoveryWrite.Volatile
@@ -114,10 +149,12 @@ internal class PersonalUiaRecoveryStore(private val store: PersonalUiaRecoveryDi
                             val bytes = PersonalUiaRecoveryEnvelope.encode(owner, native)
                             try { store.writePersonalUiaRecovery(bytes) } finally { bytes.fill(0) }
                             PersonalUiaRecoveryWrite.Recorded
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
                         } catch (_: Exception) {
                             // Resealing a pending receipt must preserve the previous
                             // encrypted lookup if the replacement cannot be committed.
-                            if (preserveOnFailure) return@withLock PersonalUiaRecoveryWrite.Unchanged
+                            if (replacing || preserveOnFailure) return@withLock PersonalUiaRecoveryWrite.Unchanged
                             store.clearPersonalUiaRecovery()
                             PersonalUiaRecoveryWrite.Volatile
                         }

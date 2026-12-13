@@ -65,7 +65,7 @@ class PersonalUiaRecoveryTest {
     }
 
     @Test
-    fun coldImportCannotReplaceAnUnopenedRecoveryRecord() = runBlocking {
+    fun coldWriteWithoutInspectionCannotReplaceAnUnopenedRecoveryRecord() = runBlocking {
         val disk = MemoryDisk()
         val firstProcess = PersonalUiaRecoveryStore(disk, Mutex())
         val previous = byteArrayOf(5, 6)
@@ -73,11 +73,86 @@ class PersonalUiaRecoveryTest {
         val restarted = PersonalUiaRecoveryStore(disk, Mutex())
         val incoming = byteArrayOf(9)
         val attempt = restarted.next()
-        assertEquals(PersonalUiaRecoveryWrite.Unchanged, restarted.replace(owner, incoming, attempt, requireEmpty = true))
+        assertEquals(PersonalUiaRecoveryWrite.Unchanged, restarted.replace(owner, incoming, attempt, protectUnopened = true))
         assertArrayEquals(byteArrayOf(0), incoming)
         assertArrayEquals(previous, restarted.read(owner, attempt))
         assertTrue(restarted.clear(restarted.next()))
-        assertEquals(PersonalUiaRecoveryWrite.Recorded, restarted.replace(owner, byteArrayOf(9), restarted.next(), requireEmpty = true))
+        assertEquals(PersonalUiaRecoveryWrite.Recorded, restarted.replace(owner, byteArrayOf(9), restarted.next(), protectUnopened = true))
+    }
+
+    @Test
+    fun coldPickerCanReplaceAnOwnedSelectionWithoutOpeningIt() = runBlocking {
+        val disk = MemoryDisk()
+        val original = byteArrayOf(3, 5)
+        disk.writePersonalUiaRecovery(PersonalUiaRecoveryEnvelope.encode(owner, original))
+        val restarted = PersonalUiaRecoveryStore(disk, Mutex())
+        var inspected: ByteArray? = null
+        val inspect: (ByteArray) -> Boolean = {
+            inspected = it
+            it.contentEquals(original)
+        }
+        assertTrue(restarted.canReplaceUnopened(owner, restarted.current(), inspect))
+        assertArrayEquals(ByteArray(2), inspected)
+        val ticket = restarted.next()
+        val incoming = byteArrayOf(9)
+        assertEquals(
+            PersonalUiaRecoveryWrite.Recorded,
+            restarted.replace(owner, incoming, ticket, protectUnopened = true, selectionOnly = inspect),
+        )
+        assertArrayEquals(ByteArray(2), inspected)
+        assertArrayEquals(ByteArray(1), incoming)
+        assertArrayEquals(byteArrayOf(9), restarted.read(owner, ticket))
+    }
+
+    @Test
+    fun pendingOrUnreadableRecoveryArrivingAfterPickerApprovalIsNeverOverwritten() = runBlocking {
+        val disk = MemoryDisk()
+        val store = PersonalUiaRecoveryStore(disk, Mutex())
+        val original = byteArrayOf(1)
+        val inspect: (ByteArray) -> Boolean = { bytes ->
+            check(bytes.first() != 3.toByte())
+            bytes.contentEquals(original)
+        }
+        val protectedRecords = listOf(
+            PersonalUiaRecoveryEnvelope.encode(owner, byteArrayOf(2)),
+            PersonalUiaRecoveryEnvelope.encode(owner, byteArrayOf(3)),
+            PersonalUiaRecoveryEnvelope.encode(owner.copy(device = "other"), original),
+            byteArrayOf(1),
+        )
+        for (record in protectedRecords) {
+            disk.writePersonalUiaRecovery(PersonalUiaRecoveryEnvelope.encode(owner, original))
+            assertTrue(store.canReplaceUnopened(owner, store.current(), inspect))
+            disk.writePersonalUiaRecovery(record)
+            assertFalse(store.canReplaceUnopened(owner, store.current(), inspect))
+            val incoming = byteArrayOf(4)
+            assertEquals(
+                PersonalUiaRecoveryWrite.Unchanged,
+                store.replace(owner, incoming, store.next(), protectUnopened = true, selectionOnly = inspect),
+            )
+            assertArrayEquals(ByteArray(1), incoming)
+            assertArrayEquals(record, disk.readPersonalUiaRecovery())
+        }
+    }
+
+    @Test
+    fun staleTicketOrFailedSaveLeavesTheColdSelectionIntact() = runBlocking {
+        val disk = MemoryDisk()
+        val store = PersonalUiaRecoveryStore(disk, Mutex())
+        val original = PersonalUiaRecoveryEnvelope.encode(owner, byteArrayOf(1))
+        disk.writePersonalUiaRecovery(original)
+        suspend fun replace(bytes: ByteArray?, inspect: (ByteArray) -> Boolean) =
+            store.replace(owner, bytes, store.next(), protectUnopened = true, selectionOnly = inspect)
+        val stale = replace(byteArrayOf(2)) {
+            store.next()
+            true
+        }
+        assertEquals(PersonalUiaRecoveryWrite.Unchanged, stale)
+        assertArrayEquals(original, disk.readPersonalUiaRecovery())
+        assertEquals(PersonalUiaRecoveryWrite.Unchanged, replace(null) { true })
+        assertArrayEquals(original, disk.readPersonalUiaRecovery())
+        disk.failWrite = true
+        assertEquals(PersonalUiaRecoveryWrite.Unchanged, replace(byteArrayOf(2)) { true })
+        assertArrayEquals(original, disk.readPersonalUiaRecovery())
     }
 
     @Test

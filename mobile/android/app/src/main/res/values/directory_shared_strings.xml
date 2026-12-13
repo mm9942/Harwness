@@ -72,7 +72,17 @@
     <string name="personal_uia_private_cloud">Open server private chat</string>
     <string name="personal_uia_local_definitions">Local UIA definitions</string>
     <string name="personal_uia_unnamed_local_definition">Unnamed local UIA</string>
-    <string name="personal_uia_import_selection">Choose personal UIA reference</string>
+    <string name="personal_uia_directory_phone">On this device</string>
+    <string name="personal_uia_directory_server">On the server</string>
+    <string name="personal_uia_directory_phone_empty">No personal UIAs on this device. Add one in Settings.</string>
+    <string name="personal_uia_directory_phone_failed">Could not load the UIAs on this device.</string>
+    <string name="personal_uia_directory_server_empty">No personal UIAs are shared with this device.</string>
+    <string name="personal_uia_directory_server_failed">Could not load the server list. Check the connection and whether the gateway supports UIA discovery.</string>
+    <string name="personal_uia_directory_available">Available</string>
+    <string name="personal_uia_directory_loading">Loading UIAs…</string>
+    <string name="personal_uia_directory_switch">Switch UIA</string>
+    <string name="personal_uia_directory_saved">Manage saved selections</string>
+    <string name="personal_uia_directory_work">Job status and work references</string>
     <string name="personal_uia_verify_saved">Verify saved assistant %1$d</string>
     <string name="personal_uia_distinct_saved">%1$s (selection %2$d)</string>
     <string name="personal_uia_remove_selection">Remove</string>
@@ -100,7 +110,7 @@
     <string name="personal_uia_work_export">Export work reference</string>
     <string name="personal_uia_work_export_done">Work reference saved.</string>
     <string name="personal_uia_work_export_failed">The work reference could not be exported.</string>
-    <string name="personal_uia_requires_onion">Connect to the pinned Onion profile to check a personal UIA.</string>
+    <string name="personal_uia_requires_onion">Connect to your Onion profile to see the UIAs on the server.</string>
     <string name="personal_uia_checking">Checking the selected UIA…</string>
     <string name="personal_uia_check_failed">The selected UIA could not be verified.</string>
     <string name="personal_uia_presentation_available">Instance verified</string>
