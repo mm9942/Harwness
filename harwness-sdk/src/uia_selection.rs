@@ -35,6 +35,10 @@ pub struct PersonalUiaSelection {
     presentation: Option<AssistantPresentationSnapshot>,
     #[cfg(feature = "onion")]
     receipts: crate::assistant_submit_receipt::AssistantReceiptSelection,
+    // Only a verified handover at the same configuration preserves this
+    // identity. Submit receipts still belong to their original epoch.
+    #[cfg(feature = "onion")]
+    activity: std::sync::Arc<()>,
     last_request: u64,
     pending: Option<u64>,
 }
@@ -49,7 +53,7 @@ impl PersonalUiaSelection {
         presentation: AssistantPresentationSnapshot,
     ) -> Result<(), UiaProtocolError> {
         presentation.validate()?;
-        self.update_receipt_selection(&presentation);
+        self.update_bindings(&presentation, false);
         self.presentation = Some(presentation);
         self.pending = None;
         Ok(())
@@ -150,7 +154,7 @@ impl PersonalUiaSelection {
         {
             return Ok(PersonalUiaUpdate::ConflictingRevision);
         }
-        self.update_receipt_selection(&next);
+        self.update_bindings(&next, require_new_epoch);
         self.presentation = Some(next);
         Ok(PersonalUiaUpdate::Applied)
     }
@@ -160,20 +164,33 @@ impl PersonalUiaSelection {
         #[cfg(feature = "onion")]
         {
             self.receipts = Default::default();
+            self.activity = Default::default();
         }
         self.presentation = None;
         self.pending = None;
     }
 
-    fn update_receipt_selection(&mut self, next: &AssistantPresentationSnapshot) {
+    fn update_bindings(&mut self, next: &AssistantPresentationSnapshot, reauthorized: bool) {
         #[cfg(feature = "onion")]
-        if self.presentation.as_ref().is_none_or(|current| {
-            current.instance != next.instance || current.config_revision != next.config_revision
-        }) {
-            self.receipts = Default::default();
+        {
+            let same_revision = self
+                .presentation()
+                .is_some_and(|view| view.config_revision == next.config_revision);
+            let same_instance = self.selected_ref() == Some(&next.instance);
+            if !same_revision || !same_instance {
+                self.receipts = Default::default();
+            }
+            if !same_revision || (!same_instance && !reauthorized) {
+                self.activity = Default::default();
+            }
         }
         #[cfg(not(feature = "onion"))]
-        let _ = next;
+        let _ = (next, reauthorized);
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn activity_generation(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.activity)
     }
 
     #[cfg(feature = "onion")]

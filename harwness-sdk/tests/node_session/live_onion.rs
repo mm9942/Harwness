@@ -6,14 +6,17 @@ use std::time::Duration;
 
 use super::{TestResult, consumer, fixture};
 
-/// A disposable publisher routes two services to two independent node fixtures.
+#[path = "assistant_recovery.rs"]
+mod assistant_recovery;
+
+/// A disposable publisher routes each service to its own node fixture.
 struct Publisher {
     child: Child,
     root: tempfile::TempDir,
 }
 
 impl Publisher {
-    fn launch(addresses: [SocketAddr; 2]) -> TestResult<Self> {
+    fn launch<const N: usize>(addresses: [SocketAddr; N]) -> TestResult<Self> {
         let root = tempfile::tempdir()?;
         let mut tor = Command::new("tor");
         tor.args([

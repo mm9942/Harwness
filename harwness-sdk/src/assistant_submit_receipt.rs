@@ -89,7 +89,10 @@ pub(crate) struct AssistantReceiptSelection {
 }
 
 impl AssistantReceiptSelection {
-    fn track(&self, remote: RemoteReceipt) -> Result<AssistantSubmitReceipt, AssistantSubmissionError> {
+    pub(crate) fn track(
+        &self,
+        remote: RemoteReceipt,
+    ) -> Result<AssistantSubmitReceipt, AssistantSubmissionError> {
         let mut handles = self.handles.lock().map_err(|_| AssistantSubmissionError::Unavailable)?;
         handles.retain(|handle| handle.strong_count() > 0);
         let receipt = Arc::new(SelectionReceipt {

@@ -313,6 +313,30 @@ pub(super) struct Fixture {
     task: JoinHandle<()>,
 }
 
+pub(super) fn authenticated_server(
+    name: &str,
+    seed: u8,
+) -> TestResult<(NodeTransportServer, Vec<u8>)> {
+    let server_key = key_pair(seed)?;
+    let public_key = server_key.public_key().as_ref().to_vec();
+    let local = LocalNode::new(
+        NodeIdentity {
+            node_id: NodeId::try_from_str(name)?,
+            public_key: public_key.clone(),
+            key_ref: format!("fixture/{name}"),
+        },
+        Arc::new(TranscriptWrappedSigner::new(FixtureSigner(server_key))),
+    );
+    let mut pins = PinnedPeers::new();
+    pins.pin(NodeId::try_from_str(CLIENT_ID)?, client_key(1)?)?;
+    let server = NodeTransportServer::new(
+        local,
+        Arc::new(TranscriptWrappedVerifier::new(pins)),
+        ServerOptions::default(),
+    )?;
+    Ok((server, public_key))
+}
+
 impl Fixture {
     pub(super) async fn start(
         name: &'static str,
@@ -332,23 +356,7 @@ impl Fixture {
         create_fault: CreateFault,
         turn_fault: Option<TurnFault>,
     ) -> TestResult<Self> {
-        let server_key = key_pair(seed)?;
-        let public_key = server_key.public_key().as_ref().to_vec();
-        let local = LocalNode::new(
-            NodeIdentity {
-                node_id: NodeId::try_from_str(name)?,
-                public_key: public_key.clone(),
-                key_ref: format!("fixture/{name}"),
-            },
-            Arc::new(TranscriptWrappedSigner::new(FixtureSigner(server_key))),
-        );
-        let mut pins = PinnedPeers::new();
-        pins.pin(NodeId::try_from_str(CLIENT_ID)?, client_key(1)?)?;
-        let server = NodeTransportServer::new(
-            local,
-            Arc::new(TranscriptWrappedVerifier::new(pins)),
-            ServerOptions::default(),
-        )?;
+        let (server, public_key) = authenticated_server(name, seed)?;
         let tcp = TcpListener::bind("127.0.0.1:0").await?;
         let addr = tcp.local_addr()?;
         let attachments = Arc::new(AtomicUsize::new(0));

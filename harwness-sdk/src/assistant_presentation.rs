@@ -247,11 +247,7 @@ impl AssistantPresentationClient {
                         .map_err(RemoteConnectError::from_remote)?
                 }
             };
-            if channel.coordinator_epoch() != request.instance.coordinator.epoch.get() {
-                return Err(SdkError::RemoteCall(
-                    RemoteCallErrorKind::AssistantCoordinatorChanged,
-                ));
-            }
+            reference.check_epoch(channel.coordinator_epoch())?;
             channel
                 .job_status(request, &cancellation)
                 .await
@@ -261,17 +257,33 @@ impl AssistantPresentationClient {
         match reply {
             Ok(reply) => reference.observe(reply),
             Err(error) => {
-                if loses_selection(&error)
-                    || matches!(
-                        &error,
-                        SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged)
-                    )
-                {
+                if loses_selection(&error) {
                     reference.retire();
                 }
                 Err(error)
             }
         }
+    }
+
+    /// Resume a retained cycle after explicitly calling
+    /// [`Self::reauthorize_same_coordinator`] on the original selection.
+    /// This changes only the coordinator epoch. A fresh ObserveActivity read
+    /// must confirm continuity with the last result before replacing the
+    /// reference. Subsequent reads use [`Self::read_activity`].
+    ///
+    /// # Errors
+    /// Rejects a new selection, changed configuration, stale epoch, authority
+    /// refusal or inconsistent reply. A transport interruption leaves the
+    /// reference available for another explicit attempt.
+    pub async fn resume_activity(
+        &self,
+        selection: &PersonalUiaSelection,
+        reference: &mut AssistantActivityReference,
+    ) -> crate::Result<AssistantActivityStatus> {
+        let candidate = reference.reselected(selection)?;
+        let status = self.read_activity(selection, &candidate).await?;
+        *reference = candidate;
+        Ok(status)
     }
 
     /// Observe one approved WorkDriver job on its own read-only visit.
@@ -306,11 +318,7 @@ impl AssistantPresentationClient {
                     .map_err(RemoteConnectError::from_remote)?
                 }
             };
-            if channel.coordinator_epoch() != request.instance.coordinator.epoch.get() {
-                return Err(SdkError::RemoteCall(
-                    RemoteCallErrorKind::AssistantCoordinatorChanged,
-                ));
-            }
+            reference.check_epoch(channel.coordinator_epoch())?;
             channel
                 .work_driver_status(request, &cancellation)
                 .await
@@ -320,17 +328,31 @@ impl AssistantPresentationClient {
         match reply {
             Ok(reply) => reference.observe(reply),
             Err(error) => {
-                if loses_selection(&error)
-                    || matches!(
-                        &error,
-                        SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged)
-                    )
-                {
+                if loses_selection(&error) {
                     reference.retire();
                 }
                 Err(error)
             }
         }
+    }
+
+    /// Resume the exact retained WorkDriver admission after
+    /// [`Self::reauthorize_same_coordinator`] on the original selection.
+    /// The new read requires its own ObserveActivity grant and preserves
+    /// the last accepted job revision, attempt and terminal-state checks.
+    ///
+    /// # Errors
+    /// Refuses a replaced selection, a changed configuration or admission,
+    /// a stale epoch, lost authorization and inconsistent job progress.
+    pub async fn resume_work_driver(
+        &self,
+        selection: &PersonalUiaSelection,
+        reference: &mut AssistantWorkDriverReference,
+    ) -> crate::Result<AssistantWorkDriverStatus> {
+        let candidate = reference.reselected(selection)?;
+        let status = self.read_work_driver(selection, &candidate).await?;
+        *reference = candidate;
+        Ok(status)
     }
 
     /// Refresh the current selection and apply its existing revision rules.
@@ -363,6 +385,48 @@ impl AssistantPresentationClient {
         &self,
         selection: &mut PersonalUiaSelection,
     ) -> crate::Result<PersonalUiaUpdate> {
+        self.reauthorize_selection(selection, None).await
+    }
+
+    /// Explicitly recover one attempted, unconfirmed submit after a restart.
+    /// Call this before replacing the original selection. The same pinned
+    /// coordinator must reauthorize the unchanged instance and configuration
+    /// on the same device and route at a strictly newer epoch.
+    ///
+    /// Applying the new selection invalidates old handles and their clones.
+    /// This one is replaced with a status-only handle before the separate
+    /// read. It can never authorize work export. If the read is interrupted,
+    /// use [`Self::lookup_submit_receipt`] with the updated handle. Unknown
+    /// remains inconclusive. This operation never submits a message.
+    ///
+    /// # Errors
+    /// Refuses unattempted, confirmed, foreign or withdrawn handles, changed
+    /// scope, unsupported historical lookup and missing reader authorization.
+    pub async fn recover_submit_after_restart(
+        &self,
+        selection: &mut PersonalUiaSelection,
+        receipt: &mut AssistantSubmitReceipt,
+    ) -> crate::Result<AssistantSubmitStatus> {
+        if !selection.receipt_selection().contains(receipt)
+            || !receipt.is_recoverable()
+            || receipt.has_owner_work_reference()
+        {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied));
+        }
+        let update = self
+            .reauthorize_selection(selection, Some(&mut *receipt))
+            .await?;
+        if update != PersonalUiaUpdate::Applied {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied));
+        }
+        self.lookup_submit_receipt(selection, receipt).await
+    }
+
+    async fn reauthorize_selection(
+        &self,
+        selection: &mut PersonalUiaSelection,
+        pending: Option<&mut AssistantSubmitReceipt>,
+    ) -> crate::Result<PersonalUiaUpdate> {
         let Some(previous) = selection.selected_ref().cloned() else {
             return Ok(PersonalUiaUpdate::Unselected);
         };
@@ -371,16 +435,56 @@ impl AssistantPresentationClient {
         };
         let cancellation = ConnectCancellation::new();
         let _stop = cancellation.clone().drop_guard();
-        let channel = self.connect(&previous, &cancellation).await?;
-        if channel.coordinator_epoch() <= previous.coordinator.epoch.get() {
-            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
+        let result = async {
+            let channel = self.connect(&previous, &cancellation).await?;
+            if channel.coordinator_epoch() <= previous.coordinator.epoch.get() {
+                return Err(SdkError::RemoteCall(
+                    RemoteCallErrorKind::AssistantCoordinatorChanged,
+                ));
+            }
+            let remote = |error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error));
+            let snapshot = channel
+                .reauthorize_same_coordinator(&previous, &cancellation)
+                .await
+                .map_err(remote)?;
+            let rebound = if let Some(saved) = pending.as_deref() {
+                // Both conversions check the exact authenticated device and
+                // route. No checkpoint leaves this synchronous handover.
+                let scope = channel.receipt_recovery_scope().map_err(remote)?;
+                let revision = snapshot.config_revision;
+                let bytes = saved
+                    .remote()
+                    .encode_recovery_checkpoint(&previous, revision, scope.binding_digest())
+                    .map_err(remote)?;
+                let handle = scope
+                    .restore_after_reselection(&snapshot.instance, revision, &bytes)
+                    .map_err(remote)?;
+                if !saved.is_recoverable() {
+                    return Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied));
+                }
+                Some(handle)
+            } else {
+                None
+            };
+            Ok((snapshot, rebound))
         }
-        let result = channel.reauthorize_same_coordinator(&previous, &cancellation).await;
+        .await;
         match result {
-            Ok(snapshot) => selection.apply_reauthorization(ticket, snapshot)
-                .map_err(|_| SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
+            Ok((snapshot, rebound)) => {
+                let update = selection
+                    .apply_reauthorization(ticket, snapshot)
+                    .map_err(|_| SdkError::RemoteCall(RemoteCallErrorKind::Protocol))?;
+                if update == PersonalUiaUpdate::Applied
+                    && let (Some(saved), Some(handle)) = (pending, rebound)
+                {
+                    *saved = selection
+                        .receipt_selection()
+                        .track(handle)
+                        .map_err(|_| SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied))?;
+                }
+                Ok(update)
+            }
             Err(error) => {
-                let error = SdkError::RemoteCall(RemoteCallErrorKind::from_port(error));
                 if loses_selection(&error) {
                     selection.clear();
                 }

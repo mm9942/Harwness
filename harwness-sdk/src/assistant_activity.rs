@@ -2,7 +2,7 @@
 
 use std::{
     num::{NonZeroU32, NonZeroU64},
-    sync::{Mutex, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 
 use harw_protocol::uia::{
@@ -48,22 +48,30 @@ pub struct AssistantWorkDriverStatus {
     pub updated_at: String,
 }
 
+#[derive(Clone)]
 struct ActivityBinding<R> {
     selection: Weak<()>,
-    observation: Mutex<Observation<R>>,
+    // The provisional reference shares the replay guard. A refusal during
+    // its fresh read also retires the original reference.
+    observation: Arc<Mutex<Observation<R>>>,
 }
 
 enum Observation<R> {
-    Initial,
-    Observed(Box<R>),
+    Active {
+        minimum_epoch: u64,
+        last: Option<Box<R>>,
+    },
     Retired,
 }
 
 impl<R> ActivityBinding<R> {
     fn new(selection: &PersonalUiaSelection) -> Self {
         Self {
-            selection: selection.receipt_selection().generation(),
-            observation: Mutex::new(Observation::Initial),
+            selection: selection.activity_generation(),
+            observation: Arc::new(Mutex::new(Observation::Active {
+                minimum_epoch: 0,
+                last: None,
+            })),
         }
     }
 
@@ -73,17 +81,56 @@ impl<R> ActivityBinding<R> {
         instance: &AssistantInstanceRef,
         revision: NonZeroU64,
     ) -> crate::Result<()> {
-        if !selection
-            .receipt_selection()
-            .matches_generation(&self.selection)
-            || matches!(
-                *self.observation.lock().map_err(|_| denied())?,
-                Observation::Retired
-            )
-        {
+        if !self.selection.ptr_eq(&selection.activity_generation()) {
             return Err(denied());
         }
-        check_selection(selection, instance, revision)
+        check_selection(selection, instance, revision)?;
+        let observation = self.observation.lock().map_err(|_| denied())?;
+        let Observation::Active { minimum_epoch, .. } = &*observation else {
+            return Err(denied());
+        };
+        if instance.coordinator.epoch.get() < *minimum_epoch {
+            return Err(coordinator_changed());
+        }
+        Ok(())
+    }
+
+    fn successor(
+        &self,
+        selection: &PersonalUiaSelection,
+        original: &AssistantInstanceRef,
+        revision: NonZeroU64,
+    ) -> crate::Result<AssistantInstanceRef> {
+        let epoch = selection
+            .selected_ref()
+            .ok_or_else(denied)?
+            .coordinator
+            .epoch;
+        if epoch <= original.coordinator.epoch {
+            return Err(denied());
+        }
+        let mut next = original.clone();
+        next.coordinator.epoch = epoch;
+        self.check(selection, &next, revision)?;
+        Ok(next)
+    }
+
+    // Stop ordinary reads immediately on a newer authenticated epoch, even
+    // when an old reply is in flight. A rollback remains a hard refusal.
+    fn check_epoch(&self, expected: NonZeroU64, live: u64) -> crate::Result<()> {
+        let mut observation = self.observation.lock().map_err(|_| denied())?;
+        if live < expected.get() {
+            *observation = Observation::Retired;
+            return Err(coordinator_changed());
+        }
+        let Observation::Active { minimum_epoch, .. } = &mut *observation else {
+            return Err(denied());
+        };
+        *minimum_epoch = (*minimum_epoch).max(live);
+        if *minimum_epoch != expected.get() {
+            return Err(coordinator_changed());
+        }
+        Ok(())
     }
 
     fn retire(&self) {
@@ -92,18 +139,37 @@ impl<R> ActivityBinding<R> {
         }
     }
 
-    fn remember(&self, reply: R, follows: fn(&R, &R) -> bool) -> crate::Result<()> {
+    fn remember(
+        &self,
+        epoch: NonZeroU64,
+        reply: R,
+        follows: fn(&R, &R) -> bool,
+    ) -> crate::Result<()> {
         let mut observation = self.observation.lock().map_err(|_| denied())?;
-        match &*observation {
-            Observation::Retired => return Err(denied()),
-            Observation::Observed(previous) if !follows(&reply, previous) => {
-                return Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol));
-            }
-            Observation::Initial | Observation::Observed(_) => {}
+        let Observation::Active {
+            minimum_epoch,
+            last,
+        } = &mut *observation
+        else {
+            return Err(denied());
+        };
+        if epoch.get() < *minimum_epoch {
+            return Err(coordinator_changed());
         }
-        *observation = Observation::Observed(Box::new(reply));
+        if last
+            .as_deref()
+            .is_some_and(|previous| !follows(&reply, previous))
+        {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol));
+        }
+        *minimum_epoch = epoch.get();
+        *last = Some(Box::new(reply));
         Ok(())
     }
+}
+
+fn coordinator_changed() -> SdkError {
+    SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged)
 }
 
 /// Current state of the exact selected occurrence.
@@ -165,8 +231,9 @@ impl PersonalUiaSelection {
     ///
     /// An imported reference is local to this selection. Another authorized
     /// device can import the same document under its own verified selection.
-    /// After a different configuration, restart or withdrawal, make a fresh
-    /// authorized selection and import the current Owner-issued reference.
+    /// After a restart, use [`crate::AssistantPresentationClient::resume_activity`]
+    /// on the retained reference after reauthorization. A changed configuration
+    /// or withdrawn selection requires a new import.
     ///
     /// # Errors
     /// Refuses invalid, oversized or mismatched documents and unset selections.
@@ -226,6 +293,26 @@ impl AssistantWorkDriverReference {
         Ok(self.request.clone())
     }
 
+    pub(crate) fn reselected(&self, selection: &PersonalUiaSelection) -> crate::Result<Self> {
+        let instance = self.binding.successor(
+            selection,
+            &self.request.instance,
+            self.request.config_revision,
+        )?;
+        Ok(Self {
+            request: AssistantWorkDriverStatusRequest {
+                instance,
+                ..self.request.clone()
+            },
+            binding: self.binding.clone(),
+        })
+    }
+
+    pub(crate) fn check_epoch(&self, live: u64) -> crate::Result<()> {
+        self.binding
+            .check_epoch(self.request.instance.coordinator.epoch, live)
+    }
+
     pub(crate) fn retire(&self) {
         self.binding.retire();
     }
@@ -243,8 +330,11 @@ impl AssistantWorkDriverReference {
             state: activity_state(reply.state),
             updated_at: reply.updated_at.to_string(),
         };
-        self.binding
-            .remember(reply, AssistantWorkDriverStatusReply::follows)?;
+        self.binding.remember(
+            reply.request.instance.coordinator.epoch,
+            reply,
+            AssistantWorkDriverStatusReply::follows,
+        )?;
         Ok(status)
     }
 }
@@ -272,6 +362,26 @@ impl AssistantActivityReference {
             self.request.config_revision,
         )?;
         Ok(self.request.clone())
+    }
+
+    pub(crate) fn reselected(&self, selection: &PersonalUiaSelection) -> crate::Result<Self> {
+        let instance = self.binding.successor(
+            selection,
+            &self.request.instance,
+            self.request.config_revision,
+        )?;
+        Ok(Self {
+            request: AssistantJobStatusRequest {
+                instance,
+                ..self.request.clone()
+            },
+            binding: self.binding.clone(),
+        })
+    }
+
+    pub(crate) fn check_epoch(&self, live: u64) -> crate::Result<()> {
+        self.binding
+            .check_epoch(self.request.instance.coordinator.epoch, live)
     }
 
     pub(crate) fn retire(&self) {
@@ -304,8 +414,11 @@ impl AssistantActivityReference {
                 },
             ),
         };
-        self.binding
-            .remember(reply, AssistantJobStatusReply::follows)?;
+        self.binding.remember(
+            reply.instance.coordinator.epoch,
+            reply,
+            AssistantJobStatusReply::follows,
+        )?;
         Ok(next)
     }
 }
@@ -528,6 +641,194 @@ mod tests {
         let cleared = selection.import_activity(&new)?;
         selection.clear();
         assert!(cleared.request(&selection).is_err());
+        Ok(())
+    }
+
+    fn reauthorize(selection: &mut PersonalUiaSelection, epoch: u64) -> TestResult {
+        let mut next = selection.presentation().ok_or("selection missing")?.clone();
+        next.instance.coordinator.epoch = NonZeroU64::new(epoch).ok_or("epoch")?;
+        let ticket = selection.begin_refresh().ok_or("refresh ticket")?;
+        assert_eq!(
+            selection.apply_reauthorization(ticket, next)?,
+            PersonalUiaUpdate::Applied
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resumed_cycle_preserves_the_verified_result_and_rejects_late_replies() -> TestResult {
+        let (mut selection, document) = fixture()?;
+        let original = selection.import_activity(&document)?;
+        let mut wire: serde_json::Value = serde_json::from_slice(&document)?;
+        wire["job_revision"] = json!(4);
+        wire["state"] = json!("completed");
+        wire["updated_at"] = json!("2026-04-04T00:00:00Z");
+        wire["result"] = json!({
+            "attempt_epoch": 1, "sequence": 3, "verified_criteria": 2,
+            "requires_owner_acceptance": true,
+        });
+        let mut reply: AssistantJobStatusReply = serde_json::from_value(wire)?;
+        let previous = original.observe(reply.clone())?;
+        assert!(original.reselected(&selection).is_err());
+        assert!(original.check_epoch(3).is_err());
+        assert!(original.request(&selection).is_err());
+        assert!(original.observe(reply.clone()).is_err());
+        reauthorize(&mut selection, 2)?;
+        assert!(original.reselected(&selection).is_err());
+        reauthorize(&mut selection, 3)?;
+        assert!(original.request(&selection).is_err());
+        let candidate = original.reselected(&selection)?;
+        let request = candidate.request(&selection)?;
+        assert_eq!(request.trigger_id.as_str(), original.trigger_id());
+        assert_eq!(request.work_id.as_str(), original.work_id());
+        candidate.check_epoch(3)?;
+        assert!(candidate.observe(reply.clone()).is_err());
+        reply.instance = request.instance;
+        let mut stale = reply.clone();
+        stale.job_revision -= 1;
+        assert!(candidate.observe(stale).is_err());
+        let mut changed = reply.clone();
+        changed.job_revision += 1;
+        changed.result.as_mut().ok_or("result")?.sequence = NonZeroU64::MIN;
+        assert!(candidate.observe(changed).is_err());
+        assert_eq!(candidate.observe(reply)?, previous);
+        assert!(candidate.reselected(&selection).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resume_requires_the_original_continuous_selection_and_configuration() -> TestResult {
+        let (mut selection, document) = fixture()?;
+        let original = selection.import_activity(&document)?;
+        let snapshot = selection.presentation().ok_or("selection")?.clone();
+        let (mut other, _) = fixture()?;
+        reauthorize(&mut other, 2)?;
+        assert!(original.reselected(&other).is_err());
+        selection.select(other.presentation().ok_or("other")?.clone())?;
+        assert!(original.reselected(&selection).is_err());
+        selection.select(snapshot.clone())?;
+        let before_logout = selection.import_activity(&document)?;
+        selection.clear();
+        selection.select(snapshot.clone())?;
+        reauthorize(&mut selection, 2)?;
+        assert!(before_logout.reselected(&selection).is_err());
+
+        selection.select(snapshot.clone())?;
+        let before_change = selection.import_activity(&document)?;
+        let mut changed = snapshot;
+        changed.config_revision = NonZeroU64::new(2).ok_or("revision")?;
+        changed.instance.coordinator.epoch = changed.config_revision;
+        let ticket = selection.begin_refresh().ok_or("ticket")?;
+        assert_eq!(
+            selection.apply_reauthorization(ticket, changed)?,
+            PersonalUiaUpdate::Applied
+        );
+        assert!(before_change.reselected(&selection).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resumed_work_driver_retains_the_exact_admission_and_expiry() -> TestResult {
+        let (mut selection, _) = fixture()?;
+        let document = serde_json::to_vec(&json!({
+            "version": 1, "instance": selection.selected_ref(), "config_revision": 1,
+            "work_id": "work-driver", "admission": "15".repeat(32),
+        }))?;
+        let original = selection.import_work_driver(&document)?;
+        let mut reply = AssistantWorkDriverStatusReply {
+            request: original.request(&selection)?,
+            job_revision: 1,
+            attempt_epoch: 1,
+            state: WireState::OutcomeUnknown,
+            updated_at: serde_json::from_value(json!("2026-04-04T00:00:00Z"))?,
+        };
+        original.observe(reply.clone())?;
+        reauthorize(&mut selection, 2)?;
+        let candidate = original.reselected(&selection)?;
+        candidate.check_epoch(2)?;
+        let request = candidate.request(&selection)?;
+        assert!(request.admission == reply.request.admission);
+        assert_eq!(request.work_id, reply.request.work_id);
+        reply.request = request;
+        reply.state = WireState::Running;
+        assert!(candidate.observe(reply.clone()).is_err());
+        reply.job_revision += 1;
+        reply.state = WireState::Completed;
+        let mut foreign = reply.clone();
+        foreign.request.admission = harw_types::ContentDigest::of(b"other admission");
+        assert!(candidate.observe(foreign).is_err());
+        assert_eq!(
+            candidate.observe(reply)?.state,
+            AssistantActivityState::Completed
+        );
+        assert!(candidate.check_epoch(1).is_err());
+        reauthorize(&mut selection, 3)?;
+        assert!(candidate.reselected(&selection).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_needs_a_fresh_reader_and_retires_on_pin_refusal() -> TestResult {
+        struct OfflineSigner;
+        impl crate::NodeSigner for OfflineSigner {
+            fn sign<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [u8],
+            ) -> crate::BoxFuture<'a, Result<Vec<u8>, crate::SigningError>> {
+                Box::pin(async { Err(crate::SigningError) })
+            }
+        }
+
+        let client =
+            |key: &str| -> TestResult<crate::AssistantPresentationClient> {
+                let profile = crate::ConnectionProfile::from_json(&json!({
+                "version": 1, "label": "fixture", "server_node_id": "fixture-coordinator",
+                "server_public_key_hex": key.repeat(1952),
+                "onion": "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443",
+            }).to_string())?;
+                let context = crate::NodeContext::new(
+                    crate::NodeCredentials::new("device", vec![3; 1952], OfflineSigner)?,
+                    std::slice::from_ref(&profile),
+                )?;
+                Ok(context.assistant_presentation(&profile)?)
+            };
+        let (mut selection, document) = fixture()?;
+        let mut snapshot = selection.presentation().ok_or("selection")?.clone();
+        snapshot.instance.coordinator.key_fingerprint =
+            harw_node_transport::node_key_fingerprint(&[0x11; 1952]).ok_or("pin")?;
+        let mut request: AssistantJobStatusRequest = serde_json::from_slice(&document)?;
+        request.instance = snapshot.instance.clone();
+        selection.select(snapshot)?;
+        let mut original = selection.import_activity(&serde_json::to_vec(&request)?)?;
+        let mut saved = serde_json::to_value(&request)?;
+        saved["job_revision"] = json!(1);
+        saved["state"] = json!("running");
+        saved["updated_at"] = json!("2026-04-04T00:00:00Z");
+        original.observe(serde_json::from_value(saved)?)?;
+        reauthorize(&mut selection, 2)?;
+
+        // Without an Onion runtime no connection can leave the test. The
+        // missing reader must not publish the provisional request.
+        assert!(matches!(
+            client("11")?.resume_activity(&selection, &mut original).await,
+            Err(SdkError::RemoteConnect(error))
+                if error.kind() == crate::RemoteConnectErrorKind::MissingOnionStorage
+        ));
+        assert!(original.request(&selection).is_err());
+        assert!(original.reselected(&selection).is_ok());
+        let wrong_pin = client("22")?;
+        assert!(matches!(
+            wrong_pin.resume_activity(&selection, &mut original).await,
+            Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied))
+        ));
+        assert!(original.reselected(&selection).is_err());
+        assert!(selection.selected_ref().is_some());
+        assert!(matches!(
+            wrong_pin.reauthorize_same_coordinator(&mut selection).await,
+            Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied))
+        ));
+        assert!(selection.selected_ref().is_none());
         Ok(())
     }
 
