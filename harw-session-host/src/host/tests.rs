@@ -41,6 +41,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 struct FakeDriver {
     transcripts: Arc<MemoryTranscripts>,
     approvals: Arc<MemoryApprovals>,
+    durable_approvals: Option<(Arc<crate::DurableApprovals>, harw_types::ApprovalActor)>,
     turns: AtomicUsize,
     gate: Option<Arc<Notify>>,
     create_gate: Option<Arc<Notify>>,
@@ -61,6 +62,7 @@ impl FakeDriver {
         Self {
             transcripts,
             approvals,
+            durable_approvals: None,
             turns: AtomicUsize::new(0),
             gate: None,
             create_gate: None,
@@ -173,15 +175,27 @@ impl TurnDriver for FakeDriver {
             }
             if self.park {
                 let now = jiff::Timestamp::now();
-                let request = ApprovalRequest {
-                    id: ApprovalId::new(),
-                    work_id: WorkId::new(),
-                    kind: ApprovalKind::Exec {
-                        turn_id: turn_id.clone(),
+                let kind = if self.durable_approvals.is_some() && input.text == "structured question" {
+                    ApprovalKind::DynamicTool {
+                        turn_id,
+                        tool_name: "ask_user".into(),
+                        arguments: serde_json::json!({"questions": [{
+                            "question": "Which report?",
+                            "options": [{"label": "Daily"}, {"label": "Weekly"}]
+                        }]}),
+                    }
+                } else {
+                    ApprovalKind::Exec {
+                        turn_id,
                         command: vec!["true".into()],
                         cwd: "/".into(),
                         reasoning: None,
-                    },
+                    }
+                };
+                let request = ApprovalRequest {
+                    id: ApprovalId::new(),
+                    work_id: WorkId::new(),
+                    kind,
                     summary: "run true".into(),
                     risk: RiskLevel::Low,
                     requested_at: now,
@@ -192,7 +206,11 @@ impl TurnDriver for FakeDriver {
                     },
                     decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
                 };
-                self.approvals.issue(&input.session_id, request.clone())?;
+                if let Some((approvals, actor)) = &self.durable_approvals {
+                    approvals.issue(&input.session_id, &request, actor, None)?;
+                } else {
+                    self.approvals.issue(&input.session_id, request.clone())?;
+                }
                 sink.emit(DriverEvent::ApprovalRequested(request));
                 return Ok(TurnOutcome::AwaitingApproval);
             }
@@ -767,6 +785,88 @@ async fn approval_race_has_one_winner_and_actor_is_server_derived() -> TestResul
     );
     wait_idle(&first, &session).await?;
     assert_eq!(fx.driver.approval_resumes.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_approval_reply_keeps_one_durable_decision_and_the_other_chat_attached() -> TestResult {
+    let answer = serde_json::json!({
+        "answers": [{"question": "Which report?", "selected": ["Weekly"]}]
+    }).to_string();
+    for (prompt, decision, reason) in [
+        ("structured question", ReviewDecision::Approved, Some(answer.clone())),
+        ("permission request", ReviewDecision::Rejected, None),
+    ] {
+        let root = tempfile::tempdir()?;
+        let identity = local(1, PermissionTier::Operator);
+        let transcripts = Arc::new(MemoryTranscripts::new());
+        let backend = Arc::new(crate::DurableApprovals::open(root.path())?);
+        let store = harw_session_store::ApprovalStore::new(root.path());
+        let mut driver = FakeDriver::new(Arc::clone(&transcripts), Arc::new(MemoryApprovals::new()));
+        driver.park = true;
+        driver.durable_approvals = Some((Arc::clone(&backend), identity.actor.clone()));
+        let driver = Arc::new(driver);
+        let host = SessionHost::open(
+            HostConfig::new(root.path().to_path_buf()),
+            driver.clone(),
+            transcripts,
+            backend,
+        )?;
+        let phone = connect(&host, identity.clone()).await?;
+        let session = phone.create(CreateParams::default()).await?.session_id;
+        let sibling = phone.create(CreateParams::default()).await?.session_id;
+        let (_, mut frames) = phone.attach(attach(&session, None)).await?;
+        let (_, mut sibling_frames) = phone.attach(attach(&sibling, None)).await?;
+        phone.submit(submit(&session, prompt, "decide-once", Cursor::default())).await?;
+        let request = wait_for(&mut frames, |frame| matches!(frame, SessionFrame::ApprovalRequested(_))).await?;
+        let SessionFrame::ApprovalRequested(request) = request.frame else {
+            return Err("expected parked request".into());
+        };
+        assert_eq!(request.kind.question_arguments().is_some(), reason.is_some());
+        let id = ItemId::try_from_str(request.id.as_str())?;
+        assert!(store.resolution(&session, &id)?.is_none());
+        let params = ApprovalRespondParams { request_id: request.id.clone(), decision, reason };
+
+        // The affected chat loses its notification path while the same
+        // connection still owns the other chat. This host method commits
+        // before returning its ready reply, which is deliberately dropped.
+        phone.detach(session.clone()).await?;
+        drop(frames);
+        let unseen_reply = phone.respond(params.clone());
+        let committed = store.resolution(&session, &id)?.ok_or("response did not commit")?;
+        drop(unseen_reply);
+        assert_eq!(committed.actor, identity.actor);
+        assert_eq!(committed.decision, params.decision);
+        assert_eq!(committed.comment, params.reason);
+        wait_idle(&phone, &session).await?;
+
+        let (_, mut reopened) = phone.attach(attach(&session, None)).await?;
+        let replay = wait_for(&mut reopened, |frame| matches!(
+            frame, SessionFrame::ApprovalRequested(_) | SessionFrame::Presence { .. }
+        )).await?;
+        assert!(matches!(replay.frame, SessionFrame::Presence { .. }));
+        // An explicitly retried response only reports the prior decision.
+        assert!(matches!(phone.respond(params).await?, RespondResult::AlreadyResolved { .. }));
+        assert_eq!(store.resolution(&session, &id)?, Some(committed));
+        assert_eq!(driver.approval_resumes.load(Ordering::SeqCst), 1);
+
+        // This is the original sibling frame source, retained the whole time.
+        // It must deliver a new request and its resolution without reattaching.
+        phone.submit(submit(&sibling, "other chat", "sibling-work", Cursor::default())).await?;
+        let request = wait_for(&mut sibling_frames, |frame| matches!(frame, SessionFrame::ApprovalRequested(_))).await?;
+        assert_eq!(request.session_id, sibling);
+        let SessionFrame::ApprovalRequested(request) = request.frame else {
+            return Err("expected request on the original sibling attachment".into());
+        };
+        assert_eq!(phone.respond(ApprovalRespondParams {
+            request_id: request.id.clone(), decision: ReviewDecision::Rejected, reason: None,
+        }).await?, RespondResult::Resolved);
+        let resolved = wait_for(&mut sibling_frames, |frame| matches!(frame, SessionFrame::ApprovalResolved { .. })).await?;
+        assert_eq!(resolved.session_id, sibling);
+        assert!(matches!(resolved.frame, SessionFrame::ApprovalResolved { request_id, .. } if request_id == request.id));
+        wait_idle(&phone, &sibling).await?;
+        assert_eq!(driver.approval_resumes.load(Ordering::SeqCst), 2);
+    }
     Ok(())
 }
 
