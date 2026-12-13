@@ -15,7 +15,7 @@ The initial integration baseline reviewed here is `3d5200d1995caf57f15e8cf0c68ab
 | Historical Android/Tor and OTA attempts in the Beta 73 delivery bundle | The ignored Tor fixture never executed in that attempt. `android-tor.exit` records 101 and `android-tor.log` records a `--locked` dependency-graph refusal. The original OTA copy hit ENOSPC. `android-publish-retry.exit` records a successful retry for Beta 73. | Run exact-candidate native Tor and atomic publication validation independently. |
 | Earlier isolated Kotlin tracker runs | The original verification ledger records exact-blob JVM smoke runs with stubs. | Current Gradle/UniFFI execution and Android notification lifecycle. |
 
-The result owners and recorded scopes are in the [integration evidence](01-integration.md#first-personal-uia-implementation), [source freeze ledger](04-source-closeout.md#source-evidence-at-the-planning-freeze) and [tracker verification evidence](../dod-onion-terminal/05-verification.md#verification-evidence).
+The result owners and recorded scopes are in the [integration evidence](01-integration.md#earlier-personal-uia-evidence), [source freeze ledger](04-source-closeout.md#source-evidence-at-the-planning-freeze) and [tracker verification evidence](../dod-onion-terminal/05-verification.md#verification-evidence).
 
 ## #177 D1 sensor truth
 

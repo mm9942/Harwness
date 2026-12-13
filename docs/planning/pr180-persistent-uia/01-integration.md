@@ -51,7 +51,7 @@ Review non-overlapping changes against both parents. Preserve source commit sign
 
 ### Static analysis on `0338a78e`
 
-The [PR quality gate](https://github.com/mm9942/Harwness/pull/180#issuecomment-7663663931) failed with security C and reliability C. This table maps the ten returned bug and vulnerability records to candidate repairs. The line numbers refer to the scanned revision. Each group still needs a fresh scan on the integrated candidate and review of remaining findings, including any issues outside those two types.
+The [PR quality gate](https://github.com/mm9942/Harwness/pull/180#issuecomment-7663663931) failed with security C and reliability C. This table maps the ten returned bug and vulnerability records to candidate repairs. The line numbers refer to the scanned revision. The later checkpoints below record the hosted follow-up and the remaining acceptance work.
 
 | Reported rule and path | Sonar issue keys | Candidate change and regression |
 | --- | --- | --- |
@@ -65,7 +65,23 @@ The [PR quality gate](https://github.com/mm9942/Harwness/pull/180#issuecomment-7
 
 The [draft branch](https://github.com/mm9942/Harwness/commit/07b4153977d2c1b7378de251c849d82a413884cb) includes the three selected source heads and the first V0 implementation. GitHub accepted the update to the protected feature ref under its configured exception and identified unverified signatures, the direct update and pending or missing checks. The local architecture gates checked dependency edges, privilege rules, Warden dependencies, architecture, process creation and operator decisions. This is separate from the hosted review and production acceptance.
 
-SonarCloud reported security C as the remaining failed condition on this checkpoint. The open bug and vulnerability query on 2026-12-13 returned `AaJtAiO22JiwiDhID4zv` and `AaJtcJj4As383l2ySyPy`, both `pythonsecurity:S8707`. Nine of the ten earlier records were absent from the returned open set. `b73c73ab` makes the installed and build-input readers use the same anchored traversal. They match directory entries under checked descriptors, reject special files and multiple links before opening, and compare the selected and opened inode. All 14 local Owner script tests passed, including replacement during open. A new hosted scan and the final candidate review remain required.
+SonarCloud reported security C as the remaining failed condition on this checkpoint. The open bug and vulnerability query on 2026-12-13 returned `AaJtAiO22JiwiDhID4zv` and `AaJtcJj4As383l2ySyPy`, both `pythonsecurity:S8707`. Nine of the ten earlier records were absent from the returned open set. `b73c73ab` makes the installed and build-input readers use the same anchored traversal. They match directory entries under checked descriptors, reject special files and multiple links before opening, and compare the selected and opened inode. All 14 local Owner script tests passed, including replacement during open. The next hosted scan is recorded below.
+
+### Integrated checkpoint fbb477ec
+
+[SonarCloud passed](https://github.com/mm9942/Harwness/runs/150920422742) for [`fbb477ecdb55ecfcdcb2ad089879729600b515ce`](https://github.com/mm9942/Harwness/commit/fbb477ecdb55ecfcdcb2ad089879729600b515ce) on 2026-12-13. The open PR issue query returned zero bugs and zero vulnerabilities. The 328 remaining maintainability issues comprised 211 critical, 71 major and 46 minor findings. The largest categories were 123 Kotlin and Rust complexity findings, 73 Rust wildcard imports and 33 Rust redundant closures. Prioritize grant and receipt handling, request parsing, background job authority and Android lifecycle code. Recheck the gate and remaining issues on the eventual landing revision. GitHub returned no Actions runs for this commit.
+
+The integration checkout also passed a locked offline Linux `cargo check --tests` covering the 19 packages below, including the live Onion test targets. This compiles test code. Executed tests and live environment results require separate evidence.
+
+```bash
+cargo check --locked --offline --keep-going -j2 --tests \
+  -p harw-cli -p harw-runtime -p harw-local-host -p harw-node-listener \
+  -p harw-session-host -p harw-session-ws -p harw-plan-bridge -p harw-tui \
+  -p harwness-sdk -p harw-plan -p harw-memory -p harw-session-store \
+  -p harw-session-remote -p harw-provider-http -p harw-protocol -p harw-core \
+  -p harw-job-runtime -p harw-agent-runner -p harw-onion \
+  --features harw-cli/linux-product,harw-cli/onion-agent-tools,harw-cli/onion-child-info-broker,harw-node-listener/live-onion-terminal-rollover,harw-node-listener/live-onion-internal
+```
 
 ## Wave I3 — PR structure
 Separate commits for integration, regression fixes, identity/entry policy, model config, observation, durable orchestration, mobile settings, mobile Inbox, tests. Keep each runnable. Include migration ledger with PR/source SHA, code/tests and status. Re-evaluate current heads before merge; if source PRs continue, explicitly incorporate their newer commits or document exclusion with owner approval. Do not mark ready, merge dev, close PRs, publish OTA, or restart live services until actual acceptance and operator review.

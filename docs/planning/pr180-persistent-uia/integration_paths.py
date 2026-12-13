@@ -19,6 +19,7 @@ REVIEW = "3d5200d1995caf57f15e8cf0c68ab80dd451bf35"
 PR177 = "6066f611e657aa2255490c3cec7cdcc481623427"
 PR178 = "cbb0dcce7fddcccd93abc597c90fd3091d4b0d11"
 OWNER = "85f8ce9b2e56906b0c3827f808799c9129e2d4dc"
+ADD_ADD = "add/add"
 RANGES = {
     "177": ("a6da2591d5f6de605b2a994f6061d95d794c90d9", PR177),
     "178": (PR177, PR178),
@@ -77,7 +78,7 @@ def preview():
         i += n + 3
     conflicts = {}
     for path, present in stages.items():
-        conflicts[path] = {frozenset({1, 2, 3}): "content", frozenset({2, 3}): "add/add"}[frozenset(present)]
+        conflicts[path] = {frozenset({1, 2, 3}): "content", frozenset({2, 3}): ADD_ADD}[frozenset(present)]
     return tree(parts[0]), conflicts, automatic - stages.keys()
 
 
@@ -90,7 +91,7 @@ def scope(path):
         return "integration", "design and source history", "I0 source and link review"
     if path.endswith(("Cargo.lock", "Cargo.toml")) or package in {".github", "Makefile", "xtask", "scripts"}:
         return "integration", "dependency and packaging contracts", "I1 locked builds and architecture"
-    if "approval" in name or "ask_user" in name or "question" in name:
+    if any(fragment in name for fragment in ("approval", "ask_user", "question")):
         return "session", "one bound request per parked turn and independent replay", "U04 approval replay and expiry"
     if "operator_command" in name or "operator_shell" in name:
         return "integration", "operator identity and exact command receipts", "C1 ambiguous receipt"
@@ -98,10 +99,14 @@ def scope(path):
         return "integration", "one PTY writer and exact input acknowledgement", "T1-T3 PTY and ROT-10 VM"
     if "dod" in name or package in {"deploy", "harw-netsec", "harw-install"}:
         return "defense", "read-only audit scope and separated privileged enforcement", "D1-D4 U1 O10 M1-M8"
-    if "work_driver" in name or "workdriver" in name or "plan_dialog" in name:
+    if any(fragment in name for fragment in ("work_driver", "workdriver", "plan_dialog")):
         return "tui", "explicit approval and durable detached work", "H23 live PTY"
-    if "hub" in name or "rollover" in name or "onion" in name:
+    if any(fragment in name for fragment in ("hub", "rollover", "onion")):
         return "transport", "independent route pins and signed succession", "DON-01 to DON-03 ROT-01 to ROT-10"
+    return package_scope(package)
+
+
+def package_scope(package):
     if package in {"mobile", "harw-mobile-core"}:
         return "android", "native and Kotlin parity with retained local and remote state", "179 JVM ARM64 OTA and handset"
     if package in {"harw-protocol", "harw-session-ws", "harw-types"}:
@@ -131,6 +136,17 @@ def resolution(merged, left, right, base):
     return "synthesized"
 
 
+def merge_class(path, origins, conflicts, automatic):
+    if path in conflicts:
+        return conflicts[path]
+    if path in automatic:
+        return "auto-merge"
+    sides = {"left", "right"}.intersection(origins)
+    if not sides:
+        return "earlier-range"
+    return "same-change" if len(sides) == 2 else "single-side"
+
+
 def generate():
     if git("show", "-s", "--format=%P", MERGE).split() != [LEFT, RIGHT]:
         raise ValueError("Unexpected merge parents")
@@ -147,7 +163,7 @@ def generate():
         raise ValueError("Missing merge path")
     counts = Counter(conflicts.values())
     if (list(map(len, ranges.values())), len(direct), counts, len(paths)) != (
-        [392, 178, 156, 792, 479, 873], 66, {"content": 110, "add/add": 75}, 1059
+        [392, 178, 156, 792, 479, 873], 66, {"content": 110, ADD_ADD: 75}, 1059
     ):
         raise ValueError("Frozen inventory changed, re-evaluate the source pins")
     out = StringIO()
@@ -159,16 +175,7 @@ def generate():
         heads = dict.fromkeys(RANGES[key][1] for key in origins)
         choice = resolution(merged.get(path), left.get(path), right.get(path), base.get(path))
         changed = reviewed.get(path) != merged.get(path)
-        if path in conflicts:
-            kind = conflicts[path]
-        elif path in auto:
-            kind = "auto-merge"
-        elif not {"left", "right"}.intersection(origins):
-            kind = "earlier-range"
-        elif {"left", "right"}.issubset(origins):
-            kind = "same-change"
-        else:
-            kind = "single-side"
+        kind = merge_class(path, origins, conflicts, auto)
         if path not in conflicts and preview_tree.get(path) != merged.get(path):
             kind += "+adjustment"
         owner, reason, tests = scope(path)
@@ -184,7 +191,7 @@ def check_decisions(rendered):
     expected = {
         row["path"]: (row["merge_class"], choices[row["choice"]])
         for row in csv.DictReader(StringIO(rendered), delimiter="\t")
-        if row["merge_class"] in {"content", "add/add"}
+        if row["merge_class"] in {"content", ADD_ADD}
     }
     matrix = (HERE / "01a-merge-decisions.md").read_text(encoding="utf-8")
     definitions, _, mapping = matrix.partition("## Repairs and explicit gaps")
@@ -199,6 +206,26 @@ def check_decisions(rendered):
         raise ValueError("Each Git conflict must map once to its resolution and a defined decision")
 
 
+def section_ids(document):
+    text = document.read_text(encoding="utf-8")
+    # These plans use unique ATX headings and explicit acceptance anchors.
+    explicit = set(re.findall(r'<a id="([^"]+)"></a>', text))
+    headings = re.findall(r"^#{1,6} (.+)$", text, re.M)
+    return explicit | {re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-") for title in headings}
+
+
+def check_links(document):
+    for target in re.findall(r"\]\(([^)\s]+)\)", document.read_text(encoding="utf-8")):
+        if "://" in target:
+            continue
+        name, _, fragment = target.partition("#")
+        linked = document.parent / name if name else document
+        if not linked.exists():
+            raise ValueError(f"{document.name} links to missing {name}")
+        if fragment and linked.suffix == ".md" and fragment not in section_ids(linked):
+            raise ValueError(f"{document.name} links to missing section {target}")
+
+
 def check_acceptance():
     source = (HERE / "20a-acceptance.md").read_text(encoding="utf-8")
     numbers = [f"{i:02d}" for i in range(1, 30)]
@@ -210,9 +237,7 @@ def check_acceptance():
     if anchors != numbers or headings != numbers or [r[0] for r in rows] != numbers:
         raise ValueError("Each of the 29 acceptance chains needs a unique anchor, heading and status")
     for doc in HERE.glob("*.md"):
-        for link in re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", doc.read_text(encoding="utf-8")):
-            if "://" not in link and not (HERE / link).exists():
-                raise ValueError(f"{doc.name} links to missing {link}")
+        check_links(doc)
     print("20 merge decisions, 29 acceptance chains and local document paths verified")
 
 

@@ -80,6 +80,12 @@ Next, on A send exactly the following text as a new ordinary message, without qu
 Check the project README for the Usage heading.
 ```
 
+### Lost foreground acknowledgment
+
+Use a separate ordinary message for this case. Interrupt the reply to A after the gateway commits the reply. Keep A’s pending receipt, stop only the staging gateway and restart it with the same profile. Reauthorize the saved selection on A and explicitly check the message status. Require the exact message and reply IDs on the new read-only link. Verify a single committed pair on B and one original provider call. The recovered receipt can only be used to read status. Use a fresh, directly confirmed message for any new work export.
+
+A server without the historical receipt extension must decline the cross-epoch lookup. An unchanged epoch can still use the existing status method. Require a fresh read grant and the same user, device, instance, pinned coordinator, route and configuration. An absent completion marker gives an unknown outcome. Refuse a different message digest or configuration. None of these cases can cause an automatic resend.
+
 ## Admit one detached read-only occurrence
 
 Create a synthetic workspace outside the gateway home. Verify the exact canonical directory and trust it. Keep the workspace unchanged after approval. Generate a fresh trigger and relative due/expiry window immediately before review.
@@ -130,7 +136,7 @@ h uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE" launch \
     --trigger "$TRIGGER" --work "$WORK"
 ```
 
-Record the launch disposition and Work ID before closing Android. While a controlled step is delayed, send an unrelated chat on A, confirm its reply and verify the worker has its original attempt. Force-stop A and restart the staging gateway while leaving the detached worker alone. Record the new coordinator epoch and reverify the selected UIA with the pinned identity. Confirm that work under the previous epoch can only continue with current membership, model route, original tenant, workspace, grant, job and lease. A changed pin or withdrawn authorization must block access. If the run finishes too quickly for this exercise, use a delayed test provider with the same staging procedure and a new approved occurrence.
+Record the launch disposition and Work ID before closing Android. While a controlled step is delayed, send an unrelated chat on A, confirm its reply and verify the worker has its original attempt. Force-stop A and restart only the staging gateway process while leaving the detached worker alive. A service manager that stops an entire control group can terminate both processes. Check their PIDs separately. Record the new coordinator epoch and reverify the selected UIA with the pinned identity. Confirm that work under the previous epoch can only continue with current membership, model route, original tenant, workspace, grant, job and lease. A changed pin or withdrawn authorization must block access. If the run finishes too quickly for this exercise, use a delayed test provider with the same staging procedure and a new approved occurrence.
 
 ## Recover, observe and review the result
 
@@ -144,7 +150,7 @@ h "${cycle[@]}" export --trigger "$TRIGGER" --work "$WORK" > "$RUN/activity.json
 sha256sum -c "$RUN/workspace.sha256"
 ```
 
-On B choose that same Personal UIA selection, use **Import job reference**, then **Check job status**. It should show the same Work ID's lifecycle without starting any work. For a successful verified result, expect **Completed**, **Verified criteria** and **Awaiting owner acceptance**. After reconnect, check the saved reference again. Use **Reauthorize saved job** if the current selection needs reauthorization. A missing, failed or blocked result remains a separate state and is not completion evidence.
+On B choose that same Personal UIA selection, use **Import job reference**, then **Check job status**. Record the Work ID from the imported reference and the projected state. The native reader checks the Work ID. The Android view displays lifecycle information only. Reading it must start no work. For a successful verified result, expect **Completed**, **Verified criteria** and **Awaiting owner acceptance**. After reconnect, check the saved reference again. Use **Reauthorize saved job** if the current selection needs reauthorization. A missing, failed or blocked result remains a separate state and is not completion evidence.
 
 Once `recover` returns a verified terminal result with `.result.requires_owner_acceptance == true`, review the result disclosure on the owner CLI. Choose a future expiry no later than A's current SendMessage grant. This action reads the verified metadata report directly from the exact occurrence.
 
@@ -156,6 +162,10 @@ review uia memory --device "$PHONE_A" --instance "$INSTANCE" grant-result \
 ```
 
 On A send `/recall staging-result What was verified, and what decision is still pending?` The approved report contains the verified criteria count and completion proposal reference. It carries no workspace path, job input, transcript or artifact contents. Disclosure approval allows the report into the named conversation. Owner acceptance of the proposed completion remains outstanding. After A sees the committed reply, use **Read latest messages** on B to check that same reply. B uses its separate ReadConversation grant. Starting a new recall turn on B would require both a SendMessage grant and a separate disclosure approved for B.
+
+### Lost worker after claim
+
+Use a new approved occurrence with a delayed staging worker. Terminate only that test worker after it claims the job. Once its lease expires, repeated checks on the CLI and B must report an unknown outcome (`outcome_unknown` in JSON). Check the same job ID, attempt and revision, with no second claim, relaunch or releasable result. A delayed response at the same revision cannot restore the running indicator. Record a separate result if an installed reconciler has already committed a terminal state.
 
 ## Interrupted admission
 

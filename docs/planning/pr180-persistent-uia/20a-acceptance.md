@@ -134,7 +134,7 @@ Use an isolated snapshot-backed Linux VM and a harmless synthetic process/traffi
 <a id="ac-24"></a>
 ### AC-24 — Current integrated workspace compiles
 
-**OPEN · previous integration/ARM64 checkpoints only.** Use the exact clean candidate and the platform/profile matrix from [CI](../../../.github/workflows/ci.yml) and [release](../../../.github/workflows/release.yml). Run `cargo check --locked --offline --workspace --all-targets`, plus the supported Linux product feature checks and `cargo check --locked --offline --manifest-path mobile/rust/Cargo.toml` with the intended Android feature set/NDK target. Regenerate bindings from that graph and compile the corresponding Kotlin/ARM64 package. Require clean locked graphs and attributable artifacts on the exact candidate. A desktop-only compile, source-only diff, older release or skipped target is insufficient.
+**OPEN · [19 integrated Linux test targets compiled](01-integration.md#integrated-checkpoint-fbb477ec), full workspace pending.** Use the exact clean candidate and the platform/profile matrix from [CI](../../../.github/workflows/ci.yml) and [release](../../../.github/workflows/release.yml). Run `cargo check --locked --offline --workspace --all-targets`, plus the supported Linux product feature checks and `cargo check --locked --offline --manifest-path mobile/rust/Cargo.toml` with the intended Android feature set/NDK target. Regenerate bindings from that graph and compile the corresponding Kotlin/ARM64 package. Require clean locked graphs and attributable artifacts on the exact candidate. A desktop-only compile, source-only diff, older release or skipped target is insufficient.
 
 <a id="ac-25"></a>
 ### AC-25 — Architecture and security gates pass
@@ -144,7 +144,7 @@ Use an isolated snapshot-backed Linux VM and a harmless synthetic process/traffi
 <a id="ac-26"></a>
 ### AC-26 — SonarCloud issues assessed and resolved
 
-**OPEN · external quality gate pending.** The [ten source findings and candidate repairs](01-integration.md#static-analysis-on-0338a78e) require a scan of the final candidate. On the authorized project compare its pull request analysis to the intended base, verify commit mapping, and enumerate unresolved new-code issues and security hotspots. For every applicable item link the actual remediation and a focused regression; for rejected or deferred items record reviewer and rationale. Rerun against the final candidate and inspect the returned gate and unresolved findings. An absent, inaccessible, canceled, mismatched SHA or skipped analysis cannot count as passed.
+**OPEN · green checkpoint, final revision pending.** [The hosted gate passed on fbb477ec](01-integration.md#integrated-checkpoint-fbb477ec) after remediation of the [earlier findings](01-integration.md#static-analysis-on-0338a78e). The query returned 328 maintainability issues. Track the status of the affected source paths through subsequent commits. On the authorized project compare its pull request analysis to the intended base, verify commit mapping, and enumerate unresolved new-code issues and security hotspots. For every applicable item link the actual remediation and a focused regression; for rejected or deferred items record reviewer and rationale. Rerun against the final candidate and inspect the returned gate and unresolved findings. An absent, inaccessible, canceled, mismatched SHA or skipped analysis cannot count as passed.
 
 <a id="ac-27"></a>
 ### AC-27 — Physical Android test matrix passed
