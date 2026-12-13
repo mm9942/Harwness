@@ -205,7 +205,9 @@ pub(super) async fn finish_model_stop(
     // Kein Auto-Compact an dieser Grenze: ein abgeschnittener oder
     // abgelehnter Turn ist keine sichere Kompaktionsgrenze; die Policy greift
     // spätestens am regulär abgeschlossenen Folge-Turn.
-    if let Some(observer) = session.tool_outcome_observer().cloned() {
+    if !super::personal_turn_active(session)
+        && let Some(observer) = session.tool_outcome_observer()
+    {
         observer.on_turn_finished(session.id());
     }
     session.complete_turn(handle, total_usage)?;

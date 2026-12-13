@@ -13,7 +13,15 @@ fn personal_session(
     calls: Arc<AtomicUsize>,
     activation: SessionActivation,
 ) -> TestResult<AgentSession> {
-    let registry = ExtensionRegistryBuilder::default()
+    personal_session_with_registry(calls, activation, ExtensionRegistryBuilder::default())
+}
+
+fn personal_session_with_registry(
+    calls: Arc<AtomicUsize>,
+    activation: SessionActivation,
+    registry: ExtensionRegistryBuilder,
+) -> TestResult<AgentSession> {
+    let registry = registry
         .tool_provider(StubToolProvider::with_names(&["fs.read"]))
         .instructions_provider(Arc::new(BaselineInstructionsProvider::new(
             AgentIdentity::new("legacy-fixture", LEGACY_WORKING_DIRECTORY)
@@ -308,5 +316,96 @@ async fn personal_persona_is_only_assembled_as_explicit_budgeted_data() -> TestR
     assert!(assembled.instruction_fragments.is_empty());
     assert!(assembled.tools.is_empty());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[derive(Default)]
+struct GeneralObserver {
+    lifecycle: AtomicUsize,
+    finished: AtomicUsize,
+    messages: AtomicUsize,
+}
+
+impl harw_extension_api::TurnObserver for GeneralObserver {
+    fn on_turn_start(&self, _: &harw_extension_api::TurnStartInput) {
+        self.lifecycle.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_turn_stop(&self, _: &harw_extension_api::TurnStopInput) {
+        self.lifecycle.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl crate::capture::ToolOutcomeObserver for GeneralObserver {
+    fn on_tool_outcome(&self, _: &SessionId, _: &crate::capture::ToolOutcome<'_>) {}
+
+    fn on_turn_finished(&self, _: &SessionId) {
+        self.finished.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_user_message(&self, _: &SessionId, _: &str) {
+        self.messages.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_assistant_message(&self, _: &SessionId, _: &str) {
+        self.messages.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn personal_compose_excludes_general_observers_even_on_provider_stop() -> TestResult {
+    use crate::model::{ModelResponse, StopReason};
+
+    for personal in [false, true] {
+        let observer = Arc::new(GeneralObserver::default());
+        let registry = ExtensionRegistryBuilder::default().turn_observer(observer.clone());
+        let mut session = personal_session_with_registry(
+            Arc::new(AtomicUsize::new(0)),
+            SessionActivation::new(ToolProfile::Full),
+            registry,
+        )?
+        .with_tool_outcome_observer(Some(observer.clone()));
+        let store = crate::state_store::InMemoryStateStore::new();
+        for stop in [
+            StopReason::EndTurn,
+            StopReason::ContentFilter,
+            StopReason::StreamInterrupted,
+        ] {
+            let model = RecordingModel::new(vec![ModelResponse {
+                stop: stop.clone(),
+                ..ModelResponse::text("fixture reply")
+            }]);
+            let mut input = TurnInput::user("fixture request");
+            if personal {
+                input = input.with_control(TurnControl::new().with_personal_message(
+                    &session,
+                    PersonalTurnPurpose::Converse,
+                    harw_types::ItemId::new(),
+                )?);
+            }
+            let outcome = run_turn(&mut session, &model, &store, input).await?;
+            assert!(matches!(
+                (stop, outcome),
+                (StopReason::EndTurn, TurnOutcome::Completed)
+                    | (StopReason::ContentFilter, TurnOutcome::Refused { .. })
+                    | (StopReason::StreamInterrupted, TurnOutcome::Truncated)
+            ));
+            assert!(session.current_turn().is_none());
+        }
+        // Only a completed ordinary turn contributes the text pair. A general
+        // diary counter would also see both provider stops at session close.
+        assert_eq!(
+            observer.messages.load(Ordering::SeqCst),
+            if personal { 0 } else { 2 }
+        );
+        assert_eq!(
+            observer.finished.load(Ordering::SeqCst),
+            if personal { 0 } else { 3 }
+        );
+        assert_eq!(
+            observer.lifecycle.load(Ordering::SeqCst),
+            if personal { 0 } else { 6 }
+        );
+    }
     Ok(())
 }

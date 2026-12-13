@@ -1117,15 +1117,29 @@ async fn load_instructions_inner(
     combined
 }
 
-/// Benachrichtigt alle Turn-Observer über Start.
+// Even session IDs and turn counts can enter a general diary on close.
+// Check the active control before completion clears it, including provider stops.
+fn personal_turn_active(session: &AgentSession) -> bool {
+    session
+        .active_turn_control()
+        .is_some_and(|control| control.personal_turn().is_some())
+}
+
+/// Benachrichtigt die allgemeinen Turn-Observer beim Start eines nicht persönlichen Turns.
 pub fn notify_turn_start(session: &AgentSession, input: &TurnStartInput) {
+    if personal_turn_active(session) {
+        return;
+    }
     for observer in session.registry().turn_observers() {
         observer.on_turn_start(input);
     }
 }
 
-/// Benachrichtigt alle Turn-Observer über Stop.
+/// Benachrichtigt die allgemeinen Turn-Observer am Ende eines nicht persönlichen Turns.
 pub fn notify_turn_stop(session: &AgentSession, input: &TurnStopInput) {
+    if personal_turn_active(session) {
+        return;
+    }
     for observer in session.registry().turn_observers() {
         observer.on_turn_stop(input);
     }

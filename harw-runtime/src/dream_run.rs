@@ -191,6 +191,21 @@ pub fn build_recent_dream_context(transcript_root: &Path) -> Result<String, Stri
                 discard_session = true;
                 break;
             }
+            // A retained completion receipt can outlive the author row after
+            // a transcript rewrite. Its reference is enough to exclude the
+            // entire conversation, even if the reply was seen first.
+            if record.kind == RecordKind::Lifecycle
+                && record
+                    .payload
+                    .get("user_message")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|id| harw_types::ItemId::try_from_str(id).ok())
+                    .as_ref()
+                    .is_some_and(is_personal_author_item_id)
+            {
+                discard_session = true;
+                break;
+            }
             if record.kind != RecordKind::Item {
                 continue;
             }
@@ -589,6 +604,76 @@ mod tests {
         assert!(context.contains("ordinary conversation"));
         assert!(!context.contains("private earlier item"));
         assert!(!context.contains("private incomplete item"));
+        Ok(())
+    }
+
+    #[test]
+    fn dream_context_excludes_a_retained_personal_reply_without_its_user_row() -> TestResult {
+        use harw_protocol::{
+            items::{ContentPart, UserMessageItem},
+            uia::personal_author_item_id,
+        };
+        use harw_session_store::TranscriptRecord;
+        use harw_types::ContentDigest;
+
+        let tmp = tempfile::tempdir().map_err(ctx("profile directory"))?;
+        let store = TranscriptStore::new(tmp.path());
+        let session = SessionId::from_str("rewritten-conversation");
+        let record = |sequence, kind, payload| {
+            TranscriptRecord::new(
+                session.clone(),
+                ThreadRef::from_str(session.as_str()),
+                sequence,
+                Timestamp::now(),
+                kind,
+                payload,
+            )
+        };
+        let user = personal_author_item_id(ContentDigest::of(b"scoped author"))
+            .map_err(ctx("personal author"))?;
+        let text = "personal request";
+        let mut history = harw_core::ConversationHistory::new();
+        history.push(TurnItem::UserMessage(UserMessageItem {
+            id: user.clone(),
+            content: vec![ContentPart::Text { text: text.into() }],
+            files: Vec::new(),
+            file_context: String::new(),
+        }));
+        let reply = history.push_assistant_text("private reply", None);
+        let rows = [
+            record(0, RecordKind::Item, serde_json::json!(history.items()[0])),
+            record(1, RecordKind::Item, serde_json::json!(history.items()[1])),
+            record(
+                2,
+                RecordKind::Lifecycle,
+                serde_json::json!({
+                    "marker": "personal_uia_submit_complete",
+                    "version": 1,
+                    "config_revision": 1,
+                    "user_sequence": 0,
+                    "user_message": user,
+                    "assistant_message": reply,
+                    "text_digest": ContentDigest::of(text.as_bytes()),
+                }),
+            ),
+        ];
+        store
+            .rewrite(&session, &rows)
+            .map_err(ctx("complete transcript"))?;
+        store
+            .rewrite(&session, &rows[1..])
+            .map_err(ctx("retained suffix"))?;
+        append_user_transcript_item(
+            tmp.path(),
+            &SessionId::from_str("ordinary-session"),
+            ThreadRef::from_str("cli:ordinary-session"),
+            0,
+            "ordinary conversation",
+        )?;
+        let context = build_recent_dream_context(tmp.path()).map_err(ctx("build context"))?;
+        assert!(context.contains("ordinary conversation"));
+        assert!(!context.contains("private reply"));
+        assert!(!context.contains(session.as_str()));
         Ok(())
     }
 
