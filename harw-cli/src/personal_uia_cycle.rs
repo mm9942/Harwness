@@ -483,7 +483,7 @@ fn read_spec(path: &Path) -> Result<CycleSpec, String> {
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
-fn read_source(path: &Path) -> Result<AssistantOwnerWorkReference, String> {
+pub(crate) fn read_source(path: &Path) -> Result<AssistantOwnerWorkReference, String> {
     let bytes = read_document(path, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES as u64)?;
     AssistantOwnerWorkReference::decode_document(&bytes).map_err(|error| error.to_string())
 }

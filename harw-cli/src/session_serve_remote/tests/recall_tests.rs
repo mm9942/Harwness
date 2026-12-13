@@ -50,6 +50,7 @@ use crate::{
     session_serve_remote::personal_uia::{CONFIG_FILE, Config},
 };
 
+mod correction;
 mod persona;
 
 const OWNER: &str = "u_10000000000000000000000000000000";
@@ -500,6 +501,18 @@ async fn exercise_ingress(
         })
         .await?;
 
+        correction::commit(
+            root,
+            &owner_home,
+            &phone.id,
+            instance,
+            revision,
+            &mut authorized,
+            &mut requests,
+            &cancel,
+        )
+        .await?;
+
         let visible = connector(second_phone)?
             .connect_assistant_presentation(&profile, &cancel)
             .await?
@@ -764,6 +777,14 @@ async fn exercise_ingress(
             requests.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+        correction::assert_recalled_after_restart(
+            &current,
+            revision,
+            &mut a_conversation,
+            &mut requests,
+            &cancel,
+        )
+        .await?;
         Ok(())
     }
     .await;

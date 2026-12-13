@@ -142,6 +142,7 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
                 ),
                 expires_at,
                 result_source: None,
+                allow_corrections: false,
             })
         }).transpose()?;
         let reviewed = || review(&target, directory, catalog, &home, PERSONA_DISCLOSURE_SLOT,

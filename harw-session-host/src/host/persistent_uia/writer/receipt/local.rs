@@ -30,12 +30,19 @@ pub struct PersonalUiaReceiptRequest<'a> {
 /// A separate live Owner decision is required to authorize a later effect.
 pub struct CompletedPersonalUiaReceipt {
     witness_digest: ContentDigest,
+    user_sequence: u64,
 }
 
 impl CompletedPersonalUiaReceipt {
     #[must_use]
     pub const fn witness_digest(&self) -> ContentDigest {
         self.witness_digest
+    }
+
+    /// The verified author item's durable transcript sequence.
+    #[must_use]
+    pub const fn user_sequence(&self) -> u64 {
+        self.user_sequence
     }
 }
 
@@ -102,6 +109,7 @@ pub fn read_persistent_uia_completed_receipt(
         return Err(HostError::Revoked);
     }
 
+    let user_sequence = marker.user_sequence;
     let bytes = serde_json::to_vec(&(
         "harw.personal-uia.completed-owner-request.v1",
         record,
@@ -115,6 +123,7 @@ pub fn read_persistent_uia_completed_receipt(
     .map_err(|_| invalid_receipt())?;
     Ok(CompletedPersonalUiaReceipt {
         witness_digest: ContentDigest::of(&bytes),
+        user_sequence,
     })
 }
 

@@ -432,6 +432,22 @@ impl Target {
         })
     }
 
+    /// Verify the local profile and pinned instance while holding the current
+    /// membership, coordinator epoch and catalog in their normal order.
+    pub(crate) fn with_current_work_directory_at_live_epoch<T>(
+        &self,
+        operation: impl FnOnce(&File, &PersonalUiaCatalog, &PersonalUiaRecord, NonZeroU64)
+            -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.with_current_catalog(|catalog, record| {
+            let records = harw_session_host::record::RecordStore::new(&self.remote_dir.join("host"));
+            let epoch = records.durable_epoch()?;
+            records.with_stable_epoch(epoch.get(), || {
+                catalog.with_exact_records(&[record], || operation(&self.instance_state, catalog, record, epoch))
+            }).ok_or(HostError::Revoked)?
+        })
+    }
+
     pub(crate) fn with_current_team_pair<T>(
         &self,
         recipient: &Self,

@@ -30,6 +30,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::personal_uia_provision::{open_private, private_child};
 
+use super::correction::{CorrectionCode, Observation};
+
 use super::{FACT_DESCRIPTION, PERSONA_DISCLOSURE_SLOT, valid_fact_name};
 
 const DIR: &str = "memory-disclosures";
@@ -62,6 +64,15 @@ pub(crate) struct MemoryRecord {
     pub(crate) expires_at: Timestamp,
     allow_canonical_readership: bool,
     pub(crate) revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    correction: Option<Correction>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Correction {
+    code: CorrectionCode,
+    last: Option<Observation>,
 }
 
 impl MemoryRecord {
@@ -95,6 +106,7 @@ impl MemoryRecord {
             expires_at: requested.expires_at,
             allow_canonical_readership: true,
             revoked: false,
+            correction: None,
         })
     }
 
@@ -102,8 +114,53 @@ impl MemoryRecord {
         Self {
             revision,
             revoked: true,
+            correction: None,
             ..self.clone()
         }
+    }
+
+    pub(super) fn enable_corrections(&mut self, code: CorrectionCode) -> Result<(), HostError> {
+        if self.revoked || !valid_fact_name(&self.fact_name) || self.correction.is_some() {
+            return Err(HostError::Revoked);
+        }
+        self.correction = Some(Correction { code, last: None });
+        Ok(())
+    }
+
+    pub(super) fn corrected(
+        &self,
+        code: &CorrectionCode,
+        observation: &Observation,
+        fact_digest: ContentDigest,
+    ) -> Result<Option<Self>, HostError> {
+        let correction = self
+            .correction
+            .as_ref()
+            .filter(|correction| !self.revoked && &correction.code == code)
+            .ok_or(HostError::Revoked)?;
+        if let Some(last) = &correction.last {
+            if observation.sequence <= last.sequence {
+                return if observation == last && fact_digest == self.fact_digest {
+                    Ok(None)
+                } else {
+                    Err(HostError::Revoked)
+                };
+            }
+        }
+        let revision = if fact_digest == self.fact_digest {
+            self.revision
+        } else {
+            self.revision.checked_add(1).ok_or_else(storage_error)?
+        };
+        Ok(Some(Self {
+            revision,
+            fact_digest,
+            correction: Some(Correction {
+                code: code.clone(),
+                last: Some(observation.clone()),
+            }),
+            ..self.clone()
+        }))
     }
 
     /// Local owner maintenance can withdraw a fact even after its model,
@@ -336,6 +393,39 @@ pub(super) fn publish(
     if Some(next.revision) != revision || body.is_some() != body_required {
         return Err(HostError::Revoked);
     }
+    publish_record(instance, instance_path, expected, next, body)
+}
+
+/// Record the selected author sequence in the same commit as the reviewed fact.
+/// Equal values update only the watermark and keep the existing generation.
+pub(super) fn publish_correction(
+    instance: &File,
+    instance_path: &Path,
+    expected: &MemoryRecord,
+    next: &MemoryRecord,
+    body: &str,
+) -> Result<(), HostError> {
+    let correction = next.correction.as_ref().ok_or(HostError::Revoked)?;
+    let observation = correction.last.as_ref().ok_or(HostError::Revoked)?;
+    if expected
+        .corrected(&correction.code, observation, next.fact_digest)?
+        .as_ref()
+        != Some(next)
+        || super::fact_text_projection_digest(FACT_DESCRIPTION, body).ok() != Some(next.fact_digest)
+    {
+        return Err(HostError::Revoked);
+    }
+    let body = (next.fact_digest != expected.fact_digest).then_some(body);
+    publish_record(instance, instance_path, Some(expected), next, body)
+}
+
+fn publish_record(
+    instance: &File,
+    instance_path: &Path,
+    expected: Option<&MemoryRecord>,
+    next: &MemoryRecord,
+    body: Option<&str>,
+) -> Result<(), HostError> {
     let directory = private_child(instance, DIR)?;
     let _lock = lock_current_update(instance, instance_path, &directory, expected, next)?;
     if let Some(body) = body {
@@ -562,6 +652,7 @@ fn read_record(
         || record.expires_at > record.send_expires_at
         || !record.allow_canonical_readership
         || !record.model.is_valid()
+        || (record.correction.is_some() && (record.revoked || !valid_fact_name(&record.fact_name)))
     {
         return Err(storage_error());
     }
@@ -740,6 +831,130 @@ mod tests {
             Err(HostError::Revoked),
         ));
         assert_eq!(host_checks.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn correction_cursor_survives_equal_values_and_reseed_refuses_every_old_message() -> TestResult
+    {
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = open_private(&path).map_err(ctx("private fixture directory"))?;
+        let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
+        let first = "UTC\n";
+        let replacement = "Europe/Berlin\n";
+        let digest =
+            |body| fact_text_projection_digest(FACT_DESCRIPTION, body).map_err(ctx("fact digest"));
+        let original_digest = digest(first)?;
+        let corrected_digest = digest(replacement)?;
+        let observation = |sequence, id| -> TestResult<Observation> {
+            Ok(Observation {
+                sequence,
+                user_message: harw_types::ItemId::try_from_str(id).map_err(ctx("source ID"))?,
+                witness: ContentDigest::of(b"test receipt"),
+            })
+        };
+        let record = |revision| {
+            MemoryRecord::grant(
+                &uia,
+                &member,
+                &send,
+                super::super::GrantDetails {
+                    fact_name: "timezone".to_owned(),
+                    fact_digest: original_digest,
+                    processor_route: "fixture-route".to_owned(),
+                    expires_at: send.expires_at,
+                },
+                revision,
+            )
+            .map_err(ctx("seed fact"))
+        };
+        let mut initial = record(NonZeroU64::MIN)?;
+        let code = CorrectionCode::generate().map_err(ctx("old code"))?;
+        initial
+            .enable_corrections(code.clone())
+            .map_err(ctx("enable corrections"))?;
+        publish(&instance, &path, None, &initial, Some(first)).map_err(ctx("publish initial"))?;
+
+        let equal_source = observation(10, "equal-source")?;
+        let equal = some_or(
+            initial
+                .corrected(&code, &equal_source, original_digest)
+                .map_err(ctx("equal body observation"))?,
+            "equal body row",
+        )?;
+        assert_eq!(equal.revision, initial.revision);
+        publish_correction(&instance, &path, &initial, &equal, first)
+            .map_err(ctx("publish watermark"))?;
+        assert!(
+            equal
+                .corrected(&code, &equal_source, original_digest)
+                .map_err(ctx("same source replay"))?
+                .is_none()
+        );
+        assert!(
+            equal
+                .corrected(&code, &observation(10, "other-source")?, original_digest)
+                .is_err()
+        );
+        assert!(
+            equal
+                .corrected(&code, &observation(9, "earlier-source")?, corrected_digest)
+                .is_err()
+        );
+
+        let source = observation(12, "new-source")?;
+        let changed = some_or(
+            equal
+                .corrected(&code, &source, corrected_digest)
+                .map_err(ctx("changed body"))?,
+            "changed row",
+        )?;
+        assert_eq!(changed.revision.get(), 2);
+        publish_correction(&instance, &path, &equal, &changed, replacement)
+            .map_err(ctx("publish correction"))?;
+        let reopened = open_private(&path).map_err(ctx("reopen"))?;
+        let current = some_or(
+            load_at(&reopened, &member.device, "timezone").map_err(ctx("persisted row"))?,
+            "persisted correction",
+        )?;
+        assert!(current == changed);
+        assert!(publish_correction(&instance, &path, &equal, &changed, replacement).is_err());
+        assert!(
+            current
+                .corrected(&code, &equal_source, original_digest)
+                .is_err()
+        );
+        let forgotten =
+            current.revoke(some_or(current.revision.checked_add(1), "forget revision")?);
+        forget(&instance, &path, &current, &forgotten)
+            .map_err(ctx("forget correction generation"))?;
+        let mut reseeded = record(some_or(
+            forgotten.revision.checked_add(1),
+            "reseed revision",
+        )?)?;
+        let fresh = CorrectionCode::generate().map_err(ctx("new code"))?;
+        reseeded
+            .enable_corrections(fresh.clone())
+            .map_err(ctx("reseed code"))?;
+        publish(&instance, &path, Some(&forgotten), &reseeded, Some(first))
+            .map_err(ctx("reseed"))?;
+        let not_previously_observed = observation(14, "unobserved-old-generation-source")?;
+        assert!(
+            reseeded
+                .corrected(&code, &not_previously_observed, corrected_digest)
+                .is_err()
+        );
+        assert!(
+            reseeded
+                .corrected(
+                    &fresh,
+                    &observation(16, "new-generation-source")?,
+                    corrected_digest
+                )
+                .map_err(ctx("current generation"))?
+                .is_some()
+        );
         Ok(())
     }
 

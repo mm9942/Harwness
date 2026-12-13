@@ -1,5 +1,6 @@
 //! Owner-only opt-in for one exact Personal UIA fact disclosure.
 
+mod correction;
 mod persona;
 mod storage;
 
@@ -33,6 +34,8 @@ pub(crate) use persona::{PersonaArgs, installed_base as installed_persona_base, 
 #[cfg(test)]
 pub(crate) use persona::run_json as run_persona_json;
 pub(crate) use storage::{MemoryRecord, RecallDirectory};
+#[cfg(test)]
+pub(crate) use correction::{run_json as run_correction_json, seed_fixture as seed_correction_fixture};
 
 // A private selector in its own digest domain. It is not a valid fact name.
 pub(crate) const PERSONA_DISCLOSURE_SLOT: &str = "persona/definition";
@@ -68,6 +71,15 @@ enum MemoryAction {
         #[command(flatten)]
         grant: GrantArgs,
     },
+    /// Einen gespeicherten /correct-Beitrag prüfen. Liest den ursprünglichen Beitrag aus stdin.
+    Correct {
+        #[arg(long)]
+        source: std::path::PathBuf,
+        #[arg(long)]
+        allow_canonical_readership: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Freigabe künftiger Modellaufrufe für diesen exakten Fakt widerrufen.
     Revoke {
         #[arg(long)]
@@ -94,6 +106,9 @@ struct GrantArgs {
     /// Der Fakt darf dem Modell mitgeteilt und in Antworten des kanonischen Gesprächs sichtbar werden.
     #[arg(long)]
     allow_canonical_readership: bool,
+    /// Erzeugt nach Bestätigung einen Code für künftig prüfbare Korrekturen dieses Fakts.
+    #[arg(long)]
+    allow_corrections: bool,
     /// Bestätigungscode aus der Vorschau. Bei grant erneut identisches stdin liefern.
     #[arg(long)]
     confirm: Option<String>,
@@ -122,6 +137,7 @@ struct GrantInput {
     digest: ContentDigest,
     expires_at: Timestamp,
     result_source: Option<ResultSource>,
+    allow_corrections: bool,
 }
 
 impl GrantInput {
@@ -138,6 +154,7 @@ impl GrantInput {
             digest,
             expires_at,
             result_source,
+            allow_corrections: false,
         })
     }
 }
@@ -188,6 +205,10 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
         MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. } => {
             (grant.fact.as_str(), grant.confirm.as_deref())
         }
+        MemoryAction::Correct { source, allow_canonical_readership, confirm } => {
+            return correction::run(global, &args.device, args.instance.as_deref(), source,
+                *allow_canonical_readership, confirm.as_deref());
+        }
         MemoryAction::Revoke { fact, confirm } | MemoryAction::Forget { fact, confirm } => {
             (fact.as_str(), confirm.as_deref())
         }
@@ -207,16 +228,18 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
         MemoryAction::Grant(grant) => {
             let expires_at = grant.expiry()?;
             let body = read_fact_body(io::stdin().lock())?;
-            (
-                Some(GrantInput::new(body, expires_at, None).map_err(|err| err.to_string())?),
-                None,
-            )
+            let mut input = GrantInput::new(body, expires_at, None).map_err(|err| err.to_string())?;
+            input.allow_corrections = grant.allow_corrections;
+            (Some(input), None)
         }
         MemoryAction::GrantResult {
             trigger,
             work,
             grant,
         } => {
+            if grant.allow_corrections {
+                return Err("Gesprächskorrekturen können nur für einen manuell freigegebenen Fakt aktiviert werden.".into());
+            }
             let source = ResultSource {
                 trigger: WorkId::try_from_str(trigger.as_str())
                     .map_err(|_| "Ungültige Trigger-ID.")?,
@@ -224,7 +247,7 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
             };
             (None, Some((source, grant.expiry()?)))
         }
-        MemoryAction::Revoke { .. } | MemoryAction::Forget { .. } => (None, None),
+        MemoryAction::Correct { .. } | MemoryAction::Revoke { .. } | MemoryAction::Forget { .. } => (None, None),
     };
     let home = crate::home::resolve_home(global.home.clone())?;
     let device = DeviceId::try_from_str(args.device.as_str())
@@ -275,6 +298,7 @@ fn review(
     grant: Option<&GrantInput>,
     confirmation: Option<&str>,
 ) -> Result<Report, HostError> {
+    let allow_corrections = grant.is_some_and(|request| request.allow_corrections);
     let member = target.member();
     let current = storage::load_at(directory, &member.device, fact_name)?;
     let revision = match &current {
@@ -284,29 +308,13 @@ fn review(
             .ok_or_else(|| HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into()))?,
         None => NonZeroU64::MIN,
     };
-    let (next, send_grant) = if let Some(grant) = grant {
-        let route = catalog.model_route.as_ref().ok_or_else(|| {
-            HostError::Denied("Die Personal-UIA-Modellroute ist noch nicht bestätigt.".into())
-        })?;
+    let (mut next, send_grant) = if let Some(grant) = grant {
         let send = target.current_send_grant()?;
         check_expiry(Timestamp::now(), grant.expires_at, send.expires_at)?;
         let processor_route = if let Some(processor) = &grant.processor_route {
             processor.clone()
         } else {
-            let profile = harw_home::profile_dir(home, target.profile_name())
-                .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
-            let config = ProcessorRoutePolicy::new(home, &profile)?.load()?;
-            processor_route_for_config(
-                &config,
-                &route.provider,
-                &route.model,
-                catalog.config_revision,
-            )
-            .map_err(|_| {
-                HostError::Denied(
-                    "Die bestätigte Personal-UIA-Modellroute ist nicht verfügbar.".into(),
-                )
-            })?
+            current_processor(home, target, catalog)?
         };
         let next = MemoryRecord::grant(
             catalog,
@@ -331,10 +339,16 @@ fn review(
     };
     let result_source = grant.and_then(|request| request.result_source.as_ref());
     let effect = result_source.map_or(ConfirmationEffect::Disclosure, ConfirmationEffect::GrantResult);
-    let token = confirmation_token(target, catalog, current.as_ref(), &next, effect)?;
+    let token = confirmation_token(target, catalog, current.as_ref(), &next, effect, allow_corrections)?;
+    let mut correction_code = None;
     let preview = match confirmation {
         None => true,
         Some(value) if value == token => {
+            if allow_corrections {
+                let code = correction::CorrectionCode::generate()?;
+                next.enable_corrections(code.clone())?;
+                correction_code = Some(code);
+            }
             let publish = || {
                 storage::publish(
                     directory,
@@ -377,6 +391,8 @@ fn review(
             .filter(|request| preview && request.result_source.is_some())
             .and_then(|request| request.body.as_ref().map(|body| body.as_str().to_owned())),
         confirmation: preview.then_some(token),
+        correction_code,
+        allow_corrections,
     })
 }
 
@@ -396,7 +412,7 @@ fn review_forget(
             .ok_or_else(|| HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into()))?,
     );
     let token = confirmation_token(
-        target, catalog, Some(&current), &next, ConfirmationEffect::Forget,
+        target, catalog, Some(&current), &next, ConfirmationEffect::Forget, false,
     )?;
     if let Some(confirmation) = confirmation {
         if token != confirmation {
@@ -420,6 +436,8 @@ fn review_forget(
         result_source: None,
         result_preview: None,
         confirmation: confirmation.is_none().then_some(token),
+        correction_code: None,
+        allow_corrections: false,
     })
 }
 
@@ -427,6 +445,7 @@ enum ConfirmationEffect<'a> {
     Disclosure,
     GrantResult(&'a ResultSource),
     Forget,
+    Correction,
 }
 
 fn confirmation_token(
@@ -435,6 +454,7 @@ fn confirmation_token(
     current: Option<&MemoryRecord>,
     next: &MemoryRecord,
     effect: ConfirmationEffect<'_>,
+    allow_corrections: bool,
 ) -> Result<String, HostError> {
     let member = target.member();
     let exact = (
@@ -457,9 +477,29 @@ fn confirmation_token(
         ConfirmationEffect::Forget => {
             serde_json::to_vec(&("harw.personal-uia.memory-forget/v1", exact))
         }
+        ConfirmationEffect::Correction => {
+            serde_json::to_vec(&("harw.personal-uia.memory-correct/v1", exact))
+        }
     }
     .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
-    Ok(ContentDigest::of(&payload).to_string())
+    let digest = ContentDigest::of(&payload);
+    if allow_corrections {
+        let bytes = serde_json::to_vec(&("harw.personal-uia.memory-enable-corrections/v1", digest))
+            .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
+        return Ok(ContentDigest::of(&bytes).to_string());
+    }
+    Ok(digest.to_string())
+}
+
+fn current_processor(home: &std::path::Path, target: &Target, catalog: &PersonalUiaRecord) -> Result<String, HostError> {
+    let route = catalog.model_route.as_ref().ok_or_else(|| {
+        HostError::Denied("Die Personal-UIA-Modellroute ist noch nicht bestätigt.".into())
+    })?;
+    let profile = harw_home::profile_dir(home, target.profile_name())
+        .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;
+    let config = ProcessorRoutePolicy::new(home, &profile)?.load()?;
+    processor_route_for_config(&config, &route.provider, &route.model, catalog.config_revision)
+        .map_err(|_| HostError::Denied("Die bestätigte Personal-UIA-Modellroute ist nicht verfügbar.".into()))
 }
 
 fn check_expiry(
@@ -541,6 +581,9 @@ struct Report {
     result_preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     confirmation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    correction_code: Option<correction::CorrectionCode>,
+    allow_corrections: bool,
 }
 
 impl Report {
@@ -584,9 +627,16 @@ impl Report {
             || "Bestätigte Änderung gespeichert.".to_owned(),
             |token| format!("Bestätigung für --confirm: {token}"),
         );
+        let correction = if let Some(code) = &self.correction_code {
+            format!("\nKorrekturcode: {}", code.as_str())
+        } else if self.allow_corrections {
+            "\nBei Bestätigung wird ein neuer Korrekturcode erstellt.".to_owned()
+        } else {
+            String::new()
+        };
         let title = if self.action == "forget" { "Fakt vergessen" } else { "Faktfreigabe" };
         format!(
-            "Personal UIA · {title}\nInstanz: {}\nGespräch: {}\nGerät: {}\nFakt: {} ({})\nRevision: {}\nModellroute: {route}{expiry}{result}\n{action}\n{confirmation}",
+            "Personal UIA · {title}\nInstanz: {}\nGespräch: {}\nGerät: {}\nFakt: {} ({})\nRevision: {}\nModellroute: {route}{expiry}{result}{correction}\n{action}\n{confirmation}",
             self.instance.escape_default(),
             self.canonical_session.escape_default(),
             self.device.escape_default(),
