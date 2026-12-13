@@ -3024,34 +3024,43 @@ impl HostConnection {
         } else {
             // Pending approvals come from the approval store, never from the
             // transcript (PL-65 §3.4 step 3).
-            let mut replay = self.host.approvals.pending_for_attachment(&slot.id).unwrap_or_else(|error| {
-                tracing::debug!(session = %slot.id, %error, "approval store could not be replayed");
-                ApprovalReplay { incomplete: true, ..ApprovalReplay::default() }
-            });
-            let mut pending = Vec::new();
-            for request in replay.requests {
-                let driver_request = state
-                    .driver_approval
-                    .as_ref()
-                    .is_some_and(|active| active.id == request.id);
-                if driver_request && state.record.state.is_terminal() {
-                    continue;
-                }
-                if (state.parked && driver_request)
-                    || self.host.tools.is_approval_waiting(&request.id)
-                {
-                    pending.push(control(SessionFrame::ApprovalRequested(request)));
-                } else if !state.arbiter.is_running() {
-                    match self.host.approvals.is_pending_hosted_turn(&slot.id, &request.id) {
-                        Ok(false) => pending.push(control(SessionFrame::ApprovalRequested(request))),
-                        Ok(true) => {}
-                        Err(error) => {
-                            tracing::debug!(session = %slot.id, %error, "approval origin could not be replayed");
-                            replay.incomplete = true;
+            let (pending, incomplete) = match self.host.with_approval_epoch(|| {
+                let mut replay = self.host.approvals.pending_for_attachment(&slot.id).unwrap_or_else(|error| {
+                    tracing::debug!(session = %slot.id, %error, "approval store could not be replayed");
+                    ApprovalReplay { incomplete: true, ..ApprovalReplay::default() }
+                });
+                let mut pending = Vec::new();
+                for request in replay.requests {
+                    let driver_request = state
+                        .driver_approval
+                        .as_ref()
+                        .is_some_and(|active| active.id == request.id);
+                    if driver_request && state.record.state.is_terminal() {
+                        continue;
+                    }
+                    if (state.parked && driver_request)
+                        || self.host.tools.is_approval_waiting(&request.id)
+                    {
+                        pending.push(control(SessionFrame::ApprovalRequested(request)));
+                    } else if !state.arbiter.is_running() {
+                        match self.host.approvals.is_pending_hosted_turn(&slot.id, &request.id) {
+                            Ok(false) => pending.push(control(SessionFrame::ApprovalRequested(request))),
+                            Ok(true) => {}
+                            Err(error) => {
+                                tracing::debug!(session = %slot.id, %error, "approval origin could not be replayed");
+                                replay.incomplete = true;
+                            }
                         }
                     }
                 }
-            }
+                Ok((pending, replay.incomplete))
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::debug!(session = %slot.id, %error, "approval authority could not be replayed");
+                    (Vec::new(), true)
+                }
+            };
             let replay_frames = queue.len();
             let live_from = params
                 .from
@@ -3129,7 +3138,7 @@ impl HostConnection {
                 trailing,
                 ready.clone(),
                 incomplete_notice,
-                replay.incomplete,
+                incomplete,
             ) {
                 return Err(HostError::Protocol("session attachment controls exceed the delivery budget".into()));
             }
@@ -3540,6 +3549,9 @@ impl HostConnection {
             .lock()
             .map_err(|_| HostError::Storage("human authority gate unavailable".into()))?;
         let granted = self.granted()?;
+        if self.host.is_draining() {
+            return Err(HostError::Busy("host is draining".into()));
+        }
         // R18: approvals ask a human. An agent principal never resolves
         // one, not even with the `approve` cap (it could approve its own
         // gateway tool call).

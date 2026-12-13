@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use harw_protocol::approvals::ApprovalKind;
+use harw_protocol::approvals::{APPROVAL_REPLAY_INCOMPLETE_NOTICE, ApprovalKind};
+use harw_protocol::events::SessionEvent;
 use harw_protocol::items::{ContentPart, TurnItem, UserMessageItem};
 use harw_protocol::session_wire::{
     ApprovalRespondParams, AttachParams, CreateParams, HelloParams, InterruptParams, RespondResult,
@@ -852,6 +853,9 @@ async fn restart_expires_only_the_unresumable_hosted_turn_approval() -> TestResu
         Arc::clone(&fx.driver.transcripts) as Arc<dyn crate::replay::TranscriptSource>,
         Arc::new(crate::DurableApprovals::open(root)?),
     )?;
+    let (_, mut stale_frames) = first.attach(attach(&session, None)).await?;
+    assert_approval_replay_temporarily_unavailable(stale_frames.as_mut()).await?;
+
     let client = connect(&second, identity).await?;
     let observer = connect(&second, scoped(2, PermissionTier::Observer, &tenant)).await?;
     let foreign_tenant = TenantId::try_from_str("other-tenant")?;
@@ -895,12 +899,19 @@ async fn restart_expires_only_the_unresumable_hosted_turn_approval() -> TestResu
     };
     assert!(matches!(client.respond(invalid).await, Err(PortError::Denied(_))));
     let stored_id = ItemId::try_from_str(external.id.as_str())?;
-    second.inner.records.with_current_epoch(second.epoch(), || {
+    let (_, mut contended_frames) = second.inner.records.with_current_epoch(second.epoch(), || {
         assert!(matches!(
             client.respond_sync(&approve(external.id.clone())),
             Err(HostError::Busy(_))
         ));
-    }).ok_or("hold competing host epoch")?;
+        client.attach_sync(&attach(&session, None))
+    }).ok_or("hold competing host epoch")??;
+    assert_approval_replay_temporarily_unavailable(&mut contended_frames).await?;
+    let (_, mut recovered_frames) = client.attach(attach(&session, None)).await?;
+    let recovered = wait_for(&mut recovered_frames, |frame| {
+        matches!(frame, SessionFrame::ApprovalRequested(_) | SessionFrame::Presence { .. })
+    }).await?;
+    assert!(matches!(recovered.frame, SessionFrame::ApprovalRequested(request) if request.id == external.id));
     assert!(store.resolution(&session, &stored_id)?.is_none());
     assert_eq!(client.respond(approve(external.id.clone())).await?, RespondResult::Resolved);
     assert!(matches!(client.respond(approve(external.id)).await?, RespondResult::AlreadyResolved { .. }));
@@ -909,6 +920,28 @@ async fn restart_expires_only_the_unresumable_hosted_turn_approval() -> TestResu
     assert_eq!(fx.driver.approval_resumes.load(Ordering::SeqCst), 0);
     assert_eq!(restarted_driver.approval_resumes.load(Ordering::SeqCst), 0);
     Ok(())
+}
+
+async fn assert_approval_replay_temporarily_unavailable(
+    frames: &mut dyn FrameSource,
+) -> TestResult {
+    let mut incomplete = false;
+    for _ in 0..64 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), frames.next())
+            .await??
+            .ok_or("stream ended")?;
+        match frame.frame {
+            SessionFrame::ApprovalRequested(_) => return Err("unavailable approval was replayed".into()),
+            SessionFrame::Session(SessionEvent::SessionError { message, retryable: true, .. })
+                if message == APPROVAL_REPLAY_INCOMPLETE_NOTICE => incomplete = true,
+            SessionFrame::Presence { .. } => {
+                assert!(incomplete, "attachment must signal unavailable approval replay");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    Err("attachment never became ready".into())
 }
 
 
