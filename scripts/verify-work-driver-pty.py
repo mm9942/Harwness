@@ -31,14 +31,18 @@ def sandbox(directory, bwrap):
         "--cap-drop", "ALL", "--hostname", "harw-fixture", "--clearenv",
         "--ro-bind", "/usr", "/usr",
         "--proc", "/proc", "--dev", "/dev",
-        "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
+        "--tmpfs", "/run", "--tmpfs", "/home",
+        # The sandbox root is already ephemeral. Keep the workspace and
+        # temporary files private and outside the profile and each other.
+        "--perms", "0700", "--dir", "/work",
+        "--perms", "0700", "--dir", "/scratch",
         "--perms", "0700", "--dir", "/home/fixture",
         "--dir", "/home/fixture/.config", "--dir", "/home/fixture/.cache",
         "--dir", "/home/fixture/.local",
         "--ro-bind", str(passwd), "/etc/passwd",
         "--ro-bind", str(group), "/etc/group",
         "--ro-bind", str(DRIVER), "/driver.py",
-        "--chdir", "/tmp",
+        "--chdir", "/work",
     ]
     for name in ("bin", "sbin", "lib", "lib64"):
         if (Path("/usr") / name).is_dir():
@@ -49,7 +53,7 @@ def sandbox(directory, bwrap):
             args.extend(["--ro-bind", str(file.resolve()), str(file)])
     for key, value in {
         "HOME": "/home/fixture", "USER": "fixture", "LOGNAME": "fixture",
-        "PATH": "/usr/bin:/bin", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "TZ": "UTC",
+        "PATH": "/usr/bin:/bin", "TMPDIR": "/scratch", "LANG": "C.UTF-8", "TZ": "UTC",
     }.items():
         args.extend(["--setenv", key, value])
     return args
@@ -73,9 +77,10 @@ def preflight(args):
     probe = """
 import os, socket, pty
 from pathlib import Path
-info = Path.home().stat()
-if info.st_uid != os.geteuid() or info.st_mode & 0o077 or os.geteuid() == 0:
-    raise RuntimeError("expected an isolated unprivileged user")
+for directory in (Path.home(), Path.cwd(), Path(os.environ["TMPDIR"])):
+    info = directory.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077 or os.geteuid() == 0:
+        raise RuntimeError("expected private scratch space for an unprivileged user")
 if {name for _, name in socket.if_nameindex()} != {"lo"}:
     raise RuntimeError("loopback-only networking required")
 socket.socket().bind(("127.0.0.1", 0))

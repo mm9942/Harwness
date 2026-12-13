@@ -363,7 +363,7 @@ class Tui:
             cmd = [sys.executable, "-I", "-c", shim, BIN, "--home", str(home),
                    "--profile", PROFILE, "--mode", "work", "--approval", "full" if full else "ask"]
             env = dict(HOME=str(base), HARW_HOME=str(home), TERM="xterm-256color",
-                       LANG="C.UTF-8", LC_ALL="C.UTF-8", PATH="/usr/bin:/bin", TMPDIR="/tmp")
+                       LANG="C.UTF-8", LC_ALL="C.UTF-8", PATH="/usr/bin:/bin", TMPDIR=os.environ["TMPDIR"])
             self.process = subprocess.Popen(cmd, cwd=workspace, env=env, stdin=slave, stdout=slave,
                                             stderr=slave, start_new_session=True)
         finally:
