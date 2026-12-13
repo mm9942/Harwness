@@ -201,8 +201,8 @@ impl FsProfileIndex {
             .ok()
             .and_then(|md| md.modified().ok());
 
-        let previous = cache.entries.get(id).cloned();
-        if let Some(prev) = &previous
+        let previous = cache.entries.get(id);
+        if let Some(prev) = previous
             && prev.jsonl_sig == sig
             && prev.meta_mtime == meta_mtime
         {
@@ -210,7 +210,6 @@ impl FsProfileIndex {
         }
 
         let origin = previous
-            .as_ref()
             .filter(|prev| sig.1 >= prev.jsonl_sig.1)
             .map(|prev| prev.origin);
         let entry = Arc::new(self.build_entry(id, sig, meta_mtime, origin));
@@ -278,10 +277,8 @@ impl FsProfileIndex {
         if let Some(activity) = session_meta.last_activity_at {
             updated_at = updated_at.max(activity);
         }
-        let project_key = session_meta
-            .project_key
-            .clone()
-            .filter(|key| !key.is_empty());
+        let title = session_meta.display_title();
+        let project_key = session_meta.project_key.filter(|key| !key.is_empty());
         let project_label = project_key
             .as_deref()
             .map(|key| label_for(session_meta.project_root.as_deref(), key));
@@ -289,14 +286,15 @@ impl FsProfileIndex {
         let visible = !is_empty && self.options.since.is_none_or(|since| updated_at >= since);
         let row = ProfileRow {
             session_id: id.clone(),
-            title: session_meta.display_title(),
+            title,
             stored_title: (session_meta.title_source != harw_session_store::TitleSource::Fallback)
-                .then(|| session_meta.title.clone()).flatten(),
+                .then_some(session_meta.title)
+                .flatten(),
             project_key,
             project_label,
             updated_at,
             turns: session_meta.turns,
-            first_message: session_meta.first_user_message.clone(),
+            first_message: session_meta.first_user_message,
             origin,
             last_origin: session_meta.last_origin,
             archived: session_meta.archived,
@@ -306,25 +304,24 @@ impl FsProfileIndex {
             meta_mtime,
             origin,
             row: Some(row),
-            project_root: session_meta.project_root.clone(),
+            project_root: session_meta.project_root,
             visible,
         }
     }
 
     /// Sichtbare Zeilen (optional ohne Archivierte), unsortiert.
     fn visible_rows(
-        &self,
+        entries: &[(SessionId, Arc<Entry>)],
         include_archived: bool,
         selection: ProfileSessionSelection,
-    ) -> Result<Vec<ProfileRow>, HostError> {
-        Ok(self
-            .scan()?
-            .into_iter()
+    ) -> Vec<&ProfileRow> {
+        entries
+            .iter()
             .filter(|(_, entry)| entry.visible)
-            .filter_map(|(_, entry)| entry.row.clone())
+            .filter_map(|(_, entry)| entry.row.as_ref())
             .filter(|row| include_archived || !row.archived)
             .filter(|row| selection.allows(row))
-            .collect())
+            .collect()
     }
 
     /// Legt `<new_project_root>/<slug>` an (nur wenn konfiguriert und `slug` ein sicherer
@@ -501,9 +498,9 @@ impl ProfileIndex for FsProfileIndex {
     }
 
     fn page(&self, params: &PageParams) -> Result<ProfilePage, HostError> {
-        let mut rows = self.visible_rows(
-            params.include_archived, ProfileSessionSelection::from_page(params)?,
-        )?;
+        let selection = ProfileSessionSelection::from_page(params)?;
+        let entries = self.scan()?;
+        let mut rows = Self::visible_rows(&entries, params.include_archived, selection);
         if let Some(wanted) = params.project_key.as_deref() {
             if wanted.is_empty() {
                 rows.retain(|row| row.project_key.is_none());
@@ -522,7 +519,6 @@ impl ProfileIndex for FsProfileIndex {
                         .is_some_and(|text| text.to_lowercase().contains(&needle))
             });
         }
-        sort_rows(&mut rows);
         if let Some(cursor) = params.cursor.as_deref() {
             let (at, key) = decode_cursor(cursor)
                 .ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))?;
@@ -534,7 +530,7 @@ impl ProfileIndex for FsProfileIndex {
         }
         let limit = clamp_limit(params.limit);
         let has_more = rows.len() > limit;
-        rows.truncate(limit);
+        let rows = newest_rows(rows, limit);
         let next_cursor = if has_more {
             rows.last()
                 .map(|last| encode_cursor(last.updated_at, last.session_id.as_str()))
@@ -554,10 +550,9 @@ impl ProfileIndex for FsProfileIndex {
     }
 
     fn newest(&self, limit: usize) -> Result<Vec<ProfileRow>, HostError> {
-        let mut rows = self.visible_rows(false, ProfileSessionSelection::Ordinary)?;
-        sort_rows(&mut rows);
-        rows.truncate(limit);
-        Ok(rows)
+        let entries = self.scan()?;
+        let rows = Self::visible_rows(&entries, false, ProfileSessionSelection::Ordinary);
+        Ok(newest_rows(rows, limit))
     }
 
     fn resolve_project(&self, project_key: &str) -> Result<Option<ResolvedProject>, HostError> {
@@ -665,13 +660,21 @@ impl ProfileIndex for FsProfileIndex {
     }
 }
 
-fn sort_rows(rows: &mut [ProfileRow]) {
-    rows.sort_by(|a, b| {
+// Erst nach allen Filtern die gewünschte Seite auswählen. Die Session-ID
+// macht die Reihenfolge auch bei gleicher Cursor-Millisekunde eindeutig.
+fn newest_rows(mut rows: Vec<&ProfileRow>, limit: usize) -> Vec<ProfileRow> {
+    let newest_first = |a: &&ProfileRow, b: &&ProfileRow| {
         b.updated_at
             .as_millisecond()
             .cmp(&a.updated_at.as_millisecond())
             .then_with(|| b.session_id.as_str().cmp(a.session_id.as_str()))
-    });
+    };
+    if rows.len() > limit {
+        rows.select_nth_unstable_by(limit, newest_first);
+        rows.truncate(limit);
+    }
+    rows.sort_unstable_by(newest_first);
+    rows.into_iter().cloned().collect()
 }
 
 fn clamp_limit(limit: Option<u32>) -> usize {
@@ -1174,6 +1177,40 @@ mod tests {
             "proj"
         );
         assert_eq!(label_for(None, ""), "Ohne Projekt");
+    }
+
+    #[test]
+    fn newest_and_cursor_pages_agree_when_timestamps_tie() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for id in ["bravo", "delta", "alpha", "charlie"] {
+            write_session(temp.path(), id, &visible_spec())?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(temp.path().join(format!("{id}.jsonl")))?
+                .set_modified(stamp)?;
+        }
+        let index = open(temp.path());
+        let first = index.page(&PageParams {
+            limit: Some(2),
+            ..PageParams::default()
+        })?;
+        assert_eq!(first.rows, index.newest(2)?);
+        assert!(index.newest(0)?.is_empty());
+        let second = index.page(&PageParams {
+            limit: Some(2),
+            cursor: first.next_cursor,
+            ..PageParams::default()
+        })?;
+        assert!(second.next_cursor.is_none());
+        let ids: Vec<_> = first
+            .rows
+            .iter()
+            .chain(&second.rows)
+            .map(|row| row.session_id.as_str())
+            .collect();
+        assert_eq!(ids, ["delta", "charlie", "bravo", "alpha"]);
+        Ok(())
     }
 
     #[test]
