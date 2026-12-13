@@ -18,12 +18,15 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from owner_profile_input import is_protected_file, open_input
+
 
 PHONE = "phone-efce17fa6e840442e9c895ba3a853990"
 TENANT = "mobile"
 NODE = "gateway-mobile"
 PROFILE = "owner-root"
 HOME = Path("/root/.harw")
+DEFAULT_INPUT_ROOT = Path("/root")
 REGISTRY = HOME / "profiles/default/session-host/remote/node-devices.conf"
 PEERS = REGISTRY.with_name("node-peers.conf")
 GATEWAY = Path("/root/.local/bin/harw")
@@ -115,21 +118,27 @@ def protected_parents(path):
 
 
 @contextmanager
-def read_protected(path, mode=None, executable=False):
+def open_installed_file(path):
     protected_parents(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as file:
+        yield file
+
+
+@contextmanager
+def read_protected(path, mode=None, executable=False, input_root=None):
+    source = open_installed_file(path) if input_root is None else open_input(input_root, path)
+    with source as file:
         metadata = os.fstat(file.fileno())
-        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0
-                or metadata.st_mode & 0o022 or metadata.st_nlink != 1
+        if (not is_protected_file(metadata)
                 or (mode is not None and stat.S_IMODE(metadata.st_mode) != mode)
                 or (executable and (not metadata.st_mode & 0o111 or metadata.st_mode & 0o6000))):
             raise Refused(f"Unsafe file {path}")
         yield file, metadata
 
 
-def read_json(path):
-    with read_protected(path) as (file, _):
+def read_json(path, **requirements):
+    with read_protected(path, **requirements) as (file, _):
         return json.load(file)
 
 
@@ -197,8 +206,8 @@ def file_hash(path, **requirements):
         return hash_stream(file)
 
 
-def verified_release(path):
-    manifest = read_json(path)
+def verified_release(path, input_root):
+    manifest = read_json(path, input_root=input_root)
     if (not isinstance(manifest, dict) or not {"source_revision", "sha256"} <= manifest.keys()
             or manifest.keys() - {"source_revision", "sentinel_source_revision", "sha256"}):
         raise Refused("Expected a provenance manifest with source_revision and sha256")
@@ -209,7 +218,7 @@ def verified_release(path):
             or any(not is_hex(digest, 64) for digest in hashes.values())):
         raise Refused("Invalid source revision or incomplete binary digest set")
     for name in BINARIES:
-        if file_hash(path.parent / name, mode=0o555, executable=True) != hashes[name]:
+        if file_hash(path.parent / name, mode=0o555, executable=True, input_root=input_root) != hashes[name]:
             raise Refused(f"SHA-256 mismatch for {name}")
     release_id = revision[:12] + "-" + hashlib.sha256(json_bytes(manifest)).hexdigest()[:16]
     return manifest, RELEASES / release_id
@@ -275,19 +284,19 @@ def executable_plan(manifest):
     return plan
 
 
-def copy_binary(source, path, expected):
-    with read_protected(source, mode=0o555, executable=True) as (file, _):
+def copy_binary(source, path, expected, **requirements):
+    with read_protected(source, mode=0o555, executable=True, **requirements) as (file, _):
         atomic_copy(file, path, 0o555, expected=expected)
 
 
-def stage_release(directory, release, manifest):
+def stage_release(directory, release, manifest, input_root):
     setup_dir(RELEASES, 0o755)
     setup_dir(release, 0o755)
     for name, digest in manifest["sha256"].items():
         try:
             installed = file_hash(release / name, mode=0o555, executable=True)
         except FileNotFoundError:
-            copy_binary(directory / name, release / name, digest)
+            copy_binary(directory / name, release / name, digest, input_root=input_root)
         else:
             if installed != digest:
                 raise Refused(f"Release path has unexpected binary contents: {name}")
@@ -510,7 +519,7 @@ def install(args, pin, manifest, release):
         ensure_grant_revision(args.revision)
         owner = dod_account()
         executables = executable_plan(manifest)
-        stage_release(args.manifest.parent, release, manifest)
+        stage_release(args.manifest.parent, release, manifest, args.input_root)
         ids = setup_state(owner)
         files = deployment_files(pin, args.revision, args.expires, release, ids, owner.pw_uid)
         changes = {path: {"mode": mode, "gid": 0, "sha256": hashlib.sha256(data).hexdigest()}
@@ -543,6 +552,8 @@ def main():
     actions.add_argument("--rollback", type=Path, metavar="RECEIPT", help="restore files from a deployment receipt")
     actions.add_argument("--check-identity", action="store_true", help="inspect a device list report from stdin")
     parser.add_argument("--manifest", type=Path, help="absolute path to the recorded release digest manifest")
+    parser.add_argument("--input-root", type=Path, default=DEFAULT_INPUT_ROOT,
+                        help="absolute protected directory containing the manifest and binaries (default: /root)")
     parser.add_argument("--revision", type=int, help="positive, increasing grant publication revision")
     parser.add_argument("--expires", type=int, help="grant expiration as UTC Unix seconds")
     args = parser.parse_args()
@@ -561,9 +572,9 @@ def main():
         if (args.manifest is None or args.revision is None or not 0 < args.revision < 2**64
                 or args.expires is None or not int(time.time()) < args.expires < 2**64):
             raise Refused("Supply --manifest, a positive --revision and future --expires")
+        manifest, release = verified_release(args.manifest, args.input_root)
         pin = live_pin()
         check_sentinel_layout()
-        manifest, release = verified_release(args.manifest)
         ensure_grant_revision(args.revision)
         if args.apply:
             install(args, pin, manifest, release)

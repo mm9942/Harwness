@@ -17,6 +17,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from owner_profile_input import input_relative_path, is_protected_file, open_input
+
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 CGROUP_MOUNT = Path("/sys/fs/cgroup")
@@ -66,12 +68,10 @@ def trusted_directory(path):
 
 
 @contextmanager
-def trusted_file(path, executable=False):
-    trusted_directory(path.parent)
-    with os.fdopen(os.open(path, READ_FLAGS), "rb") as file:
+def trusted_file(path, input_root, executable=False):
+    with open_input(input_root, path) as file:
         info = os.fstat(file.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
-                f"Unprotected input file: {path}")
+        require(is_protected_file(info), f"Unprotected input file: {path}")
         if executable:
             require(info.st_mode & 0o111 and not info.st_mode & 0o6000,
                     f"Expected an ordinary executable: {path}")
@@ -98,8 +98,8 @@ def git(*args):
     ).strip()
 
 
-def load_manifest(path):
-    with trusted_file(path) as file:
+def load_manifest(path, input_root):
+    with trusted_file(path, input_root) as file:
         manifest = json.load(file)
     require(isinstance(manifest, dict) and set(manifest) == {"commit", "assets"},
             "Expected verified build metadata with commit and assets")
@@ -114,13 +114,15 @@ def load_manifest(path):
                 and isinstance(record["path"], str) and Path(record["path"]).is_absolute()
                 and isinstance(record["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", record["sha256"]),
                 f"Invalid verified build asset: {role}")
+        input_relative_path(input_root, Path(record["path"]))
     return manifest
 
 
-def stage_binary(record, destination):
+def stage_binary(record, destination, input_root):
     source = Path(record["path"])
     digest = hashlib.sha256()
-    with trusted_file(source, executable=True) as input_file, destination.open("xb") as output_file:
+    with (trusted_file(source, input_root, executable=True) as input_file,
+          destination.open("xb") as output_file):
         initial = stamp(os.fstat(input_file.fileno()))
         magic = input_file.read(4)
         require(magic == b"\x7fELF", f"Build asset is not an ELF: {source}")
@@ -133,9 +135,9 @@ def stage_binary(record, destination):
         require(initial == stamp(os.fstat(input_file.fileno())) == stamp(source.lstat()),
                 f"Build asset changed while staging: {source}")
         output_file.flush()
-        os.fchmod(output_file.fileno(), 0o555)
+        os.fchmod(output_file.fileno(), stat.S_IRUSR | stat.S_IXUSR)
         os.fsync(output_file.fileno())
-    with trusted_file(destination, executable=True) as copied:
+    with trusted_file(destination, ROOT_HOME, executable=True) as copied:
         require(hashlib.file_digest(copied, "sha256").hexdigest() == record["sha256"],
                 f"Staged ELF digest mismatch: {destination.name}")
 
@@ -400,7 +402,7 @@ def provision_gateways(fixture, bootstrap):
     write_at(fixture.root_fd, "ready", (fixture.nonce + "\n").encode(), 0o400)
 
 
-def run_case(fixture, manifest, proof):
+def run_case(fixture, manifest, proof, input_root):
     fixture.setup()
     proof["directory_identity"] = identity(fixture.root)
     proof["cgroup_identity"] = identity(fixture.group)
@@ -409,7 +411,7 @@ def run_case(fixture, manifest, proof):
     assets = {}
     for role, record in manifest["assets"].items():
         target = fixture.root / "bin" / role
-        stage_binary(record, target)
+        stage_binary(record, target, input_root)
         assets[role] = target
     provision_launcher(fixture, "terminal", assets["terminal_launcher"], assets["trampoline"], proof)
     provision_launcher(fixture, "operator_command", assets["command_launcher"], assets["trampoline"], proof)
@@ -440,6 +442,8 @@ def run_case(fixture, manifest, proof):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path, help="protected build metadata JSON")
+    parser.add_argument("--input-root", type=Path, default=ROOT_HOME,
+                        help="absolute protected directory containing the manifest and assets (default: /root)")
     parser.add_argument("--evidence-dir", type=Path, default=Path("/root/harw-verification"))
     args = parser.parse_args()
     try:
@@ -449,7 +453,7 @@ def main():
         os.umask(0o077)
         trusted_directory(ROOT_HOME)
         trusted_directory(args.evidence_dir)
-        manifest = load_manifest(args.manifest)
+        manifest = load_manifest(args.manifest, args.input_root)
         fixture = Fixture(args.evidence_dir)
         fixture.evidence.mkdir(mode=0o700)
     except (OSError, ValueError, Refused, subprocess.SubprocessError) as error:
@@ -460,7 +464,7 @@ def main():
              "fixture": str(fixture.root), "cgroup": str(fixture.group), "assets": manifest["assets"],
              "controller_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "processes": {}}
     try:
-        run_case(fixture, manifest, proof)
+        run_case(fixture, manifest, proof, args.input_root)
     except (Exception, KeyboardInterrupt) as error:
         proof["error"] = f"{type(error).__name__}: {error}"
     finally:

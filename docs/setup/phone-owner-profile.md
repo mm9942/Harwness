@@ -41,6 +41,8 @@ python3 -B scripts/provision-owner-profile.py --prepare \
   --manifest "$owner_manifest" --revision "$owner_grant_revision" --expires "$owner_grant_expires"
 ```
 
+The provisioner and `scripts/verify-owner-host.py` read build inputs under `/root` by default. Use `--input-root /absolute/protected/tree` when the reviewed build is staged elsewhere. The manifest and all binary inputs must be inside that tree. Its directories and ancestors must be root-owned and protected from group or other writes. Symlinks in input paths are rejected. The verifier's `--evidence-dir` selects the separate location for test output.
+
 Use the protected preview and the verified integrated client/server artifacts before the next step. Start with an inactive Owner profile or drain operations before updating an existing deployment. Provision the dedicated account with the checked-in definition and apply the reviewed installation.
 
 ```sh

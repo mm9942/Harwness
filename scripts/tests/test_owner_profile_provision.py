@@ -1,9 +1,13 @@
+import hashlib
 import importlib.util
 import json
+import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +15,16 @@ from unittest.mock import patch
 SCRIPT = Path(__file__).resolve().parents[1] / "provision-owner-profile.py"
 PHONE = "phone-efce17fa6e840442e9c895ba3a853990"
 PIN = "ab" * 32
+
+
+def load_script(name):
+    path = SCRIPT.with_name(name)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+        spec.loader.exec_module(script)
+    return script
 
 
 def enrolled(**overrides):
@@ -92,10 +106,7 @@ class OwnerIdentityTests(unittest.TestCase):
 class PeerPinPolicyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location("provision_owner_profile", SCRIPT)
-        assert spec.loader is not None
-        cls.provisioner = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.provisioner)
+        cls.provisioner = load_script(SCRIPT.name)
 
     def test_owner_terminal_prefers_zsh_and_falls_back_only_when_missing(self):
         for missing, name, args, probe_flags in (
@@ -133,3 +144,106 @@ class PeerPinPolicyTests(unittest.TestCase):
                 peers = f"{PHONE}|{'ab' * 1952}\n{other}"
                 with self.assertRaisesRegex(self.provisioner.Refused, "Owner identity refused"):
                     self.provisioner.check_peer_pins(peers.encode())
+
+
+class ProtectedBuildInputTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.provisioner = load_script(SCRIPT.name)
+        cls.verifier = load_script("verify-owner-host.py")
+        cls.paths = sys.modules["owner_profile_input"]
+
+    @contextmanager
+    def fixture_tree(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            root = Path(workdir).resolve()
+            ancestor_inodes = {(info.st_dev, info.st_ino)
+                               for info in (path.stat() for path in root.parents)}
+            check_directory = self.paths.check_directory
+
+            def check_fixture_directory(fd):
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) not in ancestor_inodes:
+                    check_directory(fd)
+
+            # Replace only the test runner's enclosing trust boundary. The
+            # files, modes and descriptor walk under the fixture are real.
+            with (patch.object(self.paths, "ROOT_UID", os.getuid()),
+                  patch.object(self.paths, "check_directory", check_fixture_directory)):
+                yield root
+
+    def test_requires_an_absolute_file_under_the_selected_non_root_directory(self):
+        root = Path("/isolated/input")
+        for selected, path in (
+            (root, Path("manifest.json")),
+            (root, root),
+            (root, Path("/isolated/input-other/manifest.json")),
+            (root, root / ".." / "manifest.json"),
+            (Path("/"), Path("/manifest.json")),
+        ):
+            with self.subTest(root=selected, path=path):
+                with self.assertRaisesRegex(ValueError, "inside"):
+                    self.paths.input_relative_path(selected, path)
+
+    def test_refuses_symlinked_paths_and_group_writable_directories(self):
+        with self.fixture_tree() as fixture:
+            root = fixture / "authorized"
+            root.mkdir(mode=0o700)
+            actual = root / "assets"
+            actual.mkdir(mode=0o700)
+            source = actual / "manifest.json"
+            source.write_text("{}")
+            source.chmod(0o600)
+            (root / "alias").symlink_to(actual, target_is_directory=True)
+            (root / "manifest.json").symlink_to(source)
+
+            for path in (root / "alias" / source.name, root / source.name):
+                with self.subTest(path=path):
+                    with self.assertRaises(OSError):
+                        with self.paths.open_input(root, path):
+                            self.fail("Opened a symlink")
+            actual.chmod(0o770)
+            with self.assertRaisesRegex(ValueError, "protected"):
+                with self.paths.open_input(root, source):
+                    self.fail("Opened input through a group-writable directory")
+
+    def test_provisioner_verifies_complete_release_in_explicit_isolated_root(self):
+        with self.fixture_tree() as root:
+            hashes = {}
+            for name in self.provisioner.BINARIES:
+                binary = root / name
+                contents = name.encode()
+                binary.write_bytes(contents)
+                binary.chmod(0o555)
+                hashes[name] = hashlib.sha256(contents).hexdigest()
+            document = {"source_revision": "a" * 40, "sha256": hashes}
+            manifest = root / "provenance.json"
+            manifest.write_text(json.dumps(document))
+            manifest.chmod(0o600)
+            verified, _ = self.provisioner.verified_release(manifest, root)
+            self.assertEqual(verified, document)
+
+    def test_verifier_stages_approved_elf_owner_only_and_refuses_outside_assets(self):
+        with self.fixture_tree() as fixture:
+            root = fixture / "reviewed"
+            root.mkdir(mode=0o700)
+            source = root / "input"
+            contents = b"\x7fELF stand-in bytes"
+            source.write_bytes(contents)
+            source.chmod(0o500)
+            record = {"path": str(source), "sha256": hashlib.sha256(contents).hexdigest()}
+            destination = fixture / "staged"
+            with patch.object(self.verifier, "ROOT_HOME", fixture):
+                self.verifier.stage_binary(record, destination, root)
+                self.assertEqual(destination.read_bytes(), contents)
+                self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o500)
+
+            manifest = root / "manifest.json"
+            revision = "a" * 40
+            assets = dict.fromkeys(self.verifier.ROLES, record)
+            assets["trampoline"] = {**record, "path": str(destination)}
+            manifest.write_text(json.dumps({"commit": revision, "assets": assets}))
+            manifest.chmod(0o600)
+            with patch.object(self.verifier, "git", side_effect=[revision, ""]):
+                with self.assertRaisesRegex(ValueError, "inside"):
+                    self.verifier.load_manifest(manifest, root)
