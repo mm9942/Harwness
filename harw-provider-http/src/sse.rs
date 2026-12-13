@@ -795,50 +795,54 @@ impl ChatStreamAccumulator {
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
-                let index = call
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|i| usize::try_from(i).ok())
-                    .unwrap_or(0)
-                    .min(1024);
-                while self.tool_calls.len() <= index {
-                    let mut entry = Map::new();
-                    entry.insert("type".into(), Value::String("function".into()));
-                    let mut function = Map::new();
-                    function.insert("name".into(), Value::String(String::new()));
-                    function.insert("arguments".into(), Value::String(String::new()));
-                    entry.insert("function".into(), Value::Object(function));
-                    self.tool_calls.push(entry);
-                }
-                let entry = &mut self.tool_calls[index];
-                let id = call.get("id").and_then(Value::as_str);
-                if let Some(id) = id {
-                    entry.insert("id".into(), Value::String(id.to_owned()));
-                }
-                let function = call.get("function");
-                let name = function.and_then(|f| f.get("name")).and_then(Value::as_str);
-                let args = function
-                    .and_then(|f| f.get("arguments"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if let Some(Value::Object(target)) = entry.get_mut("function") {
-                    if let Some(name) = name {
-                        append_str_map(target, "name", name);
-                    }
-                    append_str_map(target, "arguments", args);
-                }
-                emit(
-                    sink,
-                    ModelStreamEvent::ToolCallDelta {
-                        index,
-                        id: id.map(str::to_owned),
-                        name: name.map(str::to_owned),
-                        arguments_fragment: args.to_owned(),
-                    },
-                );
+                self.append_tool_call_delta(call, sink);
             }
         }
         Ok(false)
+    }
+
+    fn append_tool_call_delta(&mut self, call: &Value, sink: Option<&StreamSink>) {
+        let index = call
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|i| usize::try_from(i).ok())
+            .unwrap_or(0)
+            .min(1024);
+        while self.tool_calls.len() <= index {
+            let mut entry = Map::new();
+            entry.insert("type".into(), Value::String("function".into()));
+            let mut function = Map::new();
+            function.insert("name".into(), Value::String(String::new()));
+            function.insert("arguments".into(), Value::String(String::new()));
+            entry.insert("function".into(), Value::Object(function));
+            self.tool_calls.push(entry);
+        }
+        let entry = &mut self.tool_calls[index];
+        let id = call.get("id").and_then(Value::as_str);
+        if let Some(id) = id {
+            entry.insert("id".into(), Value::String(id.to_owned()));
+        }
+        let function = call.get("function");
+        let name = function.and_then(|f| f.get("name")).and_then(Value::as_str);
+        let args = function
+            .and_then(|f| f.get("arguments"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(Value::Object(target)) = entry.get_mut("function") {
+            if let Some(name) = name {
+                append_str_map(target, "name", name);
+            }
+            append_str_map(target, "arguments", args);
+        }
+        emit(
+            sink,
+            ModelStreamEvent::ToolCallDelta {
+                index,
+                id: id.map(str::to_owned),
+                name: name.map(str::to_owned),
+                arguments_fragment: args.to_owned(),
+            },
+        );
     }
 
     pub(crate) fn has_finish_reason(&self) -> bool {
