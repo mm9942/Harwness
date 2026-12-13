@@ -88,8 +88,12 @@ impl AssistantJobStatusProvider for JobStatus {
         }
         // The outbox matches the exact original scope, kind and immutable
         // job commitment and rechecks the schedule before releasing status.
-        triggers
-            .read_existing_job(&schedule, &original.scope, &kind, work_id, &self.jobs)
+        let read = if harw_plan_bridge::cycle_job::needs_personal_launcher(&original) {
+            TriggerAdmissionStore::read_existing_single_attempt_job
+        } else {
+            TriggerAdmissionStore::read_existing_job
+        };
+        read(triggers, &schedule, &original.scope, &kind, work_id, &self.jobs)
             .map_err(|_| unavailable())?
             .map(|status| {
                 let result = crate::personal_uia_result::verified(&self.jobs, &status)?;

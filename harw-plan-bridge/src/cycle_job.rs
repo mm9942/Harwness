@@ -129,7 +129,11 @@ pub fn build_ready_cycle_job(
         max_tool_calls: None,
     };
     let retry = RetryPolicy {
-        max_attempts: MAX_ATTEMPTS,
+        max_attempts: if input.personal_execution.is_some() {
+            1
+        } else {
+            MAX_ATTEMPTS
+        },
         base_delay: SignedDuration::from_secs(30),
         factor: 2.0,
         max_delay: SignedDuration::from_secs(300),

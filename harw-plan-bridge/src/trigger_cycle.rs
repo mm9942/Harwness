@@ -228,6 +228,8 @@ pub struct PersonalTriggerCycles<'a> {
     jobs: &'a JobStore,
 }
 
+const LEGACY_PERSONAL_MAX_ATTEMPTS: u32 = 2;
+
 impl<'a> PersonalTriggerCycles<'a> {
     #[must_use]
     pub const fn new(
@@ -264,6 +266,7 @@ impl<'a> PersonalTriggerCycles<'a> {
                 }
                 let schedule = review.schedule();
                 self.triggers.create_or_verify(schedule)?;
+                let job = self.retain_existing_personal_policy(schedule, job)?;
                 admit_reviewed_job(schedule, &job, now, self.triggers, self.jobs)
             },
         )
@@ -295,11 +298,30 @@ impl<'a> PersonalTriggerCycles<'a> {
                 review.approved_at(self.approvals)?;
                 // Lifecycle timestamps are not in the immutable job commitment.
                 let job = build_reviewed_job(review, workspace, review.request.due_at, true)?;
+                let job = self.retain_existing_personal_policy(schedule, job)?;
                 Ok(self
                     .triggers
                     .read_pending_admission(schedule, &job, self.jobs)?)
             },
         )
+    }
+
+    /// Preserve the immutable policy of an exact old handoff. No legacy
+    /// policy is chosen for a new job or a different approved payload.
+    fn retain_existing_personal_policy(
+        &self,
+        schedule: &TriggerSchedule,
+        mut job: StoredJob,
+    ) -> TriggerCycleResult<StoredJob> {
+        let limit = job.job.retry.max_attempts;
+        job.job.retry.max_attempts = LEGACY_PERSONAL_MAX_ATTEMPTS;
+        if !self
+            .triggers
+            .matches_existing_job_commitment(schedule, &job)?
+        {
+            job.job.retry.max_attempts = limit;
+        }
+        Ok(job)
     }
 
     /// Read bounded lifecycle metadata using an independent, current activity
@@ -315,7 +337,7 @@ impl<'a> PersonalTriggerCycles<'a> {
         observation::with_observed_job(authority, key, work_id, |schedule, scope, kind| {
             Ok(self
                 .triggers
-                .read_existing_job(schedule, scope, kind, work_id, self.jobs)?)
+                .read_existing_single_attempt_job(schedule, scope, kind, work_id, self.jobs)?)
         })
     }
 }
@@ -632,8 +654,11 @@ mod tests {
 
         // The first coordinator commits the outbox and disappears before the
         // JobStore write. The replacement can inspect but cannot reuse epoch 1.
-        let unsubmitted = build_reviewed_job(&review, &authority.workspace, Epoch.now(), true)
+        let mut unsubmitted = build_reviewed_job(&review, &authority.workspace, Epoch.now(), true)
             .map_err(ctx("build original reviewed job"))?;
+        assert_eq!(unsubmitted.job.retry.max_attempts, 1);
+        // Keep the earlier immutable retry policy on this exact old handoff.
+        unsubmitted.job.retry.max_attempts = LEGACY_PERSONAL_MAX_ATTEMPTS;
         triggers
             .create_or_verify(review.schedule())
             .map_err(ctx("persist original schedule"))?;
@@ -700,6 +725,7 @@ mod tests {
             IntentCycleJobInput::from_job(&job).map_err(ctx("decode normal worker input"))?;
         assert_eq!(input.spec.objective, "verify the status file");
         assert_eq!(job.not_before, review.request().due_at);
+        assert_eq!(job.job.retry, unsubmitted.job.retry);
         assert_eq!(job.job.budget.max_tokens, Some(1));
         assert!(input.learning_root.is_none());
         assert_eq!(input.personal_execution, Some(review.schedule().source));

@@ -87,7 +87,44 @@ pub struct TriggerPendingAdmission {
     pub due_at: Timestamp,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Observation {
+    Acknowledged,
+    Existing,
+    SingleAttempt,
+}
+
 impl TriggerAdmissionStore {
+    /// Match an already committed handoff to fully reviewed historical
+    /// job bytes. Used for compatibility with the earlier effective policy.
+    /// This neither creates a store nor grants admission.
+    pub fn matches_existing_job_commitment(
+        &self,
+        expected: &TriggerSchedule,
+        job: &StoredJob,
+    ) -> TriggerStoreResult<bool> {
+        let work_id = &job.job.id;
+        if expected.occurrence_id().as_ref() != Some(work_id)
+            || job.scope.tenant() != &expected.key.tenant
+        {
+            return Ok(false);
+        }
+        let Some(store) = RecordStore::open_existing_ambient(&self.root)? else {
+            return Ok(false);
+        };
+        let Some(row) = load(&store, &expected.key, &expected.key.storage_key())? else {
+            return Ok(false);
+        };
+        let Some(occurrence) = observed_occurrence(&row, expected, work_id, false) else {
+            return Ok(false);
+        };
+        match occurrence.matches_job(job) {
+            Ok(()) => Ok(true),
+            Err(super::TriggerStoreError::PayloadConflict) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Observe an exact pre-admission occurrence using independently verified
     /// recovery authority and the original reviewed job request. This snapshot
     /// creates no store and cannot acknowledge, claim, launch or re-fence work.
@@ -154,7 +191,14 @@ impl TriggerAdmissionStore {
         work_id: &WorkId,
         jobs: &JobStore,
     ) -> TriggerStoreResult<Option<TriggerJobStatus>> {
-        self.read_exact_job(expected, scope, kind, work_id, jobs, true)
+        self.read_exact_job(
+            expected,
+            scope,
+            kind,
+            work_id,
+            jobs,
+            Observation::Acknowledged,
+        )
     }
 
     /// Project an existing job that matches the exact committed intent even
@@ -169,7 +213,28 @@ impl TriggerAdmissionStore {
         work_id: &WorkId,
         jobs: &JobStore,
     ) -> TriggerStoreResult<Option<TriggerJobStatus>> {
-        self.read_exact_job(expected, scope, kind, work_id, jobs, false)
+        self.read_exact_job(expected, scope, kind, work_id, jobs, Observation::Existing)
+    }
+
+    /// Observe a job whose launcher permits only its original attempt.
+    /// An older retry policy may have returned a lost attempt to durable
+    /// Ready. Report it as unknown because this launcher cannot claim it.
+    pub fn read_existing_single_attempt_job(
+        &self,
+        expected: &TriggerSchedule,
+        scope: &JobScope,
+        kind: &JobKind,
+        work_id: &WorkId,
+        jobs: &JobStore,
+    ) -> TriggerStoreResult<Option<TriggerJobStatus>> {
+        self.read_exact_job(
+            expected,
+            scope,
+            kind,
+            work_id,
+            jobs,
+            Observation::SingleAttempt,
+        )
     }
 
     fn read_exact_job(
@@ -179,8 +244,9 @@ impl TriggerAdmissionStore {
         kind: &JobKind,
         work_id: &WorkId,
         jobs: &JobStore,
-        require_ack: bool,
+        observation: Observation,
     ) -> TriggerStoreResult<Option<TriggerJobStatus>> {
+        let require_ack = observation == Observation::Acknowledged;
         if expected.occurrence_id().as_ref() != Some(work_id)
             || scope.tenant() != &expected.key.tenant
         {
@@ -218,7 +284,14 @@ impl TriggerAdmissionStore {
         if still_current.is_none_or(|current| current.payload != occurrence.payload) {
             return Ok(None);
         }
-        Ok(Some(TriggerJobStatus::observe(&job, observed_at)))
+        let mut status = TriggerJobStatus::observe(&job, observed_at);
+        if observation == Observation::SingleAttempt
+            && status.state == TriggerJobState::Ready
+            && (job.lease_epoch != 0 || job.job.attempts != 0)
+        {
+            status.state = TriggerJobState::OutcomeUnknown;
+        }
+        Ok(Some(status))
     }
 }
 
@@ -375,6 +448,62 @@ mod tests {
                 .map_err(ctx("reload exact schedule"))?,
             Some(schedule)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn single_attempt_recovery_does_not_offer_reconciled_legacy_ready_as_runnable() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let outbox = TriggerAdmissionStore::new(root.path());
+        let jobs = JobStore::new(root.path());
+        let schedule = schedule();
+        let mut job = job(&schedule)?;
+        job.job.retry.max_attempts = 2;
+        let work = &job.job.id;
+        let now = Timestamp::UNIX_EPOCH;
+        outbox.create(&schedule).map_err(ctx("create trigger"))?;
+        let occurrence = outbox
+            .commit_due(&schedule, &job, now)
+            .map_err(ctx("commit handoff"))?;
+        outbox
+            .claim(&schedule, &occurrence)
+            .map_err(ctx("claim handoff"))?
+            .ok_or(TestError::Missing("handoff claim"))?
+            .admit_or_reconcile(&jobs, &job)
+            .map_err(ctx("admit legacy job"))?;
+        let read = || {
+            outbox
+                .read_existing_single_attempt_job(&schedule, &job.scope, &job.job.kind, work, &jobs)
+                .map_err(ctx("observe exact job"))?
+                .ok_or(TestError::Missing("legacy job status"))
+        };
+        assert_eq!(read()?.state, TriggerJobState::Ready);
+        let claim = jobs.claim(
+            work,
+            &ClaimRequest {
+                worker_id: "exited-worker".to_owned(),
+                lease_ttl: SignedDuration::from_secs(5),
+                now,
+            },
+        )?;
+        assert_eq!(read()?.state, TriggerJobState::OutcomeUnknown);
+        let expired = jobs.reconcile_expired(claim.lease.expires_at, 1, None)?;
+        assert_eq!(expired.expired.len(), 1);
+        let stored = jobs.get(work)?;
+        assert_eq!(stored.job.state, JobState::Ready);
+        assert!(stored.lease_epoch > claim.lease.epoch);
+        for _ in 0..2 {
+            let status = read()?;
+            assert_eq!(status.work_id, *work);
+            assert_eq!(status.revision, stored.revision);
+            assert_eq!(status.state, TriggerJobState::OutcomeUnknown);
+        }
+        assert_eq!(jobs.get(work)?, stored);
+        let ordinary = outbox
+            .read_existing_job(&schedule, &job.scope, &job.job.kind, work, &jobs)
+            .map_err(ctx("ordinary retry projection"))?
+            .ok_or(TestError::Missing("ordinary status"))?;
+        assert_eq!(ordinary.state, TriggerJobState::Ready);
         Ok(())
     }
 
