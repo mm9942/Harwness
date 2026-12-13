@@ -192,6 +192,7 @@ impl<L: ActiveOwnerLifecycle> HubOwnerRoutes<L> {
         &self,
         activation: OwnerReportActivation,
         reported: &OwnerFence,
+        current_route: impl FnOnce() -> bool,
         current_transport: impl FnOnce() -> bool,
     ) -> Result<(), OwnerReportError> {
         activation.check_deadline()?;
@@ -211,6 +212,12 @@ impl<L: ActiveOwnerLifecycle> HubOwnerRoutes<L> {
             .map_err(|_| OwnerReportError::DirectoryUnavailable)?
             .ok_or(OwnerReportError::FenceMismatch)?;
         if &current != reported {
+            return Err(OwnerReportError::FenceMismatch);
+        }
+        // A managed evidence read can touch private storage. Run it outside
+        // the shared observation lock and recheck activation and the deadline.
+        activation.check_deadline()?;
+        if !current_route() {
             return Err(OwnerReportError::FenceMismatch);
         }
         // Re-read after validating the durable directory. The admission

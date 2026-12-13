@@ -519,11 +519,35 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
             return Err(HubIngressError::Unauthenticated);
         }
         let routes = Arc::clone(&self.routes);
+        #[cfg(feature = "hub-owner-onion")]
+        let managed = self.managed_status.get(&reported.node_id).map(|source| {
+            (
+                Arc::clone(source),
+                Arc::clone(&self.process_trust),
+                self.direct_links.select(&reported.node_id),
+            )
+        });
         tokio::time::timeout_at(
             deadline,
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                routes.record_from_owner_transport(activation, &reported, current_transport)
+                // Verify the live floor on the existing blocking budget. Only
+                // an accepted report can prepare a connection to this Owner.
+                let current_route = || {
+                    #[cfg(feature = "hub-owner-onion")]
+                    if let Some((source, trust, link)) = managed {
+                        return source.current().is_ok_and(|evidence| {
+                            evidence.matches_report(&reported, &trust, link.as_deref())
+                        });
+                    }
+                    true
+                };
+                routes.record_from_owner_transport(
+                    activation,
+                    &reported,
+                    current_route,
+                    current_transport,
+                )
             }),
         )
         .await

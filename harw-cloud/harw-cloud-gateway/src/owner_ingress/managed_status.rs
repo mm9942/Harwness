@@ -12,12 +12,12 @@ use harw_protocol::onion_rollover::{
 };
 use harw_protocol::owner_placement::OwnerObservationReservationId;
 
-use crate::owner_direct_link::OwnerProofEndpoint;
+use crate::owner_direct_link::{ConfiguredOwnerDirectLink, OwnerProofEndpoint};
 use crate::owner_placement::{
     MANAGED_LOOKUP_LIMIT, MANAGED_OWNER_PLACEMENT_PATH, ManagedOwnerPlacementLookup,
 };
 use crate::owner_process_proof::{
-    DestinationProcessKeyPin,
+    DestinationProcessKeyPin, OwnerProcessTrustSet,
     managed_status::{
         CurrentManagedStatus, ManagedStatusChallenge, ManagedStatusProofContext,
         VerifiedManagedStatusStamp,
@@ -58,6 +58,25 @@ pub struct ManagedStatusEvidence {
 }
 
 impl ManagedStatusEvidence {
+    pub(super) fn matches_report(
+        &self,
+        reported: &OwnerFence,
+        trust: &OwnerProcessTrustSet,
+        link: Option<&ConfiguredOwnerDirectLink>,
+    ) -> bool {
+        let Some((locator, owner, _)) = link.and_then(ConfiguredOwnerDirectLink::onion_target) else {
+            return false;
+        };
+        let Ok(pin) = trust.select(reported) else {
+            return false;
+        };
+        self.scope.owner_node == reported.node_id
+            && owner.node_id.as_str() == reported.node_id
+            && pin.matches_enrolled_node_key(&owner.public_key)
+            && self.checkpoint.owner_route.locator == locator.to_string()
+            && self.verify(pin).is_ok()
+    }
+
     fn current(&self) -> CurrentManagedStatus<'_> {
         CurrentManagedStatus {
             client_scope: &self.client_scope,
@@ -396,15 +415,28 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
 mod tests {
     use std::{fs, num::NonZeroU64, os::unix::fs::DirBuilderExt, path::PathBuf, time::Duration};
 
-    use crate::owner_directory::OwnerDirectory;
+    use crate::owner_directory::{InitialOwner, OwnerDirectory};
     use crate::owner_ingress::{GrantFuture, placement_nonce};
-    use crate::owner_liveness::HubOwnerRoutes;
-    use crate::route_admission::AttachKind;
+    use crate::owner_liveness::{HubOwnerRoutes, OwnerReportError};
+    use crate::route_admission::{AttachKind, CallerGrant, RouteRefusal};
     use harw_node_transport::AuthenticatedPeer;
 
     use super::*;
 
     struct PrivateTestDir(PathBuf);
+
+    impl PrivateTestDir {
+        fn create() -> Result<Self, Box<dyn std::error::Error>> {
+            let unique = placement_nonce()?
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join("");
+            let path = std::env::temp_dir().join(format!("harw-test-managed-status-{unique}"));
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+            Ok(Self(path))
+        }
+    }
 
     impl Drop for PrivateTestDir {
         fn drop(&mut self) {
@@ -425,29 +457,83 @@ mod tests {
         }
     }
 
-    struct WithdrawnSource;
+    #[derive(Default)]
+    struct WithdrawnSource(AtomicBool);
 
     impl ManagedStatusSource for WithdrawnSource {
         fn current(&self) -> Result<ManagedStatusEvidence, HubIngressError> {
+            self.0.store(true, Ordering::Release);
             Err(HubIngressError::Forbidden)
         }
     }
 
     #[tokio::test]
+    async fn withdrawn_observer_blocks_owner_reports_without_disrupting_static_reports()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = PrivateTestDir::create()?;
+        let directory = OwnerDirectory::provision(&dir.0.join("owners"))?;
+        let assign = |node| directory.assign_initial(InitialOwner {
+            tenant: "tenant",
+            session_id: node,
+            node_id: node,
+            host_instance: "owner",
+            owner_epoch: 1,
+        });
+        let managed = assign("managed")?;
+        let plain = assign("static")?;
+        let routes = HubOwnerRoutes::new(directory, |_: &str| Some(NonZeroU64::MIN));
+        let withdrawn = Arc::new(WithdrawnSource::default());
+        let source: Arc<dyn ManagedStatusSource> = withdrawn.clone();
+        let ingress = HubTransportIngress::new(routes, NoGrants)
+            .with_managed_status_sources(BTreeMap::from([(managed.node_id.clone(), source)]));
+
+        for fence in [&managed, &plain] {
+            let bytes = owner_report::encode(fence)?;
+            // Exercise the post-authentication dispatcher with a bound test peer.
+            let request = Request::post(owner_report::OWNER_REPORT_PATH)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::CONTENT_LENGTH, bytes.len().to_string())
+                .extension(AuthenticatedPeer {
+                    node_id: serde_json::from_value(serde_json::json!(fence.node_id))?,
+                    protocol_version: 1,
+                })
+                .body(harw_node_transport::full_body(bytes))?;
+            let result = ingress.dispatch_owner_report(request).await;
+            let grant = CallerGrant {
+                tenant: fence.tenant.clone(),
+                session_id: fence.session_id.clone(),
+                authenticated_node: "phone".into(),
+                device_id: "device".into(),
+                policy_revision: 1,
+                may_observe: true,
+                may_control: false,
+            };
+            let admission = ingress
+                .routes
+                .admit(&fence.session_id, AttachKind::Observe, Some(&grant));
+            if fence == &managed {
+                assert!(withdrawn.0.swap(false, Ordering::AcqRel));
+                assert_eq!(
+                    result,
+                    Err(HubIngressError::OwnerReport(OwnerReportError::FenceMismatch))
+                );
+                assert!(matches!(admission, Err(RouteRefusal::OwnerUnavailable)));
+            } else {
+                assert!(!withdrawn.0.load(Ordering::Acquire));
+                result?;
+                admission?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn withdrawn_managed_enrollment_cannot_use_static_status()
     -> Result<(), Box<dyn std::error::Error>> {
-        let nonce = placement_nonce()?;
-        let unique = nonce
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<Vec<_>>()
-            .join("");
-        let path = std::env::temp_dir().join(format!("harw-test-managed-status-{unique}"));
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        let dir = PrivateTestDir(path);
+        let dir = PrivateTestDir::create()?;
         let directory = OwnerDirectory::provision(&dir.0.join("owners"))?;
         let lifecycle = |_: &str| None;
-        let source: Arc<dyn ManagedStatusSource> = Arc::new(WithdrawnSource);
+        let source: Arc<dyn ManagedStatusSource> = Arc::new(WithdrawnSource::default());
         let ingress = HubTransportIngress::new(HubOwnerRoutes::new(directory, lifecycle), NoGrants)
             .with_managed_status_sources(BTreeMap::from([("managed".to_owned(), source)]));
         let mut fence = OwnerFence {

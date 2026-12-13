@@ -16,6 +16,7 @@ use harw_cloud_gateway::{
     owner_directory::{InitialOwner, OwnerDirectory},
     owner_ingress::{GrantFuture, HubSessionGrants, HubTransportIngress, ManagedStatusSource},
     owner_liveness::HubOwnerRoutes,
+    owner_placement::OwnerPlacementLookupError,
     owner_placement_listener::serve_owner_placement_onion,
     owner_process_proof::{DestinationProcessKeyPin, OwnerProcessTrustSet},
     owner_proof_exchange::PinnedOwnerPlacementProofExchange,
@@ -602,6 +603,16 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
                 &signed,
                 harw_fsutil::AtomicWriteOptions::private(),
             )?;
+            assert!(
+                matches!(
+                    reporter
+                        .fixture_client()
+                        .publish_owner_report_once(&placement, || async { true })
+                        .await,
+                    Err(OwnerPlacementLookupError::Denied)
+                ),
+                "a replaced observer artifact must fence reports before Hub restart"
+            );
             assert!(
                 client
                     .read_managed_owner_status(&profile, session.clone(), deadline(), &cancel)
