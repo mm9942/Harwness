@@ -287,12 +287,13 @@ internal fun DodScreen(
         if (snapshot == null || ready == null) {
             item { DodUnavailable(state, read, loading) }
         } else {
-            item { DodSourceCard(snapshot, state.profile?.serverNodeId) }
+            val reportedSensors = dodReportedSensors(snapshot.health, snapshot.sensors, snapshot.sensorsTruncated)
+            item { DodSourceCard(snapshot, state.profile?.serverNodeId, reportedSensors) }
             if (snapshot.healthStale != false || snapshot.inbox?.sourceCurrent == false || snapshot.inbox?.coverageGap == true) {
                 item { DodSourceNotice(snapshot) }
             }
             when (section) {
-                DodSection.Overview -> overview(snapshot)
+                DodSection.Overview -> overview(snapshot, reportedSensors)
                 DodSection.Sensors -> sensors(snapshot)
                 DodSection.Findings -> findings(snapshot, ready.value.feedSupported, history, findingAfter) { replay, after ->
                     history = replay
@@ -380,7 +381,7 @@ private fun DodUnavailable(state: WorkspaceState, read: DodReadResult, loading: 
 }
 
 @Composable
-private fun DodSourceCard(snapshot: MobileDodSnapshot, node: String?) {
+private fun DodSourceCard(snapshot: MobileDodSnapshot, node: String?, sensors: DodReportedSensors?) {
     DodCard {
         Text("Pinned node · ${node ?: "Unknown"}", style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -391,9 +392,11 @@ private fun DodSourceCard(snapshot: MobileDodSnapshot, node: String?) {
         Text("Snapshot · ${dodTime(snapshot.asOfUnix)}", style = MaterialTheme.typography.bodyMedium)
         snapshot.healthWrittenUnix?.let { Text("Sensor health · ${dodTime(it)}", style = MaterialTheme.typography.bodyMedium) }
         snapshot.ownerStatus?.let { Text("Dispatcher · $it", style = MaterialTheme.typography.bodyMedium) }
-        if (snapshot.health == "readable") {
-            Text("${snapshot.sensors.count { it.state == "bound" }} / ${snapshot.sensors.size} reported sensors bound",
-                style = MaterialTheme.typography.labelLarge)
+        if (sensors != null) {
+            val label = if (sensors.truncated) R.string.dod_health_bound_partial else R.string.dod_health_bound
+            Text(stringResource(label, sensors.bound, sensors.reported), style = MaterialTheme.typography.labelLarge)
+        } else if (snapshot.health == "readable") {
+            Text(stringResource(R.string.dod_health_no_rows))
         }
         snapshot.inbox?.let { Text("Operator questions · ${it.pendingTotal} · queued ${it.queued}", style = MaterialTheme.typography.labelLarge) }
     }
@@ -409,14 +412,18 @@ private fun DodSourceNotice(snapshot: MobileDodSnapshot) {
         contentColor = colors.onErrorContainer,
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (snapshot.healthStale != false) Text("Sensor health stale or unknown")
-            if (snapshot.inbox?.sourceCurrent == false) Text("Dispatcher source stale or unavailable")
-            if (snapshot.inbox?.coverageGap == true) Text("Dispatcher source history has a gap")
+            when (snapshot.healthStale) {
+                true -> Text(stringResource(R.string.dod_health_stale))
+                null -> Text(stringResource(R.string.dod_health_age_unknown))
+                false -> Unit
+            }
+            if (snapshot.inbox?.sourceCurrent == false) Text(stringResource(R.string.dod_health_dispatch_stale))
+            if (snapshot.inbox?.coverageGap == true) Text(stringResource(R.string.dod_health_dispatch_gap))
         }
     }
 }
 
-private fun LazyListScope.overview(snapshot: MobileDodSnapshot) {
+private fun LazyListScope.overview(snapshot: MobileDodSnapshot, sensors: DodReportedSensors?) {
     item {
         DodCard {
             Text("Installation · " + if (snapshot.installed) "detected" else "not detected")
@@ -430,17 +437,32 @@ private fun LazyListScope.overview(snapshot: MobileDodSnapshot) {
                     else -> stringResource(R.string.dod_health_schema_unsupported, healthSchema.toString())
                 },
             )
-            if (snapshot.health == "readable") {
-                val attentionCount = snapshot.sensors.count { it.state != "bound" }
-                val countLabel = if (snapshot.sensorsTruncated) {
-                    R.string.dod_health_attention_partial
-                } else {
-                    R.string.dod_health_attention
-                }
-                Text(stringResource(countLabel, attentionCount))
+            if (sensors != null) {
+                val label = if (sensors.truncated) R.string.dod_health_attention_partial else R.string.dod_health_attention
+                Text(stringResource(label, sensors.attention))
             }
+            Text(stringResource(R.string.dod_health_expected_unknown))
+        }
+    }
+    item {
+        DodCard {
             Text("Findings export · ${snapshot.findingsState}")
-            Text("Recent findings · ${snapshot.findings.size}" + if (snapshot.findingsComplete) "" else " (partial page)")
+            DodRecentFindings(snapshot)
+        }
+    }
+    item {
+        DodCard {
+            val journal = snapshot.inbox?.journal
+            val memberships = dodIncidentMemberships(journal)
+            Text(stringResource(R.string.dod_health_open_incidents_unknown))
+            if (memberships == null) {
+                Text(stringResource(R.string.dod_health_journal_unavailable))
+            } else {
+                Text(stringResource(R.string.dod_health_journal_incidents, memberships.size))
+                if (journal?.gap == true) {
+                    Text(stringResource(R.string.dod_health_journal_gap), color = MaterialTheme.colorScheme.error)
+                }
+            }
         }
     }
     if (snapshot.probes == null) item { DodCard { Text("Probe IPC counters · Unknown") } }
@@ -451,6 +473,31 @@ private fun LazyListScope.overview(snapshot: MobileDodSnapshot) {
             Text("Events · ${dodCount(probes.events)} · Dropped ${dodCount(probes.dropped)}")
             Text("Rejected · ${dodCount(probes.rejected)} · Decode errors ${dodCount(probes.decodeErrors)}")
         } }
+    }
+}
+
+@Composable
+private fun DodRecentFindings(snapshot: MobileDodSnapshot) {
+    val page = dodFindingSummary(
+        snapshot.source, snapshot.findingsState, snapshot.findingsComplete, snapshot.verifiedEmpty,
+        snapshot.findings.map { it.severity },
+    )
+    when (page.scope) {
+        DodFindingPageScope.Unavailable -> Text(stringResource(R.string.dod_health_findings_unavailable))
+        DodFindingPageScope.VerifiedEmpty -> Text(stringResource(R.string.dod_health_findings_empty))
+        DodFindingPageScope.Recent, DodFindingPageScope.Partial -> {
+            val label = if (page.scope == DodFindingPageScope.Partial) {
+                R.string.dod_health_findings_partial
+            } else {
+                R.string.dod_health_findings_page
+            }
+            Text(stringResource(label, page.size), style = MaterialTheme.typography.titleMedium)
+            if (page.size > 0) {
+                Text(stringResource(R.string.dod_health_severity_high, page["critical"], page["high"]))
+                Text(stringResource(R.string.dod_health_severity_rest, page["medium"], page["low"], page["info"]))
+                if (page["other"] > 0) Text(stringResource(R.string.dod_health_severity_other, page["other"]))
+            }
+        }
     }
 }
 
@@ -471,7 +518,7 @@ private fun LazyListScope.sensors(snapshot: MobileDodSnapshot) {
     } }
     if (snapshot.sensorsTruncated) item { DodCard { Text("Additional sensor rows were omitted by the bounded reader.") } }
     if (snapshot.sensors.isEmpty()) item { DodCard { Text("No sensor rows reported (${snapshot.health}).") } }
-    items(snapshot.sensors, key = { it.id }) { DodSensorCard(it, snapshot.healthStale != false) }
+    items(snapshot.sensors, key = { it.id }) { DodSensorCard(it, snapshot.healthStale) }
 }
 
 private fun LazyListScope.findings(
@@ -497,12 +544,12 @@ private fun LazyListScope.findings(
                     Text("Next retained page")
                 }
             } else {
-                Text(if (snapshot.findingsComplete) "Recent findings" else "Recent bounded page. Older findings may be missing.")
+                DodRecentFindings(snapshot)
                 if (replaySupported && snapshot.source == "system") {
                     TextButton(onClick = { onPage(true, null) }) { Text("Browse retained history") }
                 }
             }
-            if (rows.isEmpty() && (!history || feed != null)) Text("No findings in this page (${snapshot.findingsState}).")
+            if (rows.isEmpty() && feed != null) Text("No findings in this page (${snapshot.findingsState}).")
         }
     }
     items(rows) { DodFindingCard(it) }
@@ -515,7 +562,7 @@ private fun DodJournalPaging(inbox: MobileDodInbox, onPage: (MobileDodJournalCur
     val journal = inbox.journal ?: return
     val start = journal.headSequence - journal.retainedTotal.toULong()
     Text("Showing ${journal.rows.size} of ${journal.retainedTotal} retained routing events")
-    if (journal.gap) Text("History changed. This page was reset.", color = MaterialTheme.colorScheme.error)
+    if (journal.gap) Text(stringResource(R.string.dod_health_journal_gap), color = MaterialTheme.colorScheme.error)
     Row {
         TextButton(onClick = { onPage(null) }) { Text("Recent") }
         TextButton(enabled = journal.retainedTotal > 0u,
@@ -528,13 +575,16 @@ private fun DodJournalPaging(inbox: MobileDodInbox, onPage: (MobileDodJournalCur
 
 private fun LazyListScope.incidents(inbox: MobileDodInbox?, onPage: (MobileDodJournalCursor?) -> Unit) {
     val journal = inbox?.journal
-    val groups = journal?.rows.orEmpty().filter { it.kind == "grouped" && it.incidentId != null }.groupBy { it.incidentId }
+    val groups = dodIncidentMemberships(journal).orEmpty()
     item { DodCard {
-        Text("Recent incident membership", style = MaterialTheme.typography.titleMedium)
-        Text("Application routing membership on this page.")
+        val membershipLabel = if (journal == null) {
+            stringResource(R.string.dod_health_journal_unavailable)
+        } else {
+            stringResource(R.string.dod_health_journal_incidents, groups.size)
+        }
+        Text(membershipLabel, style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.dod_health_open_incidents_unknown))
         if (inbox != null) DodJournalPaging(inbox, onPage)
-        if (journal == null) Text("Dispatcher history unavailable.")
-        if (groups.isEmpty() && journal != null) Text("No membership events in this page.")
     } }
     items(groups.entries.toList().asReversed(), key = { "incident:" + it.key }) { (id, rows) ->
         DodCard {
@@ -781,11 +831,16 @@ private val MobileDodDefenseOutcome.label: Int get() = when (this) {
 }
 
 @Composable
-private fun DodSensorCard(sensor: MobileDodSensor, stale: Boolean) {
+private fun DodSensorCard(sensor: MobileDodSensor, stale: Boolean?) {
     DodCard {
         Text(sensor.id, style = MaterialTheme.typography.titleMedium)
-        Text(if (stale) "Stale · ${sensor.state}" else sensor.state,
-            color = if (stale || sensor.state != "bound") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        val state = when (stale) {
+            true -> stringResource(R.string.dod_health_stale)
+            null -> stringResource(R.string.dod_health_age_unknown)
+            false -> null
+        }
+        Text(listOfNotNull(sensor.state, state).joinToString(" · "),
+            color = if (stale != false || sensor.state != "bound") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
         Text("Readings · ${dodCount(sensor.readings)} · Errors · ${dodCount(sensor.errors)}")
         Text("Last successful reading: ${sensor.lastOkUnix?.let(::dodTime) ?: "Unknown"}")
         sensor.reason?.let { Text(it) }

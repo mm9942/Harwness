@@ -1,0 +1,46 @@
+package dev.harw.mobile
+
+import uniffi.harw_mobile_ffi.MobileDodJournal
+import uniffi.harw_mobile_ffi.MobileDodSensor
+
+internal data class DodReportedSensors(val bound: Int, val reported: Int, val truncated: Boolean) {
+    val attention: Int get() = reported - bound
+}
+
+internal fun dodReportedSensors(
+    health: String, sensors: List<MobileDodSensor>, truncated: Boolean,
+): DodReportedSensors? {
+    if (health != "readable" || sensors.isEmpty()) return null
+    return DodReportedSensors(sensors.count { it.state == "bound" }, sensors.size, truncated)
+}
+
+internal enum class DodFindingPageScope { Unavailable, VerifiedEmpty, Recent, Partial }
+
+internal data class DodFindingSummary(
+    val scope: DodFindingPageScope,
+    val counts: Map<String, Int> = emptyMap(),
+) {
+    val size: Int get() = counts.values.sum()
+    operator fun get(severity: String): Int = counts[severity] ?: 0
+}
+
+/** A verified empty export is independent of sensor health. All counts describe producer rows on this page. */
+internal fun dodFindingSummary(
+    source: String, state: String, complete: Boolean, verifiedEmpty: Boolean, severities: List<String>,
+): DodFindingSummary {
+    if (source == "system" && verifiedEmpty && state != "unreadable" && severities.isEmpty()) {
+        return DodFindingSummary(DodFindingPageScope.VerifiedEmpty)
+    }
+    if (state != "readable") return DodFindingSummary(DodFindingPageScope.Unavailable)
+    val counts = severities.groupingBy {
+        when (it) {
+            "critical", "high", "medium", "low", "info" -> it
+            else -> "other"
+        }
+    }.eachCount()
+    return DodFindingSummary(if (complete) DodFindingPageScope.Recent else DodFindingPageScope.Partial, counts)
+}
+
+/** Missing history differs from a page without membership events. Grouping provides no open/closed state. */
+internal fun dodIncidentMemberships(journal: MobileDodJournal?) =
+    journal?.rows?.filter { it.kind == "grouped" && it.incidentId != null }?.groupBy { it.incidentId }
