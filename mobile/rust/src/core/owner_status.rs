@@ -2,6 +2,8 @@
 
 #[cfg(feature = "onion")]
 use super::*;
+#[cfg(feature = "onion")]
+use harw_session_remote::ChannelLiveness;
 use crate::MobileOwnerStatus;
 #[cfg(not(feature = "onion"))]
 use super::{MobileCore, MobileError, ServerProfile};
@@ -50,6 +52,8 @@ impl MobileCore {
         {
             let profile = ValidatedProfile::new(expected)?;
             self.require_owner_status_route(&profile)?;
+            let status_route = self.shared.dialer.auxiliary_onion_route(&profile)
+                .map_err(|_| unavailable())?;
             let session = parse_session_id(session_id)?;
             let hub = profile.owner_status_hub.clone().ok_or_else(not_configured)?;
             let owner = profile.onion.as_ref().ok_or_else(not_configured)?.clone();
@@ -89,24 +93,23 @@ impl MobileCore {
                 let _permit = slot;
                 let still_current = || {
                     let state = shared.state();
-                    !scope.is_cancelled() && !attachment_stop.is_cancelled() && !view_scope.is_cancelled()
+                    !status_route.lifetime.is_retired()
+                        && !scope.is_cancelled() && !attachment_stop.is_cancelled() && !view_scope.is_cancelled()
                         && current(&state, &link, &profile, &session)
                         && state.session(&session).ok().and_then(|view| view.worker.as_ref())
                             .is_some_and(|worker| worker.task.id() == attachment)
                 };
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => Err(MobileError::Disconnected),
-                    () = scope.cancelled() => Err(MobileError::Disconnected),
-                    () = attachment_stop.cancelled() => Err(MobileError::Disconnected),
-                    () = view_scope.cancelled() => Err(MobileError::Disconnected),
-                    result = async {
+                on_owner_status_route(
+                    &status_route.lifetime,
+                    [&stop, &scope, &attachment_stop, &view_scope],
+                    async {
                         if !still_current() {
                             return Err(MobileError::Disconnected);
                         }
                         let device = harw_session_remote::OwnerStatusDevice::from_enrolled_node(&local)
                             .map_err(|_| unavailable())?;
-                        let (owner_io, hub_io) = shared.dialer.dial_owner_status_pair(&owner, &hub.onion).await?;
+                        let (owner_io, hub_io) = shared.dialer
+                            .dial_owner_status_pair(&status_route, &owner, &hub.onion).await?;
                         if !still_current() {
                             return Err(MobileError::Disconnected);
                         }
@@ -137,8 +140,8 @@ impl MobileCore {
                             Wire::Interrupted => MobileOwnerStatus::Interrupted,
                             Wire::Failed => MobileOwnerStatus::Failed,
                         })
-                    } => result,
-                }
+                    },
+                ).await
             });
             tokio_util::task::AbortOnDropHandle::new(work).await
                 .map_err(|_| internal("Owner status task stopped"))?
@@ -149,6 +152,28 @@ impl MobileCore {
             Err(MobileError::Denied { detail: "Owner status requires Tor support".into() })
         }
     }
+}
+
+#[cfg(feature = "onion")]
+async fn on_owner_status_route<T>(
+    lifetime: &ChannelLiveness,
+    stops: [&CancellationToken; 4],
+    request: impl std::future::Future<Output = Result<T, MobileError>>,
+) -> Result<T, MobileError> {
+    let [link, profile, attachment, view] = stops;
+    let result = tokio::select! {
+        biased;
+        () = lifetime.retired() => return Err(MobileError::Disconnected),
+        () = link.cancelled() => return Err(MobileError::Disconnected),
+        () = profile.cancelled() => return Err(MobileError::Disconnected),
+        () = attachment.cancelled() => return Err(MobileError::Disconnected),
+        () = view.cancelled() => return Err(MobileError::Disconnected),
+        result = request => result,
+    };
+    if lifetime.is_retired() {
+        return Err(MobileError::Disconnected);
+    }
+    result
 }
 
 #[cfg(feature = "onion")]
@@ -193,4 +218,38 @@ fn not_configured() -> MobileError {
 #[cfg(feature = "onion")]
 fn unavailable() -> MobileError {
     MobileError::Session { detail: "The pinned owner and Hub did not confirm owner status".into() }
+}
+
+#[cfg(all(test, feature = "onion"))]
+mod tests {
+    use super::*;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn owner_status_cancels_on_network_or_vpn_change_without_stopping_chat() {
+        for retire_network in [true, false] {
+            let network = CancellationToken::new();
+            let vpn = CancellationToken::new();
+            let lifetime = ChannelLiveness::new(network.clone(), Some(vpn.clone()));
+            let chat = CancellationToken::new();
+            let started = Notify::new();
+            let update = async {
+                started.notified().await;
+                if retire_network {
+                    network.cancel();
+                } else {
+                    vpn.cancel();
+                }
+            };
+            let (result, ()) = tokio::join!(
+                on_owner_status_route(&lifetime, [&chat; 4], async {
+                    started.notify_one();
+                    std::future::pending::<Result<(), MobileError>>().await
+                }),
+                update,
+            );
+            assert!(matches!(result, Err(MobileError::Disconnected)));
+            assert!(!chat.is_cancelled());
+        }
+    }
 }

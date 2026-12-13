@@ -790,9 +790,19 @@ impl Dialer {
     #[cfg(feature = "onion")]
     pub(super) async fn dial_owner_status_pair(
         &self,
+        route: &OptionalOnionRoute,
         owner: &harw_onion::OnionLocator,
         hub: &harw_onion::OnionLocator,
     ) -> Result<(harw_onion::OnionStream, harw_onion::OnionStream), MobileError> {
+        if route.lifetime.is_retired() {
+            return Err(MobileError::Disconnected);
+        }
+        #[cfg(all(feature = "android-vpn", unix))]
+        if route.protected.is_some() {
+            return Err(MobileError::Denied {
+                detail: "Owner status is unavailable on the protected VPN route".into(),
+            });
+        }
         let unavailable = || MobileError::Connect {
             detail: "Could not reach both pinned Onion services for owner status".into(),
         };
