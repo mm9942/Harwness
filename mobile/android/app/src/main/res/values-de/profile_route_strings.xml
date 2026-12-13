@@ -5,11 +5,13 @@
     <string name="harw_route_direct">Nur direkt per IP</string>
     <string name="harw_route_auto">Erst Tor, dann direkt per IP</string>
     <string name="harw_route_direct_address">Direkte IP: %1$s</string>
-    <string name="harw_route_onion_address">Tor-Chat</string>
-    <string name="harw_route_status_hub_address">Tor-Status-Hub</string>
+    <string name="harw_route_onion_address">Gespeicherte Tor-Chat-Adresse</string>
+    <string name="harw_route_status_hub_address">Gespeicherte Tor-Status-Hub-Adresse</string>
     <string name="harw_route_status_hub_unconfigured">Tor-Status-Hub ist nicht eingerichtet</string>
     <string name="harw_route_status_hub_unverified">Eingerichtet · noch nicht separat geprüft</string>
     <string name="harw_route_status_hub_verified">Letzte Prüfung auf dieser Verbindung erfolgreich</string>
+    <string name="harw_route_status_hub_check_chat">Öffne in einem berechtigten Chat die Chat-Einstellungen und wähle Host-Status verifizieren.</string>
+    <string name="harw_route_status_hub_needs_onion">Verbinde dieses Serverprofil über Tor, um den Status-Hub aus einem Chat zu prüfen.</string>
     <string name="harw_route_hint_onion_only">Reines Onion-Profil. Es ist keine direkte IP gespeichert. Harw weicht nicht auf eine direkte Verbindung aus.</string>
     <string name="harw_route_hint_no_onion">In diesem Profil fehlt die Onion-Adresse. Harw verbindet sich erst, wenn du eine Onion-Adresse importierst oder direkte IP für dieses Profil ausdrücklich erlaubst.</string>
     <string name="harw_route_hint_onion">Nur Onion. Harw verwendet die gespeicherte direkte IP auch dann nicht, wenn Tor keine Verbindung herstellen kann.</string>

@@ -2475,32 +2475,28 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     fun ownerStatusTargetCurrent(target: OwnerStatusTarget): Boolean {
-        val now = state.value
-        val chat = now.windows[target.sessionId]
-        return !localBackend && !now.local && now.online &&
-            now.activeRoute == ConnectionRoute.ONION && target.profile.onion != null &&
-            target.profile.ownerStatusHub != null && now.profile == target.profile &&
-            now.deviceNodeId == target.deviceNodeId && now.generation == target.generation &&
-            gate.generation == target.generation && now.sessionResetEpoch == target.resetEpoch &&
-            chat?.generation == target.generation && chat?.snapshot?.online == true &&
+        return !localBackend && target.currentFor(state.value) &&
+            gate.generation == target.generation &&
             core?.canReadFencedOwnerStatus(target.profile, target.sessionId) == true
     }
 
     /** An explicit specialist read, with no local, direct IP or V1 fallback. */
-    suspend fun fencedOwnerStatus(target: OwnerStatusTarget): MobileOwnerStatus? {
+    suspend fun fencedOwnerStatus(target: OwnerStatusTarget, stillSelected: () -> Boolean): MobileOwnerStatus? {
         val native = core ?: return null
-        if (!ownerStatusTargetCurrent(target) || !ownerStatusRead.tryLock()) return null
+        if (!stillSelected() || !ownerStatusTargetCurrent(target) || !ownerStatusRead.tryLock()) return null
         return try {
             change { it.copy(ownerStatusHubVerification = null) }
             val observed = withContext(Dispatchers.IO) {
                 native.fencedOwnerStatus(target.profile, target.sessionId)
             }
             if (core !== native || !ownerStatusTargetCurrent(target)) return null
-            val verification = OwnerStatusHubVerification(target.profile, target.generation, target.resetEpoch)
+            var published = false
             change { current ->
-                current.copy(ownerStatusHubVerification = verification.takeIf { it.currentFor(current) })
+                val verification = target.verificationFor(current, stillSelected()) ?: return@change current
+                published = true
+                current.copy(ownerStatusHubVerification = verification)
             }
-            observed
+            observed.takeIf { published }
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             // Do not surface transport details, profile pins or session IDs.

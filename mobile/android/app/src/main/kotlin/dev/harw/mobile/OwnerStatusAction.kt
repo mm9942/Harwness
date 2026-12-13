@@ -31,7 +31,21 @@ internal class OwnerStatusTarget(
     val resetEpoch: Long,
     val deviceNodeId: String,
     val sessionId: String,
-)
+) {
+    fun currentFor(state: WorkspaceState): Boolean {
+        val chat = state.windows[sessionId] ?: return false
+        val snapshot = chat.snapshot ?: return false
+        return !state.local && state.online && state.activeRoute == ConnectionRoute.ONION &&
+            profile.onion != null && profile.ownerStatusHub != null && state.profile == profile &&
+            state.deviceNodeId == deviceNodeId && state.generation == generation &&
+            state.sessionResetEpoch == resetEpoch && chat.generation == generation &&
+            snapshot.sessionId == sessionId && snapshot.online
+    }
+
+    fun verificationFor(state: WorkspaceState, stillSelected: Boolean): OwnerStatusHubVerification? =
+        if (stillSelected && currentFor(state)) OwnerStatusHubVerification(profile, generation, resetEpoch)
+        else null
+}
 
 /** A successful check on the current paired transport. Holds no chat or device identifier. */
 internal class OwnerStatusHubVerification(
@@ -72,7 +86,7 @@ internal fun OwnerStatusAction(
                     ) {
                         state = OwnerStatusRead.Pending
                         scope.launch {
-                            val observed = connection.fencedOwnerStatus(target)
+                            val observed = connection.fencedOwnerStatus(target) { currentSelection() }
                             if (currentSelection() && connection.ownerStatusTargetCurrent(target)) {
                                 state = observed?.let { OwnerStatusRead.Observed(it) } ?: OwnerStatusRead.Unavailable
                             } else {

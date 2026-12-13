@@ -176,9 +176,6 @@ private fun ScopedChatSettings(
     val chatWindow = state.windows[sessionId]
     val generation = chatWindow?.generation?.takeIf { state.online && it == state.generation }
     val active = generation != null && chatWindow?.snapshot?.online == true
-    val ownerStatusTarget = remember(
-        connection, sessionId, state.profile, state.deviceNodeId, state.activeRoute, state.sessionResetEpoch, generation, active,
-    ) { if (active) connection.ownerStatusTarget(sessionId) else null }
     val chatVisionScope = sessionHomeScope(state)
     val chatVisionOverrides = remember(ctx) { ChatVisionOverrides(ctx) }
     val chatVisionKey = chatVisionOverrides.key(chatVisionScope, sessionId)
@@ -217,6 +214,13 @@ private fun ScopedChatSettings(
     val deviceVisionState = deviceVision?.state?.collectAsState()?.value
     val localVisionReady = deviceVisionState?.online == true
     var page by remember { mutableStateOf<ChatSettingsPage?>(null) }
+    val ownerStatusTarget = remember(
+        connection, sessionId, state.profile, state.deviceNodeId, state.activeRoute,
+        state.sessionResetEpoch, generation, active, chatWindow?.snapshot?.sessionId, page,
+    ) {
+        if (active && page == ChatSettingsPage.Overview) connection.ownerStatusTarget(sessionId)
+        else null
+    }
     val openOverview = remember { { page = ChatSettingsPage.Overview } }
     var localModelRefresh by remember { mutableIntStateOf(0) }
     val pickerProject = window.projectKey
@@ -355,7 +359,9 @@ private fun ScopedChatSettings(
                     if (ownerStatusTarget != null) {
                         HorizontalDivider()
                         key(ownerStatusTarget) {
-                            OwnerStatusAction(ownerStatusTarget, connection) { window.sessionId == sessionId }
+                            OwnerStatusAction(ownerStatusTarget, connection) {
+                                window.sessionId == sessionId && page == ChatSettingsPage.Overview
+                            }
                         }
                     }
                     if (archiveMenu.available) {

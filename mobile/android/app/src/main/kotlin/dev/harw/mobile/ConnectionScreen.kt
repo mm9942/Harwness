@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -259,6 +260,11 @@ internal fun ConnectionScreen(
                                             R.string.harw_route_status_hub_address,
                                             statusHub.onion,
                                             detail = stringResource(hubStatus),
+                                        )
+                                        Text(
+                                            stringResource(ownerStatusHubInstruction(state)),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                 }
@@ -666,12 +672,14 @@ private fun SetupCard(icon: ImageVector, title: String, content: @Composable () 
 private fun StoredOnionAddress(label: Int, address: String, detail: String? = null) {
     Column {
         Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
-        Text(
-            address,
-            style = MaterialTheme.typography.bodyMedium,
-            fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        DisableSelection {
+            Text(
+                address,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         if (detail != null) {
             Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -683,6 +691,13 @@ private val ROUTE_CHOICES = listOf(
     RoutePreference.DIRECT to R.string.harw_route_direct,
     RoutePreference.AUTO to R.string.harw_route_auto,
 )
+
+internal fun ownerStatusHubInstruction(state: WorkspaceState): Int =
+    if (!state.local && state.online && state.activeRoute == ConnectionRoute.ONION) {
+        R.string.harw_route_status_hub_check_chat
+    } else {
+        R.string.harw_route_status_hub_needs_onion
+    }
 
 internal fun routeHintResource(profile: ServerProfile, preference: RoutePreference): Int = when {
     profile.endpoint.isBlank() -> R.string.harw_route_hint_onion_only
