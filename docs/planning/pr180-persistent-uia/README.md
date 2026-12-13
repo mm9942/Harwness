@@ -1,7 +1,7 @@
 # PR 180 — Consolidate runtime, transport and Android; persistent UIA
 
 Status: Draft integration. The selected #178 input is in the PR branch. The results of the #179 consolidation and verification are tracked below.
-Owner goal: one persistent personal UIA visible in the APK, configurable in Settings, capable of long-horizon thinking, authorized cross-server and cross-session monitoring, delegation and durable execution. Preserve private local/cloud/shared rooms as distinct trust boundaries.
+Owner goal: one or more independently persistent, user-defined personal UIAs visible by selected name in the APK, configurable in Settings, capable of long-horizon thinking, authorized cross-server and cross-session monitoring, delegation and durable execution. Preserve private local/cloud/shared rooms as distinct trust boundaries.
 
 ## Baseline (2026-12-12)
 | Ref | exact inspected head | role |
@@ -17,6 +17,11 @@ Owner goal: one persistent personal UIA visible in the APK, configurable in Sett
 The selected #178 tip contains exact #177 and entered #180 in signed merge `34724298`. The four plan documents are present at `ebd104fe`. The three-way merge of #179 from `530c0bda` produced 185 conflicting paths (110 content, 75 add/add). Full Git diffs of the source PR ranges count 392 / 178 / 156 paths and 66 direct overlaps. The path-overlap measure uses the PR bases. The conflict measure uses the actual merge base and includes divergent #179 ancestry.
 
 ## Plan compartments
+- [20-unified-delivery-ledger.md](20-unified-delivery-ledger.md): reconciled architecture decisions, implementation dependencies and release evidence.
+- [16-reflective-definition-and-user-learning.md](16-reflective-definition-and-user-learning.md): scoped reflection, field bindings and user understanding.
+- [17-multi-uia-fleet-and-cooperation.md](17-multi-uia-fleet-and-cooperation.md): independent persistent assistants, owner-managed groups and governed peer work.
+- [18-adaptive-learning-pipeline.md](18-adaptive-learning-pipeline.md): incremental observations, preference resolution, reflective field updates and evaluation.
+- [19-collaborative-work-and-coordination.md](19-collaborative-work-and-coordination.md): team contributions, scoped peer admission, budget reservations and recovery.
 - [01-integration.md](01-integration.md): ancestry, overlap resolution, gates, migration ledger.
 - [04-source-closeout.md](04-source-closeout.md): inherited requirements, gaps, test evidence and acceptance for #177–#179.
 - [02-persistent-uia.md](02-persistent-uia.md): persistent UIA lifecycle, authority, model roles and orchestration.
