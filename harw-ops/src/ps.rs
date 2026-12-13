@@ -35,7 +35,8 @@
 //!
 //! Jede Zeile ist tabulatorgetrennt: ID, Art, Zustand, `owner` (besitzende
 //! Agenten-Sitzung), `profile` (`host`/`bwrap`), `end` (Endgrund) und `rev`
-//! (Store-Revision); nicht zutreffende Felder stehen als `-`. Befehl, Name,
+//! (Store-Revision). Bei offenem Anhalten folgt `suspend_phase intent|applied`.
+//! Nicht zutreffende Felder stehen als `-`. Befehl, Name,
 //! Arbeitsverzeichnis und Umgebungsvariablen werden nie ausgegeben.
 //! Mandantengebundene Aufrufer sehen keine `process`-Zeilen, weil
 //! Hintergrundprozesse keinen Mandanten tragen (H12, fail closed).
@@ -181,7 +182,8 @@ pub fn is_process_only_model_call(arguments: &serde_json::Value) -> bool {
 ///
 /// Jede Zeile ist tabulatorgetrennt: ID, Art (`work`/`process`), Zustand,
 /// `owner <sitzung>`, `profile <host|bwrap>`, `end <endgrund>` und
-/// `rev <revision>`; nicht zutreffende Felder stehen als `-`. `work`-Zeilen
+/// `rev <revision>`. Bei offenem Anhalten folgt die gespeicherte Phase
+/// `suspend_phase intent|applied`, auch für abgelöste Prozesse. `work`-Zeilen
 /// stehen in Store-Reihenfolge, `process`-Zeilen sortiert nach ID. Befehl, Name, Arbeitsverzeichnis und Umgebungsvariablen werden nie
 /// ausgegeben. Mandantengebundene Aufrufer sehen keine `process`-Zeilen (H12).
 /// Sind beide Listen leer, lautet die Ausgabe `No jobs.`.
@@ -293,14 +295,19 @@ async fn ps(ctx: &OpContext, args: PsArgs) -> Result<OpOutput, OpError> {
         Kind::Process => processes
             .iter()
             .map(|meta| {
-                format!(
+                let mut row = format!(
                     "{}\tprocess\t{}\towner {}\tprofile {}\tend {}\trev -",
                     meta.job_id,
                     meta.state.as_str(),
                     meta.owner.session,
                     process_profile(meta),
                     process_end_reason(meta)
-                )
+                );
+                if let Some(phase) = meta.suspension_phase() {
+                    row.push_str("\tsuspend_phase ");
+                    row.push_str(phase.as_str());
+                }
+                row
             })
             .collect(),
     }
@@ -1064,9 +1071,17 @@ mod tests {
     async fn ps_suspended_filter_lists_frozen_processes_only() -> TestResult {
         let (_home_dir, home) = home_fixture()?;
         write_succeeded_process(&home)?;
-        let frozen = serde_json::json!({"suspended_at": "2026-01-01T00:00:03Z"});
-        for (id, state) in [("job-proc-2", "suspended"), ("job-proc-3", "detached")] {
-            write_meta(&home, id, &meta_json(id, state, frozen.clone()))?;
+        let legacy = serde_json::json!({"suspended_at": "2026-01-01T00:00:03Z"});
+        let applied = serde_json::json!({
+            "suspended_at": "2026-01-01T00:00:03Z",
+            "suspend_phase": "applied",
+        });
+        for (id, state, extra) in [
+            ("job-proc-2", "suspended", legacy),
+            ("job-proc-3", "detached", applied.clone()),
+            ("job-proc-5", "stopped", applied),
+        ] {
+            write_meta(&home, id, &meta_json(id, state, extra))?;
         }
         write_meta(
             &home,
@@ -1084,6 +1099,16 @@ mod tests {
             .filter_map(|line| line.split('\t').next())
             .collect();
         assert_eq!(ids, vec!["job-proc-2", "job-proc-3"], "{}", output.text);
+        let phases: Vec<_> = output
+            .text
+            .lines()
+            .filter_map(|row| row.split('\t').next_back())
+            .collect();
+        assert_eq!(phases, ["suspend_phase intent", "suspend_phase applied"]);
+        let all = ps(&op_ctx, with_kind("process"))
+            .await
+            .map_err(ctx("ps process"))?;
+        assert_eq!(all.text.matches("suspend_phase").count(), 2);
 
         let overview = ps(
             &op_ctx,

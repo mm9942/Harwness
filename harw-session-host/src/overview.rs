@@ -114,7 +114,7 @@ impl Overview {
                 if !visible(tenant, record) {
                     continue;
                 }
-                let row = row_of(record);
+                let row = row_of(record, Timestamp::now());
                 if params.states.is_empty() || params.states.iter().any(|s| *s == row.state) {
                     rows.push((record.submitted_at, row));
                 }
@@ -143,11 +143,12 @@ impl Overview {
         work_id: &str,
     ) -> Result<JobDetail, HostError> {
         let record = self.visible_job(tenant, work_id)?;
+        let now = Timestamp::now();
         Ok(JobDetail {
-            job: row_of(&record),
+            job: row_of(&record, now),
             spec_summary: spec_summary(&record.input),
             history: history_of(&record),
-            holder: record.lease.as_ref().map(|lease| lease.holder.clone()),
+            holder: active_lease(&record, now).map(|lease| lease.holder.clone()),
             output_tail: output_tail(&record),
         })
     }
@@ -319,8 +320,22 @@ fn reason_of(record: &StoredJob) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// An expired claim remains in history until the store reconciles it.
+/// Only a live lease supports displaying a current holder and elapsed time.
+fn active_lease(record: &StoredJob, now: Timestamp) -> Option<&harw_job_core::Lease> {
+    record.lease.as_ref().filter(|lease| {
+        record.job.state == JobState::Running
+            && record.completion.is_none()
+            && record.cancellation.is_none()
+            && lease.work_id == record.job.id
+            && lease.epoch == record.lease_epoch
+            && lease.acquired_at <= now
+            && !lease.is_expired(now)
+    })
+}
+
 /// One list row of a record.
-fn row_of(record: &StoredJob) -> JobRow {
+fn row_of(record: &StoredJob, now: Timestamp) -> JobRow {
     let kind = kind_label(&record.job.kind);
     let title = TITLE_KEYS
         .iter()
@@ -346,9 +361,9 @@ fn row_of(record: &StoredJob) -> JobRow {
         });
     let started_ms = started.map(millis);
     let finished_ms = finished.map(millis);
-    let duration_ms = started_ms.map(|start| {
-        let end = finished_ms.unwrap_or_else(|| millis(Timestamp::now()));
-        end.saturating_sub(start)
+    let duration_ms = started_ms.and_then(|start| {
+        let end = finished_ms.or_else(|| active_lease(record, now).map(|_| millis(now)))?;
+        end.checked_sub(start)
     });
     let state = record.job.state;
     JobRow {
@@ -462,4 +477,81 @@ fn output_tail(record: &StoredJob) -> Option<String> {
     }
     let tail: String = text.chars().skip(count - OUTPUT_TAIL_CHARS).collect();
     Some(format!("…{tail}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harw_job_core::{Budget, Job, JobScope, RetryPolicy};
+    use harw_session_store::ClaimRequest;
+    use harw_types::WorkspaceId;
+    use jiff::SignedDuration;
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    #[test]
+    fn expired_claim_is_history_without_a_live_holder_or_running_duration() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = Arc::new(JobStore::new(root.path()));
+        let id = WorkId::from_str("expired-view");
+        let tenant = TenantId::from_str("fixture");
+        let now = Timestamp::UNIX_EPOCH;
+        let ttl = SignedDuration::from_secs(2);
+        let mut job = Job::new(
+            id.clone(),
+            JobKind::Worker,
+            Budget::unbounded(),
+            RetryPolicy::try_new(1, ttl, 2.0, ttl)?,
+            now,
+        );
+        job.mark_ready(now)?;
+        store.admit(&StoredJob {
+            job,
+            scope: JobScope::new(
+                tenant.clone(),
+                WorkspaceId::from_str("fixture"),
+                ApprovalActor::Operator {
+                    id: "fixture".into(),
+                },
+            ),
+            input: serde_json::json!({}),
+            submitted_at: now,
+            not_before: now,
+            lease: None,
+            lease_epoch: 0,
+            completion: None,
+            cancellation: None,
+            revision: 0,
+            trace: None,
+        })?;
+        let claim = store.claim(
+            &id,
+            &ClaimRequest {
+                worker_id: "reader".into(),
+                lease_ttl: ttl,
+                now,
+            },
+        )?;
+        let before = store.get(&id)?;
+        let live = now.checked_add(SignedDuration::from_secs(1))?;
+        assert_eq!(row_of(&before, live).duration_ms, Some(1_000));
+        assert_eq!(
+            active_lease(&before, live).map(|lease| lease.holder.as_str()),
+            Some("reader")
+        );
+        assert_eq!(row_of(&before, claim.lease.expires_at).duration_ms, None);
+
+        let overview = Overview::new(Some(Arc::clone(&store)), None);
+        let list = overview.jobs_list(Some(&tenant), &JobsListParams::default())?;
+        let detail = overview.jobs_get(Some(&tenant), id.as_str())?;
+        assert_eq!(list.jobs, vec![detail.job.clone()]);
+        assert_eq!(detail.job.state, "running");
+        assert_eq!(detail.job.started_ms, Some(0));
+        assert_eq!(detail.job.finished_ms, None);
+        assert_eq!(detail.job.duration_ms, None);
+        assert_eq!(detail.holder, None);
+        assert!(detail.history.iter().any(|entry| entry.event == "claimed"));
+        assert!(store.get(&id)? == before);
+        Ok(())
+    }
 }

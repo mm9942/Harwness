@@ -160,8 +160,13 @@ pub fn runtime_label(status: &JobStatus) -> String {
 /// Eine Listenzeile: `job-… · läuft · 1m15s · ninja 120/900 · Name`.
 #[must_use]
 pub fn job_line(status: &JobStatus) -> String {
+    let phase = match status.meta.suspension_phase() {
+        Some(harw_tool_job::SuspendPhase::Intent) => " · ungeklärt (intent)",
+        Some(harw_tool_job::SuspendPhase::Applied) => " · angefordert (applied)",
+        None => "",
+    };
     format!(
-        "{} · {} · {} · {} · {}",
+        "{} · {}{phase} · {} · {} · {}",
         status.meta.job_id,
         meta_state_label(&status.meta),
         runtime_label(status),
@@ -759,6 +764,9 @@ mod tests {
             let data = show_data(job);
             assert_eq!(data["job"]["state"], "suspended");
             assert_eq!(data["job"]["suspend_phase"], phase);
+            assert!(job_line(job).contains(&format!("({phase})")));
+            assert!(data["job"]["progress"].is_null());
+            assert_eq!(progress_label(job), "—");
             for field in ["freeze_requested", "kernel_frozen", "containment_held"] {
                 assert_eq!(data["job"].get(field), Some(&serde_json::Value::Null));
             }
@@ -784,6 +792,8 @@ mod tests {
                 Some(&serde_json::Value::Null)
             );
             assert!(!show_text_remote(job).contains("Warden-Hold"));
+            assert!(!job_line(job).contains("(applied)"));
+            assert!(!job_line(job).contains("(intent)"));
         }
         Ok(())
     }
