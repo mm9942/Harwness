@@ -335,8 +335,8 @@ check_release_archive() {
     case "/$path/" in
       */../*|*/./*|*//*) die "$root.tar.gz: unsafe member '$member'; nothing installed" ;;
     esac
-    if [ "$path" = "$root/release-layout" ]; then
-      [ -z "$layout_seen" ] || die "$root.tar.gz has duplicate release-layout; nothing installed"
+    if [[ "$path" == "$root/release-layout" ]]; then
+      [[ -z "$layout_seen" ]] || die "$root.tar.gz has duplicate release-layout; nothing installed"
       layout_seen=1
     fi
   done <<LISTING
@@ -375,7 +375,8 @@ setup_path() {
 
 # Match the binary layout cutover used by harw update.
 requires_release_layout() {
-  printf '%s\n' "$1" | awk -F. '
+  local tag="$1"
+  printf '%s\n' "$tag" | awk -F. '
     {
       sub(/[-+].*$/, "")
       if ($0 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/)
@@ -415,11 +416,11 @@ install_binary_release() {
   case "$target" in *android*) platform=android ;; *) platform=linux ;; esac
   binaries="harw harw-agent-runner"
   layout_file="$unpacked/release-layout"
-  if [ -e "$layout_file" ] || requires_release_layout "$tag"; then
-    [ -f "$layout_file" ] || die "$name.tar.gz has no release-layout; nothing installed"
+  if [[ -e "$layout_file" ]] || requires_release_layout "$tag"; then
+    [[ -f "$layout_file" ]] || die "$name.tar.gz has no release-layout; nothing installed"
     layout_size="$(wc -c < "$layout_file")"
-    [ "$layout_size" -le 64 ] && IFS= read -r layout < "$layout_file" \
-      && [ "$layout_size" -eq "$((${#layout} + 1))" ] \
+    [[ "$layout_size" -le 64 ]] && IFS= read -r layout < "$layout_file" \
+      && [[ "$layout_size" -eq "$((${#layout} + 1))" ]] \
       || die "$name.tar.gz has an invalid release-layout; nothing installed"
     [ "$platform" != linux ] || binaries="$binaries killer harw-job-exec harw-cloud-files"
     case "$platform:$layout" in

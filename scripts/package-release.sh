@@ -19,7 +19,7 @@ set -euo pipefail
 
 die() { printf 'package-release: %s\n' "$*" >&2; exit 1; }
 
-[ "$#" -ge 2 ] && [ "$#" -le 4 ] || die "usage: $0 TAG TARGET [DIST [LAYOUT]]"
+[[ "$#" -ge 2 && "$#" -le 4 ]] || die "usage: $0 TAG TARGET [DIST [LAYOUT]]"
 tag="$1"
 target="$2"
 dist="${3:-dist}"
@@ -38,7 +38,7 @@ binaries=("$release_dir/harw" "$runner_dir/harw-agent-runner")
 case "$target" in
   *android*)
     layout="${layout:-android}"
-    [ "$layout" = android ] || die "Android requires the android layout"
+    [[ "$layout" == android ]] || die "Android requires the android layout"
     ;;
   *-linux-*)
     layout="${layout:-linux-product}"

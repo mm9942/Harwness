@@ -9,7 +9,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/mirror/$tag" "$work/home" "$work/bin"
 name="harw-$tag-$target.tar.gz"
 cp "$dist/$name" "$work/mirror/$tag/"
-[ "$(tar -xOzf "$dist/$name" "${name%.tar.gz}/release-layout")" = '1 linux-product' ]
+[[ "$(tar -xOzf "$dist/$name" "${name%.tar.gz}/release-layout")" == '1 linux-product' ]]
 (cd "$work/mirror/$tag" && sha256sum "$name" > SHA256SUMS)
 printf '%s\n' "$tag" > "$work/mirror/latest"
 # HOME is isolated for installer PATH setup; no operator files are touched.

@@ -67,14 +67,18 @@ def validate_archive(path, root, required):
                 raise ValueError('Archive exceeds installer size limit')
             if member.name.removeprefix(root + '/') in BINARIES and not member.mode & 0o111:
                 raise ValueError(f'Non-executable binary: {member.name}')
-        for name in required:
-            member = archive.getmember(f'{root}/{name}') if f'{root}/{name}' in names else None
-            if member is None or not member.isfile():
-                raise ValueError(f'Archive missing regular file: {root}/{name}')
-        if LAYOUT in required:
-            with archive.extractfile(f'{root}/{LAYOUT}') as layout:
-                if layout.read(len(PRODUCT_LAYOUT) + 1) != PRODUCT_LAYOUT:
-                    raise ValueError(f'Expected the Linux product {LAYOUT}: {root}')
+        validate_required_files(archive, root, required, names)
+
+
+def validate_required_files(archive, root, required, names):
+    for name in required:
+        path = f'{root}/{name}'
+        if path not in names or not archive.getmember(path).isfile():
+            raise ValueError(f'Archive missing regular file: {path}')
+    if LAYOUT in required:
+        with archive.extractfile(f'{root}/{LAYOUT}') as layout:
+            if layout.read(len(PRODUCT_LAYOUT) + 1) != PRODUCT_LAYOUT:
+                raise ValueError(f'Expected the Linux product {LAYOUT}: {root}')
 
 
 def verify_bundle(tag, dist):
