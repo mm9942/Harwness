@@ -115,6 +115,8 @@ pub struct HostConfig {
     /// Interval of the head watch of attached profile sessions (plan §3.2
     /// step 10).
     pub profile_head_poll: Duration,
+    /// Defer the empty local chat's inference runtime until it is needed.
+    pub defer_empty_local_chat_runtime: bool,
 }
 
 impl HostConfig {
@@ -128,6 +130,7 @@ impl HostConfig {
             max_history_page: 500,
             heartbeat: Duration::from_secs(15),
             profile_head_poll: Duration::from_secs(2),
+            defer_empty_local_chat_runtime: false,
         }
     }
 }
@@ -4180,10 +4183,23 @@ impl HostConnection {
             }
         }
         self.granted()?;
-        self.host
-            .driver
-            .create_session(&record.session_id, record.title.as_deref())
-            .await?;
+        // The embedded phone host already has everything needed to publish an
+        // empty chat and keep its upload scope. The turn pump will assemble the
+        // same core after rechecking the creator and acquiring the turn lease.
+        let defer_runtime = self.host.config.defer_empty_local_chat_runtime
+            && record.fresh_human_origin
+            && record.title.is_none()
+            && record.workspace.is_none()
+            && displayed.is_none()
+            && self.identity.zone == harw_types::TrustZone::Local
+            && self.identity.strength == harw_types::AuthStrength::PeerCredential
+            && self.identity.principal.kind() == harw_types::PrincipalKind::Human;
+        if !defer_runtime {
+            self.host
+                .driver
+                .create_session(&record.session_id, record.title.as_deref())
+                .await?;
+        }
         let head = match (displayed, &params.fork_from) {
             (Some((items, _, _)), Some(fork)) => {
                 let source = self.observed_slot(&fork.session_id)?;

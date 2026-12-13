@@ -757,15 +757,17 @@ impl LocalHost {
         )
         .and_then(|driver| driver.with_media_root(&config.home.join("media")))
         .map_err(|error| LocalHostError::Setup(format!("session driver: {error}")))?;
+        let mut host_config = HostConfig::new(host_state_dir);
+        host_config.defer_empty_local_chat_runtime = phone_read_ops;
         let host = match index {
             None => SessionHost::open(
-                HostConfig::new(host_state_dir),
+                host_config,
                 Arc::new(driver),
                 stores.transcripts,
                 stores.approvals,
             ),
             Some(index) => SessionHost::open_with_profile(
-                HostConfig::new(host_state_dir),
+                host_config,
                 Arc::new(driver),
                 stores.transcripts,
                 stores.approvals,
@@ -1221,9 +1223,36 @@ mod tests {
         use harw_protocol::{SessionFrame, SessionEvent, StreamProfile, TurnEvent};
         use harw_protocol::session_wire::{
             AttachParams, FileBeginParams, FileChunkParams, FileFinishParams, FileReadParams,
-            SubmitParams, SubmitResult, features,
+            SubmitImage, SubmitParams, SubmitResult, features,
         };
+        use std::sync::{Mutex, mpsc};
         use std::time::Duration;
+        use tokio::sync::Notify;
+
+        struct GatedAssembly {
+            entered: Notify,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl AssemblyContributor for GatedAssembly {
+            fn contribute(
+                &self,
+                _: &ext::AssemblyInputs<'_>,
+                _: &mut ext::AssemblyParts,
+            ) -> ext::RuntimeResult<()> {
+                self.entered.notify_one();
+                let release = self
+                    .release
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(release) = release {
+                    // The sender is dropped on either success or test failure.
+                    let _ = release.recv();
+                }
+                Ok(())
+            }
+        }
 
         #[derive(Default)]
         struct Capture(std::sync::Mutex<Vec<harw_core::ModelMessage>>);
@@ -1238,13 +1267,28 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let config = config_in(temp.path())?;
         let model = Arc::new(Capture::default());
-        let host = LocalHost::open_with_surface(
-            config.clone(), model.clone(), Vec::new(), Some(ToolSurface::default()),
+        let (release, blocker) = mpsc::channel();
+        let assembly = Arc::new(GatedAssembly {
+            entered: Notify::new(),
+            release: Mutex::new(Some(blocker)),
+        });
+        let host = LocalHost::open_phone_with_projects(
+            config.clone(),
+            model.clone(),
+            vec![assembly.clone()],
+            Some(ToolSurface::default()),
+            Some(temp.path().join("projects")),
         )?;
         let port = host.connect_owner()?;
         let hello = HelloParams { features: vec![features::SESSION_FILES_V1.into()], ..hello() };
         assert!(port.hello(hello.clone()).await?.features.contains(&features::SESSION_FILES_V1.to_owned()));
-        let id = port.create(CreateParams::default()).await?.session_id;
+        // Keep the assembly gate closed through both acknowledgements. The
+        // host may still yield while persisting the new session and attachments.
+        let id = tokio::time::timeout(Duration::from_secs(15), port.create(CreateParams::default()))
+            .await
+            .map_err(|_| "creating an empty chat waited for the blocked runtime")??
+            .session_id;
+        assert!(port.list().await?.iter().any(|session| session.session_id == id));
         let attach = AttachParams { session_id: id.clone(), from: None, profile: StreamProfile::Full, tail_items: 200 };
         let (ack, mut frames) = port.attach(attach.clone()).await?;
         // The 4-byte UTF-8 scalar starts one byte before the excerpt limit.
@@ -1261,16 +1305,48 @@ mod tests {
                 offset: 0, data_b64: data.clone() }).await?;
             refs.push(port.file_finish(FileFinishParams { session_id: id.clone(), file_id: start.file_id }).await?);
         }
-        assert!(matches!(port.submit(SubmitParams {
-            session_id: id.clone(), text: String::new(), expect_head: ack.head, client_msg_id: "file-only".into(),
-            files: refs.iter().map(|f| f.file_id.clone()).collect(), images: vec![], force: false, rewind_before: None,
-        }).await?, SubmitResult::Accepted { .. }));
+        let submit = port.submit(SubmitParams {
+            session_id: id.clone(),
+            text: "Read the attached notes".into(),
+            expect_head: ack.head,
+            client_msg_id: "first-phone-turn".into(),
+            files: refs.iter().map(|f| f.file_id.clone()).collect(),
+            images: vec![SubmitImage {
+                mime: "image/png".into(),
+                data_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==".into(),
+            }],
+            force: false,
+            rewind_before: None,
+        });
+        let receipt = tokio::time::timeout(Duration::from_secs(15), submit)
+            .await
+            .map_err(|_| "first submit waited for the blocked runtime")??;
+        assert!(matches!(receipt, SubmitResult::Accepted { .. }));
+        tokio::time::timeout(Duration::from_secs(15), assembly.entered.notified()).await?;
+        assert!(model.0.lock().map_err(|_| "capture poisoned")?.is_empty());
+        release.send(())?;
+
         tokio::time::timeout(Duration::from_secs(15), async {
+            let mut saw_reply = false;
             while let Some(frame) = frames.next().await? {
                 match frame.frame {
                     SessionFrame::Session(SessionEvent::SessionError { message, .. }) =>
                         return Err::<(), Box<dyn std::error::Error + Send + Sync>>(message.into()),
-                    SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => return Ok(()),
+                    SessionFrame::Turn(TurnEvent::ItemAdded {
+                        item: harw_protocol::TurnItem::AssistantMessage(message),
+                        ..
+                    }) => {
+                        saw_reply |= message.content.iter().any(|part| matches!(
+                            part, harw_protocol::items::ContentPart::Text { text } if text == "done"
+                        ));
+                    }
+                    SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => {
+                        return if saw_reply {
+                            Ok(())
+                        } else {
+                            Err("missing first reply".into())
+                        };
+                    }
                     _ => {}
                 }
             }
@@ -1278,10 +1354,13 @@ mod tests {
         }).await??;
         {
             let messages = model.0.lock().map_err(|_| "capture poisoned")?;
-            let user = messages.iter().find_map(|m| match m {
-                harw_core::ModelMessage::User { text, .. } if text.contains("notes.txt") => Some(text),
+            let (user, images) = messages.iter().find_map(|m| match m {
+                harw_core::ModelMessage::User { text, images } if text.contains("notes.txt") => Some((text, images)),
                 _ => None,
             }).ok_or("model did not receive user file data")?;
+            assert!(user.contains("Read the attached notes"));
+            assert_eq!(images.len(), 1);
+            assert!(images[0].bytes().is_some());
             assert!(user.contains(&"abc".repeat(1365)));
             assert!(user.contains("\"truncated\":true"));
             assert!(!user.contains('💡') && !user.contains('�'));
@@ -1314,6 +1393,85 @@ mod tests {
             assert_eq!(original.data_b64, sample.3);
         }
         host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phone_reports_a_cold_runtime_error_on_the_first_turn() -> TestResult {
+        use harw_protocol::session_wire::{AttachParams, SubmitParams, SubmitResult};
+        use harw_protocol::{HostedState, SessionEvent, SessionFrame, StreamProfile};
+        use std::time::Duration;
+
+        struct UnavailableAssembly;
+
+        impl AssemblyContributor for UnavailableAssembly {
+            fn contribute(
+                &self,
+                _: &ext::AssemblyInputs<'_>,
+                _: &mut ext::AssemblyParts,
+            ) -> ext::RuntimeResult<()> {
+                Err(harw_runtime::RuntimeError::Config {
+                    detail: "fixture runtime unavailable".into(),
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let host = LocalHost::open_phone_with_projects(
+            config_in(temp.path())?,
+            echo_model(),
+            vec![Arc::new(UnavailableAssembly)],
+            Some(ToolSurface::default()),
+            None,
+        )?;
+        let port = host.connect_owner()?;
+        port.hello(hello()).await?;
+        let id = port.create(CreateParams::default()).await?.session_id;
+        let (ack, mut frames) = port
+            .attach(AttachParams {
+                session_id: id.clone(),
+                from: None,
+                profile: StreamProfile::Full,
+                tail_items: 10,
+            })
+            .await?;
+        assert!(matches!(
+            port.submit(SubmitParams {
+                session_id: id.clone(),
+                text: "first prompt".into(),
+                expect_head: ack.head,
+                client_msg_id: "first".into(),
+                files: vec![],
+                images: vec![],
+                force: false,
+                rewind_before: None,
+            })
+            .await?,
+            SubmitResult::Accepted { .. }
+        ));
+
+        let reason = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(frame) = frames.next().await? {
+                if let SessionFrame::Session(SessionEvent::SessionError {
+                    message,
+                    retryable,
+                    ..
+                }) = frame.frame
+                {
+                    assert!(retryable);
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(message);
+                }
+            }
+            Err("missing first-turn failure".into())
+        })
+        .await??;
+        assert!(reason.contains("fixture runtime unavailable"));
+        assert!(
+            port.list()
+                .await?
+                .iter()
+                .any(|session| session.session_id == id && session.state == HostedState::Idle)
+        );
         Ok(())
     }
 
