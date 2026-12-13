@@ -685,6 +685,12 @@ async fn exercise_ingress(
         assert_eq!(a_selected.config_revision, revision);
         assert_eq!(b_selected.config_revision, revision);
         assert_eq!(b_selected.display_name, persona::REVISION_ONE_NAME);
+        let a_scope = a_presentation.receipt_recovery_scope()?;
+        let b_scope = b_presentation.receipt_recovery_scope()?;
+        // A dropped Onion visit can still occupy a listener slot until
+        // the close arrives. Release B's presentation before its chat so
+        // the server can retire it during the independent history read.
+        drop((a_presentation, b_presentation));
         // Presentation projects only Discover on this lane. Confirm that B
         // can still read but can no longer submit on a separate visit.
         let mut b_conversation = peer
@@ -696,8 +702,6 @@ async fn exercise_ingress(
         assert!(!b_page.can_submit);
         assert!(b_page.history.messages == peer_page.messages);
 
-        let a_scope = a_presentation.receipt_recovery_scope()?;
-        let b_scope = b_presentation.receipt_recovery_scope()?;
         assert!(a_scope.restore(&current, revision, &checkpoint).is_err());
         assert!(
             b_scope
@@ -715,7 +719,7 @@ async fn exercise_ingress(
             revision,
             &serde_json::to_vec(&b_fixture)?,
         )?;
-        drop((a_presentation, b_presentation, b_conversation));
+        drop(b_conversation);
         let (a_status, b_status) = tokio::try_join!(
             origin.connect_assistant_submit_status(&profile, &cancel),
             peer.connect_assistant_submit_status(&profile, &cancel),
