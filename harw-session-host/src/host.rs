@@ -1890,10 +1890,6 @@ fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> boo
             // The lease stays through the approval pause (plan §3.5).
             state.parked = true;
             state.set_state(HostedState::WaitingForApproval);
-            if let Some(request) = state.driver_approval.clone() {
-                state.publish(&slot.id, SessionFrame::ApprovalRequested(request.clone()));
-                state.approval_deadline = Some(schedule_approval_deadline(host, slot, request));
-            }
             host.save(&mut state);
             if let Some(request) = state.driver_approval.clone() {
                 state.publish(&slot.id, SessionFrame::ApprovalRequested(request.clone()));

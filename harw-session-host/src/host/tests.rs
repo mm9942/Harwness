@@ -756,11 +756,13 @@ async fn approval_race_has_one_winner_and_actor_is_server_derived() -> TestResul
         matches!(loser, RespondResult::AlreadyResolved { by } if by.starts_with("operator:uid:"))
     );
     let resolved = wait_for(&mut frames, |f| {
-        matches!(f, SessionFrame::ApprovalResolved { .. })
+        matches!(f, SessionFrame::ApprovalRequested(_) | SessionFrame::ApprovalResolved { .. })
     })
     .await?;
     assert!(
-        matches!(resolved.frame, SessionFrame::ApprovalResolved { by, .. } if by.starts_with("operator:uid:"))
+        matches!(resolved.frame, SessionFrame::ApprovalResolved { request_id, by, .. }
+            if request_id == request.id && by.starts_with("operator:uid:")),
+        "expected one live approval request before its resolution"
     );
     wait_idle(&first, &session).await?;
     assert_eq!(fx.driver.approval_resumes.load(Ordering::SeqCst), 1);
