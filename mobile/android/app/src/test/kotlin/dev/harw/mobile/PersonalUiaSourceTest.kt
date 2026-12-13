@@ -45,6 +45,20 @@ class PersonalUiaSourceTest {
     }
 
     @Test
+    fun receiptScopeSurvivesReconnectAndCannotFollowAnotherEnrollment() {
+        val expected = PersonalUiaReceiptScope(profile, SessionProfileVisit("source", 0), "phone")
+        assertEquals(expected, online.personalUiaReceiptScope())
+        val disconnected = online.copy(phase = ConnectionPhase.DISCONNECTED, generation = null, activeRoute = null)
+        assertEquals(expected, disconnected.personalUiaReceiptScope())
+        assertEquals(expected, online.copy(generation = 8L).personalUiaReceiptScope())
+        assertNotEquals(expected, online.copy(profile = profile.copy(serverPublicKeyHex = "other")).personalUiaReceiptScope())
+        assertNotEquals(expected, online.copy(deviceNodeId = "replacement").personalUiaReceiptScope())
+        assertNotEquals(expected, online.copy(sessionResetEpoch = 1L).personalUiaReceiptScope())
+        assertNull(online.copy(phase = ConnectionPhase.REVOKED).personalUiaReceiptScope())
+        assertNull(online.copy(forgetRequired = true).personalUiaReceiptScope())
+    }
+
+    @Test
     fun selectionImportPreservesBytesAndRefusesEmptyOrOversizeDocuments() {
         val selected = ByteArray(4096) { it.toByte() }
         assertArrayEquals(selected, readPersonalUiaSelection(ByteArrayInputStream(selected)))

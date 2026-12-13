@@ -96,6 +96,7 @@ pub use core::{MobileApprovalAuthorization, MobileCore};
 pub use core::personal_uia::{
     MobilePersonalUiaAvailability, MobilePersonalUiaConversationPage, MobilePersonalUiaHistoryPage,
     MobilePersonalUiaMessage, MobilePersonalUiaMessageRole, MobilePersonalUiaPresentation,
+    MobilePersonalUiaPendingSend, MobilePersonalUiaReceipt, MobilePersonalUiaReceiptStatus,
     MobilePersonalUiaSubmitResult, MobilePersonalUiaVisit,
 };
 #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]

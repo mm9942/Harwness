@@ -23,6 +23,7 @@
     <string name="directory_chosen_explain">Tu primer mensaje creará la sesión en este proyecto.</string>
     <string name="directory_projects_unsupported">Este servidor no admite proyectos. La sesión quedará sin proyecto y el título se tomará de tu mensaje.</string>
     <string name="directory_local_offline">El servidor local aún no está conectado.</string>
+    <string name="directory_start_local_host">Iniciar en este dispositivo</string>
     <string name="directory_cloud_offline">El servidor en la nube aún no está conectado.</string>
     <string name="directory_first_message">Primer mensaje a Harw</string>
     <string name="directory_new_project">Nuevo proyecto</string>
@@ -92,6 +93,13 @@
     <string name="personal_uia_submit_limit">Hasta 4 KiB de texto</string>
     <string name="personal_uia_submit_sending">Enviando…</string>
     <string name="personal_uia_submit_confirmed">Mensaje confirmado. Lee los últimos mensajes para ver la respuesta.</string>
-    <string name="personal_uia_submit_refresh_required">No se pudo confirmar el envío. Lee los últimos mensajes antes de volver a enviar.</string>
+    <string name="personal_uia_submit_refresh_required">No se pudo confirmar el envío. Comprueba el estado del mensaje o lee los últimos mensajes.</string>
+    <string name="personal_uia_receipt_check">Comprobar el estado del mensaje</string>
+    <string name="personal_uia_receipt_checking">Comprobando el estado del mensaje…</string>
+    <string name="personal_uia_receipt_unknown">El estado del mensaje sigue sin confirmarse.</string>
+    <string name="personal_uia_receipt_committed">El mensaje se guardó. La respuesta no está confirmada.</string>
+    <string name="personal_uia_receipt_completed">Se confirmaron el mensaje y la respuesta.</string>
+    <string name="personal_uia_receipt_failed">No se pudo verificar el estado del mensaje.</string>
+    <string name="personal_uia_receipt_forget">Olvidar el estado del mensaje</string>
     <string name="personal_uia_verify_again">Volver a verificar la selección</string>
 </resources>

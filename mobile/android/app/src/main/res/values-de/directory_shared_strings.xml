@@ -23,6 +23,7 @@
     <string name="directory_chosen_explain">Die Session wird mit deiner ersten Nachricht in diesem Projekt angelegt.</string>
     <string name="directory_projects_unsupported">Dieser Host unterstützt keine Projekte. Die Session bleibt ohne Projekt, der Titel wird aus der Nachricht abgeleitet.</string>
     <string name="directory_local_offline">Der lokale Host ist noch nicht verbunden.</string>
+    <string name="directory_start_local_host">Auf diesem Gerät starten</string>
     <string name="directory_cloud_offline">Der Cloud-Host ist noch nicht verbunden.</string>
     <string name="directory_first_message">Erste Nachricht an Harw</string>
     <string name="directory_new_project">Neues Projekt</string>
@@ -92,6 +93,13 @@
     <string name="personal_uia_submit_limit">Bis zu 4 KiB Text</string>
     <string name="personal_uia_submit_sending">Nachricht wird gesendet…</string>
     <string name="personal_uia_submit_confirmed">Nachricht bestätigt. Lies die neuesten Nachrichten, um die Antwort zu sehen.</string>
-    <string name="personal_uia_submit_refresh_required">Das Sendeergebnis ist unbestätigt. Lies vor dem nächsten Senden die neuesten Nachrichten.</string>
+    <string name="personal_uia_submit_refresh_required">Das Sendeergebnis ist unbestätigt. Prüfe den Nachrichtenstatus oder lies die neuesten Nachrichten.</string>
+    <string name="personal_uia_receipt_check">Nachrichtenstatus prüfen</string>
+    <string name="personal_uia_receipt_checking">Nachrichtenstatus wird geprüft…</string>
+    <string name="personal_uia_receipt_unknown">Der Nachrichtenstatus ist weiterhin unbestätigt.</string>
+    <string name="personal_uia_receipt_committed">Die Nachricht wurde gespeichert. Die Antwort ist unbestätigt.</string>
+    <string name="personal_uia_receipt_completed">Nachricht und Antwort wurden bestätigt.</string>
+    <string name="personal_uia_receipt_failed">Der Nachrichtenstatus konnte nicht geprüft werden.</string>
+    <string name="personal_uia_receipt_forget">Nachrichtenstatus verwerfen</string>
     <string name="personal_uia_verify_again">Auswahl erneut prüfen</string>
 </resources>

@@ -16,7 +16,7 @@ use harw_protocol::uia::{
 #[cfg(feature = "onion")]
 use harw_session_remote::{
     AssistantConversationConnection, AssistantHistoryConnection, AssistantHistoryCursor,
-    ConnectCancellation,
+    AssistantSubmitIntent, AssistantSubmitReceiptHandle, AssistantSubmitStatus, ConnectCancellation,
 };
 #[cfg(feature = "onion")]
 use tokio::{runtime::Handle, time::Instant};
@@ -65,6 +65,82 @@ pub struct MobilePersonalUiaConversationPage {
 pub enum MobilePersonalUiaSubmitResult {
     Confirmed,
     RefreshRequired,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePersonalUiaReceiptStatus {
+    Unknown,
+    UserCommitted,
+    Completed,
+}
+
+/// In-memory receipt of one explicit submit. The exact source and request ID stay in Rust.
+#[derive(uniffi::Object)]
+pub struct MobilePersonalUiaReceipt {
+    #[cfg(feature = "onion")]
+    profile: ServerProfile,
+    #[cfg(feature = "onion")]
+    expected: AssistantInstanceRef,
+    #[cfg(feature = "onion")]
+    config_revision: NonZeroU64,
+    #[cfg(feature = "onion")]
+    handle: AssistantSubmitReceiptHandle,
+}
+
+#[uniffi::export]
+impl MobilePersonalUiaReceipt {
+    pub fn is_recoverable(&self) -> bool {
+        #[cfg(feature = "onion")]
+        { self.handle.is_recoverable() }
+        #[cfg(not(feature = "onion"))]
+        { false }
+    }
+
+    pub fn purge(&self) {
+        #[cfg(feature = "onion")]
+        self.handle.purge();
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct MobilePersonalUiaPendingSend {
+    receipt: Arc<MobilePersonalUiaReceipt>,
+    #[cfg(feature = "onion")]
+    reader: Arc<PersonalUiaReader>,
+    #[cfg(feature = "onion")]
+    send: Mutex<Option<(ConversationLane, AssistantSubmitIntent)>>,
+}
+
+#[uniffi::export]
+impl MobilePersonalUiaPendingSend {
+    pub fn receipt(&self) -> Arc<MobilePersonalUiaReceipt> {
+        Arc::clone(&self.receipt)
+    }
+
+    /// Discard transient message text if no submit has taken it yet.
+    pub fn discard_before_dispatch(&self) -> bool {
+        #[cfg(feature = "onion")]
+        { self.send.lock().is_ok_and(|mut pending| pending.take().is_some()) }
+        #[cfg(not(feature = "onion"))]
+        { false }
+    }
+
+    pub async fn submit(&self) -> Result<MobilePersonalUiaSubmitResult, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            let (mut lane, intent) = self.send.lock().map_err(|_| unavailable())?
+                .take().ok_or_else(unavailable)?;
+            // Allow the existing single foreground attempt to resolve its receipt.
+            self.reader.run_with_budget(Duration::from_secs(4 * 60 + 5), move |_, _, cancellation| async move {
+                Ok(match lane.connection.submit_prepared(intent, &cancellation).await {
+                    Ok(AssistantSubmitOutcome::Completed { .. }) => MobilePersonalUiaSubmitResult::Confirmed,
+                    _ => MobilePersonalUiaSubmitResult::RefreshRequired,
+                })
+            }).await
+        }
+        #[cfg(not(feature = "onion"))]
+        Err(unavailable())
+    }
 }
 
 /// One verified foreground selection. Its reference and opaque history
@@ -123,6 +199,47 @@ impl MobileCore {
             .presentation().ok_or(MobileError::Disconnected)
     }
 
+    /// Manually verify the status of an earlier attempt with the original authenticated source.
+    pub async fn read_personal_uia_receipt(
+        &self,
+        expected_profile: ServerProfile,
+        receipt: Arc<MobilePersonalUiaReceipt>,
+    ) -> Result<MobilePersonalUiaReceiptStatus, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            if receipt.profile != expected_profile || !receipt.is_recoverable() {
+                return Err(unavailable());
+            }
+            let reader = self.personal_uia_reader(expected_profile, receipt.expected.clone())
+                .inspect_err(|error| {
+                    if matches!(error, MobileError::InvalidProfile { .. } | MobileError::Revoked) {
+                        receipt.purge();
+                    }
+                })?;
+            reader.run(move |reader, deadline, cancellation| async move {
+                let connection = reader.shared.dialer.connect_assistant_submit_status(
+                    &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
+                ).await.map_err(|_| unavailable())?;
+                if !reader.current() {
+                    return Err(MobileError::Disconnected);
+                }
+                let status = connection.lookup_receipt(
+                    &reader.expected, receipt.config_revision, &receipt.handle, &cancellation,
+                ).await.map_err(|_| unavailable())?;
+                Ok(match status {
+                    AssistantSubmitStatus::Unknown => MobilePersonalUiaReceiptStatus::Unknown,
+                    AssistantSubmitStatus::UserCommitted { .. } => MobilePersonalUiaReceiptStatus::UserCommitted,
+                    AssistantSubmitStatus::Completed { .. } => MobilePersonalUiaReceiptStatus::Completed,
+                })
+            }).await
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (expected_profile, receipt);
+            Err(unavailable())
+        }
+    }
+
     /// Check the exact requested selection over its own read-only transport.
     pub async fn open_personal_uia_visit(
         &self,
@@ -132,32 +249,7 @@ impl MobileCore {
         #[cfg(feature = "onion")]
         {
             let expected = parse_selection(&selection)?;
-            let (link, profile) = {
-                let state = self.shared.state();
-                let link = state.active()?;
-                let profile = state.profile.as_ref().filter(|profile| profile.profile == expected_profile)
-                    .ok_or(MobileError::Disconnected)?;
-                if state.route != Some(crate::ConnectionRoute::Onion) || profile.onion.is_none() {
-                    return Err(unavailable());
-                }
-                (link, profile.clone())
-            };
-            let fingerprint = super::route::profile_key(&profile).map_err(|_| unavailable())?;
-            if expected.coordinator.node != profile.expected_node
-                || expected.coordinator.key_fingerprint != fingerprint
-                || expected.coordinator.epoch.get() != link.backend.host_epoch()
-            {
-                return Err(MobileError::InvalidProfile {
-                    detail: "Personal UIA selection does not match the current pinned server".into(),
-                });
-            }
-            let route = self.shared.dialer.auxiliary_onion_route(&profile).map_err(|_| unavailable())?;
-            let stop = link.stop.child_token();
-            let runtime = self.runtime.as_ref().ok_or_else(unavailable)?.handle().clone();
-            let reader = Arc::new(PersonalUiaReader {
-                shared: Arc::clone(&self.shared), link, profile, route,
-                local: self.local.clone(), expected, runtime, stop,
-            });
+            let reader = self.personal_uia_reader(expected_profile, expected)?;
             let snapshot = reader.run(|reader, deadline, cancellation| async move {
                 let connection = reader.shared.dialer.connect_assistant_presentation(
                     &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
@@ -190,6 +282,42 @@ impl MobileCore {
             let _ = (expected_profile, selection);
             Err(unavailable())
         }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl MobileCore {
+    fn personal_uia_reader(
+        &self,
+        expected_profile: ServerProfile,
+        expected: AssistantInstanceRef,
+    ) -> Result<Arc<PersonalUiaReader>, MobileError> {
+        let (link, profile) = {
+            let state = self.shared.state();
+            let link = state.active()?;
+            let profile = state.profile.as_ref().filter(|profile| profile.profile == expected_profile)
+                .ok_or(MobileError::Disconnected)?;
+            if state.route != Some(crate::ConnectionRoute::Onion) || profile.onion.is_none() {
+                return Err(unavailable());
+            }
+            (link, profile.clone())
+        };
+        let fingerprint = super::route::profile_key(&profile).map_err(|_| unavailable())?;
+        if expected.coordinator.node != profile.expected_node
+            || expected.coordinator.key_fingerprint != fingerprint
+            || expected.coordinator.epoch.get() != link.backend.host_epoch()
+        {
+            return Err(MobileError::InvalidProfile {
+                detail: "Personal UIA selection does not match the current pinned server".into(),
+            });
+        }
+        let route = self.shared.dialer.auxiliary_onion_route(&profile).map_err(|_| unavailable())?;
+        let stop = link.stop.child_token();
+        let runtime = self.runtime.as_ref().ok_or_else(unavailable)?.handle().clone();
+        Ok(Arc::new(PersonalUiaReader {
+            shared: Arc::clone(&self.shared), link, profile, route,
+            local: self.local.clone(), expected, runtime, stop,
+        }))
     }
 }
 
@@ -318,28 +446,27 @@ impl MobilePersonalUiaVisit {
         false
     }
 
-    /// One explicit message on the exact carrier that supplied the newest page.
-    /// Only confirmed receipt status crosses UniFFI. No replacement route sends.
-    pub async fn submit(&self, text: String) -> Result<MobilePersonalUiaSubmitResult, MobileError> {
+    /// Prepare one message and its opaque receipt before starting network I/O.
+    pub fn prepare_submit(&self, text: String) -> Result<Arc<MobilePersonalUiaPendingSend>, MobileError> {
         #[cfg(feature = "onion")]
         {
-            let conversation = Arc::clone(&self.conversation);
-            let revision = self.config_revision;
-            // Allow the SDK's full foreground submit window to resolve its receipt.
-            self.reader.run_with_budget(Duration::from_secs(4 * 60 + 5), move |reader, _, cancellation| async move {
-                let Some(mut lane) = conversation.lock().map_err(|_| unavailable())?.take() else {
-                    return Ok(MobilePersonalUiaSubmitResult::RefreshRequired);
-                };
-                if !lane.newest || !lane.connection.can_submit() || !reader.current() {
-                    return Ok(MobilePersonalUiaSubmitResult::RefreshRequired);
-                }
-                let outcome = lane.connection.submit(&reader.expected, revision, &text, &cancellation).await;
-                // The history and proof for any later send must come from a new explicit read.
-                Ok(match outcome {
-                    Ok(AssistantSubmitOutcome::Completed { .. }) => MobilePersonalUiaSubmitResult::Confirmed,
-                    _ => MobilePersonalUiaSubmitResult::RefreshRequired,
-                })
-            }).await
+            if !self.reader.current() {
+                return Err(MobileError::Disconnected);
+            }
+            let mut conversation = self.conversation.lock().map_err(|_| unavailable())?;
+            let lane = conversation.as_ref().filter(|lane| lane.newest).ok_or_else(unavailable)?;
+            let intent = lane.connection.prepare_submit(&self.reader.expected, self.config_revision, &text)
+                .map_err(|_| unavailable())?;
+            Ok(Arc::new(MobilePersonalUiaPendingSend {
+                receipt: Arc::new(MobilePersonalUiaReceipt {
+                    profile: self.reader.profile.profile.clone(),
+                    expected: self.reader.expected.clone(),
+                    config_revision: self.config_revision,
+                    handle: intent.receipt_handle(),
+                }),
+                reader: Arc::clone(&self.reader),
+                send: Mutex::new(conversation.take().map(|lane| (lane, intent))),
+            }))
         }
         #[cfg(not(feature = "onion"))]
         {

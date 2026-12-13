@@ -23,6 +23,7 @@
     <string name="directory_chosen_explain">Your first message creates the session in this project.</string>
     <string name="directory_projects_unsupported">This host does not support projects. The session stays unassigned and its title comes from your message.</string>
     <string name="directory_local_offline">The local host is not connected yet.</string>
+    <string name="directory_start_local_host">Start on this device</string>
     <string name="directory_cloud_offline">The cloud host is not connected yet.</string>
     <string name="directory_first_message">First message to Harw</string>
     <string name="directory_new_project">New project</string>
@@ -92,6 +93,13 @@
     <string name="personal_uia_submit_limit">Up to 4 KiB of text</string>
     <string name="personal_uia_submit_sending">Sending…</string>
     <string name="personal_uia_submit_confirmed">Message confirmed. Read the latest messages to see the reply.</string>
-    <string name="personal_uia_submit_refresh_required">The outcome could not be confirmed. Read the latest messages before sending again.</string>
+    <string name="personal_uia_submit_refresh_required">The outcome could not be confirmed. Check message status or read the latest messages.</string>
+    <string name="personal_uia_receipt_check">Check message status</string>
+    <string name="personal_uia_receipt_checking">Checking message status…</string>
+    <string name="personal_uia_receipt_unknown">The message outcome is still unconfirmed.</string>
+    <string name="personal_uia_receipt_committed">The message was saved. The reply is unconfirmed.</string>
+    <string name="personal_uia_receipt_completed">The message and reply were confirmed.</string>
+    <string name="personal_uia_receipt_failed">Message status could not be verified.</string>
+    <string name="personal_uia_receipt_forget">Forget message status</string>
     <string name="personal_uia_verify_again">Verify selection again</string>
 </resources>

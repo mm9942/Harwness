@@ -23,6 +23,7 @@
     <string name="directory_chosen_explain">Votre premier message créera la session dans ce projet.</string>
     <string name="directory_projects_unsupported">Cet hôte ne gère pas les projets. La session restera sans projet et son titre sera tiré de votre message.</string>
     <string name="directory_local_offline">L’hôte local n’est pas encore connecté.</string>
+    <string name="directory_start_local_host">Démarrer sur cet appareil</string>
     <string name="directory_cloud_offline">L’hôte cloud n’est pas encore connecté.</string>
     <string name="directory_first_message">Premier message à Harw</string>
     <string name="directory_new_project">Nouveau projet</string>
@@ -92,6 +93,13 @@
     <string name="personal_uia_submit_limit">Jusqu’à 4 Kio de texte</string>
     <string name="personal_uia_submit_sending">Envoi en cours…</string>
     <string name="personal_uia_submit_confirmed">Message confirmé. Lisez les derniers messages pour voir la réponse.</string>
-    <string name="personal_uia_submit_refresh_required">L’envoi n’a pas pu être confirmé. Lisez les derniers messages avant d’envoyer à nouveau.</string>
+    <string name="personal_uia_submit_refresh_required">L’envoi n’a pas pu être confirmé. Vérifiez l’état du message ou lisez les derniers messages.</string>
+    <string name="personal_uia_receipt_check">Vérifier l’état du message</string>
+    <string name="personal_uia_receipt_checking">Vérification de l’état du message…</string>
+    <string name="personal_uia_receipt_unknown">L’état du message reste non confirmé.</string>
+    <string name="personal_uia_receipt_committed">Le message a été enregistré. La réponse reste non confirmée.</string>
+    <string name="personal_uia_receipt_completed">Le message et la réponse sont confirmés.</string>
+    <string name="personal_uia_receipt_failed">Impossible de vérifier l’état du message.</string>
+    <string name="personal_uia_receipt_forget">Oublier l’état du message</string>
     <string name="personal_uia_verify_again">Vérifier à nouveau la sélection</string>
 </resources>

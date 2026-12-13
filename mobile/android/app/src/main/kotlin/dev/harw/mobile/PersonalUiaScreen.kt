@@ -15,6 +15,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -34,6 +35,8 @@ import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
 import uniffi.harw_mobile_ffi.MobilePersonalUiaHistoryPage
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
+import uniffi.harw_mobile_ffi.MobilePersonalUiaPendingSend
+import uniffi.harw_mobile_ffi.MobilePersonalUiaReceiptStatus
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSubmitResult
 import uniffi.harw_mobile_ffi.MobilePersonalUiaVisit
 import uniffi.harw_mobile_ffi.ServerProfile
@@ -99,10 +102,8 @@ internal class PersonalUiaAccess(
 
     fun canSubmitNow(): Boolean = current() && visit.canSubmit()
 
-    suspend fun submit(text: String): MobilePersonalUiaSubmitResult? {
-        if (!canSubmitNow()) return MobilePersonalUiaSubmitResult.REFRESH_REQUIRED
-        return visit.submit(text).takeIf { current() && visit.presentation() != null }
-    }
+    fun prepareSubmit(text: String): MobilePersonalUiaPendingSend? =
+        if (canSubmitNow()) visit.prepareSubmit(text) else null
 
     fun retire() = visit.retire()
 }
@@ -115,7 +116,13 @@ internal class PersonalUiaHistoryView(
 
 private class PersonalUiaRead(val source: PersonalUiaSource, val load: suspend () -> PersonalUiaAccess?)
 private data class PersonalUiaHistoryRead(val access: PersonalUiaAccess, val older: Boolean, val interactive: Boolean)
-private class PersonalUiaSend(val access: PersonalUiaAccess, val text: String)
+private class PersonalUiaSend(
+    val access: PersonalUiaAccess,
+    val attempt: MobilePersonalUiaPendingSend,
+    val receipt: PersonalUiaReceiptEntry,
+)
+
+private class PersonalUiaStatusRead(val source: PersonalUiaSource, val receipt: PersonalUiaReceiptEntry)
 
 @Composable
 internal fun PersonalUiaScreen(
@@ -128,6 +135,9 @@ internal fun PersonalUiaScreen(
     onBack: () -> Unit,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val retainedReceipt by connection.personalUiaReceipt.collectAsState()
+    var receiptRead by remember(source) { mutableStateOf<PersonalUiaStatusRead?>(null) }
+    var receiptNotice by remember(source) { mutableStateOf<Int?>(null) }
     var pickerSource by remember { mutableStateOf<PersonalUiaSource?>(null) }
     var read by remember { mutableStateOf<PersonalUiaRead?>(null) }
     var access by remember(source) { mutableStateOf<PersonalUiaAccess?>(null) }
@@ -142,8 +152,17 @@ internal fun PersonalUiaScreen(
         val expected = pickerSource
         pickerSource = null
         if (uri != null && expected != null && expected == source && connection.personalUiaSourceCurrent(expected)) {
+            retainedReceipt?.let(connection::forgetPersonalUiaReceipt)
+            receiptNotice = null
             read = PersonalUiaRead(expected) { connection.openPersonalUiaVisit(expected, uri) }
         }
+    }
+    fun discardUnstarted(pending: PersonalUiaSend) {
+        if (pending.attempt.discardBeforeDispatch()) connection.forgetPersonalUiaReceipt(pending.receipt)
+    }
+    DisposableEffect(send) {
+        val pending = send
+        onDispose { pending?.let(::discardUnstarted) }
     }
     val selected = access
     DisposableEffect(lifecycle, source, selected) {
@@ -153,7 +172,10 @@ internal fun PersonalUiaScreen(
                 access = null
                 historyRead = null
                 history = null
+                send?.let(::discardUnstarted)
                 send = null
+                receiptRead = null
+                receiptNotice = null
                 submitStatus = null
                 unavailable = false
                 unavailableHistory = false
@@ -248,12 +270,12 @@ internal fun PersonalUiaScreen(
         val pending = send ?: return@LaunchedEffect
         fun current() = access === pending.access && send === pending &&
             lifecycle.currentState == Lifecycle.State.RESUMED && pending.access.presentation() != null
-        if (!current()) {
-            if (send === pending) send = null
-            return@LaunchedEffect
-        }
         try {
-            val result = pending.access.submit(pending.text)
+            if (!current()) return@LaunchedEffect
+            val result = pending.attempt.submit()
+            if (result == MobilePersonalUiaSubmitResult.CONFIRMED || !pending.receipt.handle.isRecoverable()) {
+                connection.forgetPersonalUiaReceipt(pending.receipt)
+            }
             if (current()) {
                 submitStatus = if (result == MobilePersonalUiaSubmitResult.CONFIRMED) {
                     PersonalUiaSubmitState.Confirmed
@@ -264,12 +286,40 @@ internal fun PersonalUiaScreen(
         } catch (_: Exception) {
             if (current()) submitStatus = PersonalUiaSubmitState.RefreshRequired
         } finally {
+            discardUnstarted(pending)
             if (send === pending) send = null
+        }
+    }
+    LaunchedEffect(lifecycle, connection, source, receiptRead) {
+        val pending = receiptRead ?: return@LaunchedEffect
+        fun current() = receiptRead === pending && connection.personalUiaReceipt.value === pending.receipt &&
+            lifecycle.currentState == Lifecycle.State.RESUMED && connection.personalUiaSourceCurrent(pending.source)
+        try {
+            if (!current()) return@LaunchedEffect
+            val status = connection.readPersonalUiaReceipt(pending.source, pending.receipt)
+            if (current() && status != null) {
+                receiptNotice = when (status) {
+                    MobilePersonalUiaReceiptStatus.UNKNOWN -> R.string.personal_uia_receipt_unknown
+                    MobilePersonalUiaReceiptStatus.USER_COMMITTED -> R.string.personal_uia_receipt_committed
+                    MobilePersonalUiaReceiptStatus.COMPLETED -> R.string.personal_uia_receipt_completed
+                }
+                submitStatus = null
+                if (status == MobilePersonalUiaReceiptStatus.COMPLETED) connection.forgetPersonalUiaReceipt(pending.receipt)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (current()) {
+                receiptNotice = R.string.personal_uia_receipt_failed
+                if (!pending.receipt.handle.isRecoverable()) connection.forgetPersonalUiaReceipt(pending.receipt)
+            }
+        } finally {
+            if (receiptRead === pending) receiptRead = null
         }
     }
     fun readHistory(older: Boolean, interactive: Boolean) {
         val expected = access ?: return
-        if (historyRead != null || send != null || expected.presentation() == null ||
+        if (historyRead != null || send != null || receiptRead != null || expected.presentation() == null ||
             lifecycle.currentState != Lifecycle.State.RESUMED
         ) return
         onProtectHistory()
@@ -278,17 +328,33 @@ internal fun PersonalUiaScreen(
         historyRead = PersonalUiaHistoryRead(expected, older, interactive)
     }
     fun submitFrom(expected: PersonalUiaAccess, text: String) {
-        if (access !== expected || send != null || historyRead != null ||
+        val route = source ?: return
+        if (access !== expected || send != null || historyRead != null || receiptRead != null ||
+            connection.personalUiaReceipt.value != null || !connection.personalUiaSourceCurrent(route) ||
             lifecycle.currentState != Lifecycle.State.RESUMED
         ) return
         history = null
-        if (!expected.canSubmitNow()) {
+        val attempt = try {
+            expected.prepareSubmit(text)
+        } catch (_: Exception) {
+            null
+        }
+        if (attempt == null) {
             submitStatus = PersonalUiaSubmitState.RefreshRequired
             return
         }
+        val receipt = PersonalUiaReceiptEntry(
+            PersonalUiaReceiptScope(route.profile, route.profileVisit, route.deviceNodeId), attempt.receipt(),
+        )
+        if (!connection.retainPersonalUiaReceipt(route, receipt)) {
+            attempt.discardBeforeDispatch()
+            receipt.handle.purge()
+            return
+        }
         onProtectHistory()
+        receiptNotice = null
         submitStatus = PersonalUiaSubmitState.Sending
-        send = PersonalUiaSend(expected, text)
+        send = PersonalUiaSend(expected, attempt, receipt)
     }
     val current = selected?.presentation()
     Column(Modifier.fillMaxSize().imePadding()) {
@@ -311,7 +377,7 @@ internal fun PersonalUiaScreen(
             }
             Text(stringResource(status), style = MaterialTheme.typography.bodyMedium)
             OutlinedButton(
-                enabled = source != null && pickerSource == null && read == null && send == null,
+                enabled = source != null && pickerSource == null && read == null && send == null && receiptRead == null,
                 onClick = {
                     if (source != null && connection.personalUiaSourceCurrent(source)) {
                         access?.retire()
@@ -337,6 +403,31 @@ internal fun PersonalUiaScreen(
                     },
                 ) { Text(stringResource(R.string.personal_uia_verify_again)) }
             }
+            val outstanding = retainedReceipt.takeUnless { viewingLocal }
+            if (outstanding != null && send == null) {
+                OutlinedButton(
+                    enabled = source != null && receiptRead == null && historyRead == null && read == null &&
+                        outstanding.handle.isRecoverable(),
+                    onClick = {
+                        if (source != null && connection.personalUiaSourceCurrent(source) &&
+                            lifecycle.currentState == Lifecycle.State.RESUMED
+                        ) {
+                            receiptNotice = null
+                            receiptRead = PersonalUiaStatusRead(source, outstanding)
+                        }
+                    },
+                ) { Text(stringResource(R.string.personal_uia_receipt_check)) }
+                OutlinedButton(
+                    enabled = receiptRead == null,
+                    onClick = {
+                        connection.forgetPersonalUiaReceipt(outstanding)
+                        receiptNotice = null
+                        submitStatus = null
+                    },
+                ) { Text(stringResource(R.string.personal_uia_receipt_forget)) }
+            }
+            if (receiptRead != null) Text(stringResource(R.string.personal_uia_receipt_checking))
+            receiptNotice?.let { Text(stringResource(it)) }
             if (current != null && selected != null) {
                 submitStatus?.let { status ->
                     PersonalUiaSubmitNotice(
@@ -352,15 +443,15 @@ internal fun PersonalUiaScreen(
                     sending = send != null,
                     onRead = ::readHistory,
                 )
-                history?.permit?.let { permit ->
+                history?.permit?.takeIf { outstanding == null }?.let { permit ->
                     PersonalUiaComposer(
                         permit = permit,
                         label = stringResource(R.string.personal_uia_submit_message),
                         sendLabel = stringResource(R.string.personal_uia_submit_send),
                         limitLabel = stringResource(R.string.personal_uia_submit_limit),
                         canSubmitNow = {
-                            access === selected && historyRead == null && send == null &&
-                                lifecycle.currentState == Lifecycle.State.RESUMED && selected.canSubmitNow()
+                            access === selected && historyRead == null && send == null && receiptRead == null &&
+                                connection.personalUiaReceipt.value == null && lifecycle.currentState == Lifecycle.State.RESUMED && selected.canSubmitNow()
                         },
                         onSubmit = { submitFrom(selected, it) },
                     )

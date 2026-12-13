@@ -30,6 +30,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ApprovalDecision
+import uniffi.harw_mobile_ffi.MobilePersonalUiaReceiptStatus
 import uniffi.harw_mobile_ffi.MobileApproval
 import uniffi.harw_mobile_ffi.MobileApprovalAuthorization
 import uniffi.harw_mobile_ffi.ApprovalOutcome
@@ -426,6 +427,8 @@ internal class HarwConnection(private val context: Context, private val localBac
     private val commands = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(WorkspaceState())
     val state = mutableState.asStateFlow()
+    private val mutablePersonalUiaReceipt = MutableStateFlow<PersonalUiaReceiptEntry?>(null)
+    val personalUiaReceipt = mutablePersonalUiaReceipt.asStateFlow()
 
     private val store by lazy { DeviceStore(context) }
     private val onionRollover by lazy { AndroidOnionRollover(context) }
@@ -2152,6 +2155,26 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun personalUiaSourceCurrent(expected: PersonalUiaSource): Boolean =
         !localBackend && gate.generation == expected.generation && personalUiaSource(state.value) == expected
 
+    fun retainPersonalUiaReceipt(expected: PersonalUiaSource, entry: PersonalUiaReceiptEntry): Boolean {
+        if (!personalUiaSourceCurrent(expected) || state.value.personalUiaReceiptScope() != entry.scope) return false
+        return mutablePersonalUiaReceipt.compareAndSet(null, entry)
+    }
+
+    fun forgetPersonalUiaReceipt(entry: PersonalUiaReceiptEntry) {
+        if (mutablePersonalUiaReceipt.compareAndSet(entry, null)) entry.handle.purge()
+    }
+
+    suspend fun readPersonalUiaReceipt(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaReceiptEntry,
+    ): MobilePersonalUiaReceiptStatus? {
+        val native = core ?: return null
+        fun current() = core === native && personalUiaSourceCurrent(expected) &&
+            state.value.personalUiaReceiptScope() == entry.scope && personalUiaReceipt.value === entry
+        if (!current()) return null
+        return native.readPersonalUiaReceipt(expected.profile, entry.handle).takeIf { current() }
+    }
+
     suspend fun openPersonalUiaVisit(expected: PersonalUiaSource, uri: Uri): PersonalUiaAccess? {
         val native = core ?: return null
         fun current() = core === native && personalUiaSourceCurrent(expected)
@@ -3725,7 +3748,11 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private inline fun change(transform: (WorkspaceState) -> WorkspaceState) {
-        mutableState.value = transform(mutableState.value)
+        val next = transform(mutableState.value)
+        mutablePersonalUiaReceipt.value?.let { receipt ->
+            if (next.personalUiaReceiptScope() != receipt.scope) forgetPersonalUiaReceipt(receipt)
+        }
+        mutableState.value = next
     }
 
     private companion object {
