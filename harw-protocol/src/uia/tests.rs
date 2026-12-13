@@ -125,6 +125,55 @@ fn owner_work_reference_is_bounded_completed_metadata() -> TestResult {
 }
 
 #[test]
+fn verified_cycle_replay_retains_the_completed_attempt_after_reselection() -> TestResult {
+    use harw_types::WorkId;
+
+    let selected = presentation()?;
+    let result = AssistantCycleResult {
+        attempt_epoch: NonZeroU64::MIN,
+        sequence: NonZeroU64::MIN,
+        verified_criteria: std::num::NonZeroU32::MIN,
+        requires_owner_acceptance: true,
+    };
+    let completed = AssistantJobStatusReply {
+        instance: selected.instance,
+        config_revision: selected.config_revision,
+        trigger_id: WorkId::from_str("trigger"),
+        work_id: WorkId::from_str("occurrence"),
+        job_revision: 4,
+        state: AssistantJobState::Completed,
+        updated_at: jiff::Timestamp::UNIX_EPOCH,
+        result: Some(result),
+    };
+    let mut replay = completed.clone();
+    replay.instance.coordinator.epoch = NonZeroU64::MIN.saturating_add(1);
+    assert!(replay.follows(&completed));
+    replay.job_revision += 1;
+    assert!(replay.follows(&completed));
+    replay.result = Some(AssistantCycleResult {
+        attempt_epoch: result.attempt_epoch.saturating_add(1),
+        ..result
+    });
+    assert!(!replay.follows(&completed));
+    replay.result = Some(AssistantCycleResult {
+        sequence: result.sequence.saturating_add(1),
+        ..result
+    });
+    assert!(!replay.follows(&completed));
+    replay.result = None;
+    assert!(!replay.follows(&completed));
+    let legacy = AssistantJobStatusReply {
+        result: None,
+        ..completed.clone()
+    };
+    assert!(replay.follows(&legacy));
+    replay.state = AssistantJobState::Running;
+    assert!(!replay.follows(&legacy));
+    assert!(!replay.follows(&completed));
+    Ok(())
+}
+
+#[test]
 fn presentation_uses_stable_identity_and_bounds_visible_fields() -> TestResult {
     let original = presentation()?;
     assert_eq!(original.validate(), Ok(()));

@@ -85,6 +85,18 @@ impl AssistantJobStatusReply {
         {
             return false;
         }
+        // A successful job cannot be requeued. A new coordinator or row
+        // revision cannot replace the observed attempt and final checkpoint.
+        if previous.state == AssistantJobState::Completed && self.state != previous.state {
+            return false;
+        }
+        if let Some(verified) = previous.result
+            && self.result.is_none_or(|next| {
+                next.attempt_epoch != verified.attempt_epoch || next.sequence != verified.sequence
+            })
+        {
+            return false;
+        }
         let expired = previous.state == AssistantJobState::Running
             && self.state == AssistantJobState::OutcomeUnknown;
         self.job_revision > previous.job_revision
