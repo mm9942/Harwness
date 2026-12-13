@@ -30,4 +30,28 @@ The export verifies the durable Owner epoch, original work session, recorded app
 
 An Intent Cycle has a different selector and protocol. A WorkDriver read requires a dedicated `assistant.work-driver-activity.v1` OBSERVE-only visit. A missing feature, altered commitment, bare Work ID, absent grant or withdrawn membership must fail. Confirm that a revoked device cannot receive a pending response and that a still-authorized device can continue. Switching jobs in the same UIA must hide the previous status immediately. The protocol releases only verified lifecycle metadata. Candidate files, model output and worker logs remain on the Owner.
 
+## Discuss a completion receipt after explicit review
+
+Return to the original workspace as the local Owner. Use the same originating device A with valid read and send grants. For a successful Personal WorkDriver job, preview its receipt with a short expiry within that grant.
+
+```bash
+EXPIRY=$(date -u -d '15 minutes' +%FT%TZ)
+grant=(uia memory --device "$PHONE_A" --instance "$INSTANCE" grant-work-result
+       --work "$WORK_ID" --fact reviewed-work --expires-at "$EXPIRY"
+       --allow-canonical-readership)
+harw --home "$STAGE_HOME" --json "${grant[@]}"
+```
+
+Check the exact work ID, coordinator epoch, device, model route, fact revision, expiry and `result_preview`. The report contains a receipt digest, review epoch, attempt, job revision and successful completion status. The job still requires separate verification, candidate acceptance and publication checks. The provider can receive this metadata on explicit recall and readers of the conversation can see the response. Only confirm this disclosure after reviewing the preview.
+
+```bash
+read -r -s -p 'Reviewed confirmation token: ' TOKEN
+harw --home "$STAGE_HOME" --json "${grant[@]}" --confirm "$TOKEN"
+unset TOKEN
+```
+
+On A send `/recall reviewed-work What did this WorkDriver receipt establish?`. Check the approved statement against the staging provider request, then refresh the canonical history on B using its independent read grant. The observation grant by itself gives B no access to the conversation. WorkDriver output, candidate contents, prompts and paths stay on the Owner. No queued message or automatic model call follows from the receipt grant.
+
+Try a different workspace, a failed or cancelled job, a revoked sender, a different admission or a gateway epoch change between preview and confirmation. Each must prevent disclosure under the old token. Recheck a changed grant or processor before any fresh request. The separate `grant-result` command still requires both a trigger and an Intent Cycle Work ID.
+
 These are acceptance steps. Offline WebSocket tests and controlled JobStore fixtures do not establish live handset or Tor coverage.

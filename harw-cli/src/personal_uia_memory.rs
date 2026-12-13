@@ -60,12 +60,20 @@ pub struct MemoryArgs {
 enum MemoryAction {
     /// Einen benannten Fakt aus stdin zur ausdrücklichen Offenlegung freigeben.
     Grant(GrantArgs),
-    /// Nur den verifizierten Ergebnisbericht eines exakten Auftrags freigeben. Liest kein stdin.
+    /// Den verifizierten Bericht eines abgeschlossenen Intent Cycle freigeben. Liest kein stdin.
     GrantResult {
         /// Exakte Trigger-ID des zugelassenen Auftrags.
         #[arg(long)]
         trigger: String,
         /// Exakte Work-ID mit abgeschlossenem, überprüfbarem Versuch.
+        #[arg(long)]
+        work: String,
+        #[command(flatten)]
+        grant: GrantArgs,
+    },
+    /// Die Abschlussbestätigung eines persönlichen WorkDriver-Auftrags freigeben. Liest kein stdin.
+    GrantWorkResult {
+        /// Exakte Work-ID aus dem freigegebenen Arbeitsbereich.
         #[arg(long)]
         work: String,
         #[command(flatten)]
@@ -125,10 +133,43 @@ impl GrantArgs {
     }
 }
 
+// Keep the existing cycle preview and its confirmation bytes stable.
 #[derive(Clone, Serialize)]
-struct ResultSource {
-    trigger: WorkId,
-    work: WorkId,
+#[serde(untagged)]
+enum ResultSource {
+    Cycle { trigger: WorkId, work: WorkId },
+    WorkDriver { work: WorkId, coordinator_epoch: NonZeroU64 },
+}
+
+impl ResultSource {
+    fn action(&self) -> &'static str {
+        match self {
+            Self::Cycle { .. } => "grant-result",
+            Self::WorkDriver { .. } => "grant-work-result",
+        }
+    }
+
+    fn reference(&self) -> String {
+        match self {
+            Self::Cycle { trigger, work } => format!(
+                "\nErgebnis aus Trigger {} / Auftrag {}",
+                trigger.as_str().escape_default(),
+                work.as_str().escape_default(),
+            ),
+            Self::WorkDriver { work, coordinator_epoch } => format!(
+                "\nWorkDriver-Auftrag {} · Koordinator-Epoche {coordinator_epoch}",
+                work.as_str().escape_default(),
+            ),
+        }
+    }
+}
+
+fn reviewed_result(grant: &GrantArgs, work: &str) -> Result<(WorkId, Timestamp), String> {
+    if grant.allow_corrections {
+        return Err("Gesprächskorrekturen können nur für einen manuell freigegebenen Fakt aktiviert werden.".into());
+    }
+    let id = WorkId::try_from_str(work).map_err(|_| "Ungültige Work-ID.")?;
+    Ok((id, grant.expiry()?))
 }
 
 struct GrantInput {
@@ -202,7 +243,8 @@ pub(crate) fn publish_fixture(
 
 pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
     let (fact_name, confirmation) = match &args.action {
-        MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. } => {
+        MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. }
+        | MemoryAction::GrantWorkResult { grant, .. } => {
             (grant.fact.as_str(), grant.confirm.as_deref())
         }
         MemoryAction::Correct { source, allow_canonical_readership, confirm } => {
@@ -214,7 +256,7 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
         }
     };
     if !valid_fact_name(fact_name) {
-        return Err("Gib einen Faktname aus Kleinbuchstaben, Zahlen und Bindestrichen an.".into());
+        return Err("Gib einen Faktnamen aus Kleinbuchstaben, Zahlen und Bindestrichen an.".into());
     }
     if confirmation.is_some_and(|token| {
         token.len() != 64
@@ -224,30 +266,14 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
     }) {
         return Err(INVALID_CONFIRMATION.into());
     }
-    let (stdin_grant, result_grant) = match &args.action {
-        MemoryAction::Grant(grant) => {
-            let expires_at = grant.expiry()?;
-            let body = read_fact_body(io::stdin().lock())?;
-            let mut input = GrantInput::new(body, expires_at, None).map_err(|err| err.to_string())?;
-            input.allow_corrections = grant.allow_corrections;
-            (Some(input), None)
-        }
-        MemoryAction::GrantResult {
-            trigger,
-            work,
-            grant,
-        } => {
-            if grant.allow_corrections {
-                return Err("Gesprächskorrekturen können nur für einen manuell freigegebenen Fakt aktiviert werden.".into());
-            }
-            let source = ResultSource {
-                trigger: WorkId::try_from_str(trigger.as_str())
-                    .map_err(|_| "Ungültige Trigger-ID.")?,
-                work: WorkId::try_from_str(work.as_str()).map_err(|_| "Ungültige Work-ID.")?,
-            };
-            (None, Some((source, grant.expiry()?)))
-        }
-        MemoryAction::Correct { .. } | MemoryAction::Revoke { .. } | MemoryAction::Forget { .. } => (None, None),
+    let stdin_grant = if let MemoryAction::Grant(grant) = &args.action {
+        let expires_at = grant.expiry()?;
+        let body = read_fact_body(io::stdin().lock())?;
+        let mut input = GrantInput::new(body, expires_at, None).map_err(|err| err.to_string())?;
+        input.allow_corrections = grant.allow_corrections;
+        Some(input)
+    } else {
+        None
     };
     let home = crate::home::resolve_home(global.home.clone())?;
     let device = DeviceId::try_from_str(args.device.as_str())
@@ -257,34 +283,40 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
     let target = runtime.block_on(Target::open(&home, &device, args.instance.as_deref()))?;
-    let report = target
-        .with_current_work_directory(|directory, catalog| {
-            if matches!(&args.action, MemoryAction::Forget { .. }) {
-                return review_forget(&target, directory, catalog, fact_name, confirmation);
-            }
-            let result_input = result_grant
-                .map(|(source, expiry)| {
-                    let result = crate::personal_uia_result::fact_body(
-                        &home,
-                        &target,
-                        &source.trigger,
-                        &source.work,
-                    )?;
-                    GrantInput::new(checked_result_body(result)?, expiry, Some(source))
-                })
-                .transpose()?;
-            let grant = stdin_grant.as_ref().or(result_input.as_ref());
-            review(
-                &target,
-                directory,
-                catalog,
-                &home,
-                fact_name,
-                grant,
-                confirmation,
-            )
-        })
-        .map_err(|error| error.to_string())?;
+    let apply = |directory: &File, catalog: &PersonalUiaRecord, grant: Option<&GrantInput>| {
+        review(&target, directory, catalog, &home, fact_name, grant, confirmation)
+    };
+    let report = match &args.action {
+        MemoryAction::GrantWorkResult { work, grant } => {
+            let (work, expires_at) = reviewed_result(grant, work)?;
+            // A preview cannot authorize a different gateway incarnation.
+            target.with_current_work_directory_at_live_epoch(|directory, _, catalog, epoch| {
+                let body = crate::personal_uia_capabilities::activity::fact_body(
+                    &home, &target, directory, catalog, &work, epoch,
+                )?;
+                let source = ResultSource::WorkDriver { work, coordinator_epoch: epoch };
+                let input = GrantInput::new(checked_result_body(body)?, expires_at, Some(source))?;
+                apply(directory, catalog, Some(&input))
+            })
+        }
+        MemoryAction::GrantResult { trigger, work, grant } => {
+            let trigger = WorkId::try_from_str(trigger.as_str()).map_err(|_| "Ungültige Trigger-ID.")?;
+            let (work, expires_at) = reviewed_result(grant, work)?;
+            target.with_current_work_directory(|directory, catalog| {
+                let body = crate::personal_uia_result::fact_body(&home, &target, &trigger, &work)?;
+                let source = ResultSource::Cycle { trigger, work };
+                let input = GrantInput::new(checked_result_body(body)?, expires_at, Some(source))?;
+                apply(directory, catalog, Some(&input))
+            })
+        }
+        MemoryAction::Forget { .. } => target.with_current_work_directory(|directory, catalog| {
+            review_forget(&target, directory, catalog, fact_name, confirmation)
+        }),
+        MemoryAction::Grant(_) | MemoryAction::Revoke { .. } => target.with_current_work_directory(
+            |directory, catalog| apply(directory, catalog, stdin_grant.as_ref()),
+        ),
+        MemoryAction::Correct { .. } => return Err(INVALID_CONFIRMATION.into()),
+    }.map_err(|error| error.to_string())?;
     let json = serde_json::to_value(&report).map_err(|_| STORAGE_ERROR)?;
     Printer::new(global.output()).value(&report.text(), json)
 }
@@ -372,10 +404,8 @@ fn review(
         state: if preview { "preview" } else { "applied" },
         action: if next.revoked {
             "revoke"
-        } else if result_source.is_some() {
-            "grant-result"
         } else {
-            "grant"
+            result_source.map_or("grant", ResultSource::action)
         },
         instance: catalog.instance.instance_id.as_str().to_owned(),
         canonical_session: catalog.canonical_session.to_string(),
@@ -472,7 +502,11 @@ fn confirmation_token(
     let payload = match effect {
         ConfirmationEffect::Disclosure => serde_json::to_vec(&exact),
         ConfirmationEffect::GrantResult(source) => {
-            serde_json::to_vec(&("harw.personal-uia.memory-grant-result/v1", exact, source))
+            let domain = match source {
+                ResultSource::Cycle { .. } => "harw.personal-uia.memory-grant-result/v1",
+                ResultSource::WorkDriver { .. } => "harw.personal-uia.memory-grant-work-result/v1",
+            };
+            serde_json::to_vec(&(domain, exact, source))
         }
         ConfirmationEffect::Forget => {
             serde_json::to_vec(&("harw.personal-uia.memory-forget/v1", exact))
@@ -612,11 +646,7 @@ impl Report {
             .result_source
             .as_ref()
             .map_or_else(String::new, |source| {
-                let reference = format!(
-                    "\nErgebnis aus Trigger {} / Auftrag {}",
-                    source.trigger.as_str().escape_default(),
-                    source.work.as_str().escape_default(),
-                );
+                let reference = source.reference();
                 if let Some(preview) = &self.result_preview {
                     format!("{reference}\n{preview}")
                 } else {
@@ -634,7 +664,12 @@ impl Report {
         } else {
             String::new()
         };
-        let title = if self.action == "forget" { "Fakt vergessen" } else { "Faktfreigabe" };
+        let title = match self.action {
+            "forget" => "Fakt vergessen",
+            "grant-work-result" => "Freigabe der WorkDriver-Abschlussbestätigung",
+            "grant-result" => "Freigabe des Intent-Cycle-Berichts",
+            _ => "Faktfreigabe",
+        };
         format!(
             "Personal UIA · {title}\nInstanz: {}\nGespräch: {}\nGerät: {}\nFakt: {} ({})\nRevision: {}\nModellroute: {route}{expiry}{result}{correction}\n{action}\n{confirmation}",
             self.instance.escape_default(),
@@ -753,6 +788,40 @@ mod tests {
                 ));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn work_result_requires_a_distinct_review_and_preserves_existing_cycle_wire() -> TestResult {
+        let args = [
+            "memory", "--device", "device-a", "grant-work-result", "--work", "work-a",
+            "--fact", "completed-work", "--expires-at", "2026-12-13T23:59:00Z",
+            "--allow-canonical-readership",
+        ];
+        let command = MemoryCommand::try_parse_from(args).map_err(ctx("work receipt grant"))?;
+        let MemoryAction::GrantWorkResult { work, mut grant } = command.args.action else {
+            return Err(crate::test_support::TestError::Unexpected("wrong result grant".into()));
+        };
+        let (id, _) = reviewed_result(&grant, &work).map_err(ctx("work receipt scope"))?;
+        let cycle = ResultSource::Cycle {
+            trigger: WorkId::try_from_str("trigger-a").map_err(ctx("fixture trigger"))?,
+            work: id.clone(),
+        };
+        let receipt = ResultSource::WorkDriver { work: id, coordinator_epoch: NonZeroU64::MIN };
+        assert_eq!(serde_json::to_string(&cycle).map_err(ctx("cycle wire"))?,
+            r#"{"trigger":"trigger-a","work":"work-a"}"#);
+        assert_eq!(serde_json::to_string(&receipt).map_err(ctx("work wire"))?,
+            r#"{"work":"work-a","coordinator_epoch":1}"#);
+        assert_ne!(cycle.action(), receipt.action());
+        assert!(receipt.reference().contains("work-a"));
+        assert!(!receipt.reference().contains("trigger-a"));
+        grant.allow_corrections = true;
+        assert!(reviewed_result(&grant, &work).is_err());
+        grant.allow_corrections = false;
+        grant.allow_canonical_readership = false;
+        assert!(reviewed_result(&grant, &work).is_err());
+        assert!(MemoryCommand::try_parse_from(args.into_iter().chain(["--trigger","x"])).is_err());
+        assert!(MemoryCommand::try_parse_from(args.into_iter().filter(|x| *x != "work-a")).is_err());
         Ok(())
     }
 

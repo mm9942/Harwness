@@ -4,13 +4,13 @@ use std::{fs::File, num::NonZeroU64, path::Path};
 
 use harw_job_runtime::{JobDisposition, JobOutcome, JobState, StoredJob};
 use harw_job_store::LEASE_EXPIRED_EXHAUSTED_REASON;
+use harw_ops::work_driver::{WORK_DRIVER_INPUT_SCHEMA_VERSION, WorkDriverRunInput};
 use harw_protocol::uia::{
     AssistantInstanceRef, AssistantJobState, AssistantWorkDriverStatusReply,
     AssistantWorkDriverStatusRequest, CoordinatorRef,
 };
 use harw_session_host::{
-    HostError, membership::VerifiedUserMembership, record::RecordStore,
-    uia_catalog::PersonalUiaRecord,
+    HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord,
 };
 use harw_session_store::JobStore;
 use harw_types::{ApprovalActor, ContentDigest, IngressSurface, WorkId};
@@ -30,6 +30,7 @@ fn unavailable() -> HostError {
 /// source fields are released in the exported selector or status reply.
 pub(crate) struct ApprovedWorkDriver {
     origin: DetachedOrigin,
+    origin_digest: ContentDigest,
     origin_member: VerifiedUserMembership,
     job: StoredJob,
     attempt_epoch: u64,
@@ -74,6 +75,7 @@ impl ApprovedWorkDriver {
         // Both independently persisted work-origin records are checked above.
         // Commit to the job creation and its exact execution policy, excluding
         // only lifecycle and lease renewal fields that are expected to move.
+        let origin_digest = ContentDigest::of(&origin_bytes);
         let binding = serde_json::to_vec(&(
             "harw.personal-uia.work-driver-activity/v1",
             ATTEMPT_EPOCH,
@@ -85,12 +87,13 @@ impl ApprovedWorkDriver {
             &job.input,
             job.job.created_at,
             job.submitted_at,
-            ContentDigest::of(&origin_bytes),
+            origin_digest,
             ContentDigest::of(&launch),
         ))
         .map_err(|_| unavailable())?;
         Ok(Self {
             origin,
+            origin_digest,
             origin_member: source_member,
             job,
             attempt_epoch,
@@ -119,6 +122,73 @@ impl ApprovedWorkDriver {
             work_id: self.job.job.id.clone(),
             admission: self.admission,
         }
+    }
+
+    fn require_local_workspace(
+        &self,
+        jobs: &JobStore,
+        home: &Path,
+        cwd: &Path,
+    ) -> Result<(), HostError> {
+        let route = crate::chat_work_driver::personal_activity_route(jobs, cwd, &self.job.job.id)
+            .ok_or_else(unavailable)?;
+        if ContentDigest::of(&route) != self.origin_digest
+            || !self.origin.work.require_workspace(home, cwd)
+            || crate::chat_work_driver::check_local_record(&self.job, cwd).is_err()
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    fn success_receipt(&self, epoch: NonZeroU64) -> Result<ContentDigest, HostError> {
+        let job = &self.job;
+        let completion = job.completion.as_ref().ok_or_else(unavailable)?;
+        let JobOutcome::Succeeded { result } = &completion.outcome else {
+            return Err(unavailable());
+        };
+        if job.job.state != JobState::Completed
+            || job.job.updated_at != completion.completed_at
+            || job.job.attempts != 0
+            || job.lease_epoch != ATTEMPT_EPOCH
+            || self.attempt_epoch != ATTEMPT_EPOCH
+            || job.lease.is_some()
+            || job.cancellation.is_some()
+            || job.revision == 0
+            || !matches_proposal(job, result)
+        {
+            return Err(unavailable());
+        }
+        let selector = self.selector(epoch);
+        selector.validate().map_err(|_| unavailable())?;
+        let completion_digest = ContentDigest::of(
+            &serde_json::to_vec(&("harw.personal-uia.work-driver-completion/v1", completion))
+                .map_err(|_| unavailable())?,
+        );
+        let binding = serde_json::to_vec(&(
+            "harw.personal-uia.reviewed-work-driver-result/v1",
+            selector,
+            &self.record.canonical_session,
+            self.attempt_epoch,
+            job.revision,
+            completion_digest,
+        ))
+        .map_err(|_| unavailable())?;
+        Ok(ContentDigest::of(&binding))
+    }
+
+    fn success_report(&self, jobs: &JobStore, epoch: NonZeroU64) -> Result<String, HostError> {
+        let reference = self.success_receipt(epoch)?;
+        // A replaced row cannot inherit the receipt even at the same revision.
+        if jobs.get(&self.job.job.id).map_err(|_| unavailable())? != self.job {
+            return Err(unavailable());
+        }
+        Ok(format!(
+            "WorkDriver receipt {reference}.\nCoordinator epoch at review {epoch}, attempt {}, \
+             job revision {}. The job completed successfully. This receipt does not establish \
+             verification, owner acceptance or publication.\n",
+            self.attempt_epoch, self.job.revision,
+        ))
     }
 
     pub(crate) fn status(
@@ -166,6 +236,44 @@ impl ApprovedWorkDriver {
     }
 }
 
+// Both WorkDriver success formats are proposals. Match the private target
+// against the admitted input locally, without rendering any outcome fields.
+fn matches_proposal(job: &StoredJob, result: &serde_json::Value) -> bool {
+    let field = |key: &str| result.get(key).and_then(serde_json::Value::as_str);
+    if field("source") != Some("work-driver") || field("job_id") != Some(job.job.id.as_str()) {
+        return false;
+    }
+    let status = result
+        .pointer("/proposal/status")
+        .and_then(serde_json::Value::as_str);
+    match WorkDriverRunInput::from_job(job) {
+        Ok(WorkDriverRunInput::Goal(input)) => {
+            input.schema_version == WORK_DRIVER_INPUT_SCHEMA_VERSION
+                && !input.goal_id.is_empty()
+                && input.goal_id.trim() == input.goal_id
+                && input
+                    .tenant
+                    .as_ref()
+                    .is_none_or(|tenant| tenant == job.scope.tenant())
+                && matches!(
+                    job.scope.submitter(),
+                    ApprovalActor::Operator { id } if id == &input.requested_by
+                )
+                && field("goal_id") == Some(input.goal_id.as_str())
+                && status == Some("achieved")
+        }
+        Ok(WorkDriverRunInput::Plan(input)) => {
+            field("plan_id") == Some(input.target.plan_id.as_str())
+                && result
+                    .get("plan_revision")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(input.target.plan_revision)
+                && status == Some("completed")
+        }
+        Err(_) => false,
+    }
+}
+
 /// Cancellation or lease-expiry reconciliation advances the store fence
 /// while retiring the first attempt. Only the expected durable terminal
 /// transitions still describe that same attempt.
@@ -200,6 +308,46 @@ fn observation_attempt_epoch(job: &StoredJob) -> Option<u64> {
     }
 }
 
+// The caller holds the local membership, live host epoch and exact catalog
+// record. Re-entering the epoch guard here would invert the lock order.
+fn owner_admission(
+    home: &Path,
+    target: &crate::personal_uia_grant::Target,
+    directory: &File,
+    record: &PersonalUiaRecord,
+    work: &WorkId,
+) -> Result<(JobStore, ApprovedWorkDriver), HostError> {
+    crate::personal_uia_cycle::require_local_writer(target)?;
+    if target.record() != record {
+        return Err(unavailable());
+    }
+    let cwd = std::env::current_dir().map_err(|_| unavailable())?;
+    let profile = harw_home::profile_dir(home, target.profile_name()).map_err(|_| unavailable())?;
+    let jobs = JobStore::new(&profile);
+    let approved = ApprovedWorkDriver::read(directory, record, &jobs, work, |source| {
+        if source != &target.member().device {
+            return Err(unavailable());
+        }
+        Ok(target.member().clone())
+    })?;
+    approved.require_local_workspace(&jobs, home, &cwd)?;
+    Ok((jobs, approved))
+}
+
+/// Recompute the same private admission and successful completion for both
+/// preview and confirmation under Target::with_current_work_directory_at_live_epoch.
+pub(crate) fn fact_body(
+    home: &Path,
+    target: &crate::personal_uia_grant::Target,
+    directory: &File,
+    record: &PersonalUiaRecord,
+    work: &WorkId,
+    epoch: NonZeroU64,
+) -> Result<String, HostError> {
+    let (jobs, approved) = owner_admission(home, target, directory, record, work)?;
+    approved.success_report(&jobs, epoch)
+}
+
 pub(crate) fn export(
     global: &GlobalArgs,
     device: &str,
@@ -208,34 +356,10 @@ pub(crate) fn export(
 ) -> Result<(), String> {
     let work_id = WorkId::try_from_str(raw_job).map_err(|_| "Ungültige WorkDriver-Auftrags-ID.")?;
     let (home, target) = open_target(global, device, instance)?;
-    crate::personal_uia_cycle::require_local_writer(&target).map_err(|error| error.to_string())?;
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let profile =
-        harw_home::profile_dir(&home, target.profile_name()).map_err(|error| error.to_string())?;
-    let jobs = JobStore::new(&profile);
-    let records = RecordStore::new(&target.remote_dir().join("host"));
     let selector = target
-        .with_current_work_directory(|directory, record| {
-            let epoch = records.durable_epoch()?;
-            records
-                .with_stable_epoch(epoch.get(), || {
-                    let approved =
-                        ApprovedWorkDriver::read(directory, record, &jobs, &work_id, |source| {
-                            if source != &target.member().device {
-                                return Err(unavailable());
-                            }
-                            Ok(target.member().clone())
-                        })?;
-                    if !approved.origin.work.require_workspace(&home, &cwd)
-                        || crate::chat_work_driver::personal_activity_route(&jobs, &cwd, &work_id)
-                            .is_none()
-                        || crate::chat_work_driver::check_local_record(&approved.job, &cwd).is_err()
-                    {
-                        return Err(unavailable());
-                    }
-                    Ok(approved.selector(epoch))
-                })
-                .ok_or_else(unavailable)?
+        .with_current_work_directory_at_live_epoch(|directory, _, record, epoch| {
+            let (_, approved) = owner_admission(&home, &target, directory, record, &work_id)?;
+            Ok(approved.selector(epoch))
         })
         .map_err(|error| error.to_string())?;
     let wire = selector
@@ -255,7 +379,7 @@ mod tests {
     use harw_session_host::uia_catalog::PersonalUiaModelRoute;
     use harw_session_store::{CancelRequest, ClaimRequest, CompleteRequest};
     use harw_tui::WorkDriverLaunchPhase;
-    use harw_types::{DeviceId, ModelId, NodeId, ProviderId, SessionId, TenantId, WorkspaceId};
+    use harw_types::{DeviceId, ModelId, NodeId, ProviderId, SessionId, TenantId};
     use jiff::SignedDuration;
 
     use super::*;
@@ -263,23 +387,68 @@ mod tests {
     #[test]
     fn personal_status_checks_the_durable_launch_and_same_job_attempt_across_reselection()
     -> Result<(), Box<dyn std::error::Error>> {
-        exercise_terminal_observation(AssistantJobState::Failed)
+        exercise_terminal_observation(AssistantJobState::Failed, false)
     }
 
     #[test]
     fn personal_status_retains_the_original_attempt_after_running_job_cancellation()
     -> Result<(), Box<dyn std::error::Error>> {
-        exercise_terminal_observation(AssistantJobState::Cancelled)
+        exercise_terminal_observation(AssistantJobState::Cancelled, false)
     }
 
     #[test]
     fn successful_work_driver_reselection_exposes_no_private_proposal()
     -> Result<(), Box<dyn std::error::Error>> {
-        exercise_terminal_observation(AssistantJobState::Completed)
+        exercise_terminal_observation(AssistantJobState::Completed, false)
     }
 
-    fn exercise_terminal_observation(terminal_state: AssistantJobState)
+    #[test]
+    fn successful_plan_only_work_driver_binds_the_admitted_plan_revision()
     -> Result<(), Box<dyn std::error::Error>> {
+        exercise_terminal_observation(AssistantJobState::Completed, true)
+    }
+
+    fn fixture_payload(
+        work: &WorkId,
+        operator: &str,
+        plan_only: bool,
+    ) -> (serde_json::Value, serde_json::Value) {
+        use harw_ops::work_driver::WorkDriverCaller;
+        use serde_json::json;
+
+        let mut input = json!({
+            "schema_version": WORK_DRIVER_INPUT_SCHEMA_VERSION,
+            "requested_by": operator,
+            "orchestrator_role": "user-interface",
+            "spec": WorkDriverCaller::uia_default_spec(),
+        });
+        let mut result = json!({
+            "source": "work-driver", "job_id": work.as_str(), "summary": "private proposal",
+        });
+        if plan_only {
+            input["target"] = json!({"plan_id": "private job details", "plan_revision": 5});
+            input["admitted_plan"] = json!({
+                "schema_version": 1, "plan_id": "private job details", "plan_revision": 5,
+                "snapshot_digest": ContentDigest::of(b"private snapshot"),
+            });
+            input["frozen_scope"] = json!({"plan_revision": 5, "scope_summary": "private scope"});
+            result["plan_id"] = json!("private job details");
+            result["plan_revision"] = json!(5);
+            result["proposal"] = json!({"status": "completed", "verified_nodes": ["private node"]});
+        } else {
+            input["goal_id"] = json!("private job details");
+            result["goal_id"] = json!("private job details");
+            result["proposal"] = json!({
+                "status": "achieved", "evidence_summary": "private evidence",
+            });
+        }
+        (input, result)
+    }
+
+    fn exercise_terminal_observation(
+        terminal_state: AssistantJobState,
+        plan_only: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
         let profile_name = harw_home::active_profile_name(&home);
@@ -305,7 +474,7 @@ mod tests {
                 scope: AssistantScope {
                     issuer: node.clone(),
                     issuer_key_fingerprint: [1; 32],
-                    tenant: tenant.clone(),
+                    tenant,
                     user_id: owner.user_id.clone(),
                 },
             },
@@ -360,18 +529,19 @@ mod tests {
             now,
         );
         job.mark_ready(now)?;
+        let sandbox = harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui, &workspace)?;
+        let local = crate::runtime_entry::local_principal(IngressSurface::Tui);
+        let (input, result) = fixture_payload(&work_id, local.id(), plan_only);
         jobs.admit(&StoredJob {
             job,
             scope: JobScope::new(
-                tenant,
-                WorkspaceId::try_from_str("fixture-workspace")?,
+                sandbox.workspace().tenant().clone(),
+                sandbox.workspace().workspace().clone(),
                 ApprovalActor::Operator {
-                    id: crate::runtime_entry::local_principal(IngressSurface::Tui)
-                        .id()
-                        .to_owned(),
+                    id: local.id().to_owned(),
                 },
             ),
-            input: serde_json::json!({"fixture": "private job details"}),
+            input,
             submitted_at: now,
             not_before: now,
             lease: None,
@@ -401,6 +571,13 @@ mod tests {
         let mut changed = record.clone();
         changed.config_revision = changed.config_revision.checked_add(1).ok_or("revision")?;
         assert!(ApprovedWorkDriver::read(&state, &changed, &jobs, &work_id, original).is_err());
+        approved.require_local_workspace(&jobs, &home, &workspace)?;
+        assert!(
+            approved
+                .require_local_workspace(&jobs, &home, temp.path())
+                .is_err()
+        );
+        assert!(approved.success_report(&jobs, NonZeroU64::MIN).is_err());
         let ready = approved.status(&request, now)?;
         assert_eq!(ready.state, AssistantJobState::Ready);
         assert_eq!(ready.attempt_epoch, 0);
@@ -422,6 +599,7 @@ mod tests {
             .checked_add(1)
             .ok_or("coordinator successor")?;
         let after = recover()?;
+        assert!(after.success_report(&jobs, epoch).is_err());
         let repinned = after.selector(epoch);
         assert_eq!(repinned.admission, request.admission);
         if terminal_state == AssistantJobState::Completed {
@@ -431,17 +609,57 @@ mod tests {
                 &CompleteRequest {
                     token: claim.token,
                     completed_at: at,
-                    outcome: JobOutcome::Succeeded {
-                        result: serde_json::json!({
-                            "source": "work-driver", "job_id": work_id.as_str(),
-                            "proposal": {"status": "achieved", "evidence_summary": "private proposal"},
-                        }),
-                    },
+                    outcome: JobOutcome::Succeeded { result },
                 },
             )?;
             let reopened = JobStore::new(&profile);
             let before = reopened.get(&work_id)?;
             let fresh = ApprovedWorkDriver::read(&state, &record, &reopened, &work_id, original)?;
+            fresh.require_local_workspace(&reopened, &home, &workspace)?;
+            let receipt = fresh.success_receipt(epoch)?;
+            let text = fresh.success_report(&reopened, epoch)?;
+            assert_eq!(text, recover()?.success_report(&jobs, epoch)?);
+            assert_eq!(text, harw_memory::facts::redact(&text));
+            assert_eq!(
+                text,
+                format!(
+                    "WorkDriver receipt {receipt}.\nCoordinator epoch at review 2, attempt 1, \
+                     job revision {}. The job completed successfully. This receipt does not \
+                     establish verification, owner acceptance or publication.\n",
+                    before.revision,
+                )
+            );
+            assert_ne!(receipt, fresh.success_receipt(NonZeroU64::MIN)?);
+            let mut altered = recover()?;
+            altered.admission = forged.admission;
+            assert_ne!(receipt, altered.success_receipt(epoch)?);
+            altered.admission = request.admission;
+            altered.job.revision += 1;
+            assert_ne!(receipt, altered.success_receipt(epoch)?);
+            altered.job.revision = before.revision;
+            let completion = altered
+                .job
+                .completion
+                .as_mut()
+                .ok_or("missing completion")?;
+            let JobOutcome::Succeeded { result } = &mut completion.outcome else {
+                return Err("wrong outcome".into());
+            };
+            let mut wrong = result.clone();
+            wrong["job_id"] = serde_json::json!("another job");
+            assert!(!matches_proposal(&before, &wrong));
+            let mut other_target = result.clone();
+            if plan_only {
+                other_target["plan_revision"] = serde_json::json!(6);
+            } else {
+                other_target["goal_id"] = serde_json::json!("another goal");
+            }
+            assert!(!matches_proposal(&before, &other_target));
+            result["summary"] = serde_json::json!("different private outcome");
+            assert_ne!(receipt, altered.success_receipt(epoch)?);
+            assert!(altered.success_report(&reopened, epoch).is_err());
+            altered.job.completion = None;
+            assert!(altered.success_receipt(epoch).is_err());
             let terminal = fresh.status(&repinned, at)?;
             assert_eq!(terminal.state, AssistantJobState::Completed);
             assert_eq!(terminal.job_revision, before.revision);
@@ -515,6 +733,7 @@ mod tests {
 
         // Both the original viewer and a freshly reauthorized viewer can
         // read the same terminal row without changing the execution fence.
+        assert!(recover()?.success_report(&jobs, epoch).is_err());
         let final_original = recover()?.status(&request, terminal_at)?;
         let final_repinned = recover()?.status(&repinned, terminal_at)?;
         assert_eq!(final_original.state, terminal_state);
