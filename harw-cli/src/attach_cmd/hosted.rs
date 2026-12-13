@@ -17,6 +17,8 @@ use super::{
     NodeCustodyConfig, NodeRoute, Target, alias_store, load_node_identity, target_from_record,
 };
 
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod discovery;
 #[cfg(feature = "onion-dod-client")]
 mod dod;
 #[cfg(all(unix, feature = "onion-files-client"))]
@@ -110,16 +112,29 @@ impl Enrollment {
         feature = "onion-files-client",
         all(unix, feature = "onion-operator-command-client")
     ))]
+    fn onion_storage(&self) -> Result<(PathBuf, PathBuf), PortError> {
+        let tor_root = self.profile_dir.join("attach-tor-client");
+        let state = tor_root.join("state");
+        let cache = tor_root.join("cache");
+        for path in [&tor_root, &state, &cache] {
+            crate::session_serve::private_dir(path).map_err(PortError::Denied)?;
+        }
+        Ok((state, cache))
+    }
+
+    #[cfg(any(
+        feature = "onion",
+        feature = "eop-client",
+        feature = "onion-terminal-client",
+        feature = "onion-dod-client",
+        feature = "onion-files-client",
+        all(unix, feature = "onion-operator-command-client")
+    ))]
     async fn onion(&self) -> Result<&harw_session_remote::OnionConnector, PortError> {
         use harw_session_remote::{OnionClientConfig, OnionConnector};
         self.onion
             .get_or_try_init(|| async {
-                let tor_root = self.profile_dir.join("attach-tor-client");
-                let state = tor_root.join("state");
-                let cache = tor_root.join("cache");
-                for path in [&tor_root, &state, &cache] {
-                    crate::session_serve::private_dir(path).map_err(PortError::Denied)?;
-                }
+                let (state, cache) = self.onion_storage()?;
                 OnionConnector::launch(
                     self.local.clone(),
                     self.verifier.clone(),

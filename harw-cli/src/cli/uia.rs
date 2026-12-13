@@ -7,6 +7,13 @@ use clap::Subcommand;
 pub enum UiaAction {
     /// Listet installierte lokale UIA-Definitionen für das aktive Profil.
     List,
+    /// Listet die für dieses Gerät freigegebenen persönlichen UIAs am Onion-Host.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Discover {
+        /// Eingerichteter Host-Alias wie bei `harw attach --host`.
+        #[arg(long, value_name = "ALIAS")]
+        host: String,
+    },
     /// Zeigt die für die gewählte UIA und den Zweck verfügbaren Werkzeuge.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Capabilities {
@@ -121,7 +128,8 @@ impl UiaAction {
         match self {
             Self::List => true,
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            Self::ProvisionPersonal { .. }
+            Self::Discover { .. }
+            | Self::ProvisionPersonal { .. }
             | Self::Capabilities { .. }
             | Self::Work { .. }
             | Self::Memory(_)
