@@ -12,6 +12,11 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use crate::MediaRef;
 
 mod activity_wire;
+mod work_driver_activity;
+pub use work_driver_activity::{
+    AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
+    MAX_ASSISTANT_WORK_DRIVER_REFERENCE_BYTES,
+};
 mod history_wire;
 mod receipt_wire;
 mod submit_wire;

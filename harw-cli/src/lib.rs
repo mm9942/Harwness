@@ -780,7 +780,11 @@ fn starts_tui(cli: &Cli) -> bool {
         Some(Command::Chat(args)) => args.prompt.is_none(),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         Some(Command::Uia {
-            action: cli::UiaAction::Work { .. },
+            action:
+                cli::UiaAction::Work {
+                    export_activity: None,
+                    ..
+                },
         }) => true,
         #[cfg(all(unix, feature = "onion-terminal-client"))]
         Some(Command::Terminal(args)) => args.action.is_interactive(),
@@ -937,7 +941,7 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
     let printer = Printer::new(global.output());
     match command {
         #[cfg(all(target_os = "linux", feature = "onion"))]
-        Some(Command::Uia { action: cli::UiaAction::Work { .. } }) => printer.require_text("harw uia work"),
+        Some(Command::Uia { action: cli::UiaAction::Work { export_activity: None, .. } }) => printer.require_text("harw uia work"),
         Some(Command::Uia { action }) if action.uses_own_configuration_flow() => Ok(()),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
@@ -1377,8 +1381,21 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 purpose,
             } => personal_uia_capabilities::list(&global, &device, instance.as_deref(), purpose),
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            cli::UiaAction::Work { device, instance } => {
-                personal_uia_capabilities::work(&global, &device, instance.as_deref())
+            cli::UiaAction::Work {
+                device,
+                instance,
+                export_activity,
+            } => {
+                if let Some(work) = export_activity {
+                    personal_uia_capabilities::activity::export(
+                        &global,
+                        &device,
+                        instance.as_deref(),
+                        &work,
+                    )
+                } else {
+                    personal_uia_capabilities::work(&global, &device, instance.as_deref())
+                }
             }
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Memory(args) => personal_uia_memory::run(&global, args),

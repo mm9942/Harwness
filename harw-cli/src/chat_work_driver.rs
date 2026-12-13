@@ -486,6 +486,24 @@ pub(crate) fn personal_activity_route(
     require_launch_binding(&store, cwd, work_id).ok().flatten()
 }
 
+/// Read the two immutable personal launch records without taking the launcher
+/// lock, which the detached worker may hold throughout the run.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn personal_activity_binding(
+    jobs: &JobStore, work_id: &WorkId,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    validate_proposal_id(work_id.as_str())?;
+    let store = launch_store(jobs)?;
+    let read = |name| store.read_sidecar(name, work_id.as_str())
+        .map_err(|error| error.to_string())?.ok_or_else(|| "No approved personal WorkDriver launch.".to_owned());
+    let origin = read(PERSONAL_ROUTES)?;
+    let binding = read(LAUNCHES)?;
+    if binding.len() != 64 || binding[32..] != ContentDigest::of(&origin).as_bytes()[..] {
+        return Err("The personal WorkDriver origin does not match the launch.".into());
+    }
+    Ok((origin, binding))
+}
+
 fn require_launch_binding(
     metadata: &RecordStore<StoredJob>,
     cwd: &Path,
@@ -521,7 +539,7 @@ fn workspace_digest(cwd: &Path) -> ContentDigest {
     ContentDigest::of(&bytes)
 }
 
-fn check_local_record(record: &StoredJob, cwd: &Path) -> Result<(), String> {
+pub(crate) fn check_local_record(record: &StoredJob, cwd: &Path) -> Result<(), String> {
     let sandbox =
         harw_runtime::root_sandbox(EntryKind::Tui, cwd).map_err(|error| error.to_string())?;
     let workspace = sandbox.workspace();

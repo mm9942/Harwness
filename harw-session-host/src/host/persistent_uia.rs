@@ -6,7 +6,7 @@ use std::{
 };
 
 mod writer;
-pub use writer::AssistantJobStatusProvider;
+pub use writer::{AssistantJobStatusProvider, AssistantWorkDriverStatusProvider};
 pub use writer::{
     AssistantDeliveryGuard, AssistantDeliveryScope,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
@@ -127,6 +127,7 @@ pub(super) struct MountedAssistantAuthority {
     grants: Arc<dyn AssistantGrantAuthority>,
     presentation: OnceLock<Arc<dyn AssistantPresentationProvider>>,
     job_status: OnceLock<Arc<dyn AssistantJobStatusProvider>>,
+    work_driver_status: OnceLock<Arc<dyn AssistantWorkDriverStatusProvider>>,
     writer: OnceLock<writer::WriterMounts>,
 }
 
@@ -210,6 +211,7 @@ impl SessionHost {
                 grants,
                 presentation: OnceLock::new(),
                 job_status: OnceLock::new(),
+                work_driver_status: OnceLock::new(),
                 writer: OnceLock::new(),
             })
             .map_err(|_| unavailable())

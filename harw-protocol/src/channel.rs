@@ -57,6 +57,7 @@ pub const ASSISTANT_SUBMIT_STATUS_FEATURE: &str = "assistant.submit-status.v1";
 /// Optional exact digest corroboration of a historical, lookup-only receipt.
 pub const ASSISTANT_HISTORICAL_RECEIPT_FEATURE: &str = "assistant.historical-receipt.v1";
 pub const ASSISTANT_ACTIVITY_FEATURE: &str = "assistant.activity-status.v1";
+pub const ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE: &str = "assistant.work-driver-activity.v1";
 pub const MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES: usize = 8 * 1024;
 
 /// Presentation lookup selects one instance. Owner and tenant come from the
@@ -93,6 +94,7 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_SUBMIT
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
                     | crate::methods::METHOD_ASSISTANT_JOB_STATUS
+                    | crate::methods::METHOD_ASSISTANT_WORK_DRIVER_STATUS
             ),
             Self::Files => method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method),
             Self::Dod => method == crate::methods::METHOD_SESSION_HELLO || is_dod_method(method),
@@ -104,6 +106,7 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_SUBMIT
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
                     | crate::methods::METHOD_ASSISTANT_JOB_STATUS
+                    | crate::methods::METHOD_ASSISTANT_WORK_DRIVER_STATUS
             ),
             _ => false,
         }

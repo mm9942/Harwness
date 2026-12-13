@@ -75,7 +75,7 @@ pub use error::HostError;
 pub use host::{
     CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
     AssistantDeliveryGuard, AssistantDeliveryScope,
-    AssistantJobStatusProvider,
+    AssistantJobStatusProvider, AssistantWorkDriverStatusProvider,
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
     AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,

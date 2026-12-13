@@ -73,15 +73,17 @@ use harw_protocol::{
 use harw_protocol::channel::{
     ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
+    ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
     AssistantPresentationRequest,
 };
 use harw_protocol::methods::{
     METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_JOB_STATUS, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
-    METHOD_ASSISTANT_SUBMIT_STATUS,
+    METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS,
 };
 use harw_protocol::uia::{
     AssistantCapability, AssistantHistoryPage, AssistantHistoryRequest, AssistantInstanceId,
     AssistantJobStatusReply, AssistantJobStatusRequest,
+    AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
     AssistantPresentationSnapshot, AssistantSubmitOutcome, AssistantSubmitReply, AssistantSubmitRequest,
     AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
 };
@@ -175,6 +177,17 @@ pub trait AssistantPresentationPort: Send + Sync {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
+    fn work_driver_status_available(&self) -> bool {
+        false
+    }
+
+    fn work_driver_status(
+        &self,
+        _request: AssistantWorkDriverStatusRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantWorkDriverStatusReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
     fn submit_status(
         &self,
         _request: AssistantSubmitStatusRequest,
@@ -218,6 +231,7 @@ struct AssistantFeatures {
     submit_status: bool,
     historical_receipt: bool,
     job_status: bool,
+    work_driver_status: bool,
     submit: bool,
 }
 
@@ -460,6 +474,17 @@ async fn dispatch_assistant(
         METHOD_SESSION_HELLO => {
             Dispatched::Response(decoded_call(id, params, |mut params: HelloParams| async move {
                 let requested = |feature| params.features.iter().any(|offered| offered == feature);
+                let work_driver_status = requested(ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE);
+                if work_driver_status
+                    && (params.features.len() != 1
+                        || params
+                            .requested_caps
+                            .is_some_and(|caps| caps != ClientCaps::OBSERVE)
+                        || carrier.bind_gate.is_none()
+                        || !carrier.reader.work_driver_status_available())
+                {
+                    return Err(PortError::Denied("Assistant feature unavailable".into()));
+                }
                 let mut features = AssistantFeatures {
                     presentation: requested(ASSISTANT_PRESENTATION_FEATURE),
                     history: requested(ASSISTANT_HISTORY_FEATURE) && carrier.reader.history_available(),
@@ -468,10 +493,12 @@ async fn dispatch_assistant(
                     job_status: requested(ASSISTANT_ACTIVITY_FEATURE)
                         && carrier.bind_gate.is_some()
                         && carrier.reader.job_status_available(),
+                    work_driver_status,
                     historical_receipt: false,
                     submit: false,
                 };
-                if (!features.presentation && !features.history && !features.submit_status && !features.job_status)
+                if (!features.presentation && !features.history && !features.submit_status
+                    && !features.job_status && !features.work_driver_status)
                     || params.requested_caps.is_some_and(|caps| !caps.observe) {
                     return Err(PortError::Denied("Assistant feature unavailable".into()));
                 }
@@ -500,6 +527,10 @@ async fn dispatch_assistant(
                         ASSISTANT_HISTORICAL_RECEIPT_FEATURE,
                     ),
                     (features.job_status, ASSISTANT_ACTIVITY_FEATURE),
+                    (
+                        features.work_driver_status,
+                        ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
+                    ),
                     (features.submit, ASSISTANT_SUBMIT_FEATURE),
                 ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
                 Ok(ack)
@@ -562,6 +593,38 @@ async fn dispatch_assistant(
                     response: encode(id, Ok(value)),
                     guard,
                 },
+                Err(error) => Dispatched::Response(port_error(id, &error)),
+            }
+        }
+        METHOD_ASSISTANT_WORK_DRIVER_STATUS
+            if granted == ClientCaps::OBSERVE
+                && negotiated.work_driver_status
+                && carrier.reader.work_driver_status_available() =>
+        {
+            let Ok(request) = serde_json::from_value::<AssistantWorkDriverStatusRequest>(params)
+            else {
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid WorkDriver activity request",
+                );
+            };
+            if request.validate().is_err() {
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid WorkDriver activity request",
+                );
+            }
+            let expected = request.clone();
+            match carrier.reader.work_driver_status(request).await {
+                Ok(PrivateResponse { value, guard }) if value.validate_for(&expected).is_ok() => {
+                    Dispatched::GuardedResponse {
+                        response: encode(id, Ok(value)),
+                        guard,
+                    }
+                }
+                Ok(_) => Dispatched::Response(port_error(id, &PortError::NotFound)),
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
@@ -662,7 +725,7 @@ async fn dispatch_assistant(
             }
         }
         METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY | METHOD_ASSISTANT_SUBMIT
-        | METHOD_ASSISTANT_SUBMIT_STATUS | METHOD_ASSISTANT_JOB_STATUS => {
+        | METHOD_ASSISTANT_SUBMIT_STATUS | METHOD_ASSISTANT_JOB_STATUS | METHOD_ASSISTANT_WORK_DRIVER_STATUS => {
             rejected(id, error_codes::DENIED, "Assistant method unavailable")
         }
         _ => rejected(id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel"),
@@ -1885,6 +1948,28 @@ mod tests {
                 true
             }
 
+            fn work_driver_status_available(&self) -> bool {
+                true
+            }
+
+            fn work_driver_status(
+                &self,
+                request: AssistantWorkDriverStatusRequest,
+            ) -> PortFuture<'_, PrivateResponse<AssistantWorkDriverStatusReply>> {
+                Box::pin(async move {
+                    Ok(PrivateResponse {
+                        value: AssistantWorkDriverStatusReply {
+                            request,
+                            job_revision: 2,
+                            attempt_epoch: 1,
+                            state: harw_protocol::uia::AssistantJobState::Running,
+                            updated_at: jiff::Timestamp::UNIX_EPOCH,
+                        },
+                        guard: PrivateResponseGuard::new(|transmit| transmit()),
+                    })
+                })
+            }
+
             fn job_status_available(&self) -> bool {
                 true
             }
@@ -2161,6 +2246,70 @@ mod tests {
         ctx(
             reply.validate_for(&activity_request),
             "validate exact activity reply",
+        )?;
+
+        let work_request = AssistantWorkDriverStatusRequest {
+            version: AssistantWorkDriverStatusRequest::VERSION,
+            instance: reader.snapshot.instance.clone(),
+            config_revision: reader.snapshot.config_revision,
+            work_id: activity_request.work_id.clone(),
+            admission: harw_types::ContentDigest::of(b"exact approved work"),
+        };
+        let work_call = || call(METHOD_ASSISTANT_WORK_DRIVER_STATUS, json!(work_request));
+        let wrong_channel =
+            plain(dispatch_ports(&regular, ClientCaps::OBSERVE, work_call()).await)?;
+        assert_eq!(
+            error_code(&wrong_channel),
+            Some(error_codes::METHOD_NOT_FOUND)
+        );
+        let legacy =
+            plain(dispatch_ports(&activity_carrier, ClientCaps::OBSERVE, work_call()).await)?;
+        assert_eq!(error_code(&legacy), Some(error_codes::DENIED));
+        let work_carrier = Ports::assistant_with_carrier_gate(
+            Arc::new(FakePort::new(false)?),
+            reader.clone(),
+            |_| {},
+        );
+        let mixed_hello = call(
+            METHOD_SESSION_HELLO,
+            json!({
+                "client_label": "fixture", "wire_minor": 1,
+                "features": [ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, ASSISTANT_SUBMIT_FEATURE],
+            }),
+        );
+        let refused = plain(dispatch_ports(&work_carrier, ClientCaps::NONE, mixed_hello).await)?;
+        assert_eq!(error_code(&refused), Some(error_codes::DENIED));
+        let hello = call(
+            METHOD_SESSION_HELLO,
+            json!({
+                "client_label": "fixture", "wire_minor": 1, "features": [ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE],
+            }),
+        );
+        let reply = plain(dispatch_ports(&work_carrier, ClientCaps::NONE, hello).await)?;
+        let ack: HelloAck = ctx(
+            serde_json::from_value(reply.result.ok_or("missing WorkDriver hello")?),
+            "WorkDriver hello",
+        )?;
+        assert_eq!(ack.features, vec![ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE]);
+        assert_eq!(ack.granted, ClientCaps::OBSERVE);
+        let bare = call(
+            METHOD_ASSISTANT_WORK_DRIVER_STATUS,
+            json!({"work_id": work_request.work_id}),
+        );
+        let bare = plain(dispatch_ports(&work_carrier, ack.granted, bare).await)?;
+        assert_eq!(error_code(&bare), Some(error_codes::INVALID_PARAMS));
+        let Dispatched::GuardedResponse { response, .. } =
+            dispatch_ports(&work_carrier, ack.granted, work_call()).await
+        else {
+            return Err("WorkDriver activity reply must remain private".into());
+        };
+        let reply: AssistantWorkDriverStatusReply = ctx(
+            serde_json::from_value(response.result.ok_or("missing WorkDriver reply")?),
+            "decode WorkDriver reply",
+        )?;
+        ctx(
+            reply.validate_for(&work_request),
+            "validate exact WorkDriver reply",
         )?;
         Ok(())
     }

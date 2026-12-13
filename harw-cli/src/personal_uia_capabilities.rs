@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod origin;
+pub(crate) mod activity;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]

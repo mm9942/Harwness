@@ -5873,7 +5873,7 @@ pub use endpoint_diagnostics::{
 pub use persistent_uia::{
     CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
     AssistantDeliveryGuard, AssistantDeliveryScope,
-    AssistantJobStatusProvider,
+    AssistantJobStatusProvider, AssistantWorkDriverStatusProvider,
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
     AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,

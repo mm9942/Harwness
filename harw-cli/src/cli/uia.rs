@@ -24,6 +24,9 @@ pub enum UiaAction {
         device: String,
         #[arg(long)]
         instance: Option<String>,
+        /// Exportiert die exakte Aktivitätsreferenz eines freigegebenen WorkDriver-Jobs.
+        #[arg(long, value_name = "WORK_ID")]
+        export_activity: Option<String>,
     },
     /// Verwaltet explizite, zeitlich begrenzte Freigaben einzelner Erinnerungen.
     #[cfg(all(target_os = "linux", feature = "onion"))]

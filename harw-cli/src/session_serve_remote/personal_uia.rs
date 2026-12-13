@@ -1,6 +1,7 @@
 //! Explicit persistent UIA presentation and history for the Client Onion inlet.
 
 mod activity;
+mod work_driver_activity;
 mod profile;
 mod submission;
 
@@ -170,6 +171,12 @@ pub(super) fn mount_presentation(
     drop(policy);
     if history_available && activity::install(host, &instances, &profile).is_err() {
         tracing::warn!("Personal UIA activity could not be mounted");
+    }
+
+    if history_available
+        && work_driver_activity::install(host, &instances, &profile, membership).is_err()
+    {
+        tracing::warn!("Personal UIA WorkDriver activity could not be mounted");
     }
 
     let mut submissions = HashMap::new();

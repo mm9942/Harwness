@@ -1,6 +1,8 @@
 //! An exclusive personal transcript writer with ordered per-append authority.
 
 mod activity;
+mod work_driver_activity;
+pub use work_driver_activity::AssistantWorkDriverStatusProvider;
 mod delivery;
 mod history;
 mod receipt;
