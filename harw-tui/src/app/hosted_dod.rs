@@ -1,13 +1,14 @@
 //! Human-operated security pane for the current pinned hosted visit.
 
+mod audit;
+
 use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use harwness_sdk::{
-    DodAnswerIntent, DodChoice, DodDefenseAuditState, DodPageCursor, DodQuestion, DodReceipt, DodRecovery,
-    DodSnapshot,
+    DodAnswerIntent, DodChoice, DodPageCursor, DodQuestion, DodReceipt, DodRecovery, DodSnapshot,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -69,6 +70,7 @@ enum Tab {
     Decisions,
     Receipts,
     Sensors,
+    DefenseAudit,
 }
 
 impl Tab {
@@ -78,7 +80,8 @@ impl Tab {
             Self::Inbox => Self::Decisions,
             Self::Decisions => Self::Receipts,
             Self::Receipts => Self::Sensors,
-            Self::Sensors => Self::Findings,
+            Self::Sensors => Self::DefenseAudit,
+            Self::DefenseAudit => Self::Findings,
         }
     }
 
@@ -89,6 +92,7 @@ impl Tab {
             Self::Decisions => "Decisions",
             Self::Receipts => "Receipts",
             Self::Sensors => "Sensors",
+            Self::DefenseAudit => "Defense audit",
         }
     }
 }
@@ -566,6 +570,10 @@ impl HostedDod {
             }),
             Tab::Receipts => self.saved.as_ref().map_or(0, Vec::len),
             Tab::Sensors => self.snapshot.as_ref().map_or(0, |view| view.sensors.len()),
+            Tab::DefenseAudit => self
+                .snapshot
+                .as_ref()
+                .map_or(0, |view| audit::History::from_snapshot(view).row_count()),
         }
     }
 
@@ -697,6 +705,7 @@ impl HostedDod {
             Tab::Decisions => self.decisions_body(view),
             Tab::Receipts => String::new(),
             Tab::Sensors => self.sensors_body(view),
+            Tab::DefenseAudit => audit::History::from_snapshot(view).body(self.selected),
         }
     }
 
@@ -753,22 +762,7 @@ impl HostedDod {
                 "bounded or incomplete view"
             }
         ));
-        let audit_state = match view.defense_audit_state {
-            DodDefenseAuditState::Missing => "unavailable",
-            DodDefenseAuditState::Invalid => "verification failed",
-            DodDefenseAuditState::Stale => "older verified history",
-            DodDefenseAuditState::Verified => "recent verified history",
-        };
-        let mut audit_line = format!("Defense audit · {audit_state}");
-        if let Some(audit) = &view.defense_audit {
-            let coverage = if audit.truncated { " · bounded history" } else { "" };
-            audit_line.push_str(&format!(
-                " · {} recorded outcomes · published {}{coverage}",
-                audit.rows.len(),
-                audit.written_unix
-            ));
-        }
-        lines.push(audit_line);
+        lines.push(audit::History::from_snapshot(view).summary());
         if view.verified_empty {
             lines.push("The worker verified an empty findings export.".into());
         }
