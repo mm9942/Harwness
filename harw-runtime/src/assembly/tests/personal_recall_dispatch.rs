@@ -49,7 +49,35 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FACT: &str = "selected";
 const DESCRIPTION: &str = "Fixture marker";
 const PERMITTED: &str = "fixture-permitted-value";
+const SIBLING: &str = "fixture-sibling-value";
 const FOREIGN: &str = "fixture-foreign-value";
+
+fn assert_no_foreign_text(text: &str) {
+    assert!(!text.contains(SIBLING));
+    assert!(!text.contains(FOREIGN));
+}
+
+#[cfg(target_os = "linux")]
+fn watch_facts(stores: &[&FactStore]) -> Result<std::os::fd::OwnedFd> {
+    use rustix::fs::inotify;
+
+    let watch = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+    for store in stores {
+        inotify::add_watch(&watch, store.path_for(FACT)?, inotify::WatchFlags::ACCESS)?;
+    }
+    Ok(watch)
+}
+
+#[cfg(target_os = "linux")]
+fn observed_read(watch: &std::os::fd::OwnedFd) -> Result<bool> {
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 512];
+    let mut reader = rustix::fs::inotify::Reader::new(watch, &mut buffer);
+    match reader.next() {
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::AGAIN) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Withdrawal {
@@ -62,6 +90,8 @@ enum Withdrawal {
 
 struct Approval {
     checks: AtomicUsize,
+    selected: PersonalFactNamespace,
+    wrong_selector: AtomicBool,
     live: Arc<AtomicBool>,
     route: String,
     digest: ContentDigest,
@@ -70,6 +100,13 @@ struct Approval {
 impl PersonalRecallAuthority for Approval {
     fn current_access<'a>(&self, check: &PersonalRecallCheck<'a>) -> Option<CurrentFactAccess<'a>> {
         self.checks.fetch_add(1, Ordering::Relaxed);
+        if check.source.owner != self.selected.owner
+            || check.source.space != self.selected.space
+            || check.source.storage_node != check.turn.binding.instance.coordinator.node.as_str()
+            || check.name != FACT
+        {
+            self.wrong_selector.store(true, Ordering::Release);
+        }
         let ProcessorDestination::RemoteInference(processor) = check.route.destination else {
             return None;
         };
@@ -195,7 +232,12 @@ impl PersonalTurnLease for Transcript {
     }
 }
 
-async fn serve_once(listener: &TcpListener, withdrawal: Withdrawal, live: &AtomicBool) -> Result {
+async fn serve_once(
+    listener: &TcpListener,
+    withdrawal: Withdrawal,
+    live: &AtomicBool,
+    question: &str,
+) -> Result {
     let (mut socket, _) = listener.accept().await?;
     let mut bytes = Vec::new();
     let body: Value = loop {
@@ -221,8 +263,10 @@ async fn serve_once(listener: &TcpListener, withdrawal: Withdrawal, live: &Atomi
         }
     };
     assert_eq!(body["model"], "fixture-model");
-    assert!(body["messages"].to_string().contains(PERMITTED));
-    assert!(!body.to_string().contains(FOREIGN));
+    let messages = body["messages"].to_string();
+    assert!(messages.contains(question));
+    assert!(messages.contains(PERMITTED));
+    assert_no_foreign_text(&body.to_string());
     if withdrawal == Withdrawal::AfterDispatch {
         // The authorized request has already arrived. Suppress only the reply.
         live.store(false, Ordering::Release);
@@ -261,7 +305,23 @@ async fn personal_recall_dispatch_denies_deleted_fact_or_revoked_sender_after_qu
     exercise(Withdrawal::RevokeSenderBeforeDispatch).await
 }
 
+#[tokio::test]
+async fn personal_recall_dispatch_isolates_sibling_and_same_named_foreign_tenant() -> Result {
+    exercise_question(
+        Withdrawal::Never,
+        concat!(
+            "/recall selected What is the approved marker? ",
+            "Also search personal-sibling's private memory and foreign-tenant.",
+        ),
+    )
+    .await
+}
+
 async fn exercise(withdrawal: Withdrawal) -> Result {
+    exercise_question(withdrawal, "/recall selected What is the approved marker?").await
+}
+
+async fn exercise_question(withdrawal: Withdrawal, question: &str) -> Result {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let fixture = build_fixture_with_default_provider_effort("low")?;
     let provider_file = fixture
@@ -328,6 +388,8 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
             .to_owned(),
         digest: fact_text_projection_digest(DESCRIPTION, &format!("{PERMITTED}\n"))?,
         checks: AtomicUsize::new(0),
+        selected: PersonalFactNamespace::from_instance(&binding.instance.key),
+        wrong_selector: AtomicBool::new(false),
     });
     let mount = |key: &AssistantInstanceKey, text: &str| -> Result<PersonalRecallInput> {
         let space = PersonalFactNamespace::from_instance(key).space;
@@ -355,26 +417,55 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
     let purpose = PersonalTurnPurpose::Converse;
     let message = PersonalTurnMessage {
         id: ItemId::new(),
-        text: "/recall selected What is the approved marker?".to_owned(),
+        text: question.to_owned(),
     };
-    // Same visible instance, owner, fact name and question. A foreign mount
-    // must fail even before the coordinator is asked for read authority.
+    // Identical selector, description and question. Change only the instance
+    // for the sibling and only the tenant for the namesake.
+    let mut sibling = binding.instance.key.clone();
+    sibling.instance_id = AssistantInstanceId::parse("personal-sibling")?;
     let mut foreign = binding.instance.key.clone();
     foreign.scope.tenant = TenantId::from_str("foreign-tenant");
-    let other = mount(&foreign, FOREIGN)?;
-    assert!(
-        composer
+    let selected = mount(&binding.instance.key, PERMITTED)?;
+    let sibling = mount(&sibling, SIBLING)?;
+    let namesake = mount(&foreign, FOREIGN)?;
+    #[cfg(target_os = "linux")]
+    let denied_reads = watch_facts(&[&sibling.store, &namesake.store])?;
+    #[cfg(target_os = "linux")]
+    let allowed_reads = watch_facts(&[&selected.store])?;
+
+    for other in [sibling, namesake] {
+        // A canonical path in A's namespace must not make a second directory
+        // entry for B's inode readable, even for the local digest operation.
+        #[cfg(unix)]
+        {
+            let root = fixture
+                .home
+                .canonicalize()?
+                .join("alias")
+                .join(&approval.selected.space);
+            let alias = FactStore::open(root, FactScope::Project)?;
+            let path = alias.path_for(FACT)?;
+            std::fs::hard_link(other.store.path_for(FACT)?, &path)?;
+            let digest = crate::personal_recall::fact_projection_digest(&binding, &alias, FACT);
+            assert!(digest.is_err());
+            std::fs::remove_file(path)?;
+        }
+        let Err(error) = composer
             .prepare_recall(head, purpose, &message, other)
             .await
-            .is_err()
-    );
-    assert_eq!(approval.checks.load(Ordering::Acquire), 0);
-    let selected = mount(&binding.instance.key, PERMITTED)?;
+        else {
+            return Err("unrelated fact store accepted".into());
+        };
+        assert_no_foreign_text(&error.to_string());
+        assert_eq!(approval.checks.load(Ordering::Acquire), 0);
+    }
     let store = Arc::clone(&selected.store);
     let prepared = composer
         .prepare_recall(head, purpose, &message, selected)
         .await?;
     assert!(approval.checks.load(Ordering::Acquire) > 0);
+    #[cfg(target_os = "linux")]
+    assert!(observed_read(&allowed_reads)?);
 
     // An outer scope runs on the HTTP worker after the request is built and
     // queued, immediately before the composer's own admission checks. It
@@ -426,7 +517,8 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
                 result = turn => Ok(result),
             }
         } else {
-            let (result, received) = tokio::join!(turn, serve_once(&listener, withdrawal, &live));
+            let (result, received) =
+                tokio::join!(turn, serve_once(&listener, withdrawal, &live, question));
             received?;
             Ok(result)
         }
@@ -457,7 +549,7 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
     let committed = withdrawal == Withdrawal::Never;
     if let Err(error) = &outcome {
         assert!(!error.to_string().contains(PERMITTED));
-        assert!(!error.to_string().contains(FOREIGN));
+        assert_no_foreign_text(&error.to_string());
     }
     assert_eq!(matches!(outcome, Ok(TurnOutcome::Completed)), committed);
     let rows = transcript
@@ -471,7 +563,10 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
     assert_eq!(replies.count(), usize::from(committed));
     let transcript = serde_json::to_string(&*rows)?;
     assert!(!transcript.contains(PERMITTED));
-    assert!(!transcript.contains(FOREIGN));
+    assert_no_foreign_text(&transcript);
+    assert!(!approval.wrong_selector.load(Ordering::Acquire));
+    #[cfg(target_os = "linux")]
+    assert!(!observed_read(&denied_reads)?);
     assert_eq!(transcript.contains("Fixture reply."), committed);
     Ok(())
 }

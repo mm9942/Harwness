@@ -108,7 +108,7 @@ impl<'store> MountedFactSource<'store> {
             .map_err(MountedFactError::ProcessingDenied)
         };
         revalidate()?;
-        let fact = self.store.read_with_limit(name, Some(request.max_fact_bytes));
+        let fact = self.store.read_mounted(name, request.max_fact_bytes);
         revalidate()?;
         let fact = fact.map_err(MountedFactError::Store)?;
         Ok(fact.map(|fact| FactProcessingText {
@@ -217,6 +217,19 @@ mod tests {
             .ok_or(TestError::Missing("fact"))?;
         assert_eq!(text.description, "approved description");
         assert_eq!(text.body.trim(), "approved evidence");
+
+        #[cfg(unix)]
+        {
+            // The very same one-byte limit above must now fail before reading.
+            let path = store.path_for("allowed-note").map_err(ctx("fact path"))?;
+            std::fs::hard_link(path, directory.path().join("another-view.md"))
+                .map_err(ctx("shared fact"))?;
+            assert!(matches!(
+                mounted.read_for_processing("allowed-note", local(1), selected),
+                Err(MountedFactError::Store(MemoryError::Io { source, .. }))
+                    if source.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+        }
         Ok(())
     }
 }
