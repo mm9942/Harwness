@@ -110,13 +110,21 @@ async fn internal_dial(
     agent: &LocalNode,
     server: &NodeIdentity,
 ) -> TestResult<NodeTransportClient> {
-    let mut peers = PinnedPeers::new();
-    peers.pin_identity(server)?;
-    let verifier = TranscriptWrappedVerifier::for_service(peers);
     let isolation = IsolationScope::from_label(b"fixture.internal.signed-proof")?;
     let io = client
         .dial_isolated(version.locator(), isolation, NETWORK_TIMEOUT)
         .await?;
+    authenticate_internal(io, agent, server).await
+}
+
+async fn authenticate_internal(
+    io: harw_onion::OnionStream,
+    agent: &LocalNode,
+    server: &NodeIdentity,
+) -> TestResult<NodeTransportClient> {
+    let mut peers = PinnedPeers::new();
+    peers.pin_identity(server)?;
+    let verifier = TranscriptWrappedVerifier::for_service(peers);
     Ok(NodeTransportClient::connect_over(
         io,
         agent,
@@ -508,6 +516,26 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         );
     }
 
+    // Confirm Tor can still reach the exact predecessor publication. The
+    // resumed service handshake must fail at the retired application intake.
+    let stale_io = client
+        .dial_isolated(
+            prior.locator(),
+            IsolationScope::from_label(b"fixture.internal.signed-proof")?,
+            NETWORK_TIMEOUT,
+        )
+        .await?;
+    assert!(primary.is_live());
+    let stale = tokio::time::timeout(
+        WIRE_STEP,
+        authenticate_internal(stale_io, &agent_node, &processor),
+    )
+    .await?;
+    assert!(
+        stale.is_err(),
+        "predecessor admitted a fresh ServiceHandshake"
+    );
+
     let read = probe_internal(
         &InternalProbeDialer::Onion(&client),
         &probe_target(next.clone())?,
@@ -537,6 +565,7 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
         .await?;
     assert_eq!(replayed.status(), StatusCode::FORBIDDEN);
     let ack = CommittedAck::from_transition(&signed.offer, &decision.decision, anchor)?;
+    let receipt_path = root.path().join("confirmed.json");
     let persist = async {
         let pending = owner
             .next_confirmation()
@@ -548,7 +577,7 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
             .ok_or("inactive Commit confirmation channel")?;
         assert!(observed == &ack);
         harw_fsutil::write_atomic(
-            &root.path().join("confirmed.json"),
+            &receipt_path,
             &serde_json::to_vec(observed)?,
             harw_fsutil::AtomicWriteOptions::private(),
         )?;
@@ -574,6 +603,34 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     })
     .await??;
 
+    // Reconnect and read the exact receipt retained by the fixture
+    // controller. A new lookup may observe the Commit without restaging it.
+    drop(active);
+    let mut fresh = internal_dial(&client, &next, &agent_node, &processor).await?;
+    let lookup = request(Method::GET, &ack.read_path()?, empty_body())?;
+    let read_receipt = async {
+        let pending = owner
+            .next_confirmation()
+            .await
+            .ok_or("missing bound Commit lookup")?;
+        assert!(pending.is_lookup());
+        assert!(pending.acknowledgement() == Some(&ack));
+        let retained = CommittedAck::from_wire(&std::fs::read(&receipt_path)?)?;
+        pending.finish_lookup(Ok(retained == ack));
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    tokio::time::timeout(WIRE_STEP, async {
+        let (result, ()) = tokio::try_join!(
+            async {
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(fresh.send_request(lookup).await?)
+            },
+            read_receipt,
+        )?;
+        assert_eq!(result.status(), StatusCode::NO_CONTENT);
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await??;
+
     predecessor.stop_and_confirm().await?;
     candidate.promote(&successor)?;
     assert!(chat_pub.is_live());
@@ -585,7 +642,7 @@ async fn actual_internal_signed_cutover_preserves_independent_client_chat() -> T
     );
     drop(chat_frames);
     drop(chat);
-    drop(active);
+    drop(fresh);
     candidate.stop_and_join().await;
     chat_service.stop_and_join().await;
     Ok(())

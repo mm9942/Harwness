@@ -266,7 +266,7 @@ pub(super) async fn exercise_signed_cutover(
     };
     let (admission, gate, mut receipts) = RolloverAdmissionOwner::from_durable_routes(
         scope.clone(),
-        genesis,
+        genesis.clone(),
         CommittedRoutes {
             active: prior.clone(),
             admit_mutations: true,
@@ -315,14 +315,29 @@ pub(super) async fn exercise_signed_cutover(
     let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
         base.path().join("dial/state"), base.path().join("dial/cache"),
     ))?);
-    let connector = OnionConnector::with_client(desktop.local, Arc::new(client_pins), client);
+    let client_pins = Arc::new(client_pins);
+    let connector =
+        OnionConnector::with_client(desktop.local.clone(), client_pins.clone(), client.clone());
     let owner = Arc::new(connector.mount_rollover(
         &base.path().join("client-pin"), enrollment, Arc::new(TestFloor::default()), PinMount::ProvisionIfAbsent,
     )?);
     let cancel = ConnectCancellation::new();
     let old = chat_port(&owner, &cancel).await?;
     assert_eq!(old.connection().authenticated_node(), Some(&gateway.id));
-    let session = old.create(CreateParams {
+    // Retain an authenticated Session carrier without the SDK's managed
+    // generation guard, so this fixture also observes the listener fence.
+    let predecessor_wire = RemotePort::new(
+        harw_session_remote::conn::connect_node_over(
+            client.dial_with_retry(&genesis, NETWORK).await?,
+            &gateway.id,
+            &desktop.local,
+            client_pins.as_ref(),
+            ConnectOptions::new("listener predecessor fence"),
+            &ClientOptions::default(),
+        )
+        .await?,
+    );
+    let session = predecessor_wire.create(CreateParams {
         title: Some("signed Chat fixture".into()), ..CreateParams::default()
     }).await?;
     append_message(&transcripts, &session, 0, "already displayed")?;
@@ -455,10 +470,35 @@ pub(super) async fn exercise_signed_cutover(
         while let Ok(Some(_)) = old_frames.next().await {}
     }).await?;
     assert!(old.list().await.is_err(), "old carrier still answered after commit");
+    let stale_create = tokio::time::timeout(
+        RPC,
+        predecessor_wire.create(CreateParams {
+            title: Some("unexpected predecessor mutation".into()),
+            ..CreateParams::default()
+        }),
+    )
+    .await?;
+    assert!(
+        stale_create.is_err(),
+        "the predecessor listener admitted a new session after Commit"
+    );
+    assert!(primary_publication.is_live());
 
     append_message(&transcripts, &session, 1, "unseen during cutover")?;
     let new = chat_port(&owner, &cancel).await?;
     assert_eq!(new.connection().authenticated_node(), Some(&gateway.id));
+    let sessions = new.list().await?;
+    let [retained] = sessions.as_slice() else {
+        return Err("failed predecessor mutation changed host state".into());
+    };
+    assert_eq!(retained.session_id, session.session_id);
+    let created = new
+        .create(CreateParams {
+            title: Some("authorized successor mutation".into()),
+            ..CreateParams::default()
+        })
+        .await?;
+    assert_ne!(created.session_id, session.session_id);
     let (resumed, mut frames) = new.attach(AttachParams { from: Some(shown), ..attachment }).await?;
     assert_eq!(resumed.session.session_id, first.session.session_id);
     assert_eq!(resumed.host_epoch, first.host_epoch);
@@ -472,6 +512,7 @@ pub(super) async fn exercise_signed_cutover(
         open.verify_successor(&owner, &cancel).await?;
     }
     drop(new);
+    drop(predecessor_wire);
     drop(old);
     drop(owner);
     successor.stop_and_join().await;
