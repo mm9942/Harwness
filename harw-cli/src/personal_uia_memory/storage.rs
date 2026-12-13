@@ -508,14 +508,26 @@ pub(super) fn forget(
     expected: &MemoryRecord,
     next: &MemoryRecord,
 ) -> Result<(), HostError> {
+    let unchanged = expected.revoked && next == expected;
     if !valid_fact_name(&expected.fact_name)
-        || expected.revision.checked_add(1) != Some(next.revision)
+        || (!unchanged && expected.revision.checked_add(1) != Some(next.revision))
         || *next != expected.revoke(next.revision)
     {
         return Err(HostError::Revoked);
     }
     let directory = open_disclosures(instance)?.ok_or(HostError::NotFound)?;
     let _lock = lock_current_update(instance, instance_path, &directory, Some(expected), next)?;
+    if unchanged {
+        // A no-op review cannot authorize deletion of a later interrupted
+        // write. Also retry directory sync after an interrupted final unlink.
+        if has_fact_artifacts(&directory, expected)? {
+            return Err(HostError::Revoked);
+        }
+        return visit_fact_artifacts(&directory, expected, |child, _| {
+            child.sync_all()?;
+            Ok(())
+        });
+    }
     write_record(&directory, next)?;
     if remove_fact_copies(&directory, next).is_err() {
         return Err(HostError::Storage(
@@ -591,13 +603,11 @@ pub(super) fn has_fact_artifacts(
     record: &MemoryRecord,
 ) -> Result<bool, HostError> {
     let mut found = false;
-    visit_fact_artifacts(directory, record, |child, targets| {
+    visit_fact_artifacts(directory, record, |child, matches| {
         if !found {
-            found = read_dir_names(child.as_fd())?.iter().any(|entry| {
-                entry
-                    .to_str()
-                    .is_some_and(|name| matches_artifact(name, targets))
-            });
+            found = read_dir_names(child.as_fd())?
+                .iter()
+                .any(|entry| entry.to_str().is_some_and(matches));
         }
         Ok(())
     })?;
@@ -607,9 +617,10 @@ pub(super) fn has_fact_artifacts(
 fn visit_fact_artifacts(
     directory: &File,
     retired: &MemoryRecord,
-    mut visit: impl FnMut(&File, &[&str]) -> Result<(), HostError>,
+    mut visit: impl FnMut(&File, &dyn Fn(&str) -> bool) -> Result<(), HostError>,
 ) -> Result<(), HostError> {
-    let prefix = format!("{}-", retired.slot()?);
+    let slot = retired.slot()?;
+    let prefix = format!("{slot}-");
     let space = PersonalFactNamespace::from_instance(&retired.instance).space;
     let fact_file = format!("{}.md", retired.fact_name);
     for entry in read_dir_names(directory.as_fd())? {
@@ -622,13 +633,18 @@ fn visit_fact_artifacts(
         let Some(generation) = optional_private_child(directory, name)? else { continue };
         let Some(root) = optional_private_child(&generation, &space)? else { continue };
         if let Some(facts) = optional_private_child(&root, "facts")? {
-            visit(&facts, &[&fact_file])?;
+            visit(&facts, &|name| matches_artifact(name, &[&fact_file]))?;
         }
         // Each generation belongs to exactly one selected fact. The index
         // and usage metadata have no data from a different fact slot.
-        visit(&root, &["MEMORY.md", "usage.json"])?;
+        visit(&root, &|name| {
+            matches_artifact(name, &["MEMORY.md", "usage.json"])
+        })?;
     }
-    Ok(())
+    // A crash before write_record's rename can leave the correction code
+    // and last source witness here. Never match the durable tombstone itself.
+    let disclosure = format!("{slot}.json");
+    visit(directory, &|name| fact_write_temp(name, &disclosure))
 }
 
 fn optional_private_child(parent: &File, name: &str) -> Result<Option<File>, HostError> {
@@ -645,10 +661,13 @@ fn matches_artifact(name: &str, targets: &[&str]) -> bool {
         .any(|target| name == *target || fact_write_temp(name, target))
 }
 
-fn unlink_fact_artifacts(directory: &File, targets: &[&str]) -> Result<(), HostError> {
+fn unlink_fact_artifacts(
+    directory: &File,
+    matches: &dyn Fn(&str) -> bool,
+) -> Result<(), HostError> {
     for entry in read_dir_names(directory.as_fd())? {
         let Some(name) = entry.to_str() else { continue };
-        if !matches_artifact(name, targets) {
+        if !matches(name) {
             continue;
         }
         let path = Path::new(name);
@@ -1379,6 +1398,12 @@ mod tests {
         let interrupted = inspect()?;
         assert_eq!(interrupted["authorization"], "revoked");
         assert_eq!(interrupted["local_artifacts"], "present");
+        // Even if a caller reviewed an empty slot first, recheck under the
+        // exclusive lock before accepting an unchanged tombstone.
+        assert!(matches!(
+            forget(&instance, &path, &next, &next),
+            Err(HostError::Revoked)
+        ));
         std::fs::remove_file(&selected).map_err(ctx("clear alias"))?;
         let retry = next.revoke(some_or(next.revision.checked_add(1), "retry revision")?);
         forget(&instance, &path, &next, &retry).map_err(ctx("reconcile cleanup"))?;

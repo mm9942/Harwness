@@ -510,13 +510,25 @@ fn review_forget(
     confirmation: Option<&str>,
 ) -> Result<Report, HostError> {
     let member = target.member();
-    let current = storage::load_at(directory, &member.device, fact_name)?
-        .filter(|row| row.belongs_to_fact_namespace(catalog, member))
-        .ok_or(HostError::NotFound)?;
-    let next = current.revoke(
-        current.revision.checked_add(1)
-            .ok_or_else(|| HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into()))?,
-    );
+    let mounted =
+        RecallDirectory::new(target.instance_dir(), std::sync::Arc::new(directory.try_clone()?));
+    let (current, clean) = mounted.with_locked_disclosure(&member.device, fact_name, |root, row| {
+        if !row.belongs_to_fact_namespace(catalog, member) {
+            return Err(HostError::NotFound);
+        }
+        let clean = row.revoked && matches!(storage::has_fact_artifacts(root, &row), Ok(false));
+        Ok((row, clean))
+    })?;
+    // A lost completion acknowledgment may prompt another review. Only an
+    // already revoked, empty slot can reuse the existing tombstone.
+    let next = if clean {
+        current.clone()
+    } else {
+        current.revoke(
+            current.revision.checked_add(1)
+                .ok_or_else(|| HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into()))?,
+        )
+    };
     let token = confirmation_token(
         target, catalog, Some(&current), &next, ConfirmationEffect::Forget, false,
     )?;

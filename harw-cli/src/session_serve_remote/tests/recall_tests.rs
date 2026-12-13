@@ -507,7 +507,7 @@ async fn exercise_ingress(
         .await?;
         drop(different_device);
 
-        correction::commit(
+        let replay_correction = correction::commit(
             root,
             &owner_home,
             &phone.id,
@@ -796,6 +796,7 @@ async fn exercise_ingress(
             requests.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+        tokio::task::spawn_blocking(replay_correction).await??;
         correction::assert_recalled_after_restart(
             &current,
             revision,
