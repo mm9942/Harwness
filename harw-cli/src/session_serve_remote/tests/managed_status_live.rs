@@ -642,21 +642,40 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         // A phone-side readiness dial does not bootstrap the Owner's
         // independent outbound Tor client. Only retry fixture setup reports.
         let report_deadline = tokio::time::Instant::now() + BUILD;
+        let mut last_error = None;
+        let mut attempts = 0_usize;
+        let mut authenticated = 0_usize;
         tokio::time::timeout_at(report_deadline, async {
             loop {
-                if reporter
+                attempts += 1;
+                // This gate runs after verification of the pinned Hub and
+                // immediately before the report POST. Emit only counters
+                // and the typed error category, never any address or proof.
+                let result = reporter
                     .fixture_client()
-                    .publish_owner_report_once(&placement, || async { true })
-                    .await
-                    .is_ok()
-                {
-                    break;
+                    .publish_owner_report_once(&placement, || {
+                        authenticated += 1;
+                        std::future::ready(true)
+                    })
+                    .await;
+                match result {
+                    Ok(()) => break,
+                    Err(error) => last_error = Some(error),
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         })
         .await
-        .map_err(|_| "managed Owner report did not reach the fixture Hub")?;
+        .map_err(|_| {
+            let phase = if provision { "first start" } else { "restart" };
+            let current = floor.current_reads.load(Ordering::Acquire);
+            let rejected = floor.failed_reads.load(Ordering::Acquire);
+            format!(
+                "managed Owner report unavailable on {phase} ({attempts} attempts, \
+                 {authenticated} authenticated, {current} current floors, {rejected} rejected, \
+                 last error {last_error:?})"
+            )
+        })?;
         assert_eq!(
             client
                 .read_managed_owner_status(&profile, session.clone(), deadline(), &cancel)

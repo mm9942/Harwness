@@ -37,6 +37,7 @@ const REQUEST_SCHEMA: &str = "harw.owner-placement-lookup";
 const RESPONSE_SCHEMA: &str = "harw.owner-placement-current";
 pub(crate) const BODY_DEADLINE: Duration = Duration::from_secs(2);
 const CLIENT_DEADLINE: Duration = Duration::from_secs(3);
+const REPORT_DEADLINE: Duration = Duration::from_secs(8);
 #[cfg(feature = "hub-owner-onion")]
 const REUSABLE_TRANSPORT_AGE: Duration = Duration::from_secs(20);
 static CLIENT_SLOTS: Semaphore = Semaphore::const_new(16);
@@ -150,6 +151,26 @@ impl std::fmt::Display for OwnerPlacementLookupError {
 
 impl std::error::Error for OwnerPlacementLookupError {}
 
+enum HubRequest {
+    OneUse,
+    Report,
+}
+
+#[cfg(feature = "hub-owner-onion")]
+impl HubRequest {
+    fn onion_dial_budget(self, ready: bool) -> Result<Duration, OwnerPlacementLookupError> {
+        match self {
+            // A scheduled report can re-enter bootstrap after the launch
+            // attempt failed. Its outer deadline still bounds the entire
+            // attempt, including authentication, reauthorization and POST.
+            Self::Report => Ok(REPORT_DEADLINE),
+            // Never spend a one-use proof or selector waiting for bootstrap.
+            Self::OneUse if ready => Ok(CLIENT_DEADLINE),
+            Self::OneUse => Err(OwnerPlacementLookupError::Unavailable),
+        }
+    }
+}
+
 /// One startup-selected Hub transport. These routes are mutually exclusive:
 /// errors never attempt the other route, DNS or a different destination.
 enum HubPlacementTransport {
@@ -219,7 +240,12 @@ impl OwnerPlacementLookupClient {
         })
     }
 
-    async fn connect_once(&self) -> Result<(Instant, NodeTransportClient), OwnerPlacementLookupError> {
+    async fn connect_once(
+        &self,
+        request: HubRequest,
+    ) -> Result<(Instant, NodeTransportClient), OwnerPlacementLookupError> {
+        #[cfg(not(feature = "hub-owner-onion"))]
+        let _ = request;
         let started = Instant::now();
         let connection = match &self.transport {
             HubPlacementTransport::LoopbackLab(address) => NodeTransportClient::connect(
@@ -236,12 +262,10 @@ impl OwnerPlacementLookupClient {
                 {
                     return Ok((started, transport));
                 }
-                // Never spend an authenticated proof window waiting for a
-                // cold bootstrap. Readiness is not an auth or latency proof.
-                if !client.progress().ready {
-                    return Err(OwnerPlacementLookupError::Unavailable);
-                }
-                let stream = client.dial(locator, CLIENT_DEADLINE).await
+                let budget = request.onion_dial_budget(client.progress().ready)?;
+                let stream = client
+                    .dial(locator, budget)
+                    .await
                     .map_err(|_| OwnerPlacementLookupError::Unavailable)?;
                 NodeTransportClient::connect_over(
                     stream, &self.local, &self.hub.node_id, &self.verifier,
@@ -314,7 +338,8 @@ impl OwnerPlacementLookupClient {
         let _permit = CLIENT_SLOTS.try_acquire().map_err(|_| HubIngressError::Busy)?;
         let attempt = async {
             if selector == [0; 32] { return Err(HubIngressError::Forbidden); }
-            let (started, mut client) = self.connect_once().await.map_err(|_| HubIngressError::Unavailable)?;
+            let (started, mut client) = self.connect_once(HubRequest::OneUse).await
+                .map_err(|_| HubIngressError::Unavailable)?;
             let binding = client.owner_process_channel_binding()
                 .filter(|binding| binding.is_dialer()
                     && binding.verified_peer_key_fingerprint() == Some(self.hub_key))
@@ -362,8 +387,8 @@ impl OwnerPlacementLookupClient {
             return Err(OwnerPlacementLookupError::Denied);
         }
         let payload = encode(fence).map_err(|_| OwnerPlacementLookupError::WrongProtocol)?;
-        tokio::time::timeout(Duration::from_secs(8), async {
-            let (started, mut client) = self.connect_once().await?;
+        tokio::time::timeout(REPORT_DEADLINE, async {
+            let (started, mut client) = self.connect_once(HubRequest::Report).await?;
             let binding = client.owner_process_channel_binding()
                 .filter(|binding| binding.is_dialer()
                     && binding.verified_peer_key_fingerprint() == Some(self.hub_key))
@@ -428,7 +453,7 @@ impl OwnerPlacementLookupClient {
     ) -> Result<(OwnerPlacementLookup, T), OwnerPlacementLookupError> {
         let _permit = CLIENT_SLOTS.try_acquire().map_err(|_| OwnerPlacementLookupError::Unavailable)?;
         tokio::time::timeout(CLIENT_DEADLINE, async {
-            let (started, mut client) = self.connect_once().await?;
+            let (started, mut client) = self.connect_once(HubRequest::OneUse).await?;
             let binding = client.owner_process_channel_binding()
                 .filter(|binding| binding.is_dialer()
                     && binding.verified_peer_key_fingerprint() == Some(self.hub_key))
@@ -515,4 +540,28 @@ fn host_placement(current: OwnerPlacementLookup) -> Result<harw_session_host::Cu
         reservation_id: current.reservation_id,
         phase: current.phase,
     })
+}
+
+#[cfg(all(test, feature = "hub-owner-onion"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_report_can_restart_bootstrap_after_launch_failure() {
+        let unavailable = OwnerPlacementLookupError::Unavailable;
+        assert_eq!(
+            HubRequest::OneUse.onion_dial_budget(false),
+            Err(unavailable)
+        );
+        for ready in [false, true] {
+            assert_eq!(
+                HubRequest::Report.onion_dial_budget(ready),
+                Ok(Duration::from_secs(8))
+            );
+        }
+        assert_eq!(
+            HubRequest::OneUse.onion_dial_budget(true),
+            Ok(Duration::from_secs(3))
+        );
+    }
 }
