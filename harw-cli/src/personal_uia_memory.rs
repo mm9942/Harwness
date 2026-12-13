@@ -242,7 +242,10 @@ pub(crate) fn publish_fixture(
 }
 
 pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
-    let Some(report) = run_report(global, args, std::env::current_dir)? else {
+    let Some(report) = run_report(global, args, std::env::current_dir, || {
+        read_fact_body(io::stdin().lock())
+    })?
+    else {
         return Ok(());
     };
     let json = serde_json::to_value(&report).map_err(|_| STORAGE_ERROR)?;
@@ -250,16 +253,35 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
 }
 
 #[cfg(test)]
-pub(crate) fn work_result_fixture(
+pub(crate) fn memory_command_fixture(
     global: &GlobalArgs,
     args: MemoryArgs,
     workspace: &Path,
+    input: &[u8],
 ) -> Result<serde_json::Value, String> {
-    if !matches!(&args.action, MemoryAction::GrantWorkResult { .. }) {
-        return Err("expected grant-work-result".into());
+    if let MemoryAction::Correct {
+        source,
+        allow_canonical_readership,
+        confirm,
+    } = &args.action
+    {
+        return correction::run_json(
+            global,
+            &args.device,
+            args.instance.as_deref(),
+            source,
+            *allow_canonical_readership,
+            confirm.as_deref(),
+            input,
+        );
     }
-    let report = run_report(global, args, || Ok(workspace.to_owned()))?
-        .ok_or("missing WorkDriver disclosure report")?;
+    let report = run_report(
+        global,
+        args,
+        || Ok(workspace.to_owned()),
+        || read_fact_body(input),
+    )?
+    .ok_or("missing memory report")?;
     serde_json::to_value(report).map_err(|_| STORAGE_ERROR.into())
 }
 
@@ -269,6 +291,7 @@ fn run_report(
     global: &GlobalArgs,
     args: MemoryArgs,
     current_dir: impl FnOnce() -> io::Result<std::path::PathBuf>,
+    read_grant: impl FnOnce() -> Result<Zeroizing<String>, String>,
 ) -> Result<Option<Report>, String> {
     let (fact_name, confirmation) = match &args.action {
         MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. }
@@ -296,7 +319,7 @@ fn run_report(
     }
     let stdin_grant = if let MemoryAction::Grant(grant) = &args.action {
         let expires_at = grant.expiry()?;
-        let body = read_fact_body(io::stdin().lock())?;
+        let body = read_grant()?;
         let mut input = GrantInput::new(body, expires_at, None).map_err(|err| err.to_string())?;
         input.allow_corrections = grant.allow_corrections;
         Some(input)

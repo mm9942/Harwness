@@ -600,7 +600,7 @@ fn commit_outbox_before_job(
 #[test]
 fn grant_work_result_requires_fresh_owner_review_after_coordinator_restart() -> TestResult {
     use crate::personal_uia_capabilities::activity::complete_fixture;
-    use crate::personal_uia_memory::{RecallDirectory, work_result_fixture};
+    use crate::personal_uia_memory::{RecallDirectory, memory_command_fixture};
     use crate::personal_uia_recall::ProcessorRoutePolicy;
     use harw_runtime::personal_recall::processor_route_for_config;
 
@@ -678,7 +678,7 @@ fn grant_work_result_requires_fresh_owner_review_after_coordinator_restart() -> 
         else {
             return Err("expected Personal UIA memory command".into());
         };
-        work_result_fixture(&cli.global, args, cwd)
+        memory_command_fixture(&cli.global, args, cwd, &[])
     };
 
     let first = invoke(&workspace, ORIGIN, expiry, None)?;
@@ -781,6 +781,186 @@ fn grant_work_result_requires_fresh_owner_review_after_coordinator_restart() -> 
         .compare_and_set(Some(record.config_revision), &revised)?;
     assert!(!permits(&revised, Timestamp::now()));
     assert!(invoke(&workspace, ORIGIN, expiry, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn memory_correction_withdrawal_and_interrupted_forget_survive_restart() -> TestResult {
+    use crate::personal_uia_memory::{RecallDirectory, memory_command_fixture, open_fact_store};
+
+    const FACT: &str = "fixture-calendar";
+    const ORIGINAL: &str = "Synthetic deadline Monday.";
+    const REPLACEMENT: &str = "Synthetic deadline Tuesday.";
+
+    fn token(preview: &Value) -> TestResult<&str> {
+        Ok(preview["confirmation"]
+            .as_str()
+            .ok_or("missing review token")?)
+    }
+
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home,
+        remote,
+        authhub,
+        registry,
+        record,
+        ..
+    } = owner_fixture(root.path())?;
+    let host = remote.join("host");
+    let epoch = NonZeroU64::new(RecordStore::new(&host).next_epoch()?).ok_or("initial epoch")?;
+    let origin = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
+    let owner = authhub.block_on(Target::open(&home, &origin.device, Some(INSTANCE)))?;
+    let now = Timestamp::now();
+    owner.apply_fixture_grant(
+        now.checked_add(SignedDuration::from_secs(3600))?,
+        &[
+            AssistantCapability::Discover,
+            AssistantCapability::ReadConversation,
+            AssistantCapability::SendMessage,
+        ],
+    )?;
+    let directory = owner.instance_dir();
+    drop(owner);
+    let load = || {
+        RecallDirectory::new(directory.clone(), Arc::new(open_private(&directory)?))
+            .with_current_disclosure(&origin.device, FACT, |_| Ok(()))
+    };
+    let command = |action: &[&str], body: &str, confirm: Option<&str>| {
+        let mut args = vec![
+            "harw",
+            "--home",
+            home.to_str().ok_or("fixture home is not UTF-8")?,
+            "uia",
+            "memory",
+            "--device",
+            ORIGIN,
+            "--instance",
+            INSTANCE,
+        ];
+        args.extend_from_slice(action);
+        if let Some(token) = confirm {
+            args.extend(["--confirm", token]);
+        }
+        let cli = Cli::try_parse_from(args).map_err(|error| error.to_string())?;
+        let Some(Command::Uia {
+            action: UiaAction::Memory(args),
+        }) = cli.command
+        else {
+            return Err("expected Personal UIA memory command".into());
+        };
+        memory_command_fixture(&cli.global, args, root.path(), body.as_bytes())
+    };
+
+    let expiry = now
+        .checked_add(SignedDuration::from_secs(1800))?
+        .to_string();
+    let mut grant = vec![
+        "grant",
+        "--fact",
+        FACT,
+        "--expires-at",
+        &expiry,
+        "--allow-canonical-readership",
+    ];
+    let plain = command(&grant, ORIGINAL, None)?;
+    assert_eq!(plain["allow_corrections"], false);
+    grant.push("--allow-corrections");
+    assert!(
+        command(&grant, ORIGINAL, Some(token(&plain)?))
+            .unwrap_err()
+            .contains(INVALID_CONFIRMATION)
+    );
+    assert!(matches!(load(), Err(HostError::NotFound)));
+    let enabled = command(&grant, ORIGINAL, None)?;
+    assert_eq!(enabled["allow_corrections"], true);
+    assert!(enabled.get("correction_code").is_none());
+    let applied = command(&grant, ORIGINAL, Some(token(&enabled)?))?;
+    let code = applied["correction_code"].as_str().ok_or("missing code")?;
+    let initial = load()?;
+    let first_file = open_fact_store(&directory, &initial)?.path_for(FACT)?;
+
+    let message = format!("/correct {FACT} {code} {REPLACEMENT}");
+    let receipt = write_completed_message(
+        &remote.join(STORE),
+        &record,
+        instance(&record, epoch),
+        &origin,
+        &message,
+    )?;
+    let source = root.path().join("correction.json");
+    fs::write(&source, receipt.encode_document()?)?;
+    let correct = [
+        "correct",
+        "--source",
+        source.to_str().ok_or("fixture receipt is not UTF-8")?,
+        "--allow-canonical-readership",
+    ];
+    let revoke = ["revoke", "--fact", FACT];
+    let forget = ["forget", "--fact", FACT];
+    let old_forget = command(&forget, "", None)?;
+    let successor = RecordStore::new(&host).next_epoch()?;
+    assert!(successor > epoch.get());
+    // The completed receipt is still valid. Neither the turn nor its preview
+    // writes the replacement without an explicit confirmation.
+    let preview = command(&correct, &message, None)?;
+    assert!(load()? == initial);
+    let changed = command(&correct, &message, Some(token(&preview)?))?;
+    assert_eq!(changed["state"], "applied");
+    assert_eq!(changed["expires_at"], applied["expires_at"]);
+    let corrected = load()?;
+    let store = open_fact_store(&directory, &corrected)?;
+    let selected = store.path_for(FACT)?;
+    assert_eq!(
+        store.read(FACT)?.ok_or("missing correction")?.body,
+        format!("{REPLACEMENT}\n")
+    );
+    drop(store);
+    assert!(command(&forget, "", Some(token(&old_forget)?)).is_err());
+
+    let withdrawal = command(&revoke, "", None)?;
+    assert!(command(&forget, "", Some(token(&withdrawal)?)).is_err());
+    let withdrawn = command(&revoke, "", Some(token(&withdrawal)?))?;
+    assert_eq!(withdrawn["state"], "applied");
+    assert!(command(&correct, &message, None).is_err());
+    assert!(open_fact_store(&directory, &corrected).is_err());
+    assert!(first_file.exists() && selected.exists());
+
+    // A second link prevents unlinking the private file after the durable
+    // tombstone is committed. A fresh coordinator must see that exact revision.
+    let alias = root.path().join("held-copy");
+    fs::hard_link(&selected, &alias)?;
+    let pending = command(&forget, "", None)?;
+    let interrupted = token(&pending)?;
+    assert!(command(&forget, "", Some(interrupted)).is_err());
+    assert!(RecordStore::new(&host).next_epoch()? > successor);
+    let retired = load()?;
+    assert_eq!(json!(retired.revision), pending["revision"]);
+    assert!(matches!(
+        open_fact_store(&directory, &retired),
+        Err(HostError::Revoked)
+    ));
+    assert!(command(&correct, &message, None).is_err());
+    fs::remove_file(alias)?;
+    assert!(
+        command(&forget, "", Some(interrupted))
+            .unwrap_err()
+            .contains(INVALID_CONFIRMATION)
+    );
+    assert!(selected.exists());
+    let retry = command(&forget, "", None)?;
+    assert_ne!(token(&retry)?, interrupted);
+    let done = command(&forget, "", Some(token(&retry)?))?;
+    assert_eq!(done["state"], "applied");
+    assert!(!first_file.exists() && !selected.exists());
+
+    let reseed = command(&grant, ORIGINAL, None)?;
+    let fresh = command(&grant, ORIGINAL, Some(token(&reseed)?))?;
+    let new_code = fresh["correction_code"].as_str().ok_or("fresh code")?;
+    assert_ne!(new_code, code);
+    let restored = load()?;
+    assert!(command(&correct, &message, None).is_err());
+    assert!(load()? == restored);
     Ok(())
 }
 
@@ -1046,6 +1226,16 @@ pub(super) fn write_completed_turn(
     instance: AssistantInstanceRef,
     member: &VerifiedUserMembership,
 ) -> TestResult<AssistantOwnerWorkReference> {
+    write_completed_message(state, record, instance, member, OBJECTIVE)
+}
+
+fn write_completed_message(
+    state: &Path,
+    record: &PersonalUiaRecord,
+    instance: AssistantInstanceRef,
+    member: &VerifiedUserMembership,
+    text: &str,
+) -> TestResult<AssistantOwnerWorkReference> {
     let request = ItemId::try_from_str("fixture-client-request")?;
     let caller = ClientIdentity {
         principal: Principal::trusted_ingress(
@@ -1070,11 +1260,11 @@ pub(super) fn write_completed_turn(
     };
     let user = canonical_persistent_uia_user_message_id(&record.instance, &caller, &request)?;
     let assistant = ItemId::try_from_str("fixture-final-reply")?;
-    let text_digest = ContentDigest::of(OBJECTIVE.as_bytes());
+    let text_digest = ContentDigest::of(text.as_bytes());
     let user_item = TurnItem::UserMessage(UserMessageItem {
         id: user.clone(),
         content: vec![ContentPart::Text {
-            text: OBJECTIVE.into(),
+            text: text.into(),
         }],
         files: Vec::new(),
         file_context: String::new(),
