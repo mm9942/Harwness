@@ -233,7 +233,7 @@ mod tests {
             "key": {
                 "scope": {
                     "issuer": "fixture-issuer",
-                    "issuer_key_fingerprint": [1u8; 32].to_vec(),
+                    "issuer_key_fingerprint": vec![1u8; 32],
                     "tenant": "fixture-tenant",
                     "user_id": "fixture-owner",
                 },
@@ -241,7 +241,7 @@ mod tests {
             },
             "coordinator": {
                 "node": "fixture-coordinator",
-                "key_fingerprint": [2u8; 32].to_vec(),
+                "key_fingerprint": vec![2u8; 32],
                 "epoch": 1,
             },
         });

@@ -535,6 +535,11 @@ mod tests {
     use std::process::Command;
 
     use super::{JobStore, Path, PathBuf, prepare, recover_ready, try_worker_owner};
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    use super::{
+        PERSONAL_ROUTES, bind_personal_route_in_profile, launch_store, require_launch_binding,
+        serve_can_claim,
+    };
     use crate::test_support::{TestError, TestResult, ctx, some_or};
     use harw_job_runtime::{Budget, Job, JobKind, JobScope, RetryPolicy, StoredJob};
     use harw_runtime::EntryKind;

@@ -618,7 +618,8 @@ mod tests {
         let legacy_path = root.path().join(CONFIG_FILE);
         let legacy = std::fs::read(&legacy_path).map_err(ctx("legacy selector before fleet"))?;
         let config = some_or(
-            load_config(&first.remote).map_err(ctx("load selector"))?,
+            crate::session_serve_remote::personal_uia::load_config(&first.remote)
+                .map_err(ctx("load selector"))?,
             "selector",
         )?;
         assert!(config.owner == first.record.instance.scope);

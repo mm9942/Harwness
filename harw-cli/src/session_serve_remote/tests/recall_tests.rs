@@ -9,9 +9,13 @@ use std::{
 };
 
 use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
-use harw_protocol::uia::{
-    AssistantCapability, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
-    AssistantScope, AssistantSubmitOutcome, CoordinatorRef, DefinitionRef,
+use harw_protocol::{
+    PortError,
+    uia::{
+        AssistantCapability, AssistantHistoryRole, AssistantInstanceId, AssistantInstanceKey,
+        AssistantInstanceRef, AssistantScope, AssistantSubmitOutcome, AssistantSubmitStatus,
+        CoordinatorRef, DefinitionRef,
+    },
 };
 use harw_runtime::{EntryKind, personal_recall::processor_route_for_config};
 use harw_session_host::{
@@ -53,6 +57,7 @@ const FACT: &str = "recall-fixture";
 const APPROVED_BODY: &str = "synthetic blue lighthouse";
 const CHANGED_BODY: &str = "synthetic orange lighthouse";
 const RECALL: &str = "/recall recall-fixture What was approved?";
+const MODEL_REPLY: &str = "synthetic reply";
 const TOR_BOOTSTRAP: Duration = Duration::from_secs(240);
 const TOR_STEP: Duration = Duration::from_secs(60);
 
@@ -453,14 +458,74 @@ async fn exercise_ingress(
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
-        assert!(matches!(
-            submit(&mut authorized, instance, revision, RECALL, &cancel).await?,
-            AssistantSubmitOutcome::Completed { .. },
-        ));
+        let page = authorized
+            .history(instance, revision, None, NonZeroU16::MIN, &cancel)
+            .await?;
+        assert!(page.can_submit);
+        let intent = authorized.prepare_submit(instance, revision, RECALL)?;
+        let receipt = intent.receipt_handle();
+        let AssistantSubmitOutcome::Completed {
+            user_message,
+            assistant_message,
+        } = authorized.submit_prepared(intent, &cancel).await?
+        else {
+            return Err("the original recall submit did not complete".into());
+        };
         let recalled = next_request(&mut requests).await?;
         assert_eq!(recalled["model"], MODEL);
         assert!(recalled["messages"].to_string().contains(APPROVED_BODY));
         assert!(!recalled.to_string().contains(CHANGED_BODY));
+
+        // The sender's durable receipt and both viewers' histories use fresh,
+        // separately authenticated read-only connections. None can resubmit.
+        let origin = connector(phone)?;
+        let peer = connector(second_phone)?;
+        let outsider = connector(other_owner)?;
+        let (receipt_reader, origin_history, peer_history, outsider_history) = tokio::try_join!(
+            origin.connect_assistant_submit_status(&profile, &cancel),
+            origin.connect_assistant_history(&profile, &cancel),
+            peer.connect_assistant_history(&profile, &cancel),
+            outsider.connect_assistant_history(&profile, &cancel),
+        )?;
+        for reader in [&origin_history, &peer_history, &outsider_history] {
+            assert_eq!(reader.coordinator_epoch(), instance.coordinator.epoch.get());
+        }
+        let recovered = receipt_reader
+            .lookup_receipt(instance, revision, &receipt, &cancel)
+            .await?;
+        assert!(matches!(
+            recovered,
+            AssistantSubmitStatus::Completed { user_message: user, assistant_message: assistant }
+                if user == user_message && assistant == assistant_message,
+        ));
+
+        let limit = NonZeroU16::new(2).ok_or("invalid fixture history page size")?;
+        let (origin_page, peer_page) = tokio::try_join!(
+            origin_history.history(instance, revision, None, limit, &cancel),
+            peer_history.history(instance, revision, None, limit, &cancel),
+        )?;
+        assert!(origin_page.messages == peer_page.messages);
+        let [user, assistant] = origin_page.messages.as_slice() else {
+            return Err("history does not contain the exact completed message pair".into());
+        };
+        assert_eq!(user.id, user_message);
+        assert_eq!(user.role, AssistantHistoryRole::User);
+        assert_eq!(user.text, RECALL);
+        assert!(!user.truncated);
+        assert_eq!(assistant.id, assistant_message);
+        assert_eq!(assistant.role, AssistantHistoryRole::Assistant);
+        assert_eq!(assistant.text, MODEL_REPLY);
+        assert!(!assistant.truncated);
+        assert!(matches!(
+            outsider_history
+                .history(instance, revision, None, limit, &cancel)
+                .await,
+            Err(PortError::NotFound),
+        ));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
 
         change_fact()?;
         assert!(matches!(
@@ -557,7 +622,7 @@ async fn model_response(
                 "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
                 json!({
                     "id": "recall-fixture-reply", "object": "chat.completion.chunk", "created": 1, "model": MODEL,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "synthetic reply"}, "finish_reason": null}],
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": MODEL_REPLY}, "finish_reason": null}],
                 }),
                 json!({
                     "id": "recall-fixture-reply", "object": "chat.completion.chunk", "created": 1, "model": MODEL,
@@ -568,7 +633,7 @@ async fn model_response(
     } else {
         ("application/json", json!({
             "id": "recall-fixture-reply", "object": "chat.completion", "created": 1, "model": MODEL,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "synthetic reply"}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": MODEL_REPLY}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
         }).to_string())
     };

@@ -364,6 +364,12 @@ pub(super) async fn execute_intent_cycle_claim(
         inner: Arc::clone(&provider),
         ledger: Arc::clone(&ledger),
     });
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let budgeted = if let Some(execution) = &personal {
+        execution.guard_responses(budgeted)
+    } else {
+        budgeted
+    };
     let proposer = ModelCycleProposer::new(budgeted, routes)
         .with_excerpts(cache.clone())
         .with_lessons(lessons);

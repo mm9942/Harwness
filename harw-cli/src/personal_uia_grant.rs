@@ -684,20 +684,20 @@ struct Report<'a> {
 
 impl Report<'_> {
     fn text(&self) -> String {
-        let action = if self
-            .capabilities
-            .contains(&AssistantCapability::SendMessage)
-        {
-            "Ansicht, Gesprächsverlauf und Nachrichtenversand freigeben"
-        } else if self
-            .capabilities
-            .contains(&AssistantCapability::ReadConversation)
-        {
-            "Ansicht und Gesprächsverlauf freigeben"
-        } else if self.action == "grant" {
-            "Ansicht freigeben"
+        let action = if self.action == "grant" {
+            let mut labels = vec!["Ansicht"];
+            if self.capabilities.contains(&AssistantCapability::ReadConversation) {
+                labels.push("Gesprächsverlauf");
+            }
+            if self.capabilities.contains(&AssistantCapability::SendMessage) {
+                labels.push("Nachrichtenversand");
+            }
+            if self.capabilities.contains(&AssistantCapability::ObserveActivity) {
+                labels.push("Lesen des Auftragsstatus");
+            }
+            format!("{} freigeben", labels.join(", "))
         } else {
-            "Freigabe widerrufen"
+            "Freigabe widerrufen".to_owned()
         };
         let confirm = self.confirmation.map_or_else(
             || "Bestätigte Änderung gespeichert.".to_owned(),
@@ -725,6 +725,38 @@ impl Report<'_> {
 mod tests {
     use super::*;
     use crate::test_support::{TestResult, ctx};
+
+    #[test]
+    fn text_preview_lists_activity_for_read_only_and_combined_grants() {
+        use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
+
+        let preview = |capabilities: &[AssistantCapability]| Report {
+            version: 1,
+            state: "preview",
+            action: "grant",
+            profile: "profile",
+            node: "coordinator",
+            instance_id: "assistant",
+            device: "phone",
+            membership_revision: 1,
+            expected_grant_revision: None,
+            previous_grant_revoked: None,
+            grant_revision: None,
+            expires_at: None,
+            capabilities,
+            confirmation: Some("review-token"),
+        }.text();
+
+        let activity_only = preview(&[Discover, ObserveActivity]);
+        assert!(activity_only.contains("Lesen des Auftragsstatus"));
+        assert!(!activity_only.contains("Gesprächsverlauf"));
+        assert!(!activity_only.contains("Nachrichtenversand"));
+        assert!(preview(&[Discover, ReadConversation, ObserveActivity])
+            .contains("Lesen des Auftragsstatus"));
+        assert!(preview(&[Discover, ReadConversation, SendMessage, ObserveActivity])
+            .contains("Lesen des Auftragsstatus"));
+        assert!(!preview(SEND_MESSAGES).contains("Auftragsstatus"));
+    }
 
     #[test]
     fn presentation_grant_expiry_is_explicit_and_bounded() -> TestResult {

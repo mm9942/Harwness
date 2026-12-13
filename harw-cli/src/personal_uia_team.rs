@@ -159,7 +159,7 @@ pub(crate) fn execute(global: &GlobalArgs, args: UiaTeamArgs) -> Result<(), Stri
             "Team specification requires the current project key {project_key}."
         ));
     }
-    let layers = harw_home::config_layers_report_at_profile(&home, &profile, &cwd)
+    let layers = harw_home::paths::config_layers_report_at_profile(&home, &profile, &cwd)
         .map_err(|error| error.to_string())?;
     if layers.untrusted_repo.is_some() {
         return Err("The project's Harwness directory is unavailable to the owner team.".into());

@@ -43,8 +43,9 @@ use crate::{
     session_listener::PEERS_FILE,
     session_serve::STATE_DIR_NAME,
     session_serve_remote::personal_uia::{CONFIG_FILE, Config, FLEET_FILE, StoreSlot},
-    test_support::TestResult,
 };
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const OWNER: &str = "u_10000000000000000000000000000000";
 pub(super) const ORIGIN: &str = "cycle-fixture-origin";

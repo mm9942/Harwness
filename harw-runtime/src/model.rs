@@ -330,10 +330,17 @@ pub fn build_personal_work_model(
 
 /// These durable launch operations need a separate Personal UIA origin and
 /// approval. The TUI-owned WorkDriver launcher and local cycle command provide
-/// those bindings. Model tools must never fall back to the generic worker.
+/// those bindings. The MCP bridge's Harw submit operation creates a generic
+/// worker job through a separate authority and cannot carry that binding.
 #[must_use]
 pub fn personal_work_model_tool_allowed(name: &str) -> bool {
-    !matches!(name, "work_driver.enqueue" | "intent_cycle.start")
+    if matches!(name, "work_driver.enqueue" | "intent_cycle.start") {
+        return false;
+    }
+    !name
+        .strip_prefix("mcp.")
+        .and_then(|qualified| qualified.strip_suffix(".harw_job_submit"))
+        .is_some_and(|server| !server.is_empty())
 }
 
 struct AdmittedPersonalWorkModel {
@@ -1241,7 +1248,12 @@ mod tests {
             fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
                 assert_eq!(
                     request.tools.iter().map(harw_tools::ToolSpec::name).collect::<Vec<_>>(),
-                    vec!["fs.read"],
+                    vec![
+                        "mcp.team_queue.harw_job_status",
+                        "mcp.team_queue.harw_job_cancel",
+                        "mcp.team_queue.harw_job_submit_preview",
+                        "fs.read",
+                    ],
                 );
                 Box::pin(async {
                     let mut response = harw_core::ModelResponse::text("fixture tool request");
@@ -1255,20 +1267,37 @@ mod tests {
             }
         }
 
-        for name in ["work_driver.enqueue", "intent_cycle.start", "fs.read"] {
+        let blocked = [
+            "work_driver.enqueue",
+            "intent_cycle.start",
+            "mcp.team_queue.harw_job_submit",
+            "mcp.other_server.harw_job_submit",
+            "mcp.scope.nested.harw_job_submit",
+        ];
+        let allowed = [
+            "mcp.team_queue.harw_job_status",
+            "mcp.team_queue.harw_job_cancel",
+            "mcp.team_queue.harw_job_submit_preview",
+            "fs.read",
+        ];
+        for (name, admitted) in blocked
+            .into_iter()
+            .map(|name| (name, false))
+            .chain(allowed.into_iter().map(|name| (name, true)))
+        {
             let model = AdmittedPersonalWorkModel {
                 backend: Arc::new(ModelRequestsGenericStart(name)),
                 admission: Arc::new(|| true),
             };
             let mut request = empty_request();
-            request.tools = ["work_driver.enqueue", "intent_cycle.start", "fs.read"]
-                .into_iter().map(|name| harw_tools::ToolSpec::Function(harw_tools::FunctionToolSpec {
+            request.tools = blocked.into_iter().chain(allowed)
+                .map(|name| harw_tools::ToolSpec::Function(harw_tools::FunctionToolSpec {
                     name: harw_tools::ToolName::new(name),
                     description: String::new(),
                     parameters: Default::default(),
                     strict: false,
                 })).collect();
-            assert_eq!(model.respond(request).await.is_ok(), name == "fs.read");
+            assert_eq!(model.respond(request).await.is_ok(), admitted, "tool {name}");
         }
         Ok(())
     }

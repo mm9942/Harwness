@@ -331,7 +331,8 @@ fn run_fixture(binary: Option<&Path>) -> TestResult {
     }
     assert_eq!(records.durable_epoch()?.get(), epoch.get() + 1);
     let completed = jobs.get(&work)?;
-    assert_eq!(completed.job.attempts, 1);
+    // JobStore counts requeues in attempts and successful claims in the lease epoch.
+    assert_eq!(completed.job.attempts, 0);
     assert!(completed.lease.is_none());
     assert_eq!(completed.lease_epoch, 1);
     let completion = completed
@@ -496,7 +497,11 @@ async fn script_reply(
                     let job = JobStore::new(&profile)
                         .get(&work)
                         .map_err(|error| error.to_string())?;
-                    if job.lease.is_none() || job.lease_epoch != 1 || job.job.attempts != 1 {
+                    if job.job.state != JobState::Running
+                        || job.lease.is_none()
+                        || job.lease_epoch != 1
+                        || job.job.attempts != 0
+                    {
                         return Err("fixture request had no original live claim".into());
                     }
                     HostRecords::new(&host_root)

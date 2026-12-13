@@ -475,4 +475,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod end_to_end;
+mod end_to_end_tests;

@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use harw_core::ModelProvider;
+use harw_core::{ModelError, ModelFuture, ModelProvider, ModelRequest};
 use harw_job_runtime::JobClaim;
 use harw_job_store::{RecordStore, StoreError};
 use harw_provider_http::ExactRequestAdmission;
@@ -348,6 +348,19 @@ impl Execution {
         Arc::clone(&self.model)
     }
 
+    /// Only release a metered provider response to the proposer while the
+    /// original execution binding is current. No policy lock spans the call.
+    pub(crate) fn guard_responses(
+        self: &Arc<Self>,
+        model: Arc<dyn ModelProvider>,
+    ) -> Arc<dyn ModelProvider> {
+        let execution = Arc::clone(self);
+        Arc::new(ResponseAdmission {
+            model,
+            current: Arc::new(move || execution.verify().is_ok()),
+        })
+    }
+
     pub(crate) fn model_id(&self) -> ModelId {
         self.prepared.binding.route.model.clone()
     }
@@ -379,6 +392,43 @@ impl Execution {
     }
 }
 
+struct ResponseAdmission {
+    model: Arc<dyn ModelProvider>,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl ModelProvider for ResponseAdmission {
+    fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+        Box::pin(async move {
+            let response = self.model.respond(request).await;
+            if response.is_ok() || matches!(&response, Err(ModelError::EmptyResponse)) {
+                let current = Arc::clone(&self.current);
+                if !tokio::task::spawn_blocking(move || current())
+                    .await
+                    .unwrap_or(false)
+                {
+                    return Err(ModelError::RequestFailed(
+                        "the exact Personal UIA work authority is unavailable".to_owned(),
+                    ));
+                }
+            }
+            response
+        })
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        self.model.pinned_model_id()
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        self.model.pinned_provider_id()
+    }
+
+    fn pacing_wait(&self) -> Option<std::time::Duration> {
+        self.model.pacing_wait()
+    }
+}
+
 fn directory_identity(path: &Path) -> Result<(u64, u64), HostError> {
     let directory = std::fs::File::from(harw_fsutil::open_dir_nofollow(path)?);
     harw_fsutil::ensure_owned_directory(&directory)?;
@@ -403,7 +453,7 @@ fn same_coordinator(
 
 fn load_config(home: &Path, profile_name: &str) -> Result<harw_config::ResolvedConfig, HostError> {
     let profile = harw_home::profile_dir(home, profile_name).map_err(as_host_error)?;
-    let layers = harw_home::config_layers_report_at_profile(home, profile_name, &profile)
+    let layers = harw_home::paths::config_layers_report_at_profile(home, profile_name, &profile)
         .map_err(as_host_error)?;
     harw_config::discover_config(&layers.layers).map_err(as_host_error)
 }
@@ -563,6 +613,59 @@ mod tests {
         record.coordinator_key = binding.instance.coordinator.key_fingerprint;
         record.config_revision = NonZeroU64::new(2).ok_or("test config revision")?;
         assert!(!same_coordinator(&binding, &record, restarted)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_during_provider_call_drops_the_late_read_proposal() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use harw_core::{ConversationHistory, ModelResponse};
+        use harw_extension_api::LoadedInstructions;
+
+        struct DelayedReadProposal {
+            current: Arc<AtomicBool>,
+            revoke_before_reply: bool,
+        }
+
+        impl ModelProvider for DelayedReadProposal {
+            fn respond<'a>(&'a self, _request: ModelRequest) -> ModelFuture<'a> {
+                Box::pin(async move {
+                    assert!(self.current.load(Ordering::SeqCst));
+                    if self.revoke_before_reply {
+                        self.current.store(false, Ordering::SeqCst);
+                    }
+                    Ok(ModelResponse::text(
+                        r#"{"kind":"advance","segments":[{"kind":"read","target":"readme"}]}"#,
+                    ))
+                })
+            }
+        }
+
+        for revoke_before_reply in [false, true] {
+            let current = Arc::new(AtomicBool::new(true));
+            let provider = ResponseAdmission {
+                model: Arc::new(DelayedReadProposal {
+                    current: Arc::clone(&current),
+                    revoke_before_reply,
+                }),
+                current: Arc::new(move || current.load(Ordering::SeqCst)),
+            };
+            let request = ModelRequest::new(
+                LoadedInstructions {
+                    system_prompt: String::new(),
+                    fragments: Vec::new(),
+                },
+                Vec::new(),
+                ConversationHistory::new(),
+                Vec::new(),
+            );
+            let result = provider.respond(request).await;
+            if revoke_before_reply {
+                assert!(matches!(result, Err(ModelError::RequestFailed(_))));
+            } else {
+                assert!(result?.message.is_some());
+            }
+        }
         Ok(())
     }
 
