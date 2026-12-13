@@ -351,7 +351,16 @@ impl PersonalTurnLease for HostTurnLease {
         item: &'a TurnItem,
         gate: PersonalRecallCommitGate,
     ) -> ExtFuture<'a, StateStoreResult<()>> {
-        self.append_item(item, Some(gate))
+        self.append_disclosed_reply_until(item, gate, jiff::Timestamp::MAX)
+    }
+
+    fn append_disclosed_reply_until<'a>(
+        &'a self,
+        item: &'a TurnItem,
+        gate: PersonalRecallCommitGate,
+        expires_at: jiff::Timestamp,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
+        self.append_item(item, Some((gate, expires_at)))
     }
 }
 
@@ -359,7 +368,7 @@ impl HostTurnLease {
     fn append_item<'a>(
         &'a self,
         item: &'a TurnItem,
-        gate: Option<PersonalRecallCommitGate>,
+        gate: Option<(PersonalRecallCommitGate, jiff::Timestamp)>,
     ) -> ExtFuture<'a, StateStoreResult<()>> {
         let writer = Arc::clone(&self.writer);
         let item = item.clone();
@@ -367,10 +376,12 @@ impl HostTurnLease {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 match gate {
-                    Some(gate) => writer.append_disclosed_reply(&item, |append| {
-                        gate(&mut || append().map_err(|_| transcript_failed()))
-                            .map_err(|_| harw_session_host::HostError::Revoked)
-                    }),
+                    Some((gate, expires_at)) => {
+                        writer.append_disclosed_reply_until(&item, expires_at, |append| {
+                            gate(&mut || append().map_err(|_| transcript_failed()))
+                                .map_err(|_| harw_session_host::HostError::Revoked)
+                        })
+                    }
                     None => writer.append_turn(&item),
                 }
                 .map_err(|_| transcript_failed())?;

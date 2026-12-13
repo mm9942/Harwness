@@ -225,7 +225,7 @@ impl TranscriptStore {
     /// is the only wait), then the exclusive `fs4` try-lock on
     /// `<id>.jsonl.lock`, which never blocks.
     pub fn append(&self, record: &TranscriptRecord) -> SessionStoreResult<()> {
-        self.append_positioned(record, false, |_| Ok(()))
+        self.append_positioned(record, false, |_| Ok(None))
             .map(|_| ())
     }
 
@@ -233,7 +233,7 @@ impl TranscriptStore {
     pub fn append_title_item(&self, record: &TranscriptRecord)
         -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>>
     {
-        self.append_positioned(record, true, |_| Ok(()))
+        self.append_positioned(record, true, |_| Ok(None))
     }
 
     /// Append only if the caller's validated transcript horizon is still
@@ -243,6 +243,18 @@ impl TranscriptStore {
         &self,
         record: &TranscriptRecord,
         snapshot: Option<&TranscriptReader>,
+    ) -> SessionStoreResult<()> {
+        self.append_after_snapshot_with_deadline(record, snapshot, None)
+    }
+
+    /// Check the snapshot under the writer fence and, if bounded, require a
+    /// live deadline when starting the write. A completed write is never
+    /// rejected because the deadline elapsed while syncing it.
+    pub fn append_after_snapshot_with_deadline(
+        &self,
+        record: &TranscriptRecord,
+        snapshot: Option<&TranscriptReader>,
+        deadline: Option<jiff::Timestamp>,
     ) -> SessionStoreResult<()> {
         self.append_positioned(record, false, |file| {
             let metadata = file.metadata()?;
@@ -255,7 +267,7 @@ impl TranscriptStore {
                     session: record.session_id.clone(),
                 });
             }
-            Ok(())
+            Ok(deadline)
         })
         .map(|_| ())
     }
@@ -264,7 +276,7 @@ impl TranscriptStore {
         &self,
         record: &TranscriptRecord,
         locate: bool,
-        authorize: impl FnOnce(&File) -> SessionStoreResult<()>,
+        authorize: impl FnOnce(&File) -> SessionStoreResult<Option<jiff::Timestamp>>,
     ) -> SessionStoreResult<Option<crate::title_seed::TitleSeedLocation>> {
         let path = self.transcript_path(&record.session_id)?;
         let line = record.to_jsonl_line()?;
@@ -278,7 +290,7 @@ impl TranscriptStore {
         let write_result = (|| {
             reject_symlink(&path, "transcript")?;
             let mut file = open_transcript_for_append(&path)?;
-            authorize(&file)?;
+            let deadline = authorize(&file)?;
             repair_open_tail(&mut file, &path)?;
             let location = if locate && record.kind == crate::RecordKind::Item {
                 // Failure to certify an optional byte location is not a journal write failure.
@@ -286,6 +298,12 @@ impl TranscriptStore {
                     crate::title_seed::TitleSeedLocation::from_line(record, meta.len(), &line)
                 })
             } else { None };
+            if deadline.is_some_and(|until| jiff::Timestamp::now() >= until) {
+                return Err(SessionStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "transcript append authorization expired",
+                )));
+            }
             file.write_all(line.as_bytes())
                 .map_err(SessionStoreError::Io)?;
             file.sync_data().map_err(SessionStoreError::Io)?;
@@ -1332,6 +1350,45 @@ mod tests {
             .map(|record| record.map(|record| record.sequence))
             .collect::<SessionStoreResult<Vec<_>>>()?;
         assert_eq!(sequences, [0, 1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_is_checked_after_snapshot_validation_before_writing() -> SessionStoreResult<()> {
+        let repo = tempfile::tempdir()?;
+        let store = TranscriptStore::new(repo.path());
+        let sid = SessionId::from_str("append-deadline-test");
+        store.append(&record(sid.as_str(), 0))?;
+        let stale = store.snapshot_reader(&sid, 4096)?;
+        store.append(&record(sid.as_str(), 1))?;
+        let current = store.snapshot_reader(&sid, 4096)?;
+        let path = store.transcript_path(&sid)?;
+        let before = std::fs::read(&path)?;
+        let next = record(sid.as_str(), 2);
+        let expired = Some(jiff::Timestamp::MIN);
+
+        // A stale snapshot still fails first. Expiry is enforced inside the
+        // writer fence even when a caller has already admitted the append.
+        assert!(matches!(
+            store.append_after_snapshot_with_deadline(&next, Some(&stale), expired),
+            Err(SessionStoreError::LockContended { session }) if session == sid
+        ));
+        assert!(matches!(
+            store.append_after_snapshot_with_deadline(&next, Some(&current), expired),
+            Err(SessionStoreError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(std::fs::read(&path)?, before);
+        assert!(store.snapshot_is_current(&sid, &current)?);
+        store.append_after_snapshot_with_deadline(
+            &next,
+            Some(&current),
+            Some(jiff::Timestamp::MAX),
+        )?;
+        let replayed = store
+            .reader(&sid)?
+            .map(|record| record.map(|record| record.sequence))
+            .collect::<SessionStoreResult<Vec<_>>>()?;
+        assert_eq!(replayed, [0, 1, 2]);
         Ok(())
     }
 

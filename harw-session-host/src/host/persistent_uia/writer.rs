@@ -479,7 +479,7 @@ impl AssistantTurnWriter {
     /// Append one bounded foreground item to the exact canonical transcript.
     /// Failed publication requires a fresh authoritative read and admission.
     pub fn append_turn(&self, item: &TurnItem) -> Result<(), HostError> {
-        self.append_turn_inner(item, |append| append())
+        self.append_turn_inner(item, None, |append| append())
     }
 
     /// Publish an assistant reply with its independently approved disclosure
@@ -490,15 +490,28 @@ impl AssistantTurnWriter {
         item: &TurnItem,
         gate: impl FnOnce(&mut dyn FnMut() -> Result<(), HostError>) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
+        self.append_disclosed_reply_until(item, self.admission.expires_at, gate)
+    }
+
+    /// Keep the sender and disclosure gates held and recheck the earliest
+    /// deadline after transcript preparation, immediately before writing.
+    pub fn append_disclosed_reply_until(
+        &self,
+        item: &TurnItem,
+        expires_at: Timestamp,
+        gate: impl FnOnce(&mut dyn FnMut() -> Result<(), HostError>) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
         if !matches!(item, TurnItem::AssistantMessage(_)) {
             return Err(HostError::Revoked);
         }
-        self.append_turn_inner(item, gate)
+        let deadline = self.admission.expires_at.min(expires_at);
+        self.append_turn_inner(item, Some(deadline), gate)
     }
 
     fn append_turn_inner(
         &self,
         item: &TurnItem,
+        deadline: Option<Timestamp>,
         gate: impl FnOnce(&mut dyn FnMut() -> Result<(), HostError>) -> Result<(), HostError>,
     ) -> Result<(), HostError> {
         if !valid_item(item) {
@@ -519,7 +532,7 @@ impl AssistantTurnWriter {
                 let mut committed = false;
                 gate(&mut || {
                     let payload = payload.take().ok_or(HostError::Revoked)?;
-                    self.mount.transcripts.append_after_snapshot(
+                    self.mount.transcripts.append_after_snapshot_with_deadline(
                         &TranscriptRecord {
                             session_id: session.clone(),
                             thread: ThreadRef::try_from_str(session.as_str()).map_err(|_| {
@@ -531,6 +544,7 @@ impl AssistantTurnWriter {
                             payload,
                         },
                         snapshot.as_ref(),
+                        deadline,
                     )?;
                     committed = true;
                     Ok(())

@@ -18,7 +18,7 @@ use harw_types::{ContentDigest, ItemId, ModelId, ProviderId};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    PersonalTurnCheck, PersonalUiaBinding,
+    DisclosureCommit, PersonalTurnCheck, PersonalUiaBinding,
     recall::{PersonalRecallCommitGate, recall_commit_denied},
 };
 use crate::{RuntimeError, RuntimeResult};
@@ -91,8 +91,8 @@ impl PreparedPersonalPersona {
         self,
         turn: &PersonalTurnCheck<'_>,
         processor_route: &str,
-        recall: Option<PersonalRecallCommitGate>,
-    ) -> RuntimeResult<(Fragment, PersonalPersonaSendCheck, PersonalRecallCommitGate)> {
+        recall: Option<DisclosureCommit>,
+    ) -> RuntimeResult<(Fragment, PersonalPersonaSendCheck, DisclosureCommit)> {
         if &self.binding != turn.binding
             || self.expected_head != turn.expected_head
             || &self.message_id != turn.message_id
@@ -107,7 +107,9 @@ impl PreparedPersonalPersona {
         // The Persona snapshot precedes the disclosure locks. A separately
         // approved fact still needs its own gate. Check expiry after all I/O.
         let persona = self.commit;
-        let expires_at = self.expires_at;
+        let expires_at = recall
+            .as_ref()
+            .map_or(self.expires_at, |(_, until)| self.expires_at.min(*until));
         let commit: PersonalRecallCommitGate = Arc::new(move |append| {
             persona(&mut || {
                 let mut publish = || {
@@ -117,12 +119,12 @@ impl PreparedPersonalPersona {
                     append()
                 };
                 match &recall {
-                    Some(gate) => gate(&mut publish),
+                    Some((gate, _)) => gate(&mut publish),
                     None => publish(),
                 }
             })
         });
-        Ok((self.fragment, self.current, commit))
+        Ok((self.fragment, self.current, (commit, expires_at)))
     }
 }
 
@@ -534,7 +536,7 @@ initiative = "proactive"
                 .for_turn(&moved, route, None)
                 .is_err()
         );
-        let (fragment, current, commit) = declared
+        let (fragment, current, (commit, _)) = declared
             .prepare(turn, route, &consent)?
             .for_turn(&turn, route, None)?;
         assert_eq!(fragment.trust, TrustClass::Data);
@@ -545,18 +547,45 @@ initiative = "proactive"
             Ok(())
         };
         commit(&mut append)?;
+        // Both approvals must survive through the one append. Neither can
+        // extend the earlier deadline, regardless of which one expires first.
+        let earlier = jiff::Timestamp::MAX.checked_sub(jiff::SignedDuration::from_secs(1))?;
+        let fact_held = Arc::new(AtomicBool::new(false));
+        let held = Arc::clone(&fact_held);
+        let allow_fact: PersonalRecallCommitGate = Arc::new(move |publish| {
+            held.store(true, Ordering::Release);
+            let result = publish();
+            held.store(false, Ordering::Release);
+            result
+        });
+        let (_, _, (combined, until)) = declared.prepare(turn, route, &consent)?.for_turn(
+            &turn,
+            route,
+            Some((allow_fact, earlier)),
+        )?;
+        assert_eq!(until, earlier);
+        combined(&mut || {
+            assert!(fact_held.load(Ordering::Acquire));
+            append()
+        })?;
+        assert!(!fact_held.load(Ordering::Acquire));
+
+        consent.deadline = Some(earlier);
         let deny_fact: PersonalRecallCommitGate = Arc::new(|_| Err(recall_commit_denied()));
-        let (_, _, combined) =
-            declared
-                .prepare(turn, route, &consent)?
-                .for_turn(&turn, route, Some(deny_fact))?;
-        assert!(combined(&mut append).is_err());
+        let (_, _, (denied, until)) = declared.prepare(turn, route, &consent)?.for_turn(
+            &turn,
+            route,
+            Some((deny_fact, jiff::Timestamp::MAX)),
+        )?;
+        assert_eq!(until, earlier);
+        assert!(denied(&mut append).is_err());
 
         // Approval can be withdrawn after the final provider-side check.
         assert!(current());
         live.store(false, Ordering::Release);
         assert!(commit(&mut append).is_err());
-        assert_eq!(writes, 1);
+        assert!(combined(&mut append).is_err());
+        assert_eq!(writes, 2);
         assert!(!current());
         assert!(declared.prepare(turn, route, &consent).is_err());
         Ok(())

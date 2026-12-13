@@ -2814,6 +2814,27 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         harw_session_store::head(&transcripts, &second_record.canonical_session)?.len,
         0
     );
+    // The sender and the synchronous gate both admit the reply. The store
+    // must still reject an expired disclosure before changing this head.
+    let late = TurnItem::AssistantMessage(AssistantMessageItem {
+        id: ItemId::new(),
+        content: vec![ContentPart::Text {
+            text: "late reply".into(),
+        }],
+        phase: Some(harw_types::MessagePhase::FinalAnswer),
+    });
+    let mut attempted = false;
+    let result =
+        second_writer.append_disclosed_reply_until(&late, jiff::Timestamp::MIN, |publish| {
+            attempted = true;
+            publish()
+        });
+    assert!(attempted && result.is_err());
+    assert_eq!(
+        harw_session_store::head(&second_transcripts, &second_record.canonical_session)?
+            .next_sequence,
+        1
+    );
     drop(second_writer);
     assert!(client.acquire_persistent_uia_writer(
         client.admit_persistent_uia(instance.clone(), send).await?,

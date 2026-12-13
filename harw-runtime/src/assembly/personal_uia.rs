@@ -110,7 +110,21 @@ pub trait PersonalTurnLease: Send + Sync {
     ) -> ExtFuture<'a, StateStoreResult<()>> {
         Box::pin(async { Err(recall_commit_denied()) })
     }
+
+    /// Synchronous leases already check the deadline in the supplied gate.
+    /// Durable leases must carry it through file preparation to the write.
+    fn append_disclosed_reply_until<'a>(
+        &'a self,
+        item: &'a TurnItem,
+        gate: PersonalRecallCommitGate,
+        _expires_at: jiff::Timestamp,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
+        self.append_disclosed_reply(item, gate)
+    }
 }
+
+/// Keep each held disclosure gate paired with its final write deadline.
+type DisclosureCommit = (PersonalRecallCommitGate, jiff::Timestamp);
 
 /// One private driver for the canonical personal transcript.
 pub struct PersonalUiaComposer {
@@ -473,7 +487,7 @@ struct AdmittedState<'a> {
     message_id: &'a ItemId,
     message_digest: ContentDigest,
     lease: &'a dyn PersonalTurnLease,
-    disclosure_commit_gate: Option<PersonalRecallCommitGate>,
+    disclosure_commit_gate: Option<DisclosureCommit>,
 }
 
 impl StateStore for AdmittedState<'_> {
@@ -499,11 +513,11 @@ impl StateStore for AdmittedState<'_> {
                 return Err(denied_transcript_operation().into());
             }
             if matches!(item, TurnItem::AssistantMessage(_))
-                && let Some(gate) = &self.disclosure_commit_gate
+                && let Some((gate, expires_at)) = &self.disclosure_commit_gate
             {
                 return self
                     .lease
-                    .append_disclosed_reply(item, Arc::clone(gate))
+                    .append_disclosed_reply_until(item, Arc::clone(gate), *expires_at)
                     .await;
             }
             self.lease.append_turn(item).await

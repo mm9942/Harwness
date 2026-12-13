@@ -367,7 +367,7 @@ impl PreparedPersonalRecall {
         self,
         turn: &PersonalTurnCheck<'_>,
         processor_route: &str,
-    ) -> RuntimeResult<(Fragment, PersonalRecallSendCheck, PersonalRecallCommitGate)> {
+    ) -> RuntimeResult<(Fragment, PersonalRecallSendCheck, super::DisclosureCommit)> {
         if &self.binding != turn.binding
             || self.expected_head != turn.expected_head
             || &self.message_id != turn.message_id
@@ -391,7 +391,7 @@ impl PreparedPersonalRecall {
                 append()
             })
         });
-        Ok((self.fragment, self.provider_check, commit))
+        Ok((self.fragment, self.provider_check, (commit, expires_at)))
     }
 }
 
@@ -834,7 +834,7 @@ mod tests {
         let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
         assert!(requested.for_turn(&turn, "other-route").is_err());
         let requested = mount.prepare(&turn, route, "approved-fact", &authority)?;
-        let (projection, dispatch, commit) = requested.for_turn(&turn, "approved-route")?;
+        let (projection, dispatch, (commit, _)) = requested.for_turn(&turn, "approved-route")?;
         assert_eq!(projection.digest, fragment.digest);
         assert!(dispatch());
         live.store(false, Ordering::Release);
@@ -859,7 +859,7 @@ mod tests {
             store: Arc::clone(&store),
             authority: Arc::new(authority),
         })?;
-        let (_, dispatch, commit) = requested.for_turn(&turn, route.route)?;
+        let (_, dispatch, (commit, _)) = requested.for_turn(&turn, route.route)?;
         assert!(dispatch());
         fact.name = "approved-fact".to_owned();
         fact.body = "Changed after preparation".to_owned();
