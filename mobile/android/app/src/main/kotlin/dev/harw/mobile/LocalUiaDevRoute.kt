@@ -16,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -23,7 +24,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.Surface
@@ -46,6 +46,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -89,6 +92,7 @@ internal class PinDigits {
     private val bytes = ByteArray(16)
     var count by mutableIntStateOf(0)
         private set
+    fun canAdd(pinLength: Int?): Boolean = count < bytes.size && (pinLength == null || count < pinLength)
     fun add(digit: Int) {
         val index = count
         if (index >= bytes.size || digit !in 0..9) return
@@ -1411,6 +1415,7 @@ internal fun PinPad(
 ) {
     var confirming by remember(gate) { mutableStateOf(false) }
     val digits = if (confirming) session.confirmation else session.pin
+    val digitEnabled = gate.prompt && digits.canAdd(gate.pinLength)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val availableHeight = maxHeight
         val keySize = ((maxWidth - 68.dp) / 3).coerceIn(48.dp, 72.dp)
@@ -1437,7 +1442,7 @@ internal fun PinPad(
                 for (row in listOf(listOf(1, 2, 3), listOf(4, 5, 6), listOf(7, 8, 9))) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         for (digit in row) {
-                            PinDigitButton(digit, Modifier.weight(1f), keySize) {
+                            PinDigitButton(digit, Modifier.weight(1f), keySize, digitEnabled) {
                                 session.enterPinDigit(gate, digit, confirming, activity)
                             }
                         }
@@ -1450,7 +1455,7 @@ internal fun PinPad(
                             confirming = false
                         } else if (!session.cancelPinChange()) onCancel()
                     }, Modifier.weight(1f)) { Text(stringResource(R.string.workspace_pin_cancel)) }
-                    PinDigitButton(0, Modifier.weight(1f), keySize) {
+                    PinDigitButton(0, Modifier.weight(1f), keySize, digitEnabled) {
                         session.enterPinDigit(gate, 0, confirming, activity)
                     }
                     TextButton(onClick = digits::erase, Modifier.weight(1f)) { Text(stringResource(R.string.workspace_pin_delete)) }
@@ -1480,20 +1485,50 @@ internal fun PinPad(
     }
 }
 
+internal fun insidePinDigit(width: Int, height: Int, x: Float, y: Float): Boolean {
+    val radius = minOf(width, height) / 2f
+    val dx = x - width / 2f
+    val dy = y - height / 2f
+    return radius > 0f && dx * dx + dy * dy <= radius * radius
+}
+
+// Compose may extend a small touch target past the drawn edge. Filter both ends
+// of a tap before clickable handles it, leaving drag events to the scroll view.
+private fun Modifier.limitPinDigitTouches(): Modifier = pointerInput(Unit) {
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            for (change in event.changes) {
+                if (change.pressed == change.previousPressed) continue
+                if (!insidePinDigit(size.width, size.height, change.position.x, change.position.y)) change.consume()
+            }
+        }
+    }
+}
+
 @Composable
-private fun PinDigitButton(digit: Int, modifier: Modifier, keySize: androidx.compose.ui.unit.Dp, onClick: () -> Unit) {
+private fun PinDigitButton(
+    digit: Int, modifier: Modifier, keySize: androidx.compose.ui.unit.Dp, enabled: Boolean, onClick: () -> Unit,
+) {
     val interactions = remember { MutableInteractionSource() }
     val pressed by interactions.collectIsPressedAsState()
     val colors = MaterialTheme.colorScheme
-    Box(
-        modifier.height(keySize).clickable(interactionSource = interactions, indication = null, role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
+    val diameter = (keySize - 4.dp).coerceAtLeast(48.dp)
+    Box(modifier.height(keySize), contentAlignment = Alignment.Center) {
         Surface(
-            modifier = Modifier.size(keySize - 4.dp),
+            modifier = Modifier.widthIn(max = diameter).aspectRatio(1f)
+                .clip(CircleShape)
+                .limitPinDigitTouches()
+                .clickable(
+                    interactionSource = interactions, indication = null, enabled = enabled, role = Role.Button,
+                ) { if (enabled) onClick() },
             shape = CircleShape,
-            color = if (pressed) colors.primaryContainer else colors.surfaceContainerHigh,
-            contentColor = if (pressed) colors.onPrimaryContainer else colors.onSurface,
+            color = if (enabled && pressed) colors.primaryContainer else colors.surfaceContainerHigh,
+            contentColor = when {
+                !enabled -> colors.onSurfaceVariant
+                pressed -> colors.onPrimaryContainer
+                else -> colors.onSurface
+            },
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Text(digit.toString(), style = MaterialTheme.typography.headlineSmall)
