@@ -8,7 +8,8 @@ use std::{
 mod writer;
 pub use writer::{
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
-    AssistantHistoryRole, AssistantSendGate, AssistantTurnTarget, AssistantTurnWriter,
+    AssistantHistoryRole, AssistantSendGate, AssistantSubmitHorizon, AssistantTurnTarget,
+    AssistantTurnWriter,
     MAX_ASSISTANT_HISTORY_MESSAGES,
 };
 
@@ -108,7 +109,7 @@ pub(super) struct MountedAssistantAuthority {
 
 /// One checked request and connection. Future adapters must revalidate at
 /// delivery and establish a separate ordered commit gate before mutating.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AssistantAdmission {
     connection: ConnectionId,
     instance: AssistantInstanceRef,

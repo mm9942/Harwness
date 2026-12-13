@@ -80,6 +80,7 @@ pub use contributors::{
 };
 pub use embedded::{EffectiveRights, EmbeddedAgent, RightsFlags};
 pub use error::{RuntimeError, RuntimeResult};
+pub use harw_provider_http::SecretResolver;
 pub use guard_wiring::{
     DriftTracer, MemoryPitfallAdvisor, guard_policy_from_config, role_effort_weights_from_config,
     spawn_child_reaper,

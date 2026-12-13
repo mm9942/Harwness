@@ -3591,6 +3591,7 @@ name = "harw-node-listener"
 version = "0.10.0"
 dependencies = [
  "bytes",
+ "getrandom 0.4.3",
  "harw-fsutil",
  "harw-node-transport",
  "harw-onion",

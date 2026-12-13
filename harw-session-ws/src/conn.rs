@@ -267,7 +267,7 @@ where
     // retirement future. Latch it for the driver and its other detached tasks.
     let (denial_tx, mut denials) = watch::channel(None);
     let _carrier_lifetime = CarrierLifetime(denial_tx.clone());
-    if let Some(bind) = ports.dod_carrier.as_ref() {
+    if let Some(bind) = ports.carrier_binder() {
         let carrier = denial_tx.subscribe();
         bind(Arc::new(move |write| {
             // A read guard excludes retire_carrier's monotone write only for

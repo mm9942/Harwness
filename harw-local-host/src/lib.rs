@@ -51,7 +51,11 @@ pub mod personal_uia;
 #[cfg(unix)]
 mod personal_uia_presentation;
 #[cfg(unix)]
+mod personal_uia_runtime;
+#[cfg(unix)]
 pub use personal_uia_presentation::CatalogPersonalUiaPresentation;
+#[cfg(unix)]
+pub use personal_uia_runtime::build_personal_uia_composer;
 pub use projects::FolderProfileIndex;
 
 use harw_authority::FileWriteScope;

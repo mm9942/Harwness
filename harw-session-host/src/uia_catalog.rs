@@ -50,7 +50,9 @@ pub struct PersonalUiaModelRoute {
 }
 
 impl PersonalUiaModelRoute {
-    fn valid(&self) -> bool {
+    /// Validate stored route identifiers without querying providers.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
         [self.provider.as_str(), self.model.as_str()].into_iter().all(|id| {
             !id.is_empty()
                 && id.len() <= 256
@@ -287,7 +289,7 @@ impl PersonalUiaCatalog {
         };
         coordinator.validate().map_err(|_| ())?;
         record.definition.validate().map_err(|_| ())?;
-        if record.model_route.as_ref().is_some_and(|route| !route.valid()) {
+        if record.model_route.as_ref().is_some_and(|route| !route.is_valid()) {
             return Err(());
         }
         Ok(())

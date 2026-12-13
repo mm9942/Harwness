@@ -20,6 +20,8 @@
 
 pub mod alias;
 #[cfg(feature = "onion-files")]
+mod assistant_conversation;
+#[cfg(feature = "onion-files")]
 mod assistant_history;
 #[cfg(feature = "onion-files")]
 mod assistant_presentation;
@@ -60,6 +62,11 @@ pub use connector::{
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector, connect_agent_tools};
 #[cfg(feature = "onion-files")]
+pub use assistant_conversation::{
+    AssistantConversationConnection, AssistantConversationPage, AssistantSubmissionError,
+    AssistantSubmitOutcome, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+};
+#[cfg(feature = "onion-files")]
 pub use assistant_history::{
     AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryMessage,
     AssistantHistoryPage, AssistantHistoryRole,
@@ -68,7 +75,8 @@ pub use assistant_history::{
 pub use assistant_presentation::AssistantPresentationConnection;
 #[cfg(feature = "onion-files")]
 pub use connector::{
-    IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_history_over,
+    IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_conversation_over,
+    connect_assistant_history_over,
     connect_assistant_presentation_over,
     connect_onion_channel_over,
 };

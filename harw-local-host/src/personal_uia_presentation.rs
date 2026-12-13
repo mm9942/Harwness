@@ -25,6 +25,7 @@ pub struct CatalogPersonalUiaPresentation {
     catalog: Arc<PersonalUiaCatalog>,
     definitions: Arc<ConfigAgents>,
     availability: Arc<Availability>,
+    history_available: bool,
 }
 
 impl CatalogPersonalUiaPresentation {
@@ -38,7 +39,15 @@ impl CatalogPersonalUiaPresentation {
             catalog,
             definitions,
             availability,
+            history_available: false,
         }
+    }
+
+    /// Advertise the independently mounted reader subject to the viewer's grant.
+    #[must_use]
+    pub fn with_history(mut self, available: bool) -> Self {
+        self.history_available = available;
+        self
     }
 }
 
@@ -47,7 +56,7 @@ impl AssistantPresentationProvider for CatalogPersonalUiaPresentation {
         &self,
         instance: &AssistantInstanceRef,
         viewer: &VerifiedUserMembership,
-        _include_unread: bool,
+        include_history: bool,
     ) -> Result<Option<AssistantPresentationSnapshot>, HostError> {
         let scope = &instance.key.scope;
         if viewer.tenant != scope.tenant || viewer.user_id != scope.user_id {
@@ -89,6 +98,10 @@ impl AssistantPresentationProvider for CatalogPersonalUiaPresentation {
                 HostError::Storage("personal UIA presentation time unavailable".into())
             })?;
         let availability = (self.availability)(instance, record.config_revision);
+        let mut capabilities = vec![AssistantCapability::Discover];
+        if self.history_available && include_history {
+            capabilities.push(AssistantCapability::ReadConversation);
+        }
         Ok(Some(AssistantPresentationSnapshot {
             instance: instance.clone(),
             display_name: display_name.clone(),
@@ -98,7 +111,7 @@ impl AssistantPresentationProvider for CatalogPersonalUiaPresentation {
             config_revision: record.config_revision,
             availability,
             last_verified_unix,
-            capabilities: vec![AssistantCapability::Discover],
+            capabilities,
             unread_count: None,
         }))
     }

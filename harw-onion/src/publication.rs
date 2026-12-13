@@ -1,7 +1,7 @@
 //! Metadata minted by the acceptor for an actual Onion publication.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 #[cfg(feature = "service")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -57,6 +57,7 @@ struct Publication {
     locator_generation: LocatorGeneration,
     generation: u64,
     retired: watch::Receiver<bool>,
+    retirement_order: Arc<RwLock<()>>,
     #[cfg(feature = "service")]
     managed: Option<Arc<()>>,
     #[cfg(all(unix, feature = "protected-service"))]
@@ -112,6 +113,24 @@ impl OnionPublication {
         !*self.0.retired.borrow()
     }
 
+    /// Run one short synchronous effect while this exact publisher is live.
+    /// Refuses a guarded effect while retirement is ordered or when an
+    /// independent cancellation scope can retire the publisher concurrently.
+    /// Use the guard for the immediate local effect. The callback must not
+    /// retire the publisher or reacquire its retirement gate.
+    pub fn with_live<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
+        #[cfg(all(unix, feature = "protected-service"))]
+        if self.0.scope.is_some() {
+            return None;
+        }
+        let _order = self.0.retirement_order.try_read().ok()?;
+        self.0.retired.has_changed().ok()?;
+        if *self.0.retired.borrow() {
+            return None;
+        }
+        Some(effect())
+    }
+
     pub async fn retired(&self) {
         let mut retired = self.0.retired.clone();
         #[cfg(all(unix, feature = "protected-service"))]
@@ -137,7 +156,10 @@ impl fmt::Debug for OnionPublication {
 }
 
 #[cfg(feature = "service")]
-pub(crate) struct PublicationOwner(watch::Sender<bool>);
+pub(crate) struct PublicationOwner {
+    retired: watch::Sender<bool>,
+    retirement_order: Arc<RwLock<()>>,
+}
 
 #[cfg(feature = "service")]
 impl PublicationOwner {
@@ -157,6 +179,7 @@ impl PublicationOwner {
             })
             .map_err(|_| OnionError::Runtime("Onion publication generation exhausted".into()))?;
         let (owner, retired) = watch::channel(false);
+        let retirement_order = Arc::new(RwLock::new(()));
         let publication = OnionPublication(Arc::new(Publication {
             id,
             plane,
@@ -164,15 +187,17 @@ impl PublicationOwner {
             locator_generation,
             generation,
             retired,
+            retirement_order: Arc::clone(&retirement_order),
             managed,
             #[cfg(all(unix, feature = "protected-service"))]
             scope,
         }));
-        Ok((Self(owner), publication))
+        Ok((Self { retired: owner, retirement_order }, publication))
     }
 
     pub(crate) fn retire(&self) {
-        self.0.send_replace(true);
+        let _order = self.retirement_order.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.retired.send_replace(true);
     }
 }
 
@@ -180,5 +205,34 @@ impl PublicationOwner {
 impl Drop for PublicationOwner {
     fn drop(&mut self) {
         self.retire();
+    }
+}
+
+#[cfg(all(test, feature = "service"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn immediate_effect_and_retirement_exclude_each_other() -> Result<(), OnionError> {
+        let (owner, publication) = PublicationOwner::new_scoped(
+            OnionServiceId::legacy(),
+            OnionPlane::Client,
+            "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?,
+            LocatorGeneration::FIRST,
+            None,
+            #[cfg(all(unix, feature = "protected-service"))]
+            None,
+        )?;
+        assert_eq!(
+            publication.with_live(|| owner.retirement_order.try_write().is_err()),
+            Some(true),
+        );
+        {
+            let _retiring = owner.retirement_order.write();
+            assert_eq!(publication.with_live(|| ()), None);
+        }
+        owner.retire();
+        assert_eq!(publication.with_live(|| ()), None);
+        Ok(())
     }
 }

@@ -1,6 +1,8 @@
 //! An exclusive personal transcript writer with ordered per-append authority.
 
 mod history;
+mod submit_horizon;
+pub use submit_horizon::AssistantSubmitHorizon;
 pub use history::{
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
     AssistantHistoryRole, MAX_ASSISTANT_HISTORY_MESSAGES,
@@ -47,6 +49,11 @@ pub struct AssistantTurnTarget {
     pub config_revision: NonZeroU64,
     pub model_route: PersonalUiaModelRoute,
     pub expected_head: Cursor,
+}
+
+enum WriterHorizon {
+    ExpectedHead,
+    VerifiedSnapshot(Option<TranscriptReader>),
 }
 
 pub(super) struct WriterMount {
@@ -125,6 +132,15 @@ impl HostConnection {
         admission: AssistantAdmission,
         target: AssistantTurnTarget,
     ) -> Result<AssistantTurnWriter, HostError> {
+        self.acquire_personal_writer(admission, target, WriterHorizon::ExpectedHead)
+    }
+
+    fn acquire_personal_writer(
+        self: &Arc<Self>,
+        admission: AssistantAdmission,
+        target: AssistantTurnTarget,
+        horizon: WriterHorizon,
+    ) -> Result<AssistantTurnWriter, HostError> {
         if target.expected_head.generation != 0 || target.expected_head.live != 0 {
             return Err(HostError::Protocol(
                 "invalid personal UIA durable cursor".into(),
@@ -147,7 +163,20 @@ impl HostConnection {
                 ));
             }
             let session_lock = SessionLease::acquire(root, session, HolderKind::Gateway)?;
-            mount.horizon(session, target.expected_head.durable, u64::MAX)?;
+            match &horizon {
+                WriterHorizon::ExpectedHead => {
+                    mount.horizon(session, target.expected_head.durable, u64::MAX)?;
+                }
+                WriterHorizon::VerifiedSnapshot(snapshot) => {
+                    let current = match snapshot {
+                        Some(snapshot) => mount.transcripts.snapshot_is_current(session, snapshot)?,
+                        None => harw_session_store::head(&mount.transcripts, session)?.len == 0,
+                    };
+                    if !current {
+                        return Err(HostError::Revoked);
+                    }
+                }
+            }
             let claim = Arc::new(());
             active.insert(session.clone(), Arc::downgrade(&claim));
             Ok((claim, session_lock))

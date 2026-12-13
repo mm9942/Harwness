@@ -1,4 +1,4 @@
-//! Local, explicitly confirmed presentation-only device grants for Personal UIA.
+//! Local, explicitly confirmed Personal UIA device grants.
 
 use std::{
     fs::File,
@@ -36,11 +36,23 @@ use crate::{
 };
 
 const MAX_GRANT_TTL: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
-const CAPABILITIES: &[AssistantCapability] = &[AssistantCapability::Discover];
+const DISCOVER: &[AssistantCapability] = &[AssistantCapability::Discover];
+const READ_CONVERSATION: &[AssistantCapability] = &[
+    AssistantCapability::Discover,
+    AssistantCapability::ReadConversation,
+];
+const SEND_MESSAGES: &[AssistantCapability] = &[
+    AssistantCapability::Discover,
+    AssistantCapability::ReadConversation,
+    AssistantCapability::SendMessage,
+];
 
 #[derive(Clone, Copy)]
 enum Action {
-    Grant { expires_at: Timestamp },
+    Grant {
+        expires_at: Timestamp,
+        capabilities: &'static [AssistantCapability],
+    },
     Revoke,
 }
 
@@ -54,30 +66,48 @@ impl Action {
 
     fn expiry(self) -> Option<Timestamp> {
         match self {
-            Self::Grant { expires_at } => Some(expires_at),
+            Self::Grant { expires_at, .. } => Some(expires_at),
             Self::Revoke => None,
         }
     }
 
     fn capabilities(self) -> &'static [AssistantCapability] {
         match self {
-            Self::Grant { .. } => CAPABILITIES,
+            Self::Grant { capabilities, .. } => capabilities,
             Self::Revoke => &[],
         }
     }
 }
 
-/// Preview or confirm a presentation-only grant ending within 24 hours.
+/// Preview or confirm an explicit device grant ending within 24 hours.
 pub(crate) fn grant(
     global: &GlobalArgs,
     device: &str,
     expires_at: &str,
+    read_conversation: bool,
+    send_messages: bool,
     confirm: Option<&str>,
 ) -> Result<(), String> {
     let expires_at = expires_at
         .parse::<Timestamp>()
         .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?;
-    run(global, device, Action::Grant { expires_at }, confirm)
+    let capabilities = match (read_conversation, send_messages) {
+        (true, true) => SEND_MESSAGES,
+        (true, false) => READ_CONVERSATION,
+        (false, false) => DISCOVER,
+        (false, true) => {
+            return Err("Für Senden muss auch der Gesprächsverlauf freigegeben sein.".into());
+        }
+    };
+    run(
+        global,
+        device,
+        Action::Grant {
+            expires_at,
+            capabilities,
+        },
+        confirm,
+    )
 }
 
 /// Preview or confirm a revocation against the current exact device binding.
@@ -216,7 +246,7 @@ fn run(
     Printer::new(global.output()).value(&report.text(), json)
 }
 
-struct Target {
+pub(super) struct Target {
     profile_name: String,
     remote_dir: PathBuf,
     remote: File,
@@ -229,7 +259,7 @@ struct Target {
 }
 
 impl Target {
-    async fn open(home: &Path, device: &DeviceId) -> Result<Self, String> {
+    pub(super) async fn open(home: &Path, device: &DeviceId) -> Result<Self, String> {
         let profile_name = harw_home::active_profile_name(home);
         let profile = harw_home::profile_dir(home, &profile_name)
             .map_err(|_| "Aktives Profil nicht verfügbar.")?;
@@ -296,6 +326,47 @@ impl Target {
         Ok(target)
     }
 
+    pub(super) fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+
+    pub(super) fn member(&self) -> &VerifiedUserMembership {
+        &self.member
+    }
+
+    pub(super) fn record(&self) -> &PersonalUiaRecord {
+        &self.record
+    }
+
+    pub(super) fn directory_identity(&self) -> io::Result<(u64, u64)> {
+        directory_identity(&self.remote)
+    }
+
+    /// Execute against the exact published owner, definition and config revision
+    /// while the roster and its device/pin policy are held stable.
+    pub(super) fn with_current_catalog<T>(
+        &self,
+        operation: impl FnOnce(&PersonalUiaCatalog, &PersonalUiaRecord) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let _policy =
+            lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
+        let catalog = self.verify_layout()?;
+        let mut operation = Some(operation);
+        let mut result = None;
+        self.registry.with_current_member(&self.member, &mut || {
+            let current = catalog
+                .read(&self.record.instance)?
+                .ok_or(HostError::Revoked)?;
+            if current != self.record {
+                return Err(HostError::Busy(INVALID_CONFIRMATION.into()));
+            }
+            let operation = operation.take().ok_or(HostError::Revoked)?;
+            result = Some(operation(&catalog, &current)?);
+            Ok(())
+        })?;
+        result.ok_or(HostError::Revoked)
+    }
+
     fn confirmation(
         &self,
         action: Action,
@@ -325,7 +396,7 @@ impl Target {
         Ok(ContentDigest::of(&exact).to_string())
     }
 
-    fn verify_layout(&self) -> Result<(), HostError> {
+    fn verify_layout(&self) -> Result<PersonalUiaCatalog, HostError> {
         let config = load_config(&self.remote)?.ok_or(HostError::Revoked)?;
         let current_state = open_child(&self.remote, STORE)?;
         let current_grants = open_child(&current_state, "grants")?;
@@ -347,7 +418,7 @@ impl Target {
         {
             return Err(HostError::Revoked);
         }
-        Ok(())
+        Ok(catalog)
     }
 
     fn apply(&self, action: Action, expected: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> {
@@ -355,7 +426,7 @@ impl Target {
             lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
         self.verify_layout()?;
         match action {
-            Action::Grant { expires_at } => {
+            Action::Grant { expires_at, .. } => {
                 check_expiry(Timestamp::now(), expires_at)?;
                 self.store
                     .grant(&self.member, expected, expires_at, action.capabilities())
@@ -420,7 +491,17 @@ struct Report<'a> {
 
 impl Report<'_> {
     fn text(&self) -> String {
-        let action = if self.action == "grant" {
+        let action = if self
+            .capabilities
+            .contains(&AssistantCapability::SendMessage)
+        {
+            "Ansicht, Gesprächsverlauf und Nachrichtenversand freigeben"
+        } else if self
+            .capabilities
+            .contains(&AssistantCapability::ReadConversation)
+        {
+            "Ansicht und Gesprächsverlauf freigeben"
+        } else if self.action == "grant" {
             "Ansicht freigeben"
         } else {
             "Freigabe widerrufen"
@@ -467,7 +548,14 @@ mod tests {
         assert!(check_expiry(now, limit).is_ok());
         assert!(check_expiry(now, past_limit).is_err());
         assert!(check_expiry(now, Timestamp::UNIX_EPOCH).is_err());
-        assert_eq!(CAPABILITIES, &[AssistantCapability::Discover]);
+        assert_eq!(DISCOVER, &[AssistantCapability::Discover]);
+        assert_eq!(
+            READ_CONVERSATION,
+            &[
+                AssistantCapability::Discover,
+                AssistantCapability::ReadConversation,
+            ]
+        );
         Ok(())
     }
 }

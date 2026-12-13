@@ -2377,9 +2377,19 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         client.admit_persistent_uia(instance.clone(), send).await?,
         wrong_route,
     ).is_err());
-    let writer = client.acquire_persistent_uia_writer(
+    let history = || AssistantHistoryRequest {
+        instance_id: instance.clone(),
+        config_revision: NonZeroU64::MIN,
+        before: None,
+        limit: std::num::NonZeroU16::MIN,
+    };
+    let empty = client.read_persistent_uia_history(history()).await?.submit_horizon();
+    let expected = client.resolve_persistent_uia_submit_horizon(&empty).await?;
+    assert_eq!(expected, Cursor::default());
+    let writer = client.acquire_persistent_uia_writer_with_horizon(
         client.admit_persistent_uia(instance.clone(), send).await?,
-        target(Cursor::default()),
+        target(expected),
+        &empty,
     )?;
     assert!(client.acquire_persistent_uia_writer(
         client.admit_persistent_uia(instance.clone(), send).await?,
@@ -2398,13 +2408,8 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         phase: None,
     });
     writer.append_turn(&input)?;
+    assert!(client.resolve_persistent_uia_submit_horizon(&empty).await.is_err());
     assert_eq!(writer.read_history(NonZeroU64::new(4096).ok_or("history budget")?)?.len(), 1);
-    let history = || AssistantHistoryRequest {
-        instance_id: instance.clone(),
-        config_revision: NonZeroU64::MIN,
-        before: None,
-        limit: std::num::NonZeroU16::MIN,
-    };
     let page = client.read_persistent_uia_history(history()).await?;
     assert!(page.instance == *admitted.instance());
     assert_eq!(page.config_revision, NonZeroU64::MIN);
@@ -2412,6 +2417,9 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     assert!(page.messages[0].role == AssistantHistoryRole::User);
     assert_eq!(page.messages[0].text, "hello");
     assert!(page.next.is_none());
+    let proof = page.submit_horizon();
+    assert_eq!(client.resolve_persistent_uia_submit_horizon(&proof).await?, stale);
+    assert!(other.resolve_persistent_uia_submit_horizon(&proof).await.is_err());
     grants.read_conversation.store(false, Ordering::Release);
     assert!(client.read_persistent_uia_history(history()).await.is_err());
     assert!(client.revalidate_persistent_uia_history(&page).await.is_err());
@@ -2421,6 +2429,7 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     catalog.compare_and_set(Some(NonZeroU64::MIN), &record)?;
     assert!(client.read_persistent_uia_history(history()).await.is_err());
     assert!(client.revalidate_persistent_uia_history(&page).await.is_err());
+    assert!(client.resolve_persistent_uia_submit_horizon(&proof).await.is_err());
     assert!(writer.append_turn(&reply).is_err());
     drop(writer);
     let renewed = client.acquire_persistent_uia_writer(

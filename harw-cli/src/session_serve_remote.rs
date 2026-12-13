@@ -664,6 +664,11 @@ impl IdentityMapper for PolicyIdentityMapper {
 
     #[cfg(all(target_os = "linux", feature = "onion-operator-command"))]
     fn operator_command_identity_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
+        self.personal_uia_submit_identity_current(identity)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    fn personal_uia_submit_identity_current(&self, identity: &harw_session_host::ClientIdentity) -> bool {
         let Some(node) = identity.authenticated_node.as_ref() else { return false };
         let Some(key) = identity.authenticated_key_fingerprint else { return false };
         self.proof_only_hub.as_ref() != Some(node) && self.pins.current()
@@ -1393,17 +1398,20 @@ async fn start_remote_composed(
     }
     // Current membership is host-internal metadata, not a new admission path.
     // Bind the authority to the exact mounted ingress, not a mutable active selector.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let mut personal_uia_submit = None;
     match crate::admin::membership::Registry::open(remote_dir.clone()) {
         Ok(resolver) => {
             let resolver = Arc::new(resolver);
             host.install_user_memberships(resolver.clone())
                 .map_err(|error| format!("remote membership composition: {error}"))?;
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            if personal_uia::mount_presentation(
+            match personal_uia::mount_presentation(
                 &host, &remote_dir, &config.home, &authenticated_local_node,
                 server.local_public_key(), resolver,
-            ).is_err() {
-                tracing::warn!("Personal UIA presentation could not be mounted");
+            ) {
+                Ok(submit) => personal_uia_submit = submit,
+                Err(_) => tracing::warn!("Personal UIA presentation could not be mounted"),
             }
         }
         Err(_) if config.direct_owner_status_instance.is_some() => {
@@ -1420,6 +1428,11 @@ async fn start_remote_composed(
         proof_only_hub: None,
     });
     let node_listener = NodeListener::new(server, Arc::clone(&host), mapper, WsLimits::default());
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let node_listener = match personal_uia_submit {
+        Some(submit) => node_listener.with_personal_uia_submit(submit),
+        None => node_listener,
+    };
     #[cfg(all(target_os = "linux", feature = "onion-terminal"))]
     let node_listener = if let Some(path) = &config.terminal_config {
         let path = path.clone();

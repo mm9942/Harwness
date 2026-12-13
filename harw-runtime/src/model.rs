@@ -36,6 +36,7 @@
 //! `env:`-, `file:`- und `file-json:`-Referenzen ab.
 
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use harw_config::ResolvedConfig;
@@ -260,6 +261,151 @@ pub fn build_root_model_with_backends(
             let model: Arc<dyn ModelProvider> = Arc::new(router);
             Ok((model, registry, Some(backends)))
         }
+    }
+}
+
+/// Build the single configured backend for a persistent Personal UIA route.
+///
+/// The caller supplies the approved catalog IDs. The exact backend keeps
+/// configured rate limits and uses the selected provider's own credentials.
+/// A request that supplies a different provider or model is rejected locally.
+///
+/// # Errors
+/// Returns [`RuntimeError::Provider`] if the catalog pair is unavailable or
+/// the provider cannot be built as an exact backend.
+pub fn build_persistent_uia_model(
+    home: &Path,
+    config: &ResolvedConfig,
+    provider: &ProviderId,
+    model: &ModelId,
+    resolver: Option<&dyn SecretResolver>,
+) -> RuntimeResult<Arc<dyn ModelProvider>> {
+    let installed = installed_personal_uia_provider(config, provider, model)?;
+    if installed.api == "anthropic-messages" && installed.auth.is_none() {
+        return Err(personal_route_error(
+            "the personal UIA provider needs an explicit credential reference",
+        ));
+    }
+    // The backend factory takes its selected model through these fields. This
+    // private copy gives both fields the approved route before construction.
+    let mut exact_config = config.clone();
+    exact_config.harness.default_provider = Some(provider.as_str().to_owned());
+    exact_config.harness.default_model = Some(model.as_str().to_owned());
+    let backend = harw_provider_http::build_exact_backend(
+        &exact_config,
+        provider.as_str(),
+        home,
+        resolver,
+        None,
+    )
+    .map_err(|_| personal_route_error("the selected personal UIA backend could not be built"))?;
+    Ok(Arc::new(ExactPersonalUiaModel {
+        backend: Arc::from(backend),
+        provider: provider.clone(),
+        model: model.clone(),
+    }))
+}
+
+/// Build the exact Personal UIA assembly model, including trusted overrides.
+pub(crate) fn build_personal_model(
+    spec: &RuntimeSpec,
+    config: &ResolvedConfig,
+    source: ModelSource,
+    provider: &ProviderId,
+    model: &ModelId,
+    resolver: Option<&dyn SecretResolver>,
+) -> RuntimeResult<RootModelBuild> {
+    let backend: Arc<dyn ModelProvider> = match source {
+        ModelSource::Configured => {
+            build_persistent_uia_model(spec.home.as_path(), config, provider, model, resolver)?
+        }
+        ModelSource::Override(backend) => {
+            installed_personal_uia_provider(config, provider, model)?;
+            if backend.pinned_provider_id().as_deref() != Some(provider.as_str())
+                || backend.pinned_model_id().as_deref() != Some(model.as_str())
+            {
+                return Err(personal_route_error(
+                    "the personal UIA override must match both approved catalog IDs",
+                ));
+            }
+            Arc::new(ExactPersonalUiaModel {
+                backend,
+                provider: provider.clone(),
+                model: model.clone(),
+            })
+        }
+        ModelSource::Echo(_) => {
+            return Err(personal_route_error(
+                "the personal UIA requires an approved catalog provider and model",
+            ));
+        }
+    };
+    Ok((backend, ProviderLoadRegistry::new(), None))
+}
+
+fn installed_personal_uia_provider<'a>(
+    config: &'a ResolvedConfig,
+    provider: &ProviderId,
+    model: &ModelId,
+) -> RuntimeResult<&'a harw_config::ProviderToml> {
+    if provider.as_str().trim().is_empty() || model.as_str().trim().is_empty() {
+        return Err(personal_route_error(
+            "the personal UIA requires both catalog IDs",
+        ));
+    }
+    let installed = config
+        .providers
+        .get(provider.as_str())
+        .filter(|provider| provider.enabled)
+        .ok_or_else(|| personal_route_error("the selected personal UIA provider is not enabled"))?;
+    if !config.models.get(model.as_str()).is_some_and(|entry| {
+        entry.id == model.as_str() && entry.provider == provider.as_str()
+    }) {
+        return Err(personal_route_error(
+            "the selected personal UIA model is not cataloged for that provider",
+        ));
+    }
+    Ok(installed)
+}
+
+fn personal_route_error(detail: &str) -> RuntimeError {
+    RuntimeError::Provider {
+        detail: detail.to_owned(),
+    }
+}
+
+struct ExactPersonalUiaModel {
+    backend: Arc<dyn ModelProvider>,
+    provider: ProviderId,
+    model: ModelId,
+}
+
+impl ModelProvider for ExactPersonalUiaModel {
+    fn respond<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
+        if request.provider_id.as_ref().is_some_and(|id| id != &self.provider)
+            || request.model_id.as_ref().is_some_and(|id| id != &self.model)
+        {
+            return Box::pin(async {
+                Err(ModelError::RequestFailed(
+                    "request does not match the approved personal UIA model route".into(),
+                ))
+            });
+        }
+        request.provider_id = Some(self.provider.clone());
+        request.model_id = Some(self.model.clone());
+        self.backend.respond(request)
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        Some(self.model.as_str().to_owned())
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        Some(self.provider.as_str().to_owned())
+    }
+
+    fn pacing_wait(&self) -> Option<std::time::Duration> {
+        self.backend.pacing_wait()
     }
 }
 
@@ -971,6 +1117,100 @@ mod tests {
         runtime
             .block_on(provider.respond(empty_request()))
             .map_err(ctx("echo response"))
+    }
+
+    fn personal_model_config() -> ResolvedConfig {
+        let mut config = two_provider_config();
+        config.models.insert("personal-model".to_owned(), model_toml("personal-model", "local-b"));
+        config
+    }
+
+    #[test]
+    fn persistent_uia_builds_only_the_explicit_catalog_route() -> TestResult {
+        struct Resolver(std::cell::Cell<u32>);
+
+        impl SecretResolver for Resolver {
+            fn resolve(&self, reference: &str) -> Result<secrecy::SecretString, String> {
+                if reference != "personal-secret-fixture" {
+                    return Err("unrelated credential lookup".to_owned());
+                }
+                self.0.set(self.0.get() + 1);
+                Ok(secrecy::SecretString::new("fixture-credential".into()))
+            }
+        }
+
+        let mut config = personal_model_config();
+        config.harness.default_provider = Some("unavailable-ordinary-provider".to_owned());
+        config.harness.default_model = None;
+        config.harness.uia_provider = Some("local-a".to_owned());
+        config.harness.uia_model = Some("legacy-uia-model".to_owned());
+        let selected = config.providers.get_mut("local-b")
+            .ok_or(TestError::Missing("configured personal provider"))?;
+        selected.auth = Some(harw_config::SecretRef::Secrets("personal-secret-fixture".to_owned()));
+        selected.auth_header = Some("bearer".to_owned());
+        let resolver = Resolver(std::cell::Cell::new(0));
+        let provider = ProviderId::from("local-b");
+        let model = ModelId::from("personal-model");
+        let home = Path::new("/nonexistent-home");
+
+        assert!(build_persistent_uia_model(home, &config, &provider, &model, None).is_err());
+        let backend = build_persistent_uia_model(home, &config, &provider, &model, Some(&resolver))
+            .map_err(ctx("build exact personal provider"))?;
+        assert_eq!(backend.pinned_provider_id().as_deref(), Some("local-b"));
+        assert_eq!(backend.pinned_model_id().as_deref(), Some("personal-model"));
+        assert_eq!(resolver.0.get(), 1);
+        assert!(config.harness.default_model.is_none());
+
+        for (provider, model) in [
+            ("local-a", "personal-model"),
+            ("local-b", "legacy-uia-model"),
+            ("unavailable-ordinary-provider", "personal-model"),
+        ] {
+            assert!(build_persistent_uia_model(
+                home, &config, &ProviderId::from(provider), &ModelId::from(model), Some(&resolver),
+            ).is_err());
+        }
+        config.providers.get_mut("local-b")
+            .ok_or(TestError::Missing("configured personal provider"))?.enabled = false;
+        assert!(build_persistent_uia_model(home, &config, &provider, &model, Some(&resolver)).is_err());
+        assert_eq!(resolver.0.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_uia_refuses_conflicting_requests_and_unpinned_overrides() -> TestResult {
+        let spec = spec_for(Path::new("/nonexistent-home"));
+        let config = personal_model_config();
+        let provider = ProviderId::from("local-b");
+        let model = ModelId::from("personal-model");
+        let recorder = harw_core::testing::RecordingModelProvider::new();
+        let fake: Arc<dyn ModelProvider> = Arc::new(recorder.clone());
+        assert!(build_personal_model(
+            &spec, &config, ModelSource::Override(Arc::clone(&fake)), &provider, &model, None,
+        ).is_err());
+        assert!(build_personal_model(
+            &spec, &config, ModelSource::Echo("fixture".into()), &provider, &model, None,
+        ).is_err());
+        let pinned = Arc::new(PinnedModelProvider::new(
+            fake, Some(provider.clone()), Some(model.clone()),
+        ));
+        let (backend, _, _) = build_personal_model(
+            &spec, &config, ModelSource::Override(pinned), &provider, &model, None,
+        ).map_err(ctx("trusted pinned provider"))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build().map_err(ctx("current-thread runtime"))?;
+        for request in [
+            empty_request().with_provider_id(Some(ProviderId::from("ordinary-provider"))),
+            empty_request().with_model_id(Some(ModelId::from("ordinary-model"))),
+        ] {
+            assert!(runtime.block_on(backend.respond(request)).is_err());
+        }
+        assert!(recorder.last().is_none());
+        runtime.block_on(backend.respond(empty_request())).map_err(ctx("exact request"))?;
+        let recorded = recorder.last().ok_or(TestError::Missing("exact model request"))?;
+        assert_eq!(recorded.provider_id.as_ref(), Some(&provider));
+        assert_eq!(recorded.model_id.as_ref(), Some(&model));
+        Ok(())
     }
 
     #[test]

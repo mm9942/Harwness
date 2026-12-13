@@ -5,8 +5,10 @@ use std::{collections::VecDeque, sync::{Arc, Mutex}};
 use harw_protocol::{
     PortError, PortFuture,
     uia::{
+        AssistantCapability,
         AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
         AssistantHistoryToken, AssistantInstanceId, AssistantPresentationSnapshot,
+        AssistantSubmitOutcome, AssistantSubmitRequest,
     },
 };
 use harw_session_host::{
@@ -16,20 +18,30 @@ use harw_session_host::{
 use harw_session_ws::dispatch::AssistantPresentationPort;
 use harw_types::ContentDigest;
 
+use crate::assistant_submission::{Mount, SubmitProofSlot};
+
 const MAX_HISTORY_CURSORS: usize = 2;
 
 pub(super) struct Reader {
     connection: Arc<HostConnection>,
     host: Arc<SessionHost>,
     cursors: Mutex<VecDeque<(AssistantHistoryToken, AssistantHistoryCursor)>>,
+    submission: Option<Mount>,
+    submit_proof: SubmitProofSlot,
 }
 
 impl Reader {
-    pub(super) fn new(connection: Arc<HostConnection>, host: Arc<SessionHost>) -> Self {
+    pub(super) fn new(
+        connection: Arc<HostConnection>,
+        host: Arc<SessionHost>,
+        submission: Option<Mount>,
+    ) -> Self {
         Self {
             connection,
             host,
             cursors: Mutex::new(VecDeque::with_capacity(MAX_HISTORY_CURSORS)),
+            submission,
+            submit_proof: SubmitProofSlot::default(),
         }
     }
 
@@ -74,8 +86,13 @@ impl AssistantPresentationPort for Reader {
         self.host.persistent_uia_history_available()
     }
 
-    fn history(&self, request: AssistantHistoryRequest) -> PortFuture<'_, AssistantHistoryPage> {
+    fn history(
+        &self,
+        request: AssistantHistoryRequest,
+        include_submit_proof: bool,
+    ) -> PortFuture<'_, AssistantHistoryPage> {
         Box::pin(async move {
+            let newest = request.before.is_none();
             let before = request.before.map(|token| self.resolve_cursor(token)).transpose()?;
             let mut page = self.connection.read_persistent_uia_history(HostHistoryRequest {
                 instance_id: request.instance_id,
@@ -83,6 +100,19 @@ impl AssistantPresentationPort for Reader {
                 before,
                 limit: request.limit,
             }).await.map_err(read_error)?;
+            if newest {
+                self.submit_proof.invalidate();
+            }
+            let submit_proof = if newest && include_submit_proof && self.submit_available()
+                && let Ok(admitted) = self.connection.admit_persistent_uia(
+                    page.instance.key.instance_id.clone(), AssistantCapability::SendMessage,
+                ).await
+                && admitted.instance() == &page.instance
+            {
+                self.submit_proof.issue(page.instance.clone(), page.config_revision, page.submit_horizon()).ok()
+            } else {
+                None
+            };
             let messages = std::mem::take(&mut page.messages).into_iter().map(|message| {
                 AssistantHistoryMessage {
                     id: message.id,
@@ -108,10 +138,28 @@ impl AssistantPresentationPort for Reader {
                 config_revision: page.config_revision,
                 messages,
                 next,
+                submit_proof,
             };
             response.validate().map_err(|_| PortError::Protocol("invalid Assistant history page".into()))?;
             self.connection.revalidate_persistent_uia_history(&page).await.map_err(read_error)?;
             Ok(response)
+        })
+    }
+
+    fn submit_available(&self) -> bool {
+        self.history_available()
+            && self.submission.as_ref().is_some_and(|mount| mount.carrier.get().is_some())
+    }
+
+    fn submit(&self, request: AssistantSubmitRequest) -> PortFuture<'_, AssistantSubmitOutcome> {
+        Box::pin(async move {
+            let mount = self.submission.as_ref().filter(|_| self.submit_available())
+                .ok_or(PortError::Revoked)?;
+            let horizon = self.submit_proof.consume(&request)?;
+            // After consumption even an error can represent a partial durable
+            // outcome. This path never invokes the composer a second time.
+            Ok(mount.port.submit(self.connection.clone(), horizon, request).await
+                .unwrap_or(AssistantSubmitOutcome::RefreshRequired))
         })
     }
 }

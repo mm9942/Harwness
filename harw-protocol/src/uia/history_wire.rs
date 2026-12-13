@@ -5,7 +5,7 @@ use std::{collections::HashSet, num::{NonZeroU16, NonZeroU64}};
 use harw_types::{ContentDigest, ItemId};
 use serde::{Deserialize, Serialize};
 
-use super::{AssistantInstanceId, AssistantInstanceRef, UiaProtocolError};
+use super::{AssistantInstanceId, AssistantInstanceRef, AssistantSubmitProof, UiaProtocolError};
 
 pub const MAX_ASSISTANT_HISTORY_PAGE_MESSAGES: u16 = 8;
 pub const MAX_ASSISTANT_HISTORY_TEXT_BYTES: usize = 16 * 1024;
@@ -56,6 +56,9 @@ pub struct AssistantHistoryPage {
     pub messages: Vec<AssistantHistoryMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<AssistantHistoryToken>,
+    /// Only present for the newest page on a carrier that negotiated submit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_proof: Option<AssistantSubmitProof>,
 }
 
 impl AssistantHistoryPage {

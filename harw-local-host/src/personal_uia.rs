@@ -1,7 +1,7 @@
 //! Host-to-runtime composition for one admitted personal conversation turn.
 //! The caller owns transport admission, response replay, and delivery policy.
 
-use std::{io, num::NonZeroU64, sync::Arc};
+use std::{io, num::NonZeroU64, sync::{Arc, Mutex}};
 
 use harw_core::{
     ConversationHistory, CoreResult, TurnOutcome,
@@ -16,7 +16,7 @@ use harw_runtime::{
     PersonalTurnMessage, PersonalUiaComposer, RuntimeError,
 };
 use harw_session_host::{
-    AssistantTurnTarget, AssistantTurnWriter, ClientIdentity, HostConnection,
+    AssistantSubmitHorizon, AssistantTurnTarget, AssistantTurnWriter, ClientIdentity, HostConnection,
     uia_catalog::PersonalUiaModelRoute,
 };
 use harw_session_store::SessionStoreError;
@@ -28,6 +28,18 @@ pub struct PersonalForegroundMessage {
     pub purpose: PersonalTurnPurpose,
     pub client_message_id: ItemId,
     pub text: String,
+}
+
+/// Message IDs from records appended by one completed authorized turn.
+pub struct PersonalForegroundReceipt {
+    pub user_message: ItemId,
+    pub assistant_message: ItemId,
+}
+
+#[derive(Default)]
+struct DurableMessages {
+    user: Option<ItemId>,
+    assistant: Option<ItemId>,
 }
 
 /// Submit a text turn from a currently authenticated, explicitly admitted
@@ -44,6 +56,44 @@ pub async fn compose_personal_message(
     max_history_bytes: NonZeroU64,
     cancel: CancelToken,
 ) -> CoreResult<TurnOutcome> {
+    compose_message(composer, connection, message, None, None, max_history_bytes, cancel).await
+}
+
+/// Compose from the authenticated history horizon supplied by the same device
+/// and carrier. The writer verifies the sealed prefix while holding its lease.
+pub async fn compose_personal_message_with_horizon(
+    composer: &mut PersonalUiaComposer,
+    connection: Arc<HostConnection>,
+    horizon: AssistantSubmitHorizon,
+    message: PersonalForegroundMessage,
+    max_history_bytes: NonZeroU64,
+    cancel: CancelToken,
+) -> CoreResult<Option<PersonalForegroundReceipt>> {
+    let messages = Arc::new(Mutex::new(DurableMessages::default()));
+    let outcome = compose_message(
+        composer, connection, message, Some(horizon), Some(Arc::clone(&messages)),
+        max_history_bytes, cancel,
+    ).await?;
+    if !matches!(outcome, TurnOutcome::Completed) {
+        return Ok(None);
+    }
+    let mut messages = messages.lock().map_err(|_| {
+        harw_core::CoreError::TurnRejected("personal UIA transcript requires reconciliation".into())
+    })?;
+    Ok(messages.user.take().zip(messages.assistant.take()).map(
+        |(user_message, assistant_message)| PersonalForegroundReceipt { user_message, assistant_message },
+    ))
+}
+
+async fn compose_message(
+    composer: &mut PersonalUiaComposer,
+    connection: Arc<HostConnection>,
+    message: PersonalForegroundMessage,
+    horizon: Option<AssistantSubmitHorizon>,
+    messages: Option<Arc<Mutex<DurableMessages>>>,
+    max_history_bytes: NonZeroU64,
+    cancel: CancelToken,
+) -> CoreResult<TurnOutcome> {
     let id = canonical_message_id(
         &composer.binding().instance.key,
         connection.identity(),
@@ -53,6 +103,8 @@ pub async fn compose_personal_message(
         .compose(
             &HostTurnAuthority {
                 connection,
+                horizon,
+                messages,
                 max_history_bytes,
             },
             message.expected_head,
@@ -108,6 +160,8 @@ fn canonical_message_id(
 
 struct HostTurnAuthority {
     connection: Arc<HostConnection>,
+    horizon: Option<AssistantSubmitHorizon>,
+    messages: Option<Arc<Mutex<DurableMessages>>>,
     max_history_bytes: NonZeroU64,
 }
 
@@ -138,14 +192,21 @@ impl PersonalTurnAuthority for HostTurnAuthority {
                 expected_head: check.expected_head,
             };
             let connection = Arc::clone(&self.connection);
+            let horizon = self.horizon.clone();
             let writer = tokio::task::spawn_blocking(move || {
-                connection.acquire_persistent_uia_writer(admission, target)
+                match horizon {
+                    Some(horizon) => connection.acquire_persistent_uia_writer_with_horizon(
+                        admission, target, &horizon,
+                    ),
+                    None => connection.acquire_persistent_uia_writer(admission, target),
+                }
             })
             .await
             .map_err(|_| admission_failed())?
             .map_err(|_| admission_failed())?;
             let lease: Box<dyn PersonalTurnLease> = Box::new(HostTurnLease {
                 writer: Arc::new(writer),
+                messages: self.messages.clone(),
                 max_history_bytes: self.max_history_bytes,
             });
             Ok(lease)
@@ -155,6 +216,7 @@ impl PersonalTurnAuthority for HostTurnAuthority {
 
 struct HostTurnLease {
     writer: Arc<AssistantTurnWriter>,
+    messages: Option<Arc<Mutex<DurableMessages>>>,
     max_history_bytes: NonZeroU64,
 }
 
@@ -184,11 +246,20 @@ impl PersonalTurnLease for HostTurnLease {
     fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>> {
         let writer = Arc::clone(&self.writer);
         let item = item.clone();
+        let messages = self.messages.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || writer.append_turn(&item))
-                .await
-                .map_err(|_| transcript_failed())?
-                .map_err(|_| transcript_failed())
+            tokio::task::spawn_blocking(move || {
+                writer.append_turn(&item).map_err(|_| transcript_failed())?;
+                if let Some(messages) = messages {
+                    let mut messages = messages.lock().map_err(|_| transcript_failed())?;
+                    match item {
+                        TurnItem::UserMessage(user) => messages.user = Some(user.id),
+                        TurnItem::AssistantMessage(assistant) => messages.assistant = Some(assistant.id),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }).await.map_err(|_| transcript_failed())?
         })
     }
 }

@@ -613,6 +613,19 @@ impl MountedRollover {
             .map(crate::AssistantHistoryConnection::new)
     }
 
+    /// Explicitly require the Assistant history and submit grant on this
+    /// signed Client publication. Its lease is unique to this visit.
+    pub async fn connect_assistant_conversation(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantConversationConnection> {
+        self.connect_assistant(crate::assistant_conversation::connect_options(), deadline, cancellation)
+            .await
+            .map(crate::AssistantHistoryConnection::new)
+            .map(crate::AssistantConversationConnection::new)
+    }
+
     async fn connect_assistant(
         self: &Arc<Self>,
         options: ConnectOptions,

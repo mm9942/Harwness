@@ -24,12 +24,18 @@ use crate::{RuntimeError, RuntimeResult};
 /// Exact identity metadata from the trusted coordinator's personal catalog.
 /// The definition digest is the digest of the lowered executable snapshot.
 /// This value describes the target. Admission is acquired separately.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PersonalUiaBinding {
     pub instance: AssistantInstanceRef,
     pub canonical_session: SessionId,
     pub definition: DefinitionRef,
     pub config_revision: NonZeroU64,
+}
+
+pub(super) struct PersonalAssemblySelection {
+    pub binding: PersonalUiaBinding,
+    pub provider: ProviderId,
+    pub model: ModelId,
 }
 
 /// One foreground message bound to its coordinator-derived transcript ID.
@@ -105,21 +111,15 @@ impl RuntimeAssembly {
         self.check_embedded_transport()?;
         binding.instance.validate().map_err(|_| unbound())?;
         binding.definition.validate().map_err(|_| unbound())?;
-        let exact_definition = self.configured_uia.as_ref().is_some_and(|(id, snapshot)| {
-            id == &binding.definition.id
-                && snapshot.to_string().parse::<ContentDigest>().ok() == Some(binding.definition.digest)
-        });
-        if !exact_definition
+        let selection = self.personal_selection.as_ref().ok_or_else(unbound)?;
+        if selection.binding != binding
             || !self.root_is_uia()
             || self.root_session_id() != &binding.canonical_session
         {
             return Err(unbound());
         }
-        let (Some(provider), Some(model)) = self.resolved_root_route(None, None) else {
-            return Err(RuntimeError::Provider {
-                detail: "personal UIA needs an explicit resolved provider and model".to_owned(),
-            });
-        };
+        let provider = selection.provider.as_str();
+        let model = selection.model.as_str();
 
         let mut spawn = self.spawn_context.clone();
         let ceiling = spawn.ceiling.as_mut().ok_or_else(unbound)?;
@@ -137,12 +137,12 @@ impl RuntimeAssembly {
         let limits = session_model_limits(
             &self.config,
             self.offline_echo,
-            Some(&model),
+            Some(model),
             None,
-            Some(&provider),
+            Some(provider),
         );
-        let provider_id = ProviderId::from(provider);
-        let model_id = ModelId::from(model);
+        let provider_id = selection.provider.clone();
+        let model_id = selection.model.clone();
         let (events, _) = tokio::sync::mpsc::unbounded_channel();
         let mut session = AgentSession::new_with_id(
             binding.canonical_session.clone(),

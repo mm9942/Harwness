@@ -9,7 +9,8 @@ use harw_session_remote::{
 };
 
 use crate::{
-    AssistantHistoryReader, AssistantInstanceRef, AssistantPresentationSnapshot, ConnectionProfile, NodeContext,
+    AssistantConversation, AssistantHistoryReader, AssistantInstanceRef,
+    AssistantPresentationSnapshot, ConnectionProfile, NodeContext,
     PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind, RemoteConnectError,
     RemoteConnectErrorKind, SdkError,
 };
@@ -121,6 +122,38 @@ impl AssistantPresentationClient {
             return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
         }
         Ok(AssistantHistoryReader::new(channel, selected, stop.disarm()))
+    }
+
+    /// Explicitly open a conversation that also negotiates turn submission.
+    /// Read the newest history on this same visit before making a single send.
+    pub async fn open_conversation<'selection>(
+        &self,
+        selection: &'selection PersonalUiaSelection,
+    ) -> crate::Result<AssistantConversation<'selection>> {
+        let selected = selection.presentation().ok_or_else(|| {
+            SdkError::invalid("assistant", "no selected Assistant")
+        })?;
+        self.validate_target(&selected.instance)?;
+        let cancellation = ConnectCancellation::new();
+        let stop = cancellation.clone().drop_guard();
+        let channel = match &self.managed {
+            Some(owner) => {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+                Box::pin(owner.connect_assistant_conversation(deadline, &cancellation))
+                    .await
+                    .map_err(SdkError::from_rollover)?
+            }
+            None => {
+                let connector = self.context.onion_connector().await?;
+                Box::pin(connector.connect_assistant_conversation(&self.profile.0, &cancellation))
+                    .await
+                    .map_err(RemoteConnectError::from_remote)?
+            }
+        };
+        if channel.coordinator_epoch() != selected.instance.coordinator.epoch.get() {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
+        }
+        Ok(AssistantConversation::new(channel, selected, stop.disarm()))
     }
 
     /// Refresh the current selection and apply its existing revision rules.

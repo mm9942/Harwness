@@ -1,0 +1,77 @@
+//! An explicitly opened conversation for the selected personal Assistant.
+
+use std::num::NonZeroU16;
+
+use harw_session_remote::{AssistantConversationConnection, ConnectCancellation};
+
+use crate::{AssistantHistoryCursor, AssistantPresentationSnapshot, RemoteCallErrorKind, SdkError};
+
+pub use harw_session_remote::{
+    AssistantConversationPage, AssistantSubmissionError, AssistantSubmitOutcome,
+    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+};
+
+/// One separately negotiated, verified Assistant conversation visit.
+/// A selection change requires dropping the visit and opening another.
+pub struct AssistantConversation<'selection> {
+    channel: AssistantConversationConnection,
+    selection: &'selection AssistantPresentationSnapshot,
+    cancellation: ConnectCancellation,
+}
+
+impl<'selection> AssistantConversation<'selection> {
+    pub(crate) fn new(
+        channel: AssistantConversationConnection,
+        selection: &'selection AssistantPresentationSnapshot,
+        cancellation: ConnectCancellation,
+    ) -> Self {
+        Self { channel, selection, cancellation }
+    }
+
+    /// Fetch history. Only a newest-page fetch can establish permission for
+    /// one explicit call to `submit` on this visit.
+    pub async fn page(
+        &mut self,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+    ) -> crate::Result<AssistantConversationPage> {
+        self.channel.history(
+            &self.selection.instance,
+            self.selection.config_revision,
+            before,
+            limit,
+            &self.cancellation,
+        ).await.map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
+    /// Whether this live visit currently has its one-use newest-page proof.
+    #[must_use]
+    pub fn can_submit(&self) -> bool {
+        !self.cancellation.is_cancelled() && self.channel.can_submit()
+    }
+
+    /// Attempt exactly one explicit send. A RefreshRequired outcome leaves
+    /// submission disabled until the newest authorized history is read.
+    pub async fn submit(
+        &mut self,
+        text: &str,
+    ) -> crate::Result<AssistantSubmitOutcome, AssistantSubmissionError> {
+        self.channel.submit(
+            &self.selection.instance,
+            self.selection.config_revision,
+            text,
+            &self.cancellation,
+        ).await
+    }
+
+    /// Cancel this exact conversation visit.
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+}
+
+impl Drop for AssistantConversation<'_> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}

@@ -11,8 +11,9 @@ use std::{
 
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_fsutil::{
-    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory, ensure_private_regular,
-    mkdir_at, open_beneath, open_dir_at, open_dir_nofollow, write_atomic_at_with_outcome,
+    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
+    ensure_private_regular, mkdir_at, open_beneath, open_dir_at, open_dir_nofollow,
+    write_atomic_at_with_outcome,
 };
 use harw_infra_client::KeyRef;
 use harw_node_listener::RegistryIdentityMapper;
@@ -21,11 +22,11 @@ use harw_protocol::uia::{
     AssistantInstanceId, AssistantInstanceKey, AssistantScope, DefinitionRef, is_safe_display_name,
 };
 use harw_registry_defaults::ConfigAgents;
+use harw_session_host::HostError;
 use harw_session_host::membership::VerifiedUserMembership;
 use harw_session_host::record::RecordStore;
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
 use harw_session_host::uia_grants::AssistantMembershipGate;
-use harw_session_host::HostError;
 use harw_session_store::TranscriptStore;
 use harw_types::{ContentDigest, DeviceId, NodeId, SessionId};
 use serde::Serialize;
@@ -76,8 +77,11 @@ impl Ids {
         }
         let (instance, rest) = token.split_once('.').ok_or(INVALID_CONFIRMATION)?;
         let (session, digest) = rest.split_once('.').ok_or(INVALID_CONFIRMATION)?;
-        if !is_uuid_v4(instance) || !is_uuid_v4(session) || instance == session
-            || digest.len() != 64 || !digest.bytes().all(lowercase_hex)
+        if !is_uuid_v4(instance)
+            || !is_uuid_v4(session)
+            || instance == session
+            || digest.len() != 64
+            || !digest.bytes().all(lowercase_hex)
         {
             return Err(INVALID_CONFIRMATION.into());
         }
@@ -115,7 +119,11 @@ pub(crate) fn run(
     }
     let report = Report {
         version: 1,
-        state: if confirm.is_some() { "provisioned" } else { "preview" },
+        state: if confirm.is_some() {
+            "provisioned"
+        } else {
+            "preview"
+        },
         profile: &plan.profile_name,
         node: plan.record.coordinator_node.as_str(),
         coordinator_key_fingerprint: data_encoding::HEXLOWER.encode(&plan.record.coordinator_key),
@@ -132,13 +140,17 @@ pub(crate) fn run(
     };
     Printer::new(global.output()).value(
         &report.text(),
-        serde_json::to_value(&report).map_err(|_| "Personal-UIA-Vorschau konnte nicht ausgegeben werden.")?,
+        serde_json::to_value(&report)
+            .map_err(|_| "Personal-UIA-Vorschau konnte nicht ausgegeben werden.")?,
     )
 }
 
-async fn prepare(home: &Path, definition_id: &str, device: &DeviceId, ids: Ids)
-    -> Result<ProvisionPlan, String>
-{
+async fn prepare(
+    home: &Path,
+    definition_id: &str,
+    device: &DeviceId,
+    ids: Ids,
+) -> Result<ProvisionPlan, String> {
     let profile_name = harw_home::active_profile_name(home);
     let profile = harw_home::profile_dir(home, &profile_name)
         .map_err(|_| "Aktives Profil nicht verfügbar.")?;
@@ -152,12 +164,19 @@ async fn prepare(home: &Path, definition_id: &str, device: &DeviceId, ids: Ids)
 
     let installed = ConfigAgents::from_config(&config)
         .map_err(|_| "Installierte UIA-Definitionen konnten nicht aufgelöst werden.")?;
-    let executable = installed.executable_agents.get(definition_id)
+    let executable = installed
+        .executable_agents
+        .get(definition_id)
         .filter(|definition| definition.role() == AgentRoleId::UserInterface)
         .ok_or("Die ausgewählte UIA-Definition ist nicht installiert.")?;
-    let digest = executable.snapshot_id().to_string().parse::<ContentDigest>()
+    let digest = executable
+        .snapshot_id()
+        .to_string()
+        .parse::<ContentDigest>()
         .map_err(|_| "Installierter UIA-Snapshot ist ungültig.")?;
-    let display_name = installed.agent_irs.get(definition_id)
+    let display_name = installed
+        .agent_irs
+        .get(definition_id)
         .and_then(|definition| definition.name.as_ref())
         .filter(|name| is_safe_display_name(name))
         .ok_or("Die ausgewählte UIA benötigt einen gültigen Anzeigenamen.")?
@@ -167,14 +186,18 @@ async fn prepare(home: &Path, definition_id: &str, device: &DeviceId, ids: Ids)
         revision: NonZeroU64::MIN,
         digest,
     };
-    definition.validate().map_err(|_| "Installierte UIA-Definition ist ungültig.")?;
+    definition
+        .validate()
+        .map_err(|_| "Installierte UIA-Definition ist ungültig.")?;
     let scope = AssistantScope {
         issuer: node.clone(),
         issuer_key_fingerprint: fingerprint,
         tenant: member.tenant.clone(),
         user_id: member.user_id.clone(),
     };
-    scope.validate().map_err(|_| "Mitgliedschaft passt nicht zur lokalen Personal-UIA-Autorität.")?;
+    scope
+        .validate()
+        .map_err(|_| "Mitgliedschaft passt nicht zur lokalen Personal-UIA-Autorität.")?;
     let store_dir = config.harness.session.store_dir.trim();
     let profile_sessions = if store_dir.is_empty() {
         profile.join("sessions")
@@ -190,7 +213,10 @@ async fn prepare(home: &Path, definition_id: &str, device: &DeviceId, ids: Ids)
         member,
         display_name,
         record: PersonalUiaRecord {
-            instance: AssistantInstanceKey { scope, instance_id: ids.instance },
+            instance: AssistantInstanceKey {
+                scope,
+                instance_id: ids.instance,
+            },
             coordinator_node: node,
             coordinator_key: fingerprint,
             canonical_session: ids.session,
@@ -207,18 +233,25 @@ pub(super) async fn local_coordinator(
     let section = &config.harness.session_listener;
     let listener = crate::session_listener::plan(section)?;
     if !section.enabled || !listener.onion {
-        return Err("Personal UIA erfordert den eingerichteten Client-Onion-Listener dieses Profils.".into());
+        return Err(
+            "Personal UIA erfordert den eingerichteten Client-Onion-Listener dieses Profils."
+                .into(),
+        );
     }
-    let infrastructure = config.infrastructure.as_ref()
+    let infrastructure = config
+        .infrastructure
+        .as_ref()
         .ok_or("Personal UIA benötigt den AuthHub des lokalen Client-Onion-Listeners.")?;
     let client = crate::secret_store::authhub_client(infrastructure)?;
     let key_ref = KeyRef::latest(NODE_IDENTITY_NAMESPACE, listener.node.as_str())
         .map_err(|_| "Schlüsselreferenz des lokalen Client-Onion-Nodes ist ungültig.")?;
-    let public_key = client.public_key(&key_ref).await
+    let public_key = client
+        .public_key(&key_ref)
+        .await
         .map_err(|_| "Lokaler Client-Onion-Schlüssel ist nicht verfügbar.")?
         .into_vec();
-    let fingerprint = node_key_fingerprint(&public_key)
-        .ok_or("Lokaler Client-Onion-Schlüssel ist ungültig.")?;
+    let fingerprint =
+        node_key_fingerprint(&public_key).ok_or("Lokaler Client-Onion-Schlüssel ist ungültig.")?;
     Ok((listener.node, fingerprint))
 }
 
@@ -237,7 +270,8 @@ impl ProvisionPlan {
             self.member.issued_revision,
             &self.record,
             &self.display_name,
-        )).map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+        ))
+        .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
         Ok(format!(
             "{}.{}.{}",
             self.record.instance.instance_id.as_str(),
@@ -247,10 +281,14 @@ impl ProvisionPlan {
     }
 
     fn check_preview(&self) -> Result<(), String> {
-        if load_config(&self.remote).map_err(|_| STORAGE_ERROR)?.is_some() {
+        if load_config(&self.remote)
+            .map_err(|_| STORAGE_ERROR)?
+            .is_some()
+        {
             return Err("Für dieses Profil ist bereits eine Personal UIA provisioniert.".into());
         }
-        self.require_fresh_session().map_err(|error| error.to_string())
+        self.require_fresh_session()
+            .map_err(|error| error.to_string())
     }
 
     fn require_fresh_session(&self) -> Result<(), HostError> {
@@ -258,17 +296,24 @@ impl ProvisionPlan {
         let hosted = RecordStore::new(&self.remote_dir.join("host"));
         let private_transcript = TranscriptStore::new(&self.remote_dir.join("sessions"));
         let profile_transcript = TranscriptStore::new(&self.profile_sessions);
+        let personal_transcript =
+            TranscriptStore::new(&self.remote_dir.join(STORE).join("transcripts"));
         // Inspect only the exact proposed session, including a partial record.
         // Never adopt an existing session into the new assistant.
         for path in [
             hosted.root().join(format!("{}.json", id.as_str())),
             private_transcript.transcript_path(id)?,
             profile_transcript.transcript_path(id)?,
+            personal_transcript.transcript_path(id)?,
         ] {
             match std::fs::symlink_metadata(path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
-                Ok(_) => return Err(HostError::Denied("Die ausgewählte Gesprächs-ID ist bereits belegt.".into())),
+                Ok(_) => {
+                    return Err(HostError::Denied(
+                        "Die ausgewählte Gesprächs-ID ist bereits belegt.".into(),
+                    ));
+                }
             }
         }
         Ok(())
@@ -277,18 +322,25 @@ impl ProvisionPlan {
     fn apply(&self) -> Result<(), String> {
         let _policy = lock_current_remote(&self.remote_dir, &self.remote)?;
         let registry = Registry::open(self.remote_dir.clone())?;
-        registry.with_current_member(&self.member, &mut || self.publish())
+        registry
+            .with_current_member(&self.member, &mut || self.publish())
             .map_err(|error| error.to_string())
     }
 
     fn publish(&self) -> Result<(), HostError> {
-        let lock = open_beneath(self.remote.as_fd(), Path::new(LOCK), OpenMode {
-            create: true,
-            ..OpenMode::read_write()
-        })?;
+        let lock = open_beneath(
+            self.remote.as_fd(),
+            Path::new(LOCK),
+            OpenMode {
+                create: true,
+                ..OpenMode::read_write()
+            },
+        )?;
         ensure_private_regular(&lock)?;
         if lock.metadata()?.nlink() != 1 || lock.try_lock().is_err() {
-            return Err(HostError::Busy("Personal-UIA-Provisionierung ist belegt.".into()));
+            return Err(HostError::Busy(
+                "Personal-UIA-Provisionierung ist belegt.".into(),
+            ));
         }
         let config = Config {
             version: 1,
@@ -296,17 +348,21 @@ impl ProvisionPlan {
             instance: self.record.instance.instance_id.clone(),
         };
         let configured = load_config(&self.remote)?;
-        if configured.as_ref().is_some_and(|existing|
-            existing.version != config.version || existing.owner != config.owner
-                || existing.instance != config.instance)
-        {
-            return Err(HostError::Busy("Für dieses Profil ist bereits eine andere Personal UIA provisioniert.".into()));
+        if configured.as_ref().is_some_and(|existing| {
+            existing.version != config.version
+                || existing.owner != config.owner
+                || existing.instance != config.instance
+        }) {
+            return Err(HostError::Busy(
+                "Für dieses Profil ist bereits eine andere Personal UIA provisioniert.".into(),
+            ));
         }
 
         let state = private_child(&self.remote, STORE)?;
         let catalog_dir = private_child(&state, "catalog")?;
         let catalog = PersonalUiaCatalog::from_directory(catalog_dir.try_clone()?)?;
         let _grants = private_child(&state, "grants")?;
+        let _transcripts = private_child(&state, "transcripts")?;
         match catalog.read(&self.record.instance)? {
             Some(existing) if existing == self.record => {}
             Some(_) => return Err(HostError::Revoked),
@@ -325,8 +381,9 @@ impl ProvisionPlan {
             return Ok(());
         }
         // Publish the route selector only after the catalog record is durable.
-        let bytes = serde_json::to_vec(&config)
-            .map_err(|_| HostError::Storage("Personal-UIA-Konfiguration konnte nicht kodiert werden.".into()))?;
+        let bytes = serde_json::to_vec(&config).map_err(|_| {
+            HostError::Storage("Personal-UIA-Konfiguration konnte nicht kodiert werden.".into())
+        })?;
         match write_atomic_at_with_outcome(
             self.remote.as_fd(), OsStr::new(CONFIG_FILE), &bytes, AtomicWriteOptions::private(),
         )? {
@@ -340,7 +397,8 @@ impl ProvisionPlan {
 
 pub(super) fn lock_current_remote(path: &Path, remote: &File) -> Result<File, String> {
     let mapper = RegistryIdentityMapper::new(path);
-    let policy = mapper.try_lock_human_policy()
+    let policy = mapper
+        .try_lock_human_policy()
         .map_err(|_| "Geräte- und Peer-Pin-Policy konnte nicht sicher gesperrt werden.")?;
     require_private_directory(&policy).map_err(|_| STORAGE_ERROR)?;
     let original = remote.metadata().map_err(|_| STORAGE_ERROR)?;
@@ -357,7 +415,7 @@ pub(super) fn open_private(path: &Path) -> io::Result<File> {
     Ok(directory)
 }
 
-fn private_child(parent: &File, name: &str) -> io::Result<File> {
+pub(super) fn private_child(parent: &File, name: &str) -> io::Result<File> {
     let name = Path::new(name);
     let created = mkdir_at(parent.as_fd(), name, 0o700)?;
     let directory = open_dir_at(parent.as_fd(), name)?;
@@ -371,7 +429,10 @@ fn private_child(parent: &File, name: &str) -> io::Result<File> {
 fn require_private_directory(directory: &File) -> io::Result<()> {
     ensure_owned_directory(directory)?;
     if directory.metadata()?.mode() & 0o077 != 0 {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, STORAGE_ERROR));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            STORAGE_ERROR,
+        ));
     }
     Ok(())
 }
@@ -382,9 +443,15 @@ fn lowercase_hex(byte: u8) -> bool {
 
 fn is_uuid_v4(value: &str) -> bool {
     let bytes = value.as_bytes();
-    bytes.len() == 36 && bytes[14] == b'4' && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+    bytes.len() == 36
+        && bytes[14] == b'4'
+        && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
         && bytes.iter().copied().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) { byte == b'-' } else { lowercase_hex(byte) }
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                lowercase_hex(byte)
+            }
         })
 }
 
@@ -487,7 +554,12 @@ mod tests {
         let root = tempfile::tempdir().map_err(ctx("fixture root"))?;
         let mut plan = plan(root.path())?;
         plan.check_preview().map_err(ctx("read-only preview"))?;
-        assert!(std::fs::read_dir(root.path()).map_err(ctx("preview paths"))?.next().is_none());
+        assert!(
+            std::fs::read_dir(root.path())
+                .map_err(ctx("preview paths"))?
+                .next()
+                .is_none()
+        );
         let exact = plan.confirmation().map_err(ctx("exact token"))?;
         let parsed = Ids::from_confirmation(&exact).map_err(ctx("parse token"))?;
         assert_eq!(parsed.session, plan.record.canonical_session);
@@ -497,7 +569,10 @@ mod tests {
         assert_ne!(plan.confirmation().map_err(ctx("new roster token"))?, exact);
         plan.member.issued_revision -= 1;
         plan.record.definition.digest = ContentDigest::of(b"changed installed definition");
-        assert_ne!(plan.confirmation().map_err(ctx("new definition token"))?, exact);
+        assert_ne!(
+            plan.confirmation().map_err(ctx("new definition token"))?,
+            exact
+        );
         Ok(())
     }
 
@@ -507,11 +582,18 @@ mod tests {
         let first = plan(root.path())?;
         first.publish().map_err(ctx("publish fixture"))?;
         first.publish().map_err(ctx("retry exact fixture"))?;
-        let config = some_or(load_config(&first.remote).map_err(ctx("load selector"))?, "selector")?;
+        let config = some_or(
+            load_config(&first.remote).map_err(ctx("load selector"))?,
+            "selector",
+        )?;
         assert!(config.owner == first.record.instance.scope);
         assert_eq!(config.instance, first.record.instance.instance_id);
-        assert!(std::fs::read_dir(root.path().join(STORE).join("grants"))
-            .map_err(ctx("fixture grants"))?.next().is_none());
+        assert!(
+            std::fs::read_dir(root.path().join(STORE).join("grants"))
+                .map_err(ctx("fixture grants"))?
+                .next()
+                .is_none()
+        );
         assert!(!root.path().join("host").exists());
         assert!(!root.path().join("sessions").exists());
 
@@ -520,10 +602,16 @@ mod tests {
         let catalog = PersonalUiaCatalog::open(&root.path().join(STORE).join("catalog"))
             .map_err(ctx("open fixture catalog"))?;
         assert!(
-            catalog.read(&different.record.instance).map_err(ctx("read rejected fixture"))?.is_none(),
+            catalog
+                .read(&different.record.instance)
+                .map_err(ctx("read rejected fixture"))?
+                .is_none(),
         );
         assert!(
-            catalog.read(&first.record.instance).map_err(ctx("read committed fixture"))?.as_ref()
+            catalog
+                .read(&first.record.instance)
+                .map_err(ctx("read committed fixture"))?
+                .as_ref()
                 == Some(&first.record),
         );
         Ok(())

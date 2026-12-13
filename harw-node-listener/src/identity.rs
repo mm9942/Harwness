@@ -72,6 +72,11 @@ pub trait IdentityMapper: Send + Sync {
     /// Revalidate current pinned Owner identity, not a DoD or file grant.
     fn dod_owner_current(&self, _identity: &ClientIdentity) -> bool { false }
 
+    /// Confirm the exact human enrollment and peer pin for an Assistant write.
+    fn personal_uia_submit_identity_current(&self, _identity: &ClientIdentity) -> bool {
+        false
+    }
+
     /// Hold canonical human identity and peer-pin policy stable across the
     /// route's currentness check and immediate effect.
     #[cfg(target_os = "linux")]

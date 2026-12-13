@@ -12,10 +12,15 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use crate::MediaRef;
 
 mod history_wire;
+mod submit_wire;
 pub use history_wire::{
     AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
     AssistantHistoryToken, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
     MAX_ASSISTANT_HISTORY_TEXT_BYTES,
+};
+pub use submit_wire::{
+    AssistantSubmitOutcome, AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
+    MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 
 const MAX_INSTANCE_ID_BYTES: usize = 96;
@@ -375,6 +380,7 @@ pub enum UiaProtocolError {
     Cursor,
     DiscoveryLimit,
     Page,
+    Submit,
 }
 
 impl fmt::Display for UiaProtocolError {
@@ -388,6 +394,7 @@ impl fmt::Display for UiaProtocolError {
             Self::Cursor => "invalid persistent UIA discovery cursor",
             Self::DiscoveryLimit => "invalid persistent UIA discovery limit",
             Self::Page => "invalid persistent UIA discovery page",
+            Self::Submit => "invalid persistent UIA submit request or receipt",
         })
     }
 }

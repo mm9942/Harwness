@@ -118,11 +118,12 @@ use harw_tool_shell::host_permit_prompt::{
     host_permit_prompt_channel,
 };
 use harw_types::{
-    AgentRole, ModelId, Principal, ProviderId, SessionId, TenantId, TurnId, WorkspaceId,
+    AgentRole, ContentDigest, ModelId, Principal, ProviderId, SessionId, TenantId, TurnId, WorkspaceId,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
 mod personal_uia;
+use personal_uia::PersonalAssemblySelection;
 pub use personal_uia::{
     PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
     PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer,
@@ -1441,6 +1442,7 @@ fn root_identity(spec: &RuntimeSpec, narrowing: Option<&RuntimeNarrowing>) -> Id
 /// dann bewusst, statt durch einen erfundenen Vorgabewert ersetzt zu werden.
 pub struct RuntimeAssemblyBuilder {
     spec: RuntimeSpec,
+    personal_selection: Option<PersonalAssemblySelection>,
     deployment_profile: Option<crate::deployment::DeploymentProfile>,
     embedded_transport: Option<crate::deployment::TransportProfile>,
     model: Option<ModelSource>,
@@ -1523,6 +1525,19 @@ impl std::fmt::Debug for RuntimeAssemblyBuilder {
 }
 
 impl RuntimeAssemblyBuilder {
+    /// Selects the isolated root assembly for the exact catalog binding and
+    /// model route. Only the local coordinator supplies this selection.
+    #[must_use]
+    pub fn personal_compose(
+        mut self,
+        binding: PersonalUiaBinding,
+        provider: ProviderId,
+        model: ModelId,
+    ) -> Self {
+        self.personal_selection = Some(PersonalAssemblySelection { binding, provider, model });
+        self
+    }
+
     /// The deployment role of the local assembly factory.
     #[must_use]
     pub fn deployment_profile(mut self, profile: crate::deployment::DeploymentProfile) -> Self {
@@ -1843,6 +1858,7 @@ impl RuntimeAssemblyBuilder {
     pub fn build(self) -> RuntimeResult<RuntimeAssembly> {
         let Self {
             spec,
+            personal_selection,
             deployment_profile,
             embedded_transport,
             model,
@@ -1865,6 +1881,41 @@ impl RuntimeAssemblyBuilder {
             mixed_remote_tools,
             gateway_port,
         } = self;
+        let personal_compose = personal_selection.is_some();
+        if personal_compose
+            && (!matches!(spec.entry, EntryKind::OneShot | EntryKind::Tui)
+                || spec.active_agent.is_some()
+                || spec.embedded.is_some()
+                || spec.child_backend.is_some()
+                || spec.model_override.is_some()
+                || narrowing.is_some()
+                || plan_services.is_some()
+                || memory.is_some()
+                || session_controller.is_some()
+                || remote_tools.is_some()
+                || mixed_workspace.is_some()
+                || !mixed_remote_tools.is_empty()
+                || gateway_port.is_some()
+                || !extra_lifecycle_hooks.is_empty())
+        {
+            return Err(RuntimeError::Config {
+                detail: "personal composition requires an isolated named UIA root".to_owned(),
+            });
+        }
+        let root_session_id = if let Some(selection) = personal_selection.as_ref() {
+            let binding = &selection.binding;
+            if binding.instance.validate().is_err()
+                || binding.definition.validate().is_err()
+                || root_session_id.as_ref().is_some_and(|id| id != &binding.canonical_session)
+            {
+                return Err(RuntimeError::Trust {
+                    detail: "personal UIA canonical binding is invalid".to_owned(),
+                });
+            }
+            Some(binding.canonical_session.clone())
+        } else {
+            root_session_id
+        };
         if let Some(deployment_profile) = deployment_profile {
             crate::deployment::admit_local_assembly(deployment_profile)?;
         }
@@ -1912,6 +1963,11 @@ impl RuntimeAssemblyBuilder {
         let stores = stores.ok_or_else(|| RuntimeError::Store {
             detail: "no stores were given to the runtime builder".to_owned(),
         })?;
+        if personal_compose && (stores.job_store.is_some() || stores.approval_store.is_some()) {
+            return Err(RuntimeError::Store {
+                detail: "personal composition uses the coordinator's isolated transcript".to_owned(),
+            });
+        }
 
         // #22 Welle 3A: `EntryKind::CompiledAgent` hat keine Tabellenzeile —
         // ihr Profil entsteht aus den Manifest-Rechten des eingebetteten
@@ -1923,7 +1979,17 @@ impl RuntimeAssemblyBuilder {
         };
         // R18 D-A: ein an ein Gateway angebundener Lauf führt nichts lokal
         // aus (siehe `RuntimeAssemblyBuilder::remote_tools`).
-        let profile = if remote_tools.is_some() {
+        let profile = if personal_compose {
+            EntryProfile {
+                permissions: PermissionSet::empty(),
+                registry_profile: RegistryProfile::NoTools,
+                operations: OperationSurface::None,
+                ask: AskResolution::Fail,
+                spawner: SpawnerPolicy::None,
+                project_context: false,
+                ceiling: profile.ceiling,
+            }
+        } else if remote_tools.is_some() {
             profile.for_tool_gateway()
         } else {
             profile
@@ -1981,7 +2047,8 @@ impl RuntimeAssemblyBuilder {
         // `[web.search]` einrichten — ohne das scheitert jeder Abruf mit
         // `NotConfigured`. Ein ungültiger Host-Eintrag deaktiviert nur das
         // Netz (Warnung), nicht die ganze Sitzung.
-        if let Ok(home) = harw_home::home_dir()
+        if !personal_compose
+            && let Ok(home) = harw_home::home_dir()
             && let Err(error) = harw_registry_defaults::install_web_tools(
                 &config,
                 &harw_home::paths::cache_dir(&home),
@@ -2028,7 +2095,7 @@ impl RuntimeAssemblyBuilder {
             }
         })?;
         let home_project = ProjectHome::at(&home_project_root);
-        if let Err(error) = home_project.ensure() {
+        if !personal_compose && let Err(error) = home_project.ensure() {
             tracing::warn!(
                 root = %home_project_root.root.display(),
                 error = %error,
@@ -2040,7 +2107,9 @@ impl RuntimeAssemblyBuilder {
         // best-effort öffnen — ein Fehlschlag (kaputtes Verzeichnis, fehlende
         // Rechte) darf die Montage nie zu Fall bringen, nur den Recall/die
         // Erfassung dieses Laufs abschalten.
-        let memory_capture =
+        let memory_capture = if personal_compose {
+            None
+        } else {
             match harw_memory::capture::ProjectMemoryCapture::open(&home_project.memories_dir()) {
                 Ok(capture) => Some(Arc::new(capture)),
                 Err(error) => {
@@ -2051,12 +2120,13 @@ impl RuntimeAssemblyBuilder {
                     );
                     None
                 }
-            };
+            }
+        };
 
         // Kontext-Ledger (`[memory] context_ledger`, Standard aus): best-effort
         // öffnen; ein Fehlschlag schaltet ihn nur für diesen Lauf ab.
         let context_ledger: Option<Arc<dyn harw_context_ledger::LedgerSink>> =
-            if config.harness.memory.context_ledger {
+            if !personal_compose && config.harness.memory.context_ledger {
                 match harw_context_ledger::FileLedger::open(
                     &spec.home.join("context-ledger"),
                     harw_context_ledger::DEFAULT_MAX_BYTES,
@@ -2076,34 +2146,42 @@ impl RuntimeAssemblyBuilder {
         // Doku). Dieselbe Wurzel wie `memory_capture`, unabhängig davon, ob
         // deren Öffnen gelang — `FactStore::open` legt `facts/` bei Bedarf
         // selbst an.
-        let project_facts = project_facts.or_else(|| {
-            match harw_memory::FactStore::open(
-                home_project.memories_dir(),
-                harw_memory::FactScope::Project,
-            ) {
-                Ok(store) => Some(Arc::new(store)),
-                Err(error) => {
-                    tracing::warn!(
-                        root = %home_project_root.root.display(),
-                        error = %error,
-                        "runtime.memory_facts.project_default_open_failed"
-                    );
-                    None
+        let project_facts = if personal_compose {
+            None
+        } else {
+            project_facts.or_else(|| {
+                match harw_memory::FactStore::open(
+                    home_project.memories_dir(),
+                    harw_memory::FactScope::Project,
+                ) {
+                    Ok(store) => Some(Arc::new(store)),
+                    Err(error) => {
+                        tracing::warn!(
+                            root = %home_project_root.root.display(),
+                            error = %error,
+                            "runtime.memory_facts.project_default_open_failed"
+                        );
+                        None
+                    }
                 }
-            }
-        });
+            })
+        };
 
         // Globale Fakten-Wurzel des aktiven Profils als Vorgabe für JEDEN
         // Einstieg (Gateway, Web, Jobs, …), nicht nur den Chat: bringt der
         // Aufrufer keine mit, öffnet die Montage sie selbst (best-effort,
         // `warn!` bei Fehlschlag). Eingebettete Läufe lesen kein `~/.harw`.
-        let global_facts = global_facts.or_else(|| {
-            if spec.embedded.is_some() {
-                None
-            } else {
-                crate::memory_wiring::open_global_fact_store(&spec.home)
-            }
-        });
+        let global_facts = if personal_compose {
+            None
+        } else {
+            global_facts.or_else(|| {
+                if spec.embedded.is_some() {
+                    None
+                } else {
+                    crate::memory_wiring::open_global_fact_store(&spec.home)
+                }
+            })
+        };
 
         // Addendum F+G: Wächter-Schwellen, Rollen-Reasoning-Gewichtung und
         // Pitfall-Berater dieses Laufs — alle drei einmalig hier aufgelöst,
@@ -2147,7 +2225,14 @@ impl RuntimeAssemblyBuilder {
         } else {
             bound_root
         };
-        let unrestricted = if let Some(embedded) = spec.embedded.as_ref() {
+        let unrestricted = if personal_compose {
+            crate::sandbox::root_sandbox_with_permissions(
+                spec.entry,
+                &bound_root,
+                NetworkScope::empty(),
+                profile.permissions.clone(),
+            )?
+        } else if let Some(embedded) = spec.embedded.as_ref() {
             let rights = embedded.rights();
             let scope = if rights.network_open {
                 NetworkScope::from_hosts(rights.network_hosts.iter().cloned())
@@ -2180,12 +2265,16 @@ impl RuntimeAssemblyBuilder {
         // Global- und Projekt-Konfiguration, gegen die bereits gebundene
         // primäre Wurzel validiert; ungültige Einträge werden übersprungen,
         // nicht abgelehnt.
-        let extra_roots = seed_extra_roots(
-            &global_permissions,
-            &project_permissions,
-            &bound_root,
-            os_user_home().as_deref(),
-        );
+        let extra_roots = if personal_compose {
+            ExtraRootsCell::new()
+        } else {
+            seed_extra_roots(
+                &global_permissions,
+                &project_permissions,
+                &bound_root,
+                os_user_home().as_deref(),
+            )
+        };
         // `SandboxSpec` carries the canonical primary workspace only. The
         // session cell remains available to `/add-workdir` and the operation
         // surfaces, but is not a mutable authority side channel for a frozen
@@ -2242,7 +2331,16 @@ impl RuntimeAssemblyBuilder {
         // gehört sonst (Welle 3A) `EntryKind::CompiledAgent`, dessen
         // eingebetteter Wurzel-Agent typischerweise keine UIA ist und dessen
         // Rolle diese Funktion deshalb nicht abfragen darf.
-        let uia_ir = if agent_ir.is_some() {
+        let uia_ir = if let Some(selection) = personal_selection.as_ref() {
+            let definition = &selection.binding.definition;
+            let exact = config_agents.executable_agents.get(&definition.id).filter(|ir| {
+                ir.role() == AgentRoleId::UserInterface
+                    && ir.snapshot_id().to_string().parse::<ContentDigest>().ok() == Some(definition.digest)
+            });
+            Some(exact.cloned().ok_or_else(|| RuntimeError::Trust {
+                detail: "catalog UIA definition does not match the installed executable".to_owned(),
+            })?)
+        } else if agent_ir.is_some() {
             None
         } else if matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
             && let Some(embedded) = spec.embedded.as_deref()
@@ -2260,12 +2358,19 @@ impl RuntimeAssemblyBuilder {
         // Wurzel selbst weiter lesen konnte (Explore-Kinder schrieben daraufhin
         // Tool-Calls als Text). Enkel ⊆ Kind ⊆ Wurzel gilt so gegen die echte
         // Wurzel.
-        let activation = root_activation(agent_ir.as_ref());
+        let activation = if personal_compose {
+            SessionActivation::new(ToolProfile::Minimal)
+        } else {
+            root_activation(agent_ir.as_ref())
+        };
         // #22 Welle 1B: die Wurzel (explizit gewählter Agent, sonst die UIA)
         // bringt ihr Kontextprogramm mit wie jedes Kind — geprüft gegen die
         // Wurzeldecke mit derselben Regel wie die Kind-Admission.
-        let root_context_program =
-            root_context_program(agent_ir.as_ref().or(uia_ir.as_ref()), &ceiling)?;
+        let root_context_program = if personal_compose {
+            None
+        } else {
+            root_context_program(agent_ir.as_ref().or(uia_ir.as_ref()), &ceiling)?
+        };
         // Welle 8: Provider-/Modell-/Agenten-Reasoning-Effort-Vorgaben der
         // Wurzel-UIA, einmalig hier bestimmt (nicht in
         // [`Self::new_root_session`], das keinen Zugriff auf `uia_ir` selbst
@@ -2273,7 +2378,9 @@ impl RuntimeAssemblyBuilder {
         let root_uia_reasoning_effort_defaults =
             resolve_root_uia_reasoning_effort_defaults(&config, uia_ir.as_ref());
         // Welle 3: das Modell, dessen Fenster die Wurzel budgetiert.
-        let root_model_id = effective_root_model_id(&config, uia_ir.is_some());
+        let root_model_id = personal_selection.as_ref()
+            .map(|selection| selection.model.as_str().to_owned())
+            .or_else(|| effective_root_model_id(&config, uia_ir.is_some()));
 
         // 5. Ein Trace, ein Spawn-Kontext.
         let trace = new_root_trace(spec.entry).map_err(|error| RuntimeError::Spawner {
@@ -2367,7 +2474,7 @@ impl RuntimeAssemblyBuilder {
         // auflösbar ist — dann bleibt das Werkzeug ungeregistriert (kein
         // eigenes `identity.md`/`USER.md`/`Personality.md` ohne UIA-Wurzel).
         let mut uia_agent_dir_for_self_document: Option<PathBuf> = None;
-        if let Some(uia) = uia_ir.as_ref() {
+        if !personal_compose && let Some(uia) = uia_ir.as_ref() {
             let definition_id = uia.id().to_string();
             if let Some(agent_dir) = config_agents.agent_definition_dirs.get(&definition_id) {
                 uia_agent_dir_for_self_document = Some(agent_dir.clone());
@@ -2405,6 +2512,7 @@ impl RuntimeAssemblyBuilder {
         // `build_with_bundle` nimmt dieses in-Memory-Bündel bereits ohne
         // Änderung an `harw-catalog` entgegen.
         let skill_index = Arc::new(match spec.embedded.as_ref() {
+            None if personal_compose => harw_catalog::SkillIndex::build_with_bundle(&[], &[]),
             Some(embedded) => {
                 let bundle = embedded.skill_bundle();
                 let refs: Vec<(&str, &str)> = bundle
@@ -2419,15 +2527,15 @@ impl RuntimeAssemblyBuilder {
             Some(uia) => Some(uia.specialization().to_owned()),
             None => overrides.agent_name.clone(),
         };
-        overrides
-            .extra_context
-            .extend(crate::children::root_skill_fragments(
+        if !personal_compose {
+            overrides.extra_context.extend(crate::children::root_skill_fragments(
                 &config,
                 &trust_report.layers,
                 &skill_index,
                 uia_ir.as_ref().or(agent_ir.as_ref()),
                 legacy_skill_agent.as_deref(),
             )?);
+        }
         // Plan R9, Teil A: `skills.search`/`skills.load` an der Wurzel — nicht
         // für werkzeuglose Einstiege (`NoTools`) und nicht für den entfernten
         // Telegram-Chat (`WorkspaceEdit`, wie Workbench/Palace); eine
@@ -2575,7 +2683,7 @@ impl RuntimeAssemblyBuilder {
         // `shell.exec` (Klon desselben Shell-Providers), Kontrollwerkzeuge
         // für Orchestratoren. Andere Einstiege enden mit ihrem Prozess und
         // bekommen keine Jobs.
-        let (session_jobs, job_notifications, job_wiring) = if spec.entry == EntryKind::Tui {
+        let (session_jobs, job_notifications, job_wiring) = if !personal_compose && spec.entry == EntryKind::Tui {
             // `[jobs] max_running` — Höchstzahl laufender Jobs dieser Sitzung.
             // PL-97 E3: `[jobs] cgroup_root`/`trampoline` erreichen den Befehls-Port.
             let port_options = crate::job_wiring::host_port_options(&config.harness.jobs);
@@ -2650,7 +2758,7 @@ impl RuntimeAssemblyBuilder {
                         .map(|mcp| mcp.name.clone())
                         .collect(),
                 });
-        let assembled = if uia_ir.is_some() {
+        let assembled = if !personal_compose && uia_ir.is_some() {
             let default_model_id = config.harness.default_model.as_deref().unwrap_or_default();
             let ceiling = harw_registry_defaults::agent_definition_tools::DefinitionAuthorCeiling {
                 role: AgentRoleId::UserInterface,
@@ -2814,12 +2922,16 @@ impl RuntimeAssemblyBuilder {
         //     Vorgabe für interaktive TUI-Einstiege, sofern `[tools.plan]`
         //     nicht ausdrücklich abweicht (Plan Schritt 1, G-010/F-154,
         //     G-024/G-098).
-        let plan_services = resolve_plan_services(
-            spec.entry,
-            plan_services,
-            &config.harness.tools.plan,
-            &home_project,
-        )?;
+        let plan_services = if personal_compose {
+            None
+        } else {
+            resolve_plan_services(
+                spec.entry,
+                plan_services,
+                &config.harness.tools.plan,
+                &home_project,
+            )?
+        };
 
         // 8. Operationen nach der Fläche des Einstiegs.
         let operations = build_operations(profile.operations, plan_services.as_ref());
@@ -2849,13 +2961,22 @@ impl RuntimeAssemblyBuilder {
         // des 32k-Rückfalls für unbekannte echte Modelle
         // ([`session_model_limits`]).
         let offline_echo = matches!(&model_source, ModelSource::Echo(_));
+        let resolver = secret_resolver.as_deref().map(|r| r as &dyn SecretResolver);
         let (default_tree_model, root_load_registry, root_backends) =
-            crate::model::build_root_model_with_backends(
-                &spec,
-                &config,
-                model_source,
-                secret_resolver.as_deref().map(|r| r as &dyn SecretResolver),
-            )?;
+            if let Some(selection) = personal_selection.as_ref() {
+                crate::model::build_personal_model(
+                    &spec,
+                    &config,
+                    model_source,
+                    &selection.provider,
+                    &selection.model,
+                    resolver,
+                )?
+            } else {
+                crate::model::build_root_model_with_backends(
+                    &spec, &config, model_source, resolver,
+                )?
+            };
         // Live-Modellwechsel: generische Auswahl und Rollenwahl für neu
         // gestartete Kinder, Neubau eines beim Start nicht baubaren
         // Provider-Clients (siehe `crate::live_model`).
@@ -2877,14 +2998,17 @@ impl RuntimeAssemblyBuilder {
         // UIA-Client gebaut hat (leer, solange die UIA denselben
         // `default_tree_model` weiterverwendet — siehe
         // [`crate::model::build_uia_model_with_registry_and_resolver`]).
-        let (model, uia_worker_model, uia_load_registry) = split_root_and_uia_worker_models(
-            &spec,
-            &config,
-            source_is_configured,
-            &default_tree_model,
-            uia_ir.as_ref(),
-            secret_resolver.as_deref().map(|r| r as &dyn SecretResolver),
-        )?;
+        let (model, uia_worker_model, uia_load_registry) = if personal_compose {
+            (
+                Arc::clone(&default_tree_model),
+                Arc::clone(&default_tree_model),
+                ProviderLoadRegistry::new(),
+            )
+        } else {
+            split_root_and_uia_worker_models(
+                &spec, &config, source_is_configured, &default_tree_model, uia_ir.as_ref(), resolver,
+            )?
+        };
         // Runde 5, Teil E: Klassifizierer-Modell (Rolle `auto-classifier`,
         // Vorgabe: schnelles Modell des aktiven Providers) an den Auto-Modus.
         // Nur bei konfiguriertem Provider: ein eingespieltes Modell (Echo,
@@ -3134,7 +3258,7 @@ impl RuntimeAssemblyBuilder {
             lifecycle_hooks: Vec::new(),
             network_scope: NetworkScope::empty(),
         };
-        {
+        if !personal_compose {
             let inputs = AssemblyInputs {
                 spec: &spec,
                 profile: &profile,
@@ -3256,7 +3380,7 @@ impl RuntimeAssemblyBuilder {
         //      dort sauber „nicht verfügbar“. Ohne `KnowledgeStore` gibt es
         //      nichts zu träumen.
         let services = match (
-            matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot),
+            !personal_compose && matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot),
             services.knowledge_store().cloned(),
         ) {
             (true, Some(knowledge)) => {
@@ -3891,13 +4015,9 @@ impl RuntimeAssemblyBuilder {
         };
         let tools = registered_tool_names(&registry);
 
-        let configured_uia = if spec.embedded.is_none() {
-            uia_ir.as_ref().map(|ir| (ir.id().as_string(), ir.snapshot_id()))
-        } else {
-            None
-        };
         Ok(RuntimeAssembly {
             spec,
+            personal_selection,
             embedded_transport,
             profile,
             active_profile_dir,
@@ -3919,7 +4039,6 @@ impl RuntimeAssemblyBuilder {
             extra_roots,
             approval_timeout,
             agent_ir,
-            configured_uia,
             root_context_program,
             skill_injection,
             activation,
@@ -7267,6 +7386,7 @@ fn delegation_target_info(
 /// unveränderlich.
 pub struct RuntimeAssembly {
     spec: RuntimeSpec,
+    personal_selection: Option<PersonalAssemblySelection>,
     embedded_transport: Option<crate::deployment::TransportProfile>,
     profile: EntryProfile,
     active_profile_dir: Option<PathBuf>,
@@ -7299,7 +7419,6 @@ pub struct RuntimeAssembly {
     /// Effektives Freigabe-Timeout (Projekt > Global > Vorgabe), für die TUI.
     approval_timeout: Duration,
     agent_ir: Option<ExecutableAgentIr>,
-    configured_uia: Option<(String, harw_agent_dsl::executable::SnapshotId)>,
     /// #22 Welle 1B: das Kontextprogramm der Wurzel (explizit gewählter
     /// Agent, sonst UIA), bereits gegen die Wurzeldecke geprüft; `None` ohne
     /// deklariertes Programm.
@@ -7444,6 +7563,7 @@ impl RuntimeAssembly {
     pub fn builder(spec: RuntimeSpec) -> RuntimeAssemblyBuilder {
         RuntimeAssemblyBuilder {
             spec,
+            personal_selection: None,
             deployment_profile: None,
             embedded_transport: None,
             model: None,
@@ -7715,6 +7835,12 @@ impl RuntimeAssembly {
         active_provider: Option<&str>,
         active_model: Option<&str>,
     ) -> (Option<String>, Option<String>) {
+        if let Some(selection) = self.personal_selection.as_ref() {
+            return (
+                Some(selection.provider.as_str().to_owned()),
+                Some(selection.model.as_str().to_owned()),
+            );
+        }
         let model = active_model
             .map(str::to_owned)
             .or_else(|| self.root_model_id.clone());
@@ -7738,7 +7864,10 @@ impl RuntimeAssembly {
 
     /// Provider des effektiven Wurzelmodells des Starts.
     fn root_provider_id(&self) -> Option<String> {
-        effective_root_provider_id(&self.config, self.root_is_uia())
+        self.personal_selection
+            .as_ref()
+            .map(|selection| selection.provider.as_str().to_owned())
+            .or_else(|| effective_root_provider_id(&self.config, self.root_is_uia()))
     }
 
     /// Der Vertrauensbericht der Konfigurationsschichten.
@@ -8089,6 +8218,11 @@ impl RuntimeAssembly {
         turn_events: UnboundedSender<TurnEvent>,
         responder: Option<Arc<dyn ApprovalHandler>>,
     ) -> RuntimeResult<RootSession> {
+        if self.personal_selection.is_some() {
+            return Err(RuntimeError::Trust {
+                detail: "personal root assembly is reserved for its canonical composer".to_owned(),
+            });
+        }
         self.check_embedded_transport()?;
         if id != self.root_session_id {
             return Err(RuntimeError::Spawner {
@@ -9840,13 +9974,10 @@ mod tests {
         }
 
         let fixture = build_fixture_with_default_provider_effort("low")?;
-        let (events, _) = tokio::sync::mpsc::unbounded_channel();
-        let assembly = fixture_builder(EntryKind::Tui, &fixture)
-            .session_events(events)
-            .build()?;
-        let (definition_id, snapshot) = assembly
-            .configured_uia
-            .as_ref()
+        let builder = fixture_builder(EntryKind::Tui, &fixture);
+        let (_, definitions, _) = load_config_with_agents(&builder.spec)?;
+        let definition_id = "harwness.agent.fixture-uia@1";
+        let snapshot = definitions.executable_agents.get(definition_id)
             .ok_or(TestError::Missing("configured UIA definition"))?;
         let node = NodeId::try_from_str("fixture-node").map_err(ctx("fixture node"))?;
         let binding = PersonalUiaBinding {
@@ -9867,14 +9998,34 @@ mod tests {
                     epoch: NonZeroU64::MIN,
                 },
             },
-            canonical_session: assembly.root_session_id().clone(),
+            canonical_session: SessionId::new(),
             definition: DefinitionRef {
-                id: definition_id.clone(),
+                id: definition_id.to_owned(),
                 revision: NonZeroU64::MIN,
-                digest: snapshot.to_string().parse::<ContentDigest>().map_err(ctx("fixture digest"))?,
+                digest: snapshot.snapshot_id().to_string().parse::<ContentDigest>()
+                    .map_err(ctx("fixture digest"))?,
             },
             config_revision: NonZeroU64::MIN,
         };
+        let provider = ProviderId::from("fixture-provider");
+        let model = ModelId::from("fixture-model");
+        let assembly = builder
+            .model(ModelSource::Override(Arc::new(harw_core::PinnedModelProvider::new(
+                Arc::new(harw_core::EchoModelProvider::new("fixture reply")),
+                Some(provider.clone()),
+                Some(model.clone()),
+            ))))
+            .personal_compose(binding.clone(), provider, model)
+            .build()?;
+        assert_eq!(assembly.profile().operations, OperationSurface::None);
+        assert!(assembly.sandbox().permissions().iter().next().is_none());
+        assert!(assembly.spawner().is_none());
+        let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(matches!(
+            assembly.new_root_session(assembly.root_session_id().clone(), events, turn_events, None),
+            Err(RuntimeError::Trust { .. })
+        ));
         let canonical = Arc::new(harw_core::InMemoryStateStore::new());
         let first_device = TestAuthority {
             available: AtomicBool::new(false),

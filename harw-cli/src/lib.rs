@@ -118,6 +118,8 @@ mod uia_cmd;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_grant;
 #[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_model;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_provision;
 mod update_cmd;
 mod verify_sandbox;
@@ -1347,9 +1349,20 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 personal_uia_provision::run(&global, &definition_id, &owner_device, confirm.as_deref())
             }
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            cli::UiaAction::GrantPersonal { device, expires_at, confirm } => {
-                personal_uia_grant::grant(&global, &device, &expires_at, confirm.as_deref())
-            }
+            cli::UiaAction::GrantPersonal {
+                device,
+                expires_at,
+                read_conversation,
+                send_messages,
+                confirm,
+            } => personal_uia_grant::grant(
+                &global,
+                &device,
+                &expires_at,
+                read_conversation,
+                send_messages,
+                confirm.as_deref(),
+            ),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::RevokePersonal { device, confirm } => {
                 personal_uia_grant::revoke(&global, &device, confirm.as_deref())
@@ -1358,6 +1371,19 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             cli::UiaAction::ExportPersonalReference { device } => {
                 personal_uia_grant::export_reference(&global, &device)
             }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::ConfigurePersonalModel {
+                device,
+                provider_id,
+                model_id,
+                confirm,
+            } => personal_uia_model::run(
+                &global,
+                &device,
+                &provider_id,
+                &model_id,
+                confirm.as_deref(),
+            ),
             cli::UiaAction::New => {
                 legacy_hint("uia new", "agent uia-new");
                 agent_cmd::run(&global, AgentAction::UiaNew)

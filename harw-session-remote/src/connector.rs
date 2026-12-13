@@ -51,8 +51,8 @@ use crate::{ConnectOptions, ConnectionProfile, NodeEndpoint, RemoteConnection};
 use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
 #[cfg(feature = "onion-files")]
 use crate::{
-    AssistantHistoryConnection, AssistantPresentationConnection, assistant_history,
-    assistant_presentation,
+    AssistantConversationConnection, AssistantHistoryConnection, AssistantPresentationConnection,
+    assistant_conversation, assistant_history, assistant_presentation,
 };
 
 /// Cancellation of an individual connect attempt. Clones cancel each other.
@@ -490,6 +490,19 @@ impl OnionConnector {
         self.connect_assistant(profile, assistant_history::connect_options(), cancellation)
             .await
             .map(AssistantHistoryConnection::new)
+    }
+
+    /// Explicitly require the history and submit grant on a selected Client
+    /// Onion. Read-only negotiation is refused for this opener.
+    pub async fn connect_assistant_conversation(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantConversationConnection, ConnectFailure> {
+        self.connect_assistant(profile, assistant_conversation::connect_options(), cancellation)
+            .await
+            .map(AssistantHistoryConnection::new)
+            .map(AssistantConversationConnection::new)
     }
 
     async fn connect_assistant(
@@ -1115,6 +1128,27 @@ pub async fn connect_assistant_history_over(
         stream, target, local, verifier, assistant_history::connect_options(),
         transport, cancellation, lifetime,
     ).await.map(AssistantHistoryConnection::new)
+}
+
+/// Authenticate a sealed dial from the selected platform owner and require
+/// the exact Assistant history and submit negotiation.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_conversation_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantConversationConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream, target, local, verifier, assistant_conversation::connect_options(),
+        transport, cancellation, lifetime,
+    )
+    .await
+    .map(AssistantHistoryConnection::new)
+    .map(AssistantConversationConnection::new)
 }
 
 #[cfg(feature = "onion-files")]

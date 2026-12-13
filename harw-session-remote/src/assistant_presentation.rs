@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use harw_protocol::PortError;
 use harw_protocol::channel::{
-    ASSISTANT_PRESENTATION_FEATURE, AssistantPresentationRequest,
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+    AssistantPresentationRequest,
     MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
 use harw_protocol::methods::METHOD_ASSISTANT_PRESENTATION;
@@ -98,26 +99,49 @@ impl AssistantPresentationConnection {
         Q: Serialize,
         R: DeserializeOwned,
     {
+        self.call_assistant_with_timeout(expected, method, query, READ_TIMEOUT, cancellation).await
+    }
+
+    pub(crate) async fn call_assistant_with_timeout<Q, R>(
+        &self,
+        expected: &AssistantInstanceRef,
+        method: &'static str,
+        query: &Q,
+        timeout: Duration,
+        cancellation: &ConnectCancellation,
+    ) -> Result<R, PortError>
+    where
+        Q: Serialize,
+        R: DeserializeOwned,
+    {
+        self.require_target(expected)?;
+        let call = self.connection.call(method, query, Effect::None);
+        let response = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(PortError::Transport("Assistant request cancelled".into())),
+            result = tokio::time::timeout(timeout, call) => {
+                result.map_err(|_| PortError::Transport("Assistant request timed out".into()))?
+            }
+        };
+        self.require_live()?;
+        if cancellation.is_cancelled() {
+            return Err(PortError::Transport("Assistant request cancelled".into()));
+        }
+        response
+    }
+
+    pub(crate) fn require_target(&self, expected: &AssistantInstanceRef) -> Result<(), PortError> {
         require_target(
             expected,
             &self.node,
             self.key_fingerprint,
             self.connection.hello_ack().host_epoch,
         )?;
-        self.require_live()?;
-        let read = self.connection.call(method, query, Effect::None);
-        let response = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return Err(PortError::Transport("Assistant read cancelled".into())),
-            result = tokio::time::timeout(READ_TIMEOUT, read) => {
-                result.map_err(|_| PortError::Transport("Assistant read timed out".into()))?
-            }
-        };
-        self.require_live()?;
-        if cancellation.is_cancelled() {
-            return Err(PortError::Transport("Assistant read cancelled".into()));
-        }
-        response
+        self.require_live()
+    }
+
+    pub(crate) fn retire(&self) {
+        self.connection.abort_transport();
     }
 
     pub(crate) fn require_live(&self) -> Result<(), PortError> {
@@ -157,7 +181,7 @@ impl AssistantPresentationConnection {
 
 impl Drop for AssistantPresentationConnection {
     fn drop(&mut self) {
-        self.connection.abort_transport();
+        self.retire();
     }
 }
 
@@ -185,9 +209,18 @@ pub(crate) fn read_connect_options(
 }
 
 pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
+    let required = match offered.features.as_slice() {
+        [feature] if feature == ASSISTANT_PRESENTATION_FEATURE || feature == ASSISTANT_HISTORY_FEATURE => {
+            ClientCaps::OBSERVE
+        }
+        [history, submit] if history == ASSISTANT_HISTORY_FEATURE && submit == ASSISTANT_SUBMIT_FEATURE => {
+            crate::assistant_conversation::SUBMIT_CAPS
+        }
+        _ => return false,
+    };
     ack.host_epoch != 0
-        && ack.granted == ClientCaps::OBSERVE
-        && ack.features.len() == 1
+        && offered.requested_caps == Some(required)
+        && ack.granted == required
         && ack.features == offered.features
 }
 

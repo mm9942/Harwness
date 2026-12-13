@@ -10,16 +10,16 @@ use harw_protocol::{
     items::{ContentPart, TurnItem},
     uia::{AssistantCapability, AssistantInstanceId, AssistantInstanceRef},
 };
-use harw_session_store::{RecordKind, SessionStoreError, TranscriptRecord};
+use harw_session_store::{RecordKind, SessionStoreError, TranscriptReader, TranscriptRecord};
 use harw_types::{ItemId, SessionId};
 use jiff::Timestamp;
 
 use super::super::{AssistantAdmission, HostConnection, unavailable};
-use super::WriterMount;
+use super::{AssistantSubmitHorizon, WriterMount};
 use crate::{HostError, membership::VerifiedUserMembership, uia_catalog::PersonalUiaRecord};
 
 pub const MAX_ASSISTANT_HISTORY_MESSAGES: u16 = 32;
-const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 
 static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -67,12 +67,16 @@ pub struct AssistantHistoryPage {
     pub messages: Vec<AssistantHistoryMessage>,
     /// Continue backwards under the same authorization and history horizon.
     pub next: Option<AssistantHistoryCursor>,
-    delivery: HistoryDelivery,
+    delivery: AssistantSubmitHorizon,
 }
 
-struct HistoryDelivery {
-    admission: AssistantAdmission,
-    binding: PersonalUiaRecord,
+impl AssistantHistoryPage {
+    /// Sealed read horizon for trusted submit composition. A transport
+    /// should expose only its own bounded opaque token for this value.
+    #[must_use]
+    pub fn submit_horizon(&self) -> AssistantSubmitHorizon {
+        self.delivery.clone()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,8 +93,8 @@ pub struct AssistantHistoryMessage {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct HistoryHorizon {
-    head: u64,
+pub(super) struct HistoryHorizon {
+    pub(super) head: u64,
     digest: [u8; 32],
 }
 
@@ -159,7 +163,11 @@ impl HostConnection {
             config_revision: binding.config_revision,
             messages: projection.messages,
             next,
-            delivery: HistoryDelivery { admission, binding },
+            delivery: AssistantSubmitHorizon {
+                admission,
+                binding,
+                horizon: projection.horizon,
+            },
         };
         self.revalidate_persistent_uia_history(&page).await?;
         Ok(page)
@@ -171,7 +179,7 @@ impl HostConnection {
         &self,
         page: &AssistantHistoryPage,
     ) -> Result<(), HostError> {
-        let HistoryDelivery { admission, binding } = &page.delivery;
+        let AssistantSubmitHorizon { admission, binding, .. } = &page.delivery;
         if page.instance != admission.instance || page.config_revision != binding.config_revision {
             return Err(HostError::Revoked);
         }
@@ -236,10 +244,18 @@ async fn scan_page(
     .map_err(|_| history_unavailable())?
 }
 
-fn reader_permit() -> Result<tokio::sync::SemaphorePermit<'static>, HostError> {
+pub(super) fn reader_permit() -> Result<tokio::sync::SemaphorePermit<'static>, HostError> {
     READERS
         .try_acquire()
         .map_err(|_| HostError::Busy("personal UIA history busy".into()))
+}
+
+pub(super) fn verify_horizon(
+    session: &SessionId,
+    snapshot: &mut Option<TranscriptReader>,
+    horizon: HistoryHorizon,
+) -> Result<(), HostError> {
+    project(session, snapshot.as_mut().into_iter().flatten(), Some((horizon, 0)), 1).map(|_| ())
 }
 
 fn project(

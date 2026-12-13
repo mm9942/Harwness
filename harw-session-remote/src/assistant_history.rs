@@ -8,7 +8,7 @@ use harw_protocol::channel::ASSISTANT_HISTORY_FEATURE;
 use harw_protocol::methods::METHOD_ASSISTANT_HISTORY;
 use harw_protocol::uia::{
     AssistantHistoryPage as WireHistoryPage, AssistantHistoryRequest, AssistantHistoryToken,
-    AssistantInstanceRef, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES,
+    AssistantInstanceRef, AssistantSubmitProof, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES,
 };
 
 use crate::{
@@ -50,6 +50,10 @@ impl AssistantHistoryConnection {
         self.channel.coordinator_epoch()
     }
 
+    pub(crate) fn channel(&self) -> &AssistantPresentationConnection {
+        &self.channel
+    }
+
     /// Read the newest page or continue backwards on the same connection.
     /// The coordinator resolves the visible conversation from its current grant.
     pub async fn history(
@@ -60,6 +64,23 @@ impl AssistantHistoryConnection {
         limit: NonZeroU16,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantHistoryPage, PortError> {
+        let (page, proof) = self.history_with_submit_proof(
+            expected, config_revision, before, limit, cancellation,
+        ).await?;
+        if proof.is_some() {
+            return Err(PortError::Protocol("submit proof on read-only Assistant history".into()));
+        }
+        Ok(page)
+    }
+
+    pub(crate) async fn history_with_submit_proof(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+        cancellation: &ConnectCancellation,
+    ) -> Result<(AssistantHistoryPage, Option<AssistantSubmitProof>), PortError> {
         if before.is_some_and(|cursor| {
             !Arc::ptr_eq(&self.visit, &cursor.visit)
                 || &cursor.instance != expected
@@ -85,15 +106,21 @@ impl AssistantHistoryConnection {
         if cancellation.is_cancelled() {
             return Err(PortError::Transport("Assistant history cancelled".into()));
         }
-        Ok(AssistantHistoryPage {
-            messages: page.messages,
-            next: page.next.map(|token| AssistantHistoryCursor {
-                visit: Arc::clone(&self.visit),
-                instance: expected.clone(),
-                config_revision,
-                token,
-            }),
-        })
+        if before.is_some() && page.submit_proof.is_some() {
+            return Err(PortError::Protocol("submit proof on older Assistant history".into()));
+        }
+        Ok((
+            AssistantHistoryPage {
+                messages: page.messages,
+                next: page.next.map(|token| AssistantHistoryCursor {
+                    visit: Arc::clone(&self.visit),
+                    instance: expected.clone(),
+                    config_revision,
+                    token,
+                }),
+            },
+            page.submit_proof,
+        ))
     }
 }
 
@@ -213,6 +240,7 @@ mod tests {
                         truncated: false,
                     }],
                     next: prior.is_none().then_some(token),
+                    submit_proof: None,
                 };
                 let reply = ok_response(request.id, serde_json::to_value(page).map_err(|_| "page")?);
                 server.send(encode_response(&reply).map_err(|_| "response")?)

@@ -76,7 +76,7 @@ pub use host::{
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
     AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
-    AssistantHistoryRole, MAX_ASSISTANT_HISTORY_MESSAGES,
+    AssistantHistoryRole, AssistantSubmitHorizon, MAX_ASSISTANT_HISTORY_MESSAGES,
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, HostConfig, HostConnection,
     OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin, SessionHost,
     FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner,

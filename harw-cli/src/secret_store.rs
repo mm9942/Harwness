@@ -115,6 +115,31 @@ pub fn open_configured_secret_resolver(
         return Ok(None);
     }
 
+    open_sealed_resolver(home, config).map(Some)
+}
+
+/// Open the credential store only if the selected backend's direct credential
+/// uses it. Personal UIA admission does not consult the fallback pool.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(super) fn open_personal_uia_secret_resolver(
+    home: &Path,
+    config: &ResolvedConfig,
+    provider_id: &harw_types::ProviderId,
+) -> Result<Option<ConfiguredSecretResolver>, String> {
+    let provider = config.providers.get(provider_id.as_str())
+        .filter(|provider| provider.enabled)
+        .ok_or("Der ausgewählte UIA-Provider ist nicht verfügbar.")?;
+    if matches!(provider.auth, Some(SecretRef::Secrets(_))) {
+        open_sealed_resolver(home, config).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn open_sealed_resolver(
+    home: &Path,
+    config: &ResolvedConfig,
+) -> Result<ConfiguredSecretResolver, String> {
     let store = match select_secret_sealing(config)? {
         SecretSealing::LocalV2 => {
             let kek = config.auth.kek.as_ref().ok_or_else(|| {
@@ -125,7 +150,7 @@ pub fn open_configured_secret_resolver(
         SecretSealing::AuthHubV3 => open_hub_reader_store(home, config)?,
     };
 
-    Ok(Some(ConfiguredSecretResolver::new(store)))
+    Ok(ConfiguredSecretResolver::new(store))
 }
 
 /// Opens the sealed store with the local KEK `kek` (V1/V2 records).

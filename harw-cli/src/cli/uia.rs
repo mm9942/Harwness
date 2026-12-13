@@ -28,6 +28,12 @@ pub enum UiaAction {
         /// Ende der Freigabe als RFC-3339-Zeitstempel.
         #[arg(long)]
         expires_at: String,
+        /// Schließt den lesenden Zugriff auf den Gesprächsverlauf ein.
+        #[arg(long)]
+        read_conversation: bool,
+        /// Erlaubt Nachrichten über die bestätigte Modellroute.
+        #[arg(long, requires = "read_conversation")]
+        send_messages: bool,
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -45,6 +51,18 @@ pub enum UiaAction {
         #[arg(long)]
         device: String,
     },
+    /// Prüft oder speichert die Modellroute für die provisionierte Personal UIA.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    ConfigurePersonalModel {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        provider_id: String,
+        #[arg(long)]
+        model_id: String,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Richtet interaktiv eine neue UIA ein (Name, Persönlichkeit,
     /// Nutzerkontext), zeigt eine Vorschau, fragt Bestätigung ab und
     /// aktiviert die neue UIA anschließend als
@@ -60,8 +78,37 @@ impl UiaAction {
             Self::ProvisionPersonal { .. }
             | Self::GrantPersonal { .. }
             | Self::RevokePersonal { .. }
-            | Self::ExportPersonalReference { .. } => true,
+            | Self::ExportPersonalReference { .. }
+            | Self::ConfigurePersonalModel { .. } => true,
             Self::New => false,
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "onion"))]
+mod tests {
+    use clap::Parser;
+
+    use crate::{
+        cli::Cli,
+        test_support::{TestResult, ctx},
+    };
+
+    #[test]
+    fn personal_uia_send_requires_an_explicit_read_grant() -> TestResult {
+        let args = [
+            "harw",
+            "uia",
+            "grant-personal",
+            "--device",
+            "test-device",
+            "--expires-at",
+            "2027-01-01T10:00:00Z",
+            "--send-messages",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        Cli::try_parse_from(args.into_iter().chain(["--read-conversation"]))
+            .map_err(ctx("explicit read and send grant"))?;
+        Ok(())
     }
 }

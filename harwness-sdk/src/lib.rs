@@ -51,6 +51,8 @@
 mod adapter;
 mod approval;
 #[cfg(feature = "onion")]
+mod assistant_conversation;
+#[cfg(feature = "onion")]
 mod assistant_history;
 #[cfg(feature = "onion")]
 mod assistant_presentation;
@@ -112,6 +114,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub use approval::{
     AUTO_DENY_REASON, ApprovalHandler, ApprovalPolicy, ApprovalRequest, AutoDeny, Decision,
     FnApproval, approval_fn,
+};
+#[cfg(feature = "onion")]
+pub use assistant_conversation::{
+    AssistantConversation, AssistantConversationPage, AssistantSubmissionError, AssistantSubmitOutcome,
+    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 #[cfg(feature = "onion")]
 pub use assistant_history::{

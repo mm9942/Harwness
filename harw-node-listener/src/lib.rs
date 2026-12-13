@@ -18,6 +18,12 @@
 
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
 mod assistant;
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+mod assistant_submission;
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+mod persistent_uia_send;
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+pub use assistant_submission::PersonalUiaSubmitPort;
 
 #[cfg(feature = "read-only-workspace-tools")]
 mod agent_tool_intake;
@@ -132,6 +138,8 @@ pub struct UpgradeHandler {
     mapper: Arc<dyn IdentityMapper>,
     limits: WsLimits,
     live: LiveConnections,
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    personal_uia_submit: OnceLock<Arc<dyn PersonalUiaSubmitPort>>,
 }
 
 /// Removes a connection from the live table when dropped: after the session
@@ -385,6 +393,8 @@ impl UpgradeHandler {
             mapper,
             limits,
             live: LiveConnections::new(),
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            personal_uia_submit: OnceLock::new(),
         }
     }
 
@@ -530,12 +540,38 @@ impl UpgradeHandler {
             port.bind_transport_admission(Arc::new(move || scope.current()));
         }
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        let mut assistant_submit = None;
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
         if let Some(ingress) = files_ingress {
             if channel == ClientChannel::Assistant
                 && (!self.host.persistent_uia_presentation_available()
                     || !port.bind_persistent_uia_client(&ingress))
             {
                 return status(StatusCode::NOT_FOUND, "");
+            }
+            if channel == ClientChannel::Assistant
+                && self.host.persistent_uia_history_available()
+                && port.identity().caps.steer
+                && let Some(submit) = self.personal_uia_submit.get()
+                && let Some(scope) = scope.as_ref()
+                && self.mapper.with_human_policy(&mut || {
+                    if self.mapper.personal_uia_submit_identity_current(port.identity()) {
+                        Ok(())
+                    } else {
+                        Err(harw_protocol::PortError::Revoked)
+                    }
+                }).is_ok()
+                && let Some((gate, carrier)) = persistent_uia_send::gate(
+                    &ingress,
+                    port.identity().clone(),
+                    self.mapper.clone(),
+                    scope.clone(),
+                    closed.clone(),
+                    |mapper, identity| mapper.personal_uia_submit_identity_current(identity),
+                )
+                && port.bind_persistent_uia_send_gate(gate).is_ok()
+            {
+                assistant_submit = Some(assistant_submission::Mount { port: submit.clone(), carrier });
             }
             if channel == ClientChannel::Session {
                 #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
@@ -610,6 +646,12 @@ impl UpgradeHandler {
         }
         let limits = if channel == ClientChannel::Assistant {
             let ceiling = MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            let ceiling = if assistant_submit.is_some() {
+                harw_protocol::uia::MAX_ASSISTANT_SUBMIT_MESSAGE_BYTES
+            } else {
+                ceiling
+            };
             WsLimits {
                 max_message_bytes: self.limits.max_message_bytes.min(ceiling),
                 max_frame_bytes: self.limits.max_frame_bytes.min(ceiling),
@@ -651,10 +693,15 @@ impl UpgradeHandler {
                 };
                 #[cfg(all(target_os = "linux", feature = "onion-files"))]
                 let ports = if let Some(host) = assistant_host {
-                    Ports::assistant_only(
-                        port.clone(),
-                        Arc::new(assistant::Reader::new(port.clone(), host)),
-                    )
+                    let slot = assistant_submit.as_ref().map(|mount| mount.carrier.clone());
+                    let reader = Arc::new(assistant::Reader::new(port.clone(), host, assistant_submit));
+                    if let Some(slot) = slot {
+                        Ports::assistant_with_submission(port.clone(), reader, move |gate| {
+                            let _ = slot.set(gate);
+                        })
+                    } else {
+                        Ports::assistant_only(port.clone(), reader)
+                    }
                 } else {
                     ports
                 };
@@ -1075,6 +1122,15 @@ impl NodeListener {
             admission: Arc::new(OnceLock::new()),
             handler: Arc::new(UpgradeHandler::new(host, mapper, limits)),
         }
+    }
+
+    /// Opt in locally to submission on the exact authenticated Assistant
+    /// carrier. A disabled or missing ordered gate leaves both reads usable.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    #[must_use]
+    pub fn with_personal_uia_submit(self, port: Arc<dyn PersonalUiaSubmitPort>) -> Self {
+        let _ = self.handler.personal_uia_submit.set(port);
+        self
     }
 
     /// Mount the operator command service for the node identity proved by this listener.
