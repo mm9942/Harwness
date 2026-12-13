@@ -488,7 +488,7 @@ impl ProviderStore {
         let stored = toml::from_str::<ProviderToml>(&rendered)
             .map_err(|_| internal("the rendered provider route is invalid"))?;
         write_private_atomic(&path, rendered.as_bytes())?;
-        self.ensure_model_files(&route_id, &stored, None);
+        let _ = self.ensure_model_files(&route_id, &stored, None);
         Ok(())
     }
 
@@ -545,8 +545,7 @@ impl ProviderStore {
         }
         let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let provider = self.load_route(&route_id)?.ok_or_else(unknown_route)?;
-        self.ensure_model_files(&route_id, &provider, Some(tokens));
-        Ok(())
+        self.ensure_model_files(&route_id, &provider, Some(tokens))
     }
 
     /// Removes the route file and its secret, and deselects it when active.
@@ -809,7 +808,7 @@ impl ProviderStore {
             // reported as a failed update and invite a duplicate write.
             let _ = self.secrets.remove(previous);
         }
-        self.ensure_model_files(&prepared.id, &prepared.provider, None);
+        let _ = self.ensure_model_files(&prepared.id, &prepared.provider, None);
         Ok(())
     }
 }
@@ -1354,6 +1353,49 @@ fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
     ));
 }
 
+/// Replace only the value of the top-level setting. Aliases, transport
+/// options, nested tables and comments in imported profiles stay intact.
+fn edit_model_context(
+    mut source: String,
+    route_id: &str,
+    model: &str,
+    window: u64,
+) -> Result<String, MobileError> {
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        id: String,
+        provider: String,
+        context_window: Option<toml::Spanned<i64>>,
+    }
+
+    let existing: Identity =
+        toml::from_str(&source).map_err(|_| internal("the model file is invalid"))?;
+    if existing.id != model || existing.provider != route_id {
+        return Err(internal("the model file belongs to a different model"));
+    }
+    if let Some(value) = existing.context_window {
+        let span = value.span();
+        if source.get(span.clone()).is_none() {
+            return Err(internal("the model context window cannot be edited"));
+        }
+        source.replace_range(span, &window.to_string());
+    } else {
+        // Appending at EOF could accidentally write into a nested table.
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let start = if source.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            0
+        };
+        source.insert_str(start, &format!("context_window = {window}{newline}"));
+    }
+    Ok(source)
+}
+
 impl ProviderStore {
     fn model_file(&self, route_id: &str, model: &str) -> std::path::PathBuf {
         let safe: String = format!("{route_id}--{model}")
@@ -1365,15 +1407,35 @@ impl ProviderStore {
 
     /// Writes missing model files with their known context window (128k
     /// fallback). Existing windows change only when explicitly overridden.
-    fn ensure_model_files(&self, route_id: &str, provider: &ProviderToml, force: Option<u64>) {
-        let dir = self.home.home().join("models");
-        if crate::home::create_private_dir(&dir).is_err() {
-            return;
-        }
+    fn ensure_model_files(
+        &self,
+        route_id: &str,
+        provider: &ProviderToml,
+        force: Option<u64>,
+    ) -> Result<(), MobileError> {
+        crate::home::create_private_dir(&self.home.home().join("models"))?;
+        let mut prepared = std::collections::BTreeMap::new();
         for model in &provider.models {
             let path = self.model_file(route_id, model);
-            if force.is_none() && path.exists() {
+            // Different model IDs can have identical file names after escaping.
+            // Preflight every edit before replacing even the first model file.
+            if prepared.contains_key(&path) {
+                if force.is_some() {
+                    return Err(internal("model file names overlap"));
+                }
                 continue;
+            }
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ if force.is_none() => continue,
+                Ok(meta) if meta.is_file() && meta.len() <= MAX_ROUTE_FILE_BYTES => {
+                    let source = std::fs::read_to_string(&path)
+                        .map_err(|_| internal("could not read the model file"))?;
+                    let tokens = force.ok_or_else(|| internal("missing model context window"))?;
+                    prepared.insert(path, edit_model_context(source, route_id, model, tokens)?);
+                    continue;
+                }
+                _ => return Err(internal("the model file is not accessible")),
             }
             let window = force.unwrap_or_else(|| {
                 #[cfg(feature = "local-host")]
@@ -1403,10 +1465,18 @@ impl ProviderStore {
                     toml::Value::String("image".into()),
                 ]));
             }
-            if let Ok(rendered) = toml::to_string(&table) {
-                let _ = write_private_atomic(&path, rendered.as_bytes());
+            let rendered =
+                toml::to_string(&table).map_err(|_| internal("could not render the model file"))?;
+            prepared.insert(path, rendered);
+        }
+        for (path, text) in prepared {
+            let saved = write_private_atomic(&path, text.as_bytes());
+            // Seeding missing model files after a route save is best effort.
+            if force.is_some() {
+                saved?;
             }
         }
+        Ok(())
     }
 }
 
@@ -1437,6 +1507,67 @@ mod tests {
         let files = dir.path().to_str().ok_or("non-utf8 temp path")?.to_owned();
         let store = ProviderStore::new(files, keystore.clone())?;
         Ok((dir, keystore, store))
+    }
+
+    #[test]
+    fn changing_the_window_preserves_imported_chat_settings() -> TestResult {
+        let (_dir, _keystore, store) = store()?;
+        let model = "grok-4.6";
+        store.import_route(
+            route(
+                "xai",
+                ProviderKind::OpenAiCompatible,
+                "https://api.x.ai/v1",
+                model,
+            ),
+            Vec::new(),
+        )?;
+        store.set_route_models("xai".into(), vec![model.into()])?;
+        let path = store.model_file("xai", model);
+        let source = r#"
+id = "grok-4.6"
+provider = "xai"
+context_window = 32_768 # local override
+max_tokens = 128
+aliases = ["private-grok"]
+stream = false
+[rate_limit]
+requests_per_minute = 3
+"#;
+        std::fs::write(&path, source)?;
+        store.set_route_context_window("xai".into(), 128_000)?;
+        let mut expected: toml::Table = toml::from_str(source)?;
+        expected.insert("context_window".into(), toml::Value::Integer(128_000));
+        let actual: toml::Table = toml::from_str(&std::fs::read_to_string(&path)?)?;
+        assert_eq!(actual, expected);
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            source.replace("32_768", "128000")
+        );
+        let missing = source.replace("context_window = 32_768 # local override\n", "");
+        let inserted = edit_model_context(missing.clone(), "xai", model, 128_000)?;
+        assert_eq!(toml::from_str::<toml::Table>(&inserted)?, expected);
+        assert!(inserted.ends_with(&missing));
+
+        for bad in ["invalid =", "id = 'other'\nprovider = 'xai'"] {
+            std::fs::write(&path, bad)?;
+            assert!(
+                store
+                    .set_route_context_window("xai".into(), 64_000)
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&path)?, bad);
+        }
+        std::fs::write(&path, source)?;
+        store.set_route_models("xai".into(), vec![model.into(), "secondary".into()])?;
+        std::fs::write(store.model_file("xai", "secondary"), "invalid =")?;
+        assert!(
+            store
+                .set_route_context_window("xai".into(), 64_000)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, source);
+        Ok(())
     }
 
     #[cfg(feature = "local-host")]
