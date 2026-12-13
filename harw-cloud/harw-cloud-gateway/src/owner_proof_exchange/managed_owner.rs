@@ -125,7 +125,7 @@ impl PinnedReservedObserveSigner {
             let claim = self
                 .host
                 .claim_managed_owner_observation_reservation(
-                    reservation,
+                    reservation.clone(),
                     expected,
                     selected.stamp,
                     local.publication,

@@ -2209,7 +2209,7 @@ mod tests {
         assert_eq!(error_code(&reply), Some(error_codes::DENIED));
 
         let activity_carrier =
-            Ports::assistant_with_carrier_gate(Arc::new(FakePort::new(false)?), reader, |_| {});
+            Ports::assistant_with_carrier_gate(Arc::new(FakePort::new(false)?), reader.clone(), |_| {});
         let hello = call(
             METHOD_SESSION_HELLO,
             json!({

@@ -312,7 +312,7 @@ pub mod codes {
         "unsupported persona declaration",
         "only a user-interface definition can declare typed top-level persona metadata",
         "[patch.persona]\nreplace = {}",
-        "declare `[persona.identity]` directly in the owner UIA definition",
+        "declare `[persona.identity]` directly in the owner UIA definition"
     );
 
     // ── RESOLVE ────────────────────────────────────────────────────────
