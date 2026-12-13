@@ -35,8 +35,9 @@ use harw_node_transport::{
     AuthenticatedPeer, NodeTransportServer, ServerOptions, node_key_fingerprint,
 };
 use harw_onion::{
-    OnionAggregateLimits, OnionPlane, OnionServer, OnionServerConfig, OnionServiceId,
-    OnionServiceManager, OnionServiceSpec, rotation::LocatorGeneration,
+    OnionAggregateLimits, OnionPlane, OnionPublisherStatus, OnionServer, OnionServerConfig,
+    OnionServiceId, OnionServiceManager, OnionServiceSpec, OnionSupervisor,
+    rotation::LocatorGeneration,
 };
 use harw_protocol::{
     channel::{CLIENT_ONION_SERVICE, ClientChannel},
@@ -192,7 +193,40 @@ fn fingerprint(node: &TestNode) -> TestResult<[u8; 32]> {
         .ok_or_else(|| "fixture transport fingerprint".into())
 }
 
+// The fixture runs in a short-lived runtime. Dropping the supervisor only
+// requests shutdown, so join the publisher on error paths as well as success.
+#[derive(Default)]
+struct OwnerTasks {
+    ingress: Option<RemoteIngress>,
+    publisher: Option<OnionSupervisor>,
+    receipts: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl OwnerTasks {
+    async fn finish(self, outcome: TestResult) -> TestResult {
+        if let Some(writer) = self.receipts {
+            writer.abort();
+            let _ = writer.await;
+        }
+        let stopped = match self.publisher {
+            Some(mut publisher) => publisher.stop_and_confirm().await,
+            None => Ok(()),
+        };
+        if let Some(ingress) = self.ingress {
+            ingress.shutdown().await;
+        }
+        stopped.map_err(|_| "managed Owner publisher shutdown unconfirmed")?;
+        outcome
+    }
+}
+
 pub(super) async fn exercise(root: &Path) -> TestResult {
+    let mut tasks = OwnerTasks::default();
+    let outcome = run_fixture(root, &mut tasks).await;
+    tasks.finish(outcome).await
+}
+
+async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
     let onion = FixtureOnion::provision(root)?;
     let owner = wrapped_node("managed-fixture-owner", 1)?;
     let phone = wrapped_node("managed-fixture-phone", 2)?;
@@ -336,6 +370,7 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         None,
     )
     .await?;
+    let ingress = tasks.ingress.insert(ingress);
     let anchor = prior.anchor(&scope, digest(client_key))?;
     let (_probe, probe_route) =
         RolloverProbeOwner::authorize(&scope, client_key, anchor, offer.clone())?;
@@ -379,9 +414,11 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         [spec.clone()],
     )?;
     let intake = ingress.intake();
+    let progress = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&progress);
     let published = inventory.start(
         &spec.id,
-        |_| {},
+        move |state| observed.store(usize::from(state.percent), Ordering::Release),
         move |stream| {
             let (intake, gate, probe_route) = (intake.clone(), gate.clone(), probe_route.clone());
             async move {
@@ -391,10 +428,22 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
             }
         },
     )?;
-    let _publication = published
-        .wait_published(BUILD)
-        .await
-        .ok_or("managed Owner not published")?;
+    let published = tasks.publisher.insert(published);
+    let _publication = published.wait_published(BUILD).await.ok_or_else(|| {
+        // Never render the publication, locator, or free-form Tor messages.
+        let phase = match &*published.status().borrow() {
+            OnionPublisherStatus::Starting => "starting",
+            OnionPublisherStatus::Publishing(_) => "publishing descriptor",
+            OnionPublisherStatus::Published(_) => "late or retired publication",
+            OnionPublisherStatus::Recovering => "recovering",
+            OnionPublisherStatus::Failed(stage) => {
+                return format!("managed Owner not published (failed at {stage:?})");
+            }
+            OnionPublisherStatus::Stopped => "stopped",
+        };
+        let percent = progress.load(Ordering::Acquire);
+        format!("managed Owner not published ({phase}, bootstrap {percent}%)")
+    })?;
     let receipt_writer = tokio::spawn(async move {
         let mut confirmed: Option<CommittedAck> = None;
         while let Some(request) = receipts.recv().await {
@@ -415,6 +464,7 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         }
     });
 
+    tasks.receipts = Some(receipt_writer);
     let profile = ConnectionProfile::from_json(&serde_json::json!({
         "version": 1, "label": "Managed fixture", "server_node_id": owner.id,
         "server_public_key_hex": hex(&owner.identity.public_key), "onion": genesis.to_string(),
@@ -705,10 +755,46 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
     }
     drop(attachment);
     drop(phone_port);
-    receipt_writer.abort();
-    let _ = receipt_writer.await;
-    published.stop_and_join().await;
-    ingress.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn managed_fixture_joins_owner_before_returning_a_setup_error() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut config = OnionServerConfig::new(root.path().join("state"), root.path().join("cache"));
+    let id = OnionServiceId::new("managed-owner-cleanup")?;
+    config.nickname = id.as_str().to_owned();
+    config.limits.max_streams = 1;
+    config.limits.max_circuits = 1;
+    private_dir(&config.state_dir)?;
+    private_dir(&config.cache_dir)?;
+    config.expected_locator = Some(OnionServer::provision_identity(&config)?);
+    let inventory = OnionServiceManager::new(
+        OnionAggregateLimits {
+            circuits: 64,
+            streams: 64,
+        },
+        [OnionServiceSpec {
+            id: id.clone(),
+            plane: OnionPlane::Client,
+            locator_generation: LocatorGeneration::new(1)?,
+            config,
+        }],
+    )?;
+    // No yield before stop on this single-thread executor. The supervisor
+    // sees the stop request before it can bootstrap a Tor client.
+    let publisher = inventory.start(&id, |_| {}, |_| async {})?;
+    let state = publisher.status();
+    let tasks = OwnerTasks {
+        publisher: Some(publisher),
+        ..OwnerTasks::default()
+    };
+    let result = tasks.finish(Err("fixture setup failed".into())).await;
+    assert_eq!(
+        result.err().ok_or("setup error lost")?.to_string(),
+        "fixture setup failed"
+    );
+    assert!(matches!(&*state.borrow(), OnionPublisherStatus::Stopped));
     Ok(())
 }
 

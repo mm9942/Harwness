@@ -124,10 +124,21 @@ impl OnionServerConfig {
 struct PublisherRuntime(Option<tokio::runtime::Runtime>);
 
 impl PublisherRuntime {
+    fn shutdown_job(runtime: tokio::runtime::Runtime) -> impl FnOnce() + Send + 'static {
+        // The outer executor can discard a queued blocking job on an async
+        // worker during shutdown. Keep the nonblocking Drop fallback until
+        // the blocking job has actually started.
+        let pending = Self(Some(runtime));
+        move || {
+            let mut active = pending;
+            drop(active.0.take());
+        }
+    }
+
     async fn stop_and_join(&mut self) -> bool {
         if let Some(runtime) = self.0.take() {
             // Runtime::drop waits for Arti's tasks and the state/cache leases.
-            tokio::task::spawn_blocking(move || drop(runtime))
+            tokio::task::spawn_blocking(Self::shutdown_job(runtime))
                 .await
                 .is_ok()
         } else {
@@ -727,6 +738,29 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn discarded_publisher_shutdown_job_is_safe_on_an_async_worker() -> TestResult {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()?;
+        let (alive, stopped) = tokio::sync::oneshot::channel::<()>();
+        let _task = runtime.spawn(async move {
+            std::future::pending::<()>().await;
+            drop(alive);
+        });
+        // Model the queue discarding the exact closure without running it.
+        // Dropping a bare Runtime here would panic. Leaking it keeps the
+        // pending task alive and fails the timeout below.
+        let queued = PublisherRuntime::shutdown_job(runtime);
+        drop(queued);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), stopped)
+                .await?
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn failed_bootstrap_releases_directory_cache() -> TestResult {
