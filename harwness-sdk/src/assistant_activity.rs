@@ -897,6 +897,14 @@ mod tests {
                 .is_err()
         );
         wire["job_revision"] = 5.into();
+        assert!(
+            activity
+                .observe(serde_json::from_value(wire.clone())?)
+                .is_err()
+        );
+        // Change just the work id so this rejection tests the identity
+        // boundary independently of the immutable result.
+        wire["result"]["verified_criteria"] = 2.into();
         wire["work_id"] = "wrong-work".into();
         assert!(
             activity

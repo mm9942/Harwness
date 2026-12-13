@@ -1272,7 +1272,7 @@ mod tests {
 
     #[cfg(feature = "onion")]
     #[test]
-    fn activity_result_cannot_change_without_a_new_job_revision()
+    fn activity_preserves_a_verified_result_across_revisions_and_reauthorization()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut wire = serde_json::json!({
             "instance": {
@@ -1298,6 +1298,18 @@ mod tests {
             &serde_json::from_value(wire.clone())?
         ));
         wire["job_revision"] = 4.into();
+        // A new coordinator can advance the record. It cannot change or
+        // discard a verified result from an earlier observation.
+        assert!(!activity_status_progresses(
+            &previous,
+            &serde_json::from_value(wire.clone())?
+        ));
+        wire["result"] = serde_json::Value::Null;
+        assert!(!activity_status_progresses(
+            &previous,
+            &serde_json::from_value(wire.clone())?
+        ));
+        wire["result"] = serde_json::to_value(previous.result)?;
         assert!(activity_status_progresses(
             &previous,
             &serde_json::from_value(wire)?
