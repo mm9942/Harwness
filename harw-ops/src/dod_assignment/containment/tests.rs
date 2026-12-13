@@ -200,6 +200,52 @@ fn archived_freeze_outcome_does_not_assert_current_kernel_state() -> TestResult 
     Ok(())
 }
 
+/// Reading an old thaw receipt again cannot establish that the current
+/// freeze request cleared, even when the target was just confirmed.
+#[test]
+fn archived_thaw_cannot_override_a_new_request_or_refresh_old_readback() -> TestResult {
+    let fixture = Fixture::new()?;
+    let thaw = DefenseAuditRow {
+        record_digest: fixture.incident.incident.record_digest,
+        issued_unix: (fixture.now - Duration::seconds(15)).unix_timestamp(),
+        action: DefenseAction::Thaw,
+        outcome: DefenseOutcome::ObservedThawed,
+    };
+    let project = |execution| {
+        fixture.project(ContainmentEvidence {
+            live_target: Some(fixture.sample(())),
+            execution: Some(execution),
+            audit: Some(fixture.sample(thaw)),
+            ..ContainmentEvidence::default()
+        })
+    };
+
+    let requested_at = fixture.now - Duration::seconds(1);
+    let current = project(ContainmentSample {
+        observed_at: requested_at,
+        ..fixture.sample(ExecutionCoverage {
+            freeze_requested: Some(true),
+            kernel_frozen: None,
+        })
+    })
+    .map_err(ctx("project pending freeze with historical thaw"))?;
+    assert_eq!(current.historical_audit, Some(thaw));
+    assert_eq!(current.audit_observed_at, Some(fixture.now));
+    assert_eq!(current.execution_observed_at, Some(requested_at));
+    assert_eq!(current.execution.freeze_requested, Some(true));
+    assert_eq!(current.execution.kernel_frozen, None);
+
+    let stale = ContainmentSample {
+        observed_at: fixture.now - Duration::seconds(11),
+        ..fixture.sample(ExecutionCoverage {
+            freeze_requested: Some(false),
+            kernel_frozen: Some(false),
+        })
+    };
+    assert!(matches!(project(stale), Err(CoverageError::StaleEvidence)));
+    Ok(())
+}
+
 #[test]
 fn checks_authoritative_binding_freshness_and_live_target_confirmation() -> TestResult {
     let fixture = Fixture::new()?;
