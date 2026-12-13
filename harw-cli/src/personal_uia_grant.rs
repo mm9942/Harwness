@@ -77,6 +77,35 @@ impl Action {
             Self::Revoke => &[],
         }
     }
+
+    fn requires_catalog_review(self) -> bool {
+        matches!(self, Self::Grant { capabilities, .. } if capabilities != DISCOVER)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GrantPermissions {
+    pub(crate) read_conversation: bool,
+    pub(crate) send_messages: bool,
+    pub(crate) observe_activity: bool,
+}
+
+impl GrantPermissions {
+    fn capabilities(self) -> Result<&'static [AssistantCapability], String> {
+        use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
+
+        Ok(match (self.read_conversation, self.send_messages, self.observe_activity) {
+            (true, true, false) => SEND_MESSAGES,
+            (true, false, false) => READ_CONVERSATION,
+            (false, false, false) => DISCOVER,
+            (true, true, true) => &[Discover, ReadConversation, SendMessage, ObserveActivity],
+            (true, false, true) => &[Discover, ReadConversation, ObserveActivity],
+            (false, false, true) => &[Discover, ObserveActivity],
+            (false, true, _) => {
+                return Err("Für Senden muss auch der Gesprächsverlauf freigegeben sein.".into());
+            }
+        })
+    }
 }
 
 /// Preview or confirm an explicit device grant ending within 24 hours.
@@ -85,37 +114,13 @@ pub(crate) fn grant(
     device: &str,
     instance: Option<&str>,
     expires_at: &str,
-    read_conversation: bool,
-    send_messages: bool,
-    observe_activity: bool,
+    permissions: GrantPermissions,
     confirm: Option<&str>,
 ) -> Result<(), String> {
     let expires_at = expires_at
         .parse::<Timestamp>()
         .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?;
-    let capabilities = match (read_conversation, send_messages, observe_activity) {
-        (true, true, false) => SEND_MESSAGES,
-        (true, false, false) => READ_CONVERSATION,
-        (false, false, false) => DISCOVER,
-        (true, true, true) => &[
-            AssistantCapability::Discover,
-            AssistantCapability::ReadConversation,
-            AssistantCapability::SendMessage,
-            AssistantCapability::ObserveActivity,
-        ],
-        (true, false, true) => &[
-            AssistantCapability::Discover,
-            AssistantCapability::ReadConversation,
-            AssistantCapability::ObserveActivity,
-        ],
-        (false, false, true) => &[
-            AssistantCapability::Discover,
-            AssistantCapability::ObserveActivity,
-        ],
-        (false, true, _) => {
-            return Err("Für Senden muss auch der Gesprächsverlauf freigegeben sein.".into());
-        }
-    };
+    let capabilities = permissions.capabilities()?;
     run(
         global,
         device,
@@ -260,6 +265,8 @@ fn run(
         membership_revision: target.member.issued_revision,
         expected_grant_revision: expected,
         previous_grant_revoked: current.as_ref().map(|state| state.revoked),
+        previous_capabilities: current.as_ref().map(|state| state.capabilities.as_slice()),
+        reviewed_catalog: action.requires_catalog_review().then_some(&target.record),
         grant_revision: applied,
         expires_at: action.expiry(),
         capabilities: action.capabilities(),
@@ -557,7 +564,7 @@ impl Target {
             current,
         ))
         .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
-        Ok(ContentDigest::of(&exact).to_string())
+        review_token(&exact, action, &self.record).map(|token| token.to_string())
     }
 
     fn verify_layout(&self) -> Result<PersonalUiaCatalog, HostError> {
@@ -601,7 +608,7 @@ impl Target {
                 capabilities,
             } => {
                 check_expiry(Timestamp::now(), expires_at)?;
-                if capabilities == DISCOVER {
+                if !action.requires_catalog_review() {
                     return self
                         .store
                         .grant(&self.member, expected, expires_at, capabilities);
@@ -635,6 +642,20 @@ impl Target {
             }
         }
     }
+}
+
+fn review_token(
+    payload: &[u8],
+    action: Action,
+    catalog: &PersonalUiaRecord,
+) -> Result<ContentDigest, String> {
+    let review = ContentDigest::of(payload);
+    if !action.requires_catalog_review() {
+        return Ok(review);
+    }
+    let bound = serde_json::to_vec(&("harw.personal-uia.coordinator-grant-review/v1", review, catalog))
+        .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+    Ok(ContentDigest::of(&bound))
 }
 
 fn check_expiry(now: Timestamp, expires_at: Timestamp) -> Result<(), HostError> {
@@ -680,29 +701,71 @@ struct Report<'a> {
     capabilities: &'a [AssistantCapability],
     #[serde(skip_serializing_if = "Option::is_none")]
     confirmation: Option<&'a str>,
+    #[serde(skip)]
+    previous_capabilities: Option<&'a [AssistantCapability]>,
+    #[serde(skip)]
+    reviewed_catalog: Option<&'a PersonalUiaRecord>,
+}
+
+fn capability_labels(capabilities: &[AssistantCapability]) -> String {
+    use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
+
+    [
+        (Discover, "Ansicht"),
+        (ReadConversation, "Gesprächsverlauf"),
+        (SendMessage, "Nachrichtenversand"),
+        (ObserveActivity, "Lesen des Auftragsstatus"),
+    ]
+    .into_iter()
+    .filter_map(|(capability, label)| capabilities.contains(&capability).then_some(label))
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 impl Report<'_> {
     fn text(&self) -> String {
         let action = if self.action == "grant" {
-            let mut labels = vec!["Ansicht"];
-            if self.capabilities.contains(&AssistantCapability::ReadConversation) {
-                labels.push("Gesprächsverlauf");
-            }
-            if self.capabilities.contains(&AssistantCapability::SendMessage) {
-                labels.push("Nachrichtenversand");
-            }
-            if self.capabilities.contains(&AssistantCapability::ObserveActivity) {
-                labels.push("Lesen des Auftragsstatus");
-            }
-            format!("{} freigeben", labels.join(", "))
+            format!("{} freigeben", capability_labels(self.capabilities))
         } else {
             "Freigabe widerrufen".to_owned()
         };
         let confirm = self.confirmation.map_or_else(
-            || "Bestätigte Änderung gespeichert.".to_owned(),
+            || {
+                if self.action == "revoke" && self.previous_grant_revoked == Some(true) {
+                    "Freigabe war bereits widerrufen.".to_owned()
+                } else {
+                    "Bestätigte Änderung gespeichert.".to_owned()
+                }
+            },
             |token| format!("Bestätigung für --confirm: {token}"),
         );
+        let previous = self.previous_capabilities.map_or_else(String::new, |capabilities| {
+            let revoked = if self.previous_grant_revoked == Some(true) {
+                " (widerrufen)"
+            } else {
+                ""
+            };
+            let replacement = if self.action == "grant" {
+                "\nDie neue Gerätefreigabe ersetzt die bisherige vollständig."
+            } else {
+                ""
+            };
+            format!("\nBisher gespeichert: {}{revoked}{replacement}", capability_labels(capabilities))
+        });
+        let catalog = self.reviewed_catalog.map_or_else(String::new, |record| {
+            let model = record.model_route.as_ref().map_or_else(
+                || "keine konfiguriert".to_owned(),
+                |route| format!(
+                    "{} / {}",
+                    route.provider.as_str().escape_default(),
+                    route.model.as_str().escape_default(),
+                ),
+            );
+            format!(
+                "\nKonfigurationsrevision: {}\nAktuelle Modellroute: {model}",
+                record.config_revision,
+            )
+        });
         let expiry = self
             .expires_at
             .map_or_else(String::new, |time| format!("\nAblauf: {time}"));
@@ -711,7 +774,7 @@ impl Report<'_> {
             .or(self.expected_grant_revision)
             .map_or_else(|| "keine".to_owned(), |revision| revision.to_string());
         format!(
-            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{expiry}\n{confirm}",
+            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{expiry}{previous}{catalog}\n{confirm}",
             self.profile.escape_default(),
             self.node.escape_default(),
             self.instance_id.escape_default(),
@@ -745,6 +808,8 @@ mod tests {
             expires_at: None,
             capabilities,
             confirmation: Some("review-token"),
+            previous_capabilities: None,
+            reviewed_catalog: None,
         }.text();
 
         let activity_only = preview(&[Discover, ObserveActivity]);
@@ -756,6 +821,164 @@ mod tests {
         assert!(preview(&[Discover, ReadConversation, SendMessage, ObserveActivity])
             .contains("Lesen des Auftragsstatus"));
         assert!(!preview(SEND_MESSAGES).contains("Auftragsstatus"));
+    }
+
+    fn review_catalog() -> TestResult<PersonalUiaRecord> {
+        use harw_protocol::uia::{AssistantInstanceKey, DefinitionRef};
+        use harw_session_host::uia_catalog::PersonalUiaModelRoute;
+        use harw_types::{ModelId, NodeId, ProviderId, SessionId, TenantId};
+
+        let node = NodeId::try_from_str("fixture-node").map_err(ctx("fixture node"))?;
+        Ok(PersonalUiaRecord {
+            instance: AssistantInstanceKey {
+                instance_id: AssistantInstanceId::parse("fixture-personal-uia")
+                    .map_err(ctx("fixture instance"))?,
+                scope: AssistantScope {
+                    issuer: node.clone(),
+                    issuer_key_fingerprint: [1; 32],
+                    tenant: TenantId::try_from_str("fixture-tenant")
+                        .map_err(ctx("fixture tenant"))?,
+                    user_id: "fixture-user".to_owned(),
+                },
+            },
+            coordinator_node: node,
+            coordinator_key: [1; 32],
+            canonical_session: SessionId::new(),
+            definition: DefinitionRef {
+                id: "fixture.agent.personal@1".to_owned(),
+                revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"fixture definition"),
+            },
+            config_revision: NonZeroU64::MIN,
+            model_route: Some(PersonalUiaModelRoute {
+                provider: ProviderId::try_from_str("fixture-provider")
+                    .map_err(ctx("fixture provider"))?,
+                model: ModelId::try_from_str("fixture-model").map_err(ctx("fixture model"))?,
+            }),
+        })
+    }
+
+    #[test]
+    fn typed_grants_keep_observation_independent() -> TestResult {
+        use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
+
+        for (read_conversation, send_messages, expected) in [
+            (false, false, DISCOVER),
+            (true, false, READ_CONVERSATION),
+            (true, true, SEND_MESSAGES),
+        ] {
+            let permissions = GrantPermissions {
+                read_conversation,
+                send_messages,
+                observe_activity: false,
+            };
+            assert_eq!(permissions.capabilities().map_err(ctx("without observe"))?, expected);
+            let observed = GrantPermissions {
+                observe_activity: true,
+                ..permissions
+            };
+            let mut expected = expected.to_vec();
+            expected.push(ObserveActivity);
+            assert_eq!(observed.capabilities().map_err(ctx("with observe"))?, expected.as_slice());
+        }
+        for observe_activity in [false, true] {
+            assert!(GrantPermissions {
+                read_conversation: false,
+                send_messages: true,
+                observe_activity,
+            }.capabilities().is_err());
+        }
+        assert_eq!(SEND_MESSAGES, &[Discover, ReadConversation, SendMessage]);
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_grant_review_binds_exact_catalog_and_preserves_simple_reviews() -> TestResult {
+        use AssistantCapability::{Discover, ObserveActivity};
+
+        let catalog = review_catalog()?;
+        let mut revised = catalog.clone();
+        revised.config_revision = catalog.config_revision.saturating_add(1);
+        let mut changed_model = catalog.clone();
+        if let Some(route) = &mut changed_model.model_route {
+            route.model = harw_types::ModelId::try_from_str("revised-model")
+                .map_err(ctx("revised model"))?;
+        }
+        let mut changed_definition = catalog.clone();
+        changed_definition.definition.digest = ContentDigest::of(b"revised definition");
+
+        let payload = b"exact device-grant preview";
+        let advanced = Action::Grant {
+            capabilities: &[Discover, ObserveActivity],
+            expires_at: Timestamp::UNIX_EPOCH,
+        };
+        let advanced_token = review_token(payload, advanced, &catalog).map_err(ctx("reviewed token"))?;
+        for changed in [&revised, &changed_model, &changed_definition] {
+            assert_ne!(
+                advanced_token,
+                review_token(payload, advanced, changed).map_err(ctx("changed token"))?,
+            );
+        }
+        let discover = Action::Grant {
+            capabilities: DISCOVER,
+            expires_at: Timestamp::UNIX_EPOCH,
+        };
+        for action in [discover, Action::Revoke] {
+            assert_eq!(
+                review_token(payload, action, &revised).map_err(ctx("basic token"))?,
+                ContentDigest::of(payload),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn activity_only_review_explains_replacement_and_keeps_json_shape() -> TestResult {
+        use AssistantCapability::{Discover, ObserveActivity};
+
+        let catalog = review_catalog()?;
+        let mut report = Report {
+            version: 1,
+            state: "preview",
+            action: "grant",
+            profile: "profile",
+            node: "coordinator",
+            instance_id: "assistant",
+            device: "phone",
+            membership_revision: 1,
+            expected_grant_revision: Some(NonZeroU64::MIN),
+            previous_grant_revoked: Some(false),
+            grant_revision: None,
+            expires_at: None,
+            capabilities: &[Discover, ObserveActivity],
+            confirmation: Some("review-token"),
+            previous_capabilities: Some(SEND_MESSAGES),
+            reviewed_catalog: Some(&catalog),
+        };
+        let review = report.text();
+        assert_eq!(
+            review.lines().next(),
+            Some("Personal UIA · Ansicht, Lesen des Auftragsstatus freigeben"),
+        );
+        assert!(review.contains("Bisher gespeichert: Ansicht, Gesprächsverlauf, Nachrichtenversand"));
+        assert!(review.contains("Die neue Gerätefreigabe ersetzt die bisherige vollständig."));
+        assert!(review.contains("Konfigurationsrevision: 1"));
+        assert!(review.contains("Aktuelle Modellroute: fixture-provider / fixture-model"));
+
+        let json = serde_json::to_value(&report).map_err(ctx("review report"))?;
+        assert_eq!(json["capabilities"], serde_json::json!(["discover", "observe_activity"]));
+        assert!(json.get("previous_capabilities").is_none());
+        assert!(json.get("reviewed_catalog").is_none());
+
+        report.state = "applied";
+        report.action = "revoke";
+        report.capabilities = &[];
+        report.previous_grant_revoked = Some(true);
+        report.grant_revision = report.expected_grant_revision;
+        report.confirmation = None;
+        report.reviewed_catalog = None;
+        assert!(report.text().contains("Freigabe war bereits widerrufen."));
+        Ok(())
     }
 
     #[test]

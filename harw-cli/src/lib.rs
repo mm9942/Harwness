@@ -1402,9 +1402,11 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 &device,
                 instance.as_deref(),
                 &expires_at,
-                read_conversation,
-                send_messages,
-                observe_activity,
+                personal_uia_grant::GrantPermissions {
+                    read_conversation,
+                    send_messages,
+                    observe_activity,
+                },
                 confirm.as_deref(),
             ),
             #[cfg(all(target_os = "linux", feature = "onion"))]
