@@ -1,5 +1,6 @@
 //! Live fixture only: one real Host, one published Client Onion and the
-//! original enrolled device, replaced Host after the foreground receipt.
+//! original enrolled device. The client loses the foreground reply and recovers
+//! its exact committed pair only after the Host is replaced.
 
 use std::{num::NonZeroU16, sync::Mutex};
 
@@ -12,15 +13,16 @@ use harw_node_transport::{
 use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
 use harw_protocol::uia::{
     AssistantHistoryRole, AssistantInstanceRef, AssistantJobState, AssistantJobStatusRequest,
-    AssistantSubmitOutcome,
+    AssistantSubmitStatus,
 };
 use harw_registry_defaults::ConfigAgents;
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
 use harw_session_remote::{
     AssistantActivityConnection, AssistantConversationConnection, ConnectCancellation,
+    AssistantHistoryConnection, AssistantReceiptRecoveryScope,
     ConnectionProfile, OnionConnectBudgets, OnionConnector,
 };
-use harw_types::NodeId;
+use harw_types::{ItemId, NodeId};
 
 use super::*;
 use crate::session_serve_remote::{RemoteIngress, RemoteServeConfig, start_remote_ingress};
@@ -78,7 +80,23 @@ pub(super) fn install_definition(
     Ok(())
 }
 
+/// The model cannot return its answer until the submitting future stops being
+/// polled. The independent history reader observes the durable pair.
+#[derive(Default)]
+pub(super) struct ForegroundBarrier {
+    pub(super) arrived: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+    pub(super) calls: AtomicUsize,
+}
+
+pub(super) struct PendingForeground {
+    checkpoint: Vec<u8>,
+    user: ItemId,
+    assistant: ItemId,
+}
+
 pub(super) struct LiveHost {
+    pending: Option<PendingForeground>,
     connector: OnionConnector,
     profile: ConnectionProfile,
     server: OnionServer,
@@ -154,6 +172,7 @@ impl LiveHost {
             node_handshake: TOR_STEP,
         });
         Ok(Self {
+            pending: None,
             connector,
             profile,
             server,
@@ -171,24 +190,37 @@ impl LiveHost {
         revision: NonZeroU64,
     ) -> TestResult<LiveVisits> {
         let cancel = ConnectCancellation::new();
-        let (mut chat, activity) = tokio::try_join!(
+        let presentation = self
+            .connector
+            .connect_assistant_presentation(&self.profile, &cancel)
+            .await?;
+        let selected = presentation.presentation(instance, &cancel).await?;
+        assert!(selected.instance == *instance && selected.config_revision == revision);
+        let scope = presentation.receipt_recovery_scope()?;
+        drop(presentation);
+        let (mut chat, activity, history) = tokio::try_join!(
             self.connector
                 .connect_assistant_conversation(&self.profile, &cancel),
             self.connector
                 .connect_assistant_activity(&self.profile, &cancel),
+            self.connector
+                .connect_assistant_history(&self.profile, &cancel),
         )?;
         let page = chat
             .history(instance, revision, None, NonZeroU16::MIN, &cancel)
             .await?;
         assert!(page.can_submit);
         Ok(LiveVisits {
+            scope,
+            history,
             chat,
             activity,
             cancel,
         })
     }
 
-    pub(super) async fn restart(&mut self) -> TestResult {
+    pub(super) async fn restart(&mut self, pending: PendingForeground) -> TestResult {
+        self.pending = Some(pending);
         tokio::time::timeout(RESTART, async {
             self.intake
                 .lock()
@@ -217,10 +249,30 @@ impl LiveHost {
     ) -> TestResult {
         let verify = async {
             let cancel = ConnectCancellation::new();
-            let activity = self
-                .connector
-                .connect_assistant_activity(&self.profile, &cancel)
+            let pending = self.pending.take().ok_or("lost pre-dispatch checkpoint")?;
+            let (activity, selection, receipts) = tokio::try_join!(
+                self.connector
+                    .connect_assistant_activity(&self.profile, &cancel),
+                self.connector
+                    .connect_assistant_presentation(&self.profile, &cancel),
+                self.connector
+                    .connect_assistant_submit_status(&self.profile, &cancel),
+            )?;
+            let selected = selection.presentation(fresh, &cancel).await?;
+            assert!(selected.instance == *fresh && selected.config_revision == revision);
+            let scope = selection.receipt_recovery_scope()?;
+            assert!(scope.restore(fresh, revision, &pending.checkpoint).is_err());
+            let historical =
+                scope.restore_after_reselection(fresh, revision, &pending.checkpoint)?;
+            let recovered = receipts
+                .lookup_receipt(fresh, revision, &historical, &cancel)
                 .await?;
+            assert!(matches!(recovered,
+                AssistantSubmitStatus::Completed { user_message, assistant_message }
+                    if user_message == pending.user && assistant_message == pending.assistant
+            ));
+            assert!(!historical.has_owner_work_reference());
+            assert!(historical.export_owner_work_reference().is_err());
             let status = activity
                 .job_status(job_request(fresh, revision, work), &cancel)
                 .await?;
@@ -260,6 +312,8 @@ async fn open_host(
 }
 
 pub(super) struct LiveVisits {
+    scope: AssistantReceiptRecoveryScope,
+    history: AssistantHistoryConnection,
     chat: AssistantConversationConnection,
     activity: AssistantActivityConnection,
     cancel: ConnectCancellation,
@@ -271,7 +325,8 @@ impl LiveVisits {
         instance: &AssistantInstanceRef,
         revision: NonZeroU64,
         work: &WorkId,
-    ) -> TestResult {
+        barrier: &ForegroundBarrier,
+    ) -> TestResult<PendingForeground> {
         tokio::time::timeout(FOREGROUND, async {
             let status = self
                 .activity
@@ -284,50 +339,39 @@ impl LiveVisits {
                 .history(instance, revision, None, NonZeroU16::MIN, &self.cancel)
                 .await?;
             assert!(page.can_submit);
-            let outcome = self
-                .chat
-                .submit(instance, revision, MESSAGE, &self.cancel)
-                .await?;
-            let AssistantSubmitOutcome::Completed {
-                user_message,
-                assistant_message,
-            } = outcome
-            else {
-                return Err("foreground turn did not commit a completed receipt".into());
-            };
             assert_eq!(status.work_id, *work);
             assert_eq!(status.state, AssistantJobState::Running);
             assert!(status.result.is_none());
-            let page = self
-                .chat
-                .history(
-                    instance,
-                    revision,
-                    None,
-                    NonZeroU16::new(2).ok_or("page size")?,
-                    &self.cancel,
-                )
-                .await?;
-            let messages = page.history.messages;
-            assert_eq!(
-                messages
-                    .iter()
-                    .filter(|row| row.role == AssistantHistoryRole::User
-                        && row.id == user_message
-                        && row.text == MESSAGE)
-                    .count(),
-                1
-            );
-            assert_eq!(
-                messages
-                    .iter()
-                    .filter(|row| row.role == AssistantHistoryRole::Assistant
-                        && row.id == assistant_message
-                        && row.text == REPLY)
-                    .count(),
-                1
-            );
-            Ok(())
+
+            let intent = self.chat.prepare_submit(instance, revision, MESSAGE)?;
+            let checkpoint = intent.receipt_handle().encode_recovery_checkpoint(
+                instance, revision, self.scope.binding_digest(),
+            )?;
+            let submit = self.chat.submit_prepared(intent, &self.cancel);
+            tokio::pin!(submit);
+            tokio::select! {
+                () = barrier.arrived.notified() => {}
+                _ = &mut submit => return Err("foreground exited before reaching its provider".into()),
+            }
+            // Do not poll submit again. Only the independent reader sees the
+            // committed message pair. The app keeps the pre-send bytes alone.
+            barrier.release.notify_one();
+            let limit = NonZeroU16::new(2).ok_or("page size")?;
+            loop {
+                let page = self.history.history(instance, revision, None, limit, &self.cancel).await?;
+                if let [user, assistant] = page.messages.as_slice()
+                    && user.role == AssistantHistoryRole::User && user.text == MESSAGE
+                    && assistant.role == AssistantHistoryRole::Assistant && assistant.text == REPLY
+                {
+                    assert!(!user.truncated && !assistant.truncated);
+                    return Ok(PendingForeground {
+                        checkpoint,
+                        user: user.id.clone(),
+                        assistant: assistant.id.clone(),
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         })
         .await?
     }

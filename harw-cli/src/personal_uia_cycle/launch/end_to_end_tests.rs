@@ -115,6 +115,7 @@ fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
     let host_root = remote.join("host");
     let (release_first_reply, first_reply_gate) =
         binary.map(|_| tokio::sync::oneshot::channel()).unzip();
+    let foreground = Arc::new(onion_overlap::ForegroundBarrier::default());
     let (address, requests) = serve_script(
         &authhub,
         Arc::clone(&running_work),
@@ -122,6 +123,7 @@ fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
         profile.clone(),
         first_reply_gate,
         live_overlap,
+        Arc::clone(&foreground),
     )?;
 
     // Only the reviewed catalog route is configured to answer the cycle.
@@ -300,7 +302,12 @@ fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
         assert_eq!(running.job.state, JobState::Running);
         assert!(running.lease.is_some());
         if let (Some(visits), Some(live)) = (visits, overlap.as_mut()) {
-            authhub.block_on(visits.exercise(&instance, record.config_revision, &work))?;
+            let pending = authhub.block_on(visits.exercise(
+                &instance,
+                record.config_revision,
+                &work,
+                &foreground,
+            ))?;
             let held = jobs.get(&work)?;
             assert_eq!(held.job.state, JobState::Running);
             assert_eq!(held.lease_epoch, running.lease_epoch);
@@ -312,7 +319,7 @@ fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
             );
             // The same Onion publication stays reachable. Only its actual
             // SessionHost is replaced while the original worker waits.
-            authhub.block_on(live.restart())?;
+            authhub.block_on(live.restart(pending))?;
             assert_eq!(records.durable_epoch()?.get(), epoch.get() + 1);
             let held = jobs.get(&work)?;
             assert_eq!(held.job.state, JobState::Running);
@@ -455,6 +462,7 @@ fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
             completed.revision,
             completed.lease_epoch,
         ))?;
+        assert_eq!(foreground.calls.load(Ordering::Acquire), 1);
     }
 
     seen.extend(requests.try_iter());
@@ -507,6 +515,7 @@ fn serve_script(
     profile: PathBuf,
     first_reply_gate: Option<tokio::sync::oneshot::Receiver<()>>,
     live_overlap: bool,
+    foreground: Arc<onion_overlap::ForegroundBarrier>,
 ) -> TestResult<(SocketAddr, Receiver<Value>)> {
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address = listener.local_addr()?;
@@ -520,7 +529,7 @@ fn serve_script(
             host_root,
             profile,
             live_overlap,
-            foreground_requests: AtomicUsize::new(0),
+            foreground,
         });
         while let Ok((stream, _)) = listener.accept().await {
             let script = Arc::clone(&script);
@@ -548,7 +557,7 @@ struct ModelScript {
     host_root: PathBuf,
     profile: PathBuf,
     live_overlap: bool,
-    foreground_requests: AtomicUsize,
+    foreground: Arc<onion_overlap::ForegroundBarrier>,
 }
 
 async fn script_reply(
@@ -575,10 +584,12 @@ async fn script_reply(
     }
     if script.live_overlap && onion_overlap::is_conversation(&value) {
         if script.request_count.load(Ordering::Acquire) != 1
-            || script.foreground_requests.fetch_add(1, Ordering::Relaxed) != 0
+            || script.foreground.calls.fetch_add(1, Ordering::Relaxed) != 0
         {
             return Err("foreground request did not overlap exactly one cycle proposal".into());
         }
+        script.foreground.arrived.notify_one();
+        tokio::time::timeout(onion_overlap::BARRIER, script.foreground.release.notified()).await?;
         return model_reply(onion_overlap::REPLY.to_owned());
     }
     let request_index = script.request_count.fetch_add(1, Ordering::AcqRel);
@@ -593,7 +604,7 @@ async fn script_reply(
                 };
                 tokio::time::timeout(budget, gate).await??;
             }
-            if script.live_overlap && script.foreground_requests.load(Ordering::Acquire) != 1 {
+            if script.live_overlap && script.foreground.calls.load(Ordering::Acquire) != 1 {
                 return Err("cycle released without one foreground response".into());
             }
             let work = script
