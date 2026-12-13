@@ -6028,6 +6028,144 @@ fn mission_test_app() -> TestResult<ChatApp> {
     Ok(app)
 }
 
+fn work_driver_activity(
+    state: &str,
+) -> TestResult<harw_ops::work_driver::WorkDriverActivity> {
+    Ok(harw_ops::work_driver::WorkDriverActivity {
+        work_id: harw_types::WorkId::new(),
+        state: serde_json::from_value(json!(state)).map_err(ctx("WorkDriver job state"))?,
+        round: Some(7),
+        effective_parallel: std::num::NonZeroU32::new(2),
+        verification: Some("verification passed"),
+        work_scope: Some("internal scope fixture".to_owned()),
+        reason: None,
+    })
+}
+
+fn mission_live_text(app: &ChatApp, width: u16, height: u16) -> TestResult<String> {
+    let rows = rendered_rows(app, width, height)?;
+    let live = app
+        .last_regions
+        .get()
+        .live
+        .ok_or(TestError::Missing("LIVE window"))?;
+    let body: Vec<String> = rows
+        .iter()
+        .skip(usize::from(live.y))
+        .take(usize::from(live.height))
+        .map(|row| {
+            row.chars()
+                .skip(usize::from(live.x))
+                .take(usize::from(live.width))
+                .collect()
+        })
+        .collect();
+    Ok(body.join("\n"))
+}
+
+#[test]
+fn active_work_driver_takes_over_live_in_both_geometries() -> TestResult {
+    let mut app = mission_test_app()?;
+    for (width, height) in [(150, 48), (70, 90)] {
+        app.jobs_ui.work_driver = None;
+        let agent = mission_live_text(&app, width, height)?;
+        assert!(agent.contains("Prüfe Lens"), "{agent}");
+
+        app.jobs_ui.work_driver = Some(work_driver_activity("running")?);
+        let work_driver = mission_live_text(&app, width, height)?;
+        for label in [
+            "LIVE · WorkDriver",
+            "phase: running",
+            "round 7",
+            "wave limit 2",
+            "verification passed",
+        ] {
+            assert!(work_driver.contains(label), "{width}×{height}: {work_driver}");
+        }
+        assert!(!work_driver.contains("Prüfe Lens"), "{work_driver}");
+        assert!(!work_driver.contains("internal scope fixture"), "{work_driver}");
+
+        app.mission.toggle_pin("o1");
+        let pinned = mission_live_text(&app, width, height)?;
+        assert!(pinned.contains("Prüfe Lens"), "{pinned}");
+        assert!(pinned.contains("WorkDriver · running"), "{pinned}");
+        assert!(!pinned.contains("phase: running"), "{pinned}");
+        app.mission.toggle_pin("o1");
+
+        let mut blocked_activity = work_driver_activity("blocked")?;
+        blocked_activity.reason = Some("owner input required".to_owned());
+        app.jobs_ui.work_driver = Some(blocked_activity);
+        let blocked = mission_live_text(&app, width, height)?;
+        assert!(blocked.contains("phase: blocked"), "{blocked}");
+        assert!(blocked.contains("owner input required"), "{blocked}");
+
+        let mut ended_activity = work_driver_activity("failed")?;
+        ended_activity.reason = Some("fixture ended".to_owned());
+        app.jobs_ui.work_driver = Some(ended_activity);
+        let ended = mission_live_text(&app, width, height)?;
+        assert!(ended.contains("Prüfe Lens"), "{ended}");
+        assert!(ended.contains("WorkDriver · failed"), "{ended}");
+        assert!(!ended.contains("phase: failed"), "{ended}");
+    }
+    Ok(())
+}
+
+#[test]
+fn active_work_driver_keeps_phase_in_a_one_row_live_body() -> TestResult {
+    let mut app = mission_test_app()?;
+    app.jobs_ui.work_driver = Some(work_driver_activity("running")?);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(46, 28))
+        .map_err(ctx("test terminal"))?;
+    terminal
+        .draw(|frame| {
+            let _ = render::compose_body(
+                frame,
+                &app,
+                Vec::new(),
+                render::BodyRows {
+                    top_rows: 0,
+                    status_rows: 1,
+                    input_height: 10,
+                    history_min: 1,
+                    footer_rows: 0,
+                    dialog_open: true,
+                },
+            );
+        })
+        .map_err(ctx("draw"))?;
+    let live = app
+        .last_regions
+        .get()
+        .live
+        .ok_or(TestError::Missing("LIVE window"))?;
+    assert_eq!(live.height, 3);
+    let buffer = terminal.backend().buffer();
+    let status: String = (live.x..live.right())
+        .map(|x| buffer[(x, live.y + 1)].symbol())
+        .collect();
+    assert!(status.contains("phase: running"), "{status}");
+    Ok(())
+}
+
+#[test]
+fn explicit_agent_detail_overrides_active_work_driver_live() -> TestResult {
+    let mut app = mission_test_app()?;
+    app.jobs_ui.work_driver = Some(work_driver_activity("running")?);
+    let initial = mission_live_text(&app, 150, 48)?;
+    assert!(initial.contains("phase: running"), "{initial}");
+
+    app.mission.open_live_detail("o1");
+    let detail = mission_live_text(&app, 150, 48)?;
+    assert!(detail.contains("Prüfe Lens"), "{detail}");
+    assert!(detail.contains("WorkDriver · running"), "{detail}");
+    assert!(!detail.contains("phase: running"), "{detail}");
+
+    app.mission.close_live_detail();
+    let closed = mission_live_text(&app, 150, 48)?;
+    assert!(closed.contains("phase: running"), "{closed}");
+    Ok(())
+}
+
 /// Zeilenindex der einzigartigen Verlaufszeile aus [`mission_test_app`].
 fn mission_history_row(rows: &[String]) -> TestResult<usize> {
     rows.iter()

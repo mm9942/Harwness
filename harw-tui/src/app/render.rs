@@ -158,14 +158,24 @@ impl<'a> MissionContent<'a> {
         if !self.work_driver_body {
             return false;
         }
+        let pause = self.work_driver_pause.as_deref().filter(|_| area.height > 3);
+        let body_rows = area.height.saturating_sub(2 + u16::from(pause.is_some()));
+        let mut limited;
+        let view = if body_rows < self.live.body_lines_wanted() {
+            limited = self.live.clone();
+            limited.limit_body_rows(body_rows);
+            &limited
+        } else {
+            &self.live
+        };
         live_window::render_window(
-            &self.live,
+            view,
             area,
             buf,
             app.theme,
             &app.mission.live_scroll,
             focused,
-            self.work_driver_pause.as_deref().filter(|_| area.height > 3),
+            pause,
         );
         true
     }

@@ -132,6 +132,11 @@ impl LiveView {
             .or_else(|| self.lines.first())
     }
 
+    /// Keeps the highest-priority status rows when space is limited.
+    pub(crate) fn limit_body_rows(&mut self, max_rows: u16) {
+        self.lines.truncate(usize::from(max_rows));
+    }
+
     /// Body lines this view can fill (geometry input; the geometry clamps it
     /// to [`harw_tui_layout::MINI_LIVE_MAX_BODY_LINES`]).
     #[must_use]
