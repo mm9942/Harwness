@@ -6064,6 +6064,48 @@ fn mission_live_text(app: &ChatApp, width: u16, height: u16) -> TestResult<Strin
     Ok(body.join("\n"))
 }
 
+#[tokio::test]
+async fn foreground_deltas_preserve_the_work_driver_live_refresh_deadline() -> TestResult {
+    let mut app = mission_test_app()?;
+    app.jobs_ui.work_driver = Some(work_driver_activity("running")?);
+    // Loss of the trusted activity source must clear even a cached active job.
+    app.work_driver_activity_filter = None;
+    let mut turn = TurnEventState::default();
+    let turn_id = TurnId::new();
+    let start = tokio::time::Instant::now();
+    let mut refresh = busy_refresh_interval(start);
+    let mut observed = None;
+    for _ in 0..64 {
+        // Recreate and cancel the tick future as the foreground stream wins.
+        tokio::select! {
+            biased;
+            at = refresh.tick() => {
+                observed = Some(at);
+                break;
+            }
+            _ = std::future::ready(()) => {
+                handle_turn_event(&mut app, &mut turn, TurnEvent::AssistantDelta {
+                    turn_id: turn_id.clone(),
+                    text: "x".to_owned(),
+                });
+            }
+        }
+    }
+    let scheduled = match observed {
+        Some(at) => at,
+        None => refresh.tick().await,
+    };
+    // Compare the scheduled deadline, independent of host scheduling delays.
+    assert_eq!(scheduled, start + SPINNER_INTERVAL);
+    assert_eq!(
+        refresh.missed_tick_behavior(),
+        tokio::time::MissedTickBehavior::Skip
+    );
+    app.drain_agent_events();
+    assert!(app.jobs_ui.work_driver.is_none());
+    Ok(())
+}
+
 #[test]
 fn active_work_driver_takes_over_live_in_both_geometries() -> TestResult {
     let mut app = mission_test_app()?;

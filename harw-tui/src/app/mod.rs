@@ -312,6 +312,14 @@ use crate::tui_event::{QueuedTuiEvent, TuiEvent};
 /// Taktrate der Spinner-Animation während ein Turn läuft.
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 
+/// Keep LIVE and job updates moving even when each foreground delta arrives
+/// before the next spinner tick. Keep the first delay and skip missed frames.
+fn busy_refresh_interval(start: tokio::time::Instant) -> tokio::time::Interval {
+    let mut refresh = tokio::time::interval_at(start + SPINNER_INTERVAL, SPINNER_INTERVAL);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    refresh
+}
+
 const NON_TEXT_CONTENT_PLACEHOLDER: &str = "[non-text content]";
 
 /// Wie viele Einträge die persistente Eingabe-Historie beim Start zurückliefert.
@@ -4138,6 +4146,7 @@ async fn drive_turn_animated(
             let (session, store, model) = gateway.borrow_turn_ctx();
             let turn = run_turn(session, model, store, input);
             tokio::pin!(turn);
+            let mut refresh = busy_refresh_interval(tokio::time::Instant::now());
             loop {
                 tokio::select! {
                     result = &mut turn => break result,
@@ -4338,7 +4347,7 @@ async fn drive_turn_animated(
                         start_busy_work(app);
                         draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
                     }
-                    _ = tokio::time::sleep(SPINNER_INTERVAL) => {
+                    _ = refresh.tick() => {
                         spinner.tick();
                         app.drain_agent_events();
                         // Runde 5, Teil O: aufgegebene Kind-Fragen schließen,
@@ -5296,6 +5305,7 @@ async fn drive_pauses_to_completion(
     let (session, store, model) = gateway.borrow_turn_ctx();
     let drive = approval_driver.drive_to_completion(session, model, store, children, outcome);
     tokio::pin!(drive);
+    let mut refresh = busy_refresh_interval(tokio::time::Instant::now());
 
     loop {
         tokio::select! {
@@ -5645,7 +5655,7 @@ async fn drive_pauses_to_completion(
                 start_busy_work(app);
                 draw_viewport(guard, app, spinner, app.pending_quit.map(|arm| arm.label))?;
             }
-            _ = tokio::time::sleep(SPINNER_INTERVAL) => {
+            _ = refresh.tick() => {
                 spinner.tick();
                 app.drain_agent_events();
                 // Runde 5, Teil O: aufgegebene Kind-Fragen schließen,
