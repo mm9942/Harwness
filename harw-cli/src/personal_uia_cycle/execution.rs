@@ -678,7 +678,7 @@ mod tests {
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(dir.path().join(".epoch.lock"))?;
+            .open(records.root().join(".epoch.lock"))?;
         lock.try_lock()?;
         let mut held = Some(lock);
         let mut checked = 0;

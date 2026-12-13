@@ -719,6 +719,40 @@ mod tests {
     use clap::Parser as _;
 
     #[test]
+    fn pending_recovery_approval_id_is_independent_of_the_session_approval_mode() {
+        let invocation = [
+            "harw",
+            "--approval",
+            "ask",
+            "uia",
+            "cycle-personal",
+            "--device",
+            "original-device",
+            "recover-pending",
+            "--trigger",
+            "trigger",
+            "--work",
+            "work",
+            "--source",
+            "receipt.json",
+        ];
+        let missing = crate::cli::Cli::try_parse_from(invocation).unwrap_err();
+        assert_eq!(
+            missing.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(missing.to_string().contains("--approval-id"));
+        assert!(
+            crate::cli::Cli::try_parse_from(
+                invocation
+                    .into_iter()
+                    .chain(["--approval-id", "original-request"]),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn owner_cycle_requires_an_explicit_source_for_admission() {
         let invocation = [
             "harw",

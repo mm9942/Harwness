@@ -584,7 +584,9 @@ fn run_overlap_fixture(
         run_detached_in_scope(home.clone(), workspace.clone(), work.clone(), replacement)?;
         assert!(run_detached_in_scope(home, workspace.clone(), work.clone(), replacement).is_err());
     }
-    let expected_epoch = epoch.get() + u64::from(!cycle_cutover);
+    // Only the parallel conversation replaces its SessionHost. A detached
+    // worker, reissued launch ticket or Client rotation must leave it alone.
+    let expected_epoch = epoch.get() + u64::from(overlap.is_some());
     assert_eq!(records.durable_epoch()?.get(), expected_epoch);
     let completed = jobs.get(&work)?;
     // JobStore counts requeues in attempts and successful claims in the lease epoch.

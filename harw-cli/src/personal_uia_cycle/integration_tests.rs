@@ -367,7 +367,7 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
         PENDING_TRIGGER,
         "--work",
         pending_work,
-        "--approval",
+        "--approval-id",
         original_approval,
         "--source",
         document,

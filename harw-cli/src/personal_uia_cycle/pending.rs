@@ -32,7 +32,7 @@ pub(super) struct RecoverPendingArgs {
     work: String,
     /// Original approval request ID from the local review preview.
     #[arg(long)]
-    approval: String,
+    approval_id: String,
     /// Original completed Personal UIA turn reference, with its original epoch.
     #[arg(long)]
     source: PathBuf,
@@ -47,7 +47,7 @@ pub(super) fn run(
 ) -> Result<Value, HostError> {
     let trigger = WorkId::try_from_str(args.trigger).map_err(|_| HostError::NotFound)?;
     let work = WorkId::try_from_str(args.work).map_err(|_| HostError::NotFound)?;
-    let approval = ItemId::try_from_str(args.approval).map_err(|_| HostError::NotFound)?;
+    let approval = ItemId::try_from_str(args.approval_id).map_err(|_| HostError::NotFound)?;
     let source = read_source(&args.source).map_err(|_| HostError::NotFound)?;
     target
         .with_current_catalog(|catalog, record| {

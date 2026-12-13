@@ -221,7 +221,7 @@ The review helper saves only the two identifiers required for recovery in the pr
 WORK=$(jq -er .work "$RUN/cycle-preview.json")
 APPROVAL=$(jq -er .approval "$RUN/cycle-preview.json")
 h uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE" recover-pending \
-    --trigger "$TRIGGER" --work "$WORK" --approval "$APPROVAL" --source "$RUN/source.json"
+    --trigger "$TRIGGER" --work "$WORK" --approval-id "$APPROVAL" --source "$RUN/source.json"
 ```
 
 Expect `.state == "pending_admission"`, `.pending.work_id` equal to the preview and the historical `.pending.original_fence` only when the exact authorized handoff exists and no job had been stored at the time of the read. Repeat the read and check that the outbox and jobs have not changed. Losing the response does not authorize a new occurrence or an automatic retry. A missing, changed or revoked reference must disclose no pending state.
