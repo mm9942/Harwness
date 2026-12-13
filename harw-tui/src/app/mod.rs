@@ -3585,7 +3585,7 @@ pub(crate) async fn run_loop(
                     }
                 }
                 _ = tokio::time::sleep(jobs_glue::JOBS_REFRESH_INTERVAL), if jobs_tick => {
-                    if jobs_glue::refresh(app, true) {
+                    if jobs_glue::refresh_idle(app) {
                         frame_req.schedule_frame();
                     }
                 }

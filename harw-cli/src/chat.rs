@@ -325,8 +325,21 @@ pub fn run_chat(
                 }),
                 fixed_agent: None,
             };
+            // The profile ledger is shared by projects. Bind LIVE to the
+            // same canonical workspace used by the detached launcher below.
+            let activity_workspace = assembly
+                .sandbox()
+                .workspace()
+                .canonical_root()
+                .to_path_buf();
             let sources = harw_tui::TuiClientSources::default().with_work_driver_activity_filter(
-                Arc::new(crate::chat_work_driver::ordinary_activity_matches),
+                Arc::new(move |jobs, id| {
+                    crate::chat_work_driver::ordinary_activity_matches(
+                        jobs,
+                        &activity_workspace,
+                        id,
+                    )
+                }),
             );
             #[cfg(all(unix, feature = "onion-terminal-client"))]
             let sources = sources.with_terminals(Arc::new(

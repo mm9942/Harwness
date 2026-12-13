@@ -125,17 +125,33 @@ pub(crate) fn has_running(app: &ChatApp) -> bool {
     app.agent_monitor.jobs().iter().any(|row| row.active)
 }
 
-fn work_driver_runtime(app: &ChatApp) -> Option<&Arc<harw_runtime::RuntimeAssembly>> {
-    app.runtime().filter(|runtime| {
+fn work_driver_source(
+    app: &ChatApp,
+) -> Option<(
+    &Arc<harw_runtime::RuntimeAssembly>,
+    &crate::WorkDriverActivityFilter,
+)> {
+    let filter = app.work_driver_activity_filter.as_ref()?;
+    let runtime = app.runtime().filter(|runtime| {
         runtime.principal().kind() == harw_types::PrincipalKind::Human
             && runtime.job_store().is_some()
             && runtime.operations().find_by_name("work_driver.status").is_some()
-    })
+    })?;
+    Some((runtime, filter))
 }
 
-/// Keep the idle loop able to discover jobs admitted outside this TUI.
+fn process_jobs_need_refresh(app: &ChatApp) -> bool {
+    has_running(app)
+        || app.jobs_ui.pending_stop.is_some()
+        || app
+            .agent_detail
+            .as_ref()
+            .is_some_and(|detail| detail.job.is_some())
+}
+
+/// Keep the idle loop able to discover WorkDriver jobs admitted outside this TUI.
 pub(crate) fn needs_refresh(app: &ChatApp) -> bool {
-    has_running(app) || work_driver_runtime(app).is_some()
+    process_jobs_need_refresh(app) || work_driver_source(app).is_some()
 }
 
 pub(super) fn work_driver_line(activity: &WorkDriverActivity) -> String {
@@ -157,7 +173,9 @@ pub(super) fn work_driver_line(activity: &WorkDriverActivity) -> String {
 }
 
 fn refresh_work_driver(app: &mut ChatApp) -> bool {
-    let Some(runtime) = work_driver_runtime(app).cloned() else {
+    let Some((runtime, filter)) =
+        work_driver_source(app).map(|(runtime, filter)| (Arc::clone(runtime), Arc::clone(filter)))
+    else {
         app.jobs_ui.work_driver_read = None;
         app.jobs_ui.work_driver_last_refresh = None;
         return app.jobs_ui.work_driver.take().is_some();
@@ -192,7 +210,6 @@ fn refresh_work_driver(app: &mut ChatApp) -> bool {
     {
         return changed;
     }
-    let filter = app.work_driver_activity_filter.clone();
     let (send, receive) = oneshot::channel();
     ui.work_driver_read = Some(receive);
     ui.work_driver_last_refresh = Some(Instant::now());
@@ -202,7 +219,7 @@ fn refresh_work_driver(app: &mut ChatApp) -> bool {
                 store,
                 runtime.principal(),
                 runtime.sandbox().workspace(),
-                |work_id| filter.as_ref().is_none_or(|allows| allows(store, work_id)),
+                |work_id| filter(store, work_id),
             )
                 .unwrap_or_else(|error| {
                     tracing::debug!(%error, "could not refresh WorkDriver activity");
@@ -223,6 +240,18 @@ fn refresh_work_driver(app: &mut ChatApp) -> bool {
 /// `true`, wenn sich Sichtbares änderte.
 pub(crate) fn refresh(app: &mut ChatApp, force: bool) -> bool {
     crate::i18n::with_language(app.language, || refresh_scoped(app, force))
+}
+
+/// Refresh idle status without re-listing process jobs on a WorkDriver-only wake.
+pub(crate) fn refresh_idle(app: &mut ChatApp) -> bool {
+    crate::i18n::with_language(app.language, || refresh_idle_scoped(app))
+}
+
+fn refresh_idle_scoped(app: &mut ChatApp) -> bool {
+    if app.jobs_ui.last_refresh.is_none() || process_jobs_need_refresh(app) {
+        return refresh_scoped(app, false);
+    }
+    refresh_work_driver(app)
 }
 
 fn refresh_scoped(app: &mut ChatApp, force: bool) -> bool {
@@ -379,7 +408,11 @@ fn poll_scoped(app: &mut ChatApp) -> bool {
             enqueue_background_notice(app, record, auto_turn);
         }
     }
-    let refreshed = refresh(app, any);
+    let refreshed = if any {
+        refresh_scoped(app, true)
+    } else {
+        refresh_idle_scoped(app)
+    };
     any || refreshed
 }
 
@@ -767,6 +800,30 @@ mod tests {
         let mut app = ChatApp::new(Vec::new(), sandbox(dir)?, SessionId::new());
         app.jobs_ui.test_manager = Some(Arc::clone(&manager));
         Ok((app, manager, status.meta.job_id))
+    }
+
+    #[test]
+    fn work_driver_idle_tick_skips_the_process_listing_but_job_events_refresh_it() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let mut app = ChatApp::new(Vec::new(), sandbox(dir.path())?, SessionId::new());
+        app.jobs_ui.test_manager = Some(Arc::new(
+            JobManager::new(
+                JobManagerConfig::new(dir.path().join("state")),
+                Arc::new(NoopNotifier),
+            )
+            .map_err(ctx("manager"))?,
+        ));
+
+        refresh_idle(&mut app);
+        assert!(app.jobs_ui.last_refresh.is_some());
+        let past = Instant::now() - JOBS_REFRESH_INTERVAL * 2;
+        app.jobs_ui.last_refresh = Some(past);
+        refresh_idle(&mut app);
+        assert_eq!(app.jobs_ui.last_refresh, Some(past));
+
+        refresh(&mut app, true);
+        assert!(app.jobs_ui.last_refresh.is_some_and(|at| at > past));
+        Ok(())
     }
 
     /// Plan R9, Teil F: mit laufenden Jobs öffnet das Beenden den Dialog;

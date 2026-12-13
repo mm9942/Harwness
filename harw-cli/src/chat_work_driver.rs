@@ -466,13 +466,15 @@ pub(crate) fn serve_can_claim(jobs: &JobStore, cwd: Option<&Path>, work_id: &Wor
     }
 }
 
-pub(crate) fn ordinary_activity_matches(jobs: &JobStore, work_id: &WorkId) -> bool {
+/// LIVE reads share the launcher's immutable scope check. A missing or
+/// damaged workspace binding conveys no visibility, even for an ordinary
+/// job with no Personal UIA sidecar.
+pub(crate) fn ordinary_activity_matches(jobs: &JobStore, cwd: &Path, work_id: &WorkId) -> bool {
+    if validate_proposal_id(work_id.as_str()).is_err() {
+        return false;
+    }
     launch_store(jobs)
-        .and_then(|store| {
-            store
-                .read_sidecar(PERSONAL_ROUTES, work_id.as_str())
-                .map_err(|error| error.to_string())
-        })
+        .and_then(|store| require_launch_binding(&store, cwd, work_id))
         .is_ok_and(|route| route.is_none())
 }
 
@@ -572,10 +574,13 @@ fn open_worker_log(path: &Path) -> Result<std::fs::File, String> {
 mod tests {
     use std::process::Command;
 
-    use super::{JobStore, Path, PathBuf, prepare, recover_ready, try_worker_owner};
+    use super::{
+        JobStore, Path, PathBuf, ordinary_activity_matches, prepare, recover_ready,
+        try_worker_owner,
+    };
     #[cfg(all(target_os = "linux", feature = "onion"))]
     use super::{
-        PERSONAL_ROUTES, bind_personal_route_in_profile, launch_store, ordinary_activity_matches,
+        PERSONAL_ROUTES, bind_personal_route_in_profile, launch_store,
         personal_activity_route, require_launch_binding, serve_can_claim,
     };
     use crate::test_support::{TestError, TestResult, ctx, some_or};
@@ -615,8 +620,8 @@ mod tests {
             require_launch_binding(&metadata, &root, &id).map_err(TestError::Unexpected)?,
             Some(encoded.clone()),
         );
-        assert!(!ordinary_activity_matches(&jobs, &id));
-        assert!(ordinary_activity_matches(&jobs, &ordinary));
+        assert!(!ordinary_activity_matches(&jobs, &root, &id));
+        assert!(!ordinary_activity_matches(&jobs, &root, &ordinary));
         assert_eq!(personal_activity_route(&jobs, &root, &id), Some(encoded));
         assert!(personal_activity_route(&jobs, &root, &ordinary).is_none());
         assert!(personal_activity_route(&jobs, &root.join("other-workspace"), &id).is_none());
@@ -625,6 +630,31 @@ mod tests {
             bind_personal_route_in_profile(&root, &id, &serde_json::json!({"origin": "changed"}))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_live_activity_needs_the_approved_workspace_in_a_shared_profile() -> TestResult {
+        let temp = tempfile::tempdir().map_err(ctx("shared profile"))?;
+        let root = temp.path().canonicalize().map_err(ctx("canonical root"))?;
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir(&first).map_err(ctx("first project"))?;
+        std::fs::create_dir(&second).map_err(ctx("second project"))?;
+        let jobs = JobStore::new(&root);
+        let work = WorkId::from_str(format!(
+            "work-driver-{}",
+            ContentDigest::of(b"ordinary project work")
+        ));
+
+        assert!(!ordinary_activity_matches(&jobs, &first, &work));
+        prepare(&jobs, &first, &work, false).map_err(TestError::Unexpected)?;
+        assert!(ordinary_activity_matches(&jobs, &first, &work));
+        assert!(!ordinary_activity_matches(&jobs, &second, &work));
+        assert!(prepare(&jobs, &second, &work, false).is_err());
+        let reopened = JobStore::new(&root);
+        assert!(ordinary_activity_matches(&reopened, &first, &work));
+        assert!(!ordinary_activity_matches(&reopened, &second, &work));
         Ok(())
     }
 
