@@ -165,7 +165,8 @@ pub(crate) fn fact_body(
     Ok(report(reference, result))
 }
 
-fn report(reference: ContentDigest, result: AssistantCycleResult) -> String {
+// Only internal rendering and its cross-module disclosure regression test use this.
+pub(crate) fn report(reference: ContentDigest, result: AssistantCycleResult) -> String {
     format!(
         "Read-only cycle receipt {reference}.\nAttempt epoch {}, checkpoint {}. \
          All {} acceptance checks were independently verified at the recorded checkpoint. \

@@ -477,6 +477,20 @@ impl Target {
             .ok_or(HostError::Revoked)
     }
 
+    /// Called within the current owner membership and catalog operation.
+    pub(crate) fn with_current_recall_grant<T>(
+        &self,
+        grant: &PersonalUiaGrantState,
+        publish: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.store.with_current_maintenance_recall_grant(
+            &self.member,
+            grant.revision,
+            grant.expires_at,
+            publish,
+        )
+    }
+
     fn store_at_epoch(
         &self,
         epoch: NonZeroU64,

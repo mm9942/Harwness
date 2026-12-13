@@ -199,6 +199,31 @@ impl PersonalUiaGrantStore {
         }))
     }
 
+    /// Hold a previously reviewed local SendMessage grant while publishing one
+    /// recall disclosure. The owner command already holds the exact enrolled
+    /// membership and catalog guards. This maintenance path grants no live
+    /// request authority.
+    ///
+    /// # Errors
+    /// Rejects live grant readers, stale or revoked grants, and lock contention.
+    pub fn with_current_maintenance_recall_grant<T>(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        publish: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        if self.live_epoch.is_some() || !self.valid_member(member) {
+            return Err(HostError::Revoked);
+        }
+        let _lock = self.try_delivery_lock()?;
+        let row = self.current_row(member)?.ok_or(HostError::Revoked)?;
+        if !row.permits_delivery(revision, expires_at, AssistantCapability::SendMessage) {
+            return Err(HostError::Revoked);
+        }
+        publish()
+    }
+
     /// Save a grant or replacement after explicit trusted owner authorization.
     /// The caller supplies authoritative recipient membership and the expected
     /// previous grant revision. Existing revocations survive key rotation and
@@ -788,6 +813,58 @@ mod tests {
         assert_eq!(state.revision, revoked);
         assert!(state.revoked);
         assert!(live.current_grant(&instance, &member)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_recall_publication_holds_exact_send_grant_against_revocation() -> TestResult {
+        use AssistantCapability::{Discover, ReadConversation, SendMessage};
+
+        let (directory, instance, member, roster) = fixture()?;
+        let live = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let maintenance = PersonalUiaGrantStore::from_maintenance_directory(
+            File::from(open_dir_nofollow(directory.path())?),
+            instance.key,
+            instance.coordinator.node,
+            instance.coordinator.key_fingerprint,
+            roster.clone(),
+        )?;
+        let expiry = Timestamp::MAX;
+        let revision = live.grant(
+            &member,
+            None,
+            expiry,
+            &[Discover, ReadConversation, SendMessage],
+        )?;
+        assert!(matches!(
+            live.with_current_maintenance_recall_grant(&member, revision, expiry, || Ok(())),
+            Err(HostError::Revoked),
+        ));
+
+        roster.with_current_member(&member, &mut || {
+            maintenance.with_current_maintenance_recall_grant(&member, revision, expiry, || {
+                assert!(matches!(live.mutation_lock(false), Err(HostError::Busy(_))));
+                Ok(())
+            })
+        })?;
+
+        let revoked = maintenance.revoke(&member.device, revision)?;
+        assert!(matches!(
+            maintenance
+                .with_current_maintenance_recall_grant(&member, revision, expiry, || Ok(()),),
+            Err(HostError::Revoked),
+        ));
+        let replaced = live.grant(
+            &member,
+            Some(revoked),
+            expiry,
+            &[Discover, ReadConversation],
+        )?;
+        assert!(matches!(
+            maintenance
+                .with_current_maintenance_recall_grant(&member, replaced, expiry, || Ok(()),),
+            Err(HostError::Revoked),
+        ));
         Ok(())
     }
 

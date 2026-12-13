@@ -262,7 +262,7 @@ fn review(
             .ok_or_else(|| HostError::Busy("Personal-UIA-Faktrevision ist ausgeschöpft.".into()))?,
         None => NonZeroU64::MIN,
     };
-    let next = if let Some(grant) = grant {
+    let (next, send_grant) = if let Some(grant) = grant {
         let route = catalog.model_route.as_ref().ok_or_else(|| {
             HostError::Denied("Die Personal-UIA-Modellroute ist noch nicht bestätigt.".into())
         })?;
@@ -281,7 +281,7 @@ fn review(
         .map_err(|_| {
             HostError::Denied("Die bestätigte Personal-UIA-Modellroute ist nicht verfügbar.".into())
         })?;
-        MemoryRecord::grant(
+        let next = MemoryRecord::grant(
             catalog,
             member,
             &send,
@@ -292,26 +292,35 @@ fn review(
                 expires_at: grant.expires_at,
             },
             revision,
-        )?
+        )?;
+        (next, Some(send))
     } else {
-        current
+        let next = current
             .as_ref()
             .filter(|previous| !previous.revoked)
             .ok_or(HostError::NotFound)?
-            .revoke(revision)
+            .revoke(revision);
+        (next, None)
     };
     let result_source = grant.and_then(|request| request.result_source.as_ref());
     let token = confirmation_token(target, catalog, current.as_ref(), &next, result_source)?;
     let preview = match confirmation {
         None => true,
         Some(value) if value == token => {
-            storage::publish(
-                directory,
-                &target.instance_dir(),
-                current.as_ref(),
-                &next,
-                grant.map(|request| request.body.as_str()),
-            )?;
+            let publish = || {
+                storage::publish(
+                    directory,
+                    &target.instance_dir(),
+                    current.as_ref(),
+                    &next,
+                    grant.map(|request| request.body.as_str()),
+                )
+            };
+            if let Some(send) = &send_grant {
+                target.with_current_recall_grant(send, publish)?;
+            } else {
+                publish()?;
+            }
             false
         }
         Some(_) => return Err(HostError::Denied(INVALID_CONFIRMATION.into())),
@@ -595,6 +604,23 @@ mod tests {
                 ));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verified_result_text_survives_the_disclosure_body_validator() -> TestResult {
+        let result = harw_protocol::uia::AssistantCycleResult {
+            attempt_epoch: NonZeroU64::MIN,
+            sequence: NonZeroU64::MIN,
+            verified_criteria: std::num::NonZeroU32::MIN,
+            requires_owner_acceptance: true,
+        };
+        let report =
+            crate::personal_uia_result::report(ContentDigest::of(b"result fixture"), result);
+        let body =
+            checked_result_body(report.clone()).map_err(ctx("verified result disclosure"))?;
+        assert_eq!(body.as_str(), report);
+        assert!(body.contains("Owner acceptance remains outstanding."));
         Ok(())
     }
 
