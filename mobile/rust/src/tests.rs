@@ -558,6 +558,140 @@ async fn reopening_waiting_chat_replays_request_without_reconnecting_other_chat(
     exercise_waiting_chat_replay(&fixture, WAIT).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_replays_two_simultaneous_chat_requests_without_crossing_answers() -> TestResult {
+    async fn pending(
+        core: &MobileCore,
+        prompt: &str,
+    ) -> TestResult<(String, MobileApproval, String)> {
+        let session = core.create_session(None)?.session_id;
+        core.open_session(session.clone())?;
+        let head = wait_for(core, &session, |view| view.can_submit)
+            .await?
+            .head
+            .ok_or("missing writable session head")?;
+        assert_eq!(
+            core.submit(session.clone(), prompt.into(), head, "pending-draft".into())?
+                .outcome,
+            SubmitOutcome::Accepted,
+        );
+        let view = wait_for(core, &session, |view| {
+            view.online && view.can_approve && view.approvals.len() == 1
+        })
+        .await?;
+        let request = view.approvals.into_iter().next().ok_or("missing request")?;
+        let visit = view.approval_visit.ok_or("missing request visit")?;
+        Ok((session, request, visit))
+    }
+
+    let fixture = HostFixture::start_with_approval(true).await?;
+    let core = &fixture.core;
+    core.connect(fixture.profile.clone())?;
+    let route = core.status().route;
+    let (a, approval, old_a) = pending(core, "request approval").await?;
+    let (b, question, old_b) = pending(core, "ask question").await?;
+    assert!(!approval.is_question);
+    assert!(question.is_question);
+    assert_ne!(approval.id, question.id);
+    let response = serde_json::json!({
+        "answers": [{"question": "Which report?", "selected": ["Weekly"]}]
+    })
+    .to_string();
+
+    let reject = |visit: String| {
+        core.pin_approval_authorization_for_visit(
+            a.clone(),
+            approval.id.clone(),
+            ApprovalDecision::Rejected,
+            None,
+            visit,
+        )
+    };
+    let answer = |visit: String| {
+        core.pin_approval_authorization_for_visit(
+            b.clone(),
+            question.id.clone(),
+            ApprovalDecision::Approved,
+            Some(response.clone()),
+            visit,
+        )
+    };
+    let stale_a = reject(old_a.clone())?;
+    let stale_b = answer(old_b.clone())?;
+
+    core.reconnect()?;
+    let refresh_a = wait_for(core, &a, |view| {
+        view.online
+            && view.can_approve
+            && view.approval_visit.as_deref() != Some(old_a.as_str())
+            && view.approvals.len() == 1
+    })
+    .await?;
+    let refresh_b = wait_for(core, &b, |view| {
+        view.online
+            && view.can_approve
+            && view.approval_visit.as_deref() != Some(old_b.as_str())
+            && view.approvals.len() == 1
+    })
+    .await?;
+    assert_eq!(core.status().route, route);
+    assert_eq!(refresh_a.approvals[0].id, approval.id);
+    assert_eq!(refresh_b.approvals[0].id, question.id);
+    assert_eq!(
+        refresh_b.approvals[0].questions[0].question,
+        "Which report?"
+    );
+    assert_eq!(
+        refresh_b.approvals[0].questions[0].options[1].label,
+        "Weekly"
+    );
+    let new_a = refresh_a.approval_visit.ok_or("approval replay visit")?;
+    let new_b = refresh_b.approval_visit.ok_or("question replay visit")?;
+    assert_ne!(new_a, new_b);
+
+    assert!(core.respond_pinned_approval(stale_a).is_err());
+    assert!(core.respond_pinned_approval(stale_b).is_err());
+    assert!(reject(new_b.clone()).is_err());
+    assert!(
+        core.pin_approval_authorization_for_visit(
+            a.clone(),
+            question.id.clone(),
+            ApprovalDecision::Approved,
+            Some(response.clone()),
+            new_a.clone(),
+        )
+        .is_err()
+    );
+    let a_id = SessionId::try_from_str(a.as_str())?;
+    let b_id = SessionId::try_from_str(b.as_str())?;
+    assert_eq!(fixture.driver.approvals.pending(&a_id)?.len(), 1);
+    assert_eq!(fixture.driver.approvals.pending(&b_id)?.len(), 1);
+
+    // Keep an independently reviewed B answer while A resolves. An A roster
+    // refresh must neither consume B's request nor invalidate B's visit.
+    let answer_b = answer(new_b.clone())?;
+    assert_eq!(
+        core.respond_pinned_approval(reject(new_a)?)?.outcome,
+        ApprovalOutcome::Resolved
+    );
+    wait_for(core, &a, |view| view.online && view.approvals.is_empty()).await?;
+    assert!(fixture.driver.approvals.pending(&a_id)?.is_empty());
+    assert_eq!(fixture.driver.approvals.pending(&b_id)?.len(), 1);
+    let still_b = core.snapshot(b.clone())?;
+    assert_eq!(still_b.approval_visit.as_deref(), Some(new_b.as_str()));
+    assert_eq!(still_b.approvals[0].id, question.id);
+
+    assert_eq!(
+        core.respond_pinned_approval(answer_b)?.outcome,
+        ApprovalOutcome::Resolved
+    );
+    wait_for(core, &b, |view| view.online && view.approvals.is_empty()).await?;
+    assert!(fixture.driver.approvals.pending(&b_id)?.is_empty());
+    assert_eq!(core.status().phase, ConnectionPhase::Connected);
+    assert_eq!(core.status().route, route);
+    Ok(())
+}
+
 #[cfg(feature = "live-onion-approvals")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires live Tor and creates an ephemeral Onion test service"]
