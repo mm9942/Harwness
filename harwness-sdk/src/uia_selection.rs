@@ -173,14 +173,16 @@ impl PersonalUiaSelection {
     fn update_bindings(&mut self, next: &AssistantPresentationSnapshot, reauthorized: bool) {
         #[cfg(feature = "onion")]
         {
-            let same_revision = self
-                .presentation()
-                .is_some_and(|view| view.config_revision == next.config_revision);
+            // An explicit selection can replace the compiled definition even
+            // when the coordinator and numeric revision happen to be equal.
+            let same_configuration = self.presentation().is_some_and(|view| {
+                view.config_revision == next.config_revision && view.definition == next.definition
+            });
             let same_instance = self.selected_ref() == Some(&next.instance);
-            if !same_revision || !same_instance {
+            if !same_configuration || !same_instance {
                 self.receipts = Default::default();
             }
-            if !same_revision || (!same_instance && !reauthorized) {
+            if !same_configuration || (!same_instance && !reauthorized) {
                 self.activity = Default::default();
             }
         }

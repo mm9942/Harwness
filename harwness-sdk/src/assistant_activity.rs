@@ -728,6 +728,42 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_definition_retires_receipts_and_both_activity_references() -> TestResult {
+        let (mut selection, cycle) = fixture()?;
+        let work = serde_json::to_vec(&json!({
+            "version": 1, "instance": selection.selected_ref(), "config_revision": 1,
+            "work_id": "work-driver", "admission": "15".repeat(32),
+        }))?;
+        let original = selection.presentation().ok_or("selection")?.clone();
+        let receipt = selection.receipt_selection().generation();
+        let activity = selection.import_activity(&cycle)?;
+        let driver = selection.import_work_driver(&work)?;
+
+        let mut next = original.clone();
+        next.last_verified_unix = NonZeroU64::new(2).ok_or("time")?;
+        selection.select(next.clone())?;
+        assert!(selection.receipt_selection().matches_generation(&receipt));
+        activity.request(&selection)?;
+        driver.request(&selection)?;
+
+        next.definition.digest = harw_types::ContentDigest::of(b"other definition");
+        selection.select(next)?;
+        assert!(!selection.receipt_selection().matches_generation(&receipt));
+        assert!(activity.request(&selection).is_err());
+        assert!(driver.request(&selection).is_err());
+
+        // Going back to the same bytes and then advancing the authenticated
+        // epoch must not revive the references from the first selection.
+        selection.select(original)?;
+        let fresh = selection.import_activity(&cycle)?;
+        reauthorize(&mut selection, 2)?;
+        assert!(activity.reselected(&selection).is_err());
+        assert!(driver.reselected(&selection).is_err());
+        fresh.reselected(&selection)?;
+        Ok(())
+    }
+
+    #[test]
     fn resumed_work_driver_retains_the_exact_admission_and_expiry() -> TestResult {
         let (mut selection, _) = fixture()?;
         let document = serde_json::to_vec(&json!({

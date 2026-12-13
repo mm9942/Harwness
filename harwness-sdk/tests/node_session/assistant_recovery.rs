@@ -378,6 +378,20 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
     assert!(receipt.is_recoverable() && !receipt.has_owner_work_reference());
     let before = fs::read(&owner.record)?;
 
+    // A second selection cannot adopt the original in-memory receipt, even
+    // with an identical presentation. Leave the actual request recoverable.
+    let mut other = PersonalUiaSelection::default();
+    other.select(owner.initial.clone())?;
+    let mut foreign = receipt.clone();
+    assert!(matches!(
+        client
+            .recover_submit_after_restart(&mut other, &mut foreign)
+            .await,
+        Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied))
+    ));
+    assert!(receipt.is_recoverable());
+    assert_eq!(owner.status_reads.load(Ordering::SeqCst), 0);
+
     // The pinned coordinator has advanced. The status reader must not
     // silently rewrite the old request or send anything to the new epoch.
     assert!(matches!(
@@ -420,8 +434,16 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
     assert_eq!(owner.status_reads.load(Ordering::SeqCst), 2);
     assert_eq!(fs::read(&owner.record)?, before);
     drop(history);
-    selection.clear();
+    let mut changed = owner.view()?;
+    changed.definition.digest = ContentDigest::of(b"replacement definition");
+    selection.select(changed)?;
     assert!(!receipt.is_recoverable());
+    assert!(matches!(
+        client.lookup_submit_receipt(&selection, &receipt).await,
+        Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied))
+    ));
+    assert_eq!(owner.status_reads.load(Ordering::SeqCst), 2);
+    selection.clear();
     drop(stop);
     serving.await??;
     Ok(())
