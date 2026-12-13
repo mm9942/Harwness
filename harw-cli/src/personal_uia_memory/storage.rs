@@ -183,6 +183,16 @@ impl RecallDirectory {
         Ok(())
     }
 
+    pub(crate) fn current_persona(
+        &self,
+        record: &PersonalUiaRecord,
+    ) -> Result<crate::personal_uia_persona::Snapshot, HostError> {
+        self.require_current()?;
+        let persona = crate::personal_uia_persona::current(&self.instance, record)?;
+        self.require_current()?;
+        Ok(persona)
+    }
+
     /// Keep publication or revocation excluded while checking the precise
     /// host/send binding. The CLI's publisher tries the exclusive memory lock
     /// and never waits on it while holding membership or catalog policy.

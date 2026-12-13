@@ -2,13 +2,20 @@
 
 use std::sync::Arc;
 
-use harw_agent_dsl::{ExecutableAgentIr, roles::AgentRoleId};
+use harw_agent_dsl::{
+    ExecutableAgentIr,
+    persona::{PersonaDefinition, PersonaIdentity, PersonaPersonality, PersonaSections},
+    roles::AgentRoleId,
+};
 use harw_context::{Fragment, FragmentLabel, FragmentOrigin, SectionName, Stability, TrustClass};
 use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl};
 use harw_lens_types::CostEstimate;
-use harw_protocol::{session_wire::Cursor, uia::DefinitionRef};
+use harw_protocol::{
+    session_wire::Cursor,
+    uia::{DefinitionRef, is_safe_display_name},
+};
 use harw_types::{ContentDigest, ItemId, ModelId, ProviderId};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{PersonalTurnCheck, PersonalUiaBinding};
 use crate::{RuntimeError, RuntimeResult};
@@ -42,6 +49,13 @@ pub trait PersonalPersonaDisclosureAuthority: Send + Sync {
         &self,
         check: &PersonalPersonaCheck<'_>,
     ) -> Option<PersonalPersonaApproval>;
+
+    /// The trusted coordinator may pin an independently reviewed descriptive
+    /// revision for this turn. `current_disclosure` still validates the resulting
+    /// exact projection and carries its provider-time currentness check.
+    fn owner_overrides(&self) -> Option<&PersonalPersonaOverrides> {
+        None
+    }
 }
 
 /// A prepared projection is consumed only by its original foreground turn.
@@ -91,9 +105,111 @@ pub struct PersonalPersonaProjection {
     communication_style: Option<String>,
 }
 
+/// Only locally reviewed descriptive fields can vary independently of the IR.
+/// Missing values inherit the exact installed base.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "OverrideInput")]
+pub struct PersonalPersonaOverrides {
+    name: Option<String>,
+    self_description: Option<String>,
+    communication_style: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverrideInput {
+    name: Option<String>,
+    self_description: Option<String>,
+    communication_style: Option<String>,
+}
+
+impl TryFrom<OverrideInput> for PersonalPersonaOverrides {
+    type Error = RuntimeError;
+
+    fn try_from(input: OverrideInput) -> RuntimeResult<Self> {
+        Self::new(
+            input.name,
+            input.self_description,
+            input.communication_style,
+        )
+    }
+}
+
+impl PersonalPersonaOverrides {
+    /// Validate data using the existing discovery and compiled Persona bounds.
+    ///
+    /// # Errors
+    /// Rejects invalid display names and invalid Persona text.
+    pub fn new(
+        name: Option<String>,
+        self_description: Option<String>,
+        communication_style: Option<String>,
+    ) -> RuntimeResult<Self> {
+        if name
+            .as_deref()
+            .is_some_and(|value| !is_safe_display_name(value))
+        {
+            return Err(denied());
+        }
+        PersonaDefinition::try_from(PersonaSections {
+            identity: Some(PersonaIdentity {
+                self_description: self_description.clone(),
+                ..Default::default()
+            }),
+            personality: Some(PersonaPersonality {
+                communication_style: communication_style.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .map_err(|_| denied())?;
+        Ok(Self {
+            name,
+            self_description,
+            communication_style,
+        })
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    pub fn self_description(&self) -> Option<&str> {
+        self.self_description.as_deref()
+    }
+
+    pub fn communication_style(&self) -> Option<&str> {
+        self.communication_style.as_deref()
+    }
+}
+
 pub(super) type DeclaredPersona = PersonalPersonaProjection;
 
 impl PersonalPersonaProjection {
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Compute the bounded effective data without touching the installed IR.
+    ///
+    /// # Errors
+    /// Rejects effective data over the foreground disclosure size limit.
+    pub fn with_owner_overrides(&self, edits: &PersonalPersonaOverrides) -> RuntimeResult<Self> {
+        let fields = Self {
+            name: edits.name.clone().or_else(|| self.name.clone()),
+            self_description: edits
+                .self_description
+                .clone()
+                .or_else(|| self.self_description.clone()),
+            communication_style: edits
+                .communication_style
+                .clone()
+                .or_else(|| self.communication_style.clone()),
+        };
+        fields.encoded()?;
+        Ok(fields)
+    }
+
     /// Resolve the same projection used by the composer from the exact
     /// catalog definition. A similarly named or stale installed UIA fails.
     ///

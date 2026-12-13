@@ -24,3 +24,25 @@ harw uia persona --device DEVICE --instance UIA revoke --confirm TOKEN
 ```
 
 Revocation does not erase prior replies. A changed compiled definition, device binding, SendMessage grant or configured processor requires a fresh Persona approval. The command can omit `--instance` when the selected profile has exactly one Personal UIA for the owner.
+
+## Review and restore a revision
+
+Use `harw uia persona --device DEVICE --instance UIA show` to read the current revision. Revision `0` inherits the installed Persona. For a descriptive edit, place the exact field operations in a local JSON file.
+
+```json
+{
+  "name": { "set": "Example" },
+  "communication_style": "inherit"
+}
+```
+
+The supported keys are `name`, `self_description` and `communication_style`. Omit a key to leave it alone. `inherit` restores that field from the installed definition. Confirm a change with the same file and the preview token. Include `--allow-discover-readership` in both calls whenever the effective name changes so that already authorized Discover viewers can see the new name.
+
+```sh
+harw uia persona --device DEVICE --instance UIA edit --patch persona.json --allow-discover-readership
+harw uia persona --device DEVICE --instance UIA edit --patch persona.json --allow-discover-readership --confirm TOKEN
+harw uia persona --device DEVICE --instance UIA restore --revision 0 --allow-discover-readership
+harw uia persona --device DEVICE --instance UIA restore --revision 0 --allow-discover-readership --confirm TOKEN
+```
+
+The coordinator stores the reviewed revision and its receipt together in the private instance directory. An approved restore appends a revision with the selected historical values. The stored history belongs to that installed definition and instance. Discover readers see only the effective name. Self-description and style remain local to the Owner review and the explicitly requested, separately granted `/persona` context. After an edit or restore, approve a fresh processor disclosure for that Persona revision. Restoring previous text leaves prior disclosure grants unusable. The journal currently holds up to 2 MiB. Keep sensitive source material in its existing private storage and use the edit document for the descriptive fields you intend to retain in the coordinator's revision history.

@@ -6,11 +6,12 @@ use clap::Parser as _;
 
 use super::*;
 
-const PERSONA_NAME: &str = "fixture persona name";
+pub(super) const PERSONA_NAME: &str = "fixture persona name";
 const PERSONA_BODY: &str = "fixture persona self description";
 const PERSONA_STYLE: &str = "fixture persona delivery style";
 const EXCLUDED_DESCRIPTION: &str = "generic private job description";
-const PERSONA_REQUEST: &str = "/persona How would you describe yourself?";
+pub(super) const PERSONA_REQUEST: &str = "/persona How would you describe yourself?";
+pub(super) const REVISION_ONE_NAME: &str = "fixture updated Persona";
 
 pub(super) fn write_projection(profile: &Path) -> TestResult {
     let mut definition = fs::OpenOptions::new()
@@ -25,7 +26,7 @@ pub(super) fn write_projection(profile: &Path) -> TestResult {
 
 /// The CLI's real local coordinator lookup uses an isolated AuthHub UDS.
 /// The test server serves a public key only and cannot authorize a turn.
-fn owner_socket(home: &Path, gateway: &TestNode) -> TestResult<AbortModelOnDrop> {
+pub(super) fn owner_socket(home: &Path, gateway: &TestNode) -> TestResult<AbortModelOnDrop> {
     let socket = home.join("fixture-auth.sock");
     let listener = tokio::net::UnixListener::bind(&socket)?;
     let expected = format!(
@@ -71,7 +72,7 @@ fn owner_socket(home: &Path, gateway: &TestNode) -> TestResult<AbortModelOnDrop>
     Ok(AbortModelOnDrop(task))
 }
 
-async fn owner_cli(home: &Path, device: &NodeId, action: &[&str]) -> TestResult<Value> {
+pub(super) async fn owner_cli(home: &Path, device: &NodeId, action: &[&str]) -> TestResult<Value> {
     let args = [
         "harw",
         "--home",
@@ -96,7 +97,6 @@ async fn owner_cli(home: &Path, device: &NodeId, action: &[&str]) -> TestResult<
 
 pub(super) struct AdmissionFixture<'a> {
     pub(super) root: &'a Path,
-    pub(super) gateway: &'a TestNode,
     pub(super) owner_device: &'a NodeId,
     pub(super) instance: &'a AssistantInstanceRef,
     pub(super) revision: NonZeroU64,
@@ -109,7 +109,6 @@ pub(super) struct AdmissionFixture<'a> {
 pub(super) async fn exercise_admission(fixture: AdmissionFixture<'_>) -> TestResult {
     let AdmissionFixture {
         root,
-        gateway,
         owner_device,
         instance,
         revision,
@@ -119,7 +118,6 @@ pub(super) async fn exercise_admission(fixture: AdmissionFixture<'_>) -> TestRes
         cancel,
     } = fixture;
     let home = root.join("home");
-    let _socket = owner_socket(&home, gateway)?;
     let deadline = Timestamp::now()
         .checked_add(SignedDuration::from_secs(300))?
         .to_string();
@@ -223,5 +221,67 @@ pub(super) async fn exercise_admission(fixture: AdmissionFixture<'_>) -> TestRes
         requests.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+
+    let path = root.join("persona-edit.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({"name": {"set": REVISION_ONE_NAME}}))?,
+    )?;
+    let patch = path.to_str().ok_or("test patch path is not UTF-8")?;
+    let edit = ["edit", "--patch", patch, "--allow-discover-readership"];
+    let pending = owner_cli(&home, owner_device, &edit).await?;
+    let confirmation = pending["confirmation"]
+        .as_str()
+        .ok_or("test edit token missing")?;
+    assert!(
+        owner_cli(
+            &home,
+            owner_device,
+            &["edit", "--patch", patch, "--confirm", confirmation]
+        )
+        .await
+        .is_err()
+    );
+    let confirmed = [edit.as_slice(), &["--confirm", confirmation]].concat();
+    let written = owner_cli(&home, owner_device, &confirmed).await?;
+    assert_eq!(written["persona_revision"], 1);
+    assert!(owner_cli(&home, owner_device, &confirmed).await.is_err());
+
+    let disclosure = owner_cli(
+        &home,
+        owner_device,
+        &[
+            "grant",
+            "--expires-at",
+            &deadline,
+            "--allow-canonical-readership",
+        ],
+    )
+    .await?;
+    assert_eq!(disclosure["persona_revision"], 1);
+    assert_eq!(disclosure["projection"]["name"], REVISION_ONE_NAME);
+    let token = disclosure["confirmation"]
+        .as_str()
+        .ok_or("test approval confirmation missing")?;
+    owner_cli(
+        &home,
+        owner_device,
+        &[
+            "grant",
+            "--expires-at",
+            &deadline,
+            "--allow-canonical-readership",
+            "--confirm",
+            token,
+        ],
+    )
+    .await?;
+    assert!(matches!(
+        submit(authorized, instance, revision, PERSONA_REQUEST, cancel).await?,
+        AssistantSubmitOutcome::Completed { .. }
+    ));
+    let renamed = next_request(requests).await?.to_string();
+    assert!(renamed.contains(REVISION_ONE_NAME));
+    assert!(!renamed.contains(PERSONA_NAME));
     Ok(())
 }

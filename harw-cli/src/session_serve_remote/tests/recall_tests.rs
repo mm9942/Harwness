@@ -404,6 +404,8 @@ async fn exercise_ingress(
         if !onion.wait_reachable(TOR_BOOTSTRAP).await {
             return Err("fixture Client Onion never became reachable".into());
         }
+        let owner_home = root.join("home");
+        let _owner_socket = persona::owner_socket(&owner_home, gateway)?;
         let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
             root.join("client-state"),
             root.join("client-cache"),
@@ -488,7 +490,6 @@ async fn exercise_ingress(
 
         persona::exercise_admission(persona::AdmissionFixture {
             root,
-            gateway,
             owner_device: &phone.id,
             instance,
             revision,
@@ -498,6 +499,21 @@ async fn exercise_ingress(
             cancel: &cancel,
         })
         .await?;
+
+        let visible = connector(second_phone)?
+            .connect_assistant_presentation(&profile, &cancel)
+            .await?
+            .presentation(instance, &cancel)
+            .await?;
+        assert_eq!(visible.display_name, persona::REVISION_ONE_NAME);
+        assert!(visible.description.is_none());
+        assert!(visible.definition == record.definition);
+        assert_eq!(visible.config_revision, revision);
+        assert!(
+            persona::owner_cli(&owner_home, &other_owner.id, &["show"])
+                .await
+                .is_err()
+        );
 
         let page = authorized
             .history(instance, revision, None, NonZeroU16::MIN, &cancel)
@@ -631,6 +647,7 @@ async fn exercise_ingress(
         assert!(a_selected.definition == original_selection.definition);
         assert_eq!(a_selected.config_revision, revision);
         assert_eq!(b_selected.config_revision, revision);
+        assert_eq!(b_selected.display_name, persona::REVISION_ONE_NAME);
         // Presentation projects only Discover on this lane. Confirm B's own
         // read and send rights with its separate conversation negotiation.
         let mut b_conversation = peer
@@ -696,6 +713,42 @@ async fn exercise_ingress(
             harw_session_store::head(transcripts, &record.canonical_session)?.len,
             head.len,
         );
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let stored = persona::owner_cli(&owner_home, &phone.id, &["show"]).await?;
+        assert_eq!(stored["persona_revision"], 1);
+        let restore = ["restore", "--revision", "0", "--allow-discover-readership"];
+        let proposed = persona::owner_cli(&owner_home, &phone.id, &restore).await?;
+        let confirmation = proposed["confirmation"]
+            .as_str()
+            .ok_or("test restore token missing")?;
+        let confirmed = [restore.as_slice(), &["--confirm", confirmation]].concat();
+        let restored = persona::owner_cli(&owner_home, &phone.id, &confirmed).await?;
+        assert_eq!(restored["persona_revision"], 2);
+        let visible = peer
+            .connect_assistant_presentation(&profile, &cancel)
+            .await?
+            .presentation(&current, &cancel)
+            .await?;
+        assert_eq!(visible.display_name, persona::PERSONA_NAME);
+        assert!(visible.definition == original_selection.definition);
+        assert_eq!(visible.config_revision, revision);
+        let mut a_conversation = origin
+            .connect_assistant_conversation(&profile, &cancel)
+            .await?;
+        assert!(matches!(
+            submit(
+                &mut a_conversation,
+                &current,
+                revision,
+                persona::PERSONA_REQUEST,
+                &cancel
+            )
+            .await?,
+            AssistantSubmitOutcome::RefreshRequired
+        ));
         assert!(matches!(
             requests.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)

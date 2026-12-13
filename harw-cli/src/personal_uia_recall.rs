@@ -223,10 +223,17 @@ impl Request {
             return Err(persona_unavailable());
         }
         let grant = self.current().ok_or_else(persona_unavailable)?;
-        Ok(Arc::new(PersonaGrant(Arc::new(BoundGrant {
-            request: self,
-            grant,
-        }))))
+        let persona = self
+            .directory
+            .current_persona(&self.record)
+            .map_err(|_| persona_unavailable())?;
+        Ok(Arc::new(PersonaGrant {
+            bound: Arc::new(BoundGrant {
+                request: self,
+                grant,
+            }),
+            persona,
+        }))
     }
 
     fn matches_turn(&self, turn: &PersonalTurnCheck<'_>) -> bool {
@@ -305,24 +312,45 @@ impl PersonalRecallAuthority for RecallGrant {
     }
 }
 
-struct PersonaGrant(Arc<BoundGrant>);
+struct PersonaGrant {
+    bound: Arc<BoundGrant>,
+    persona: crate::personal_uia_persona::Snapshot,
+}
 
 impl PersonalPersonaDisclosureAuthority for PersonaGrant {
+    fn owner_overrides(&self) -> Option<&harw_runtime::personal_persona::PersonalPersonaOverrides> {
+        Some(&self.persona.fields)
+    }
+
     fn current_disclosure(
         &self,
         check: &PersonalPersonaCheck<'_>,
     ) -> Option<PersonalPersonaApproval> {
-        if !self.0.request.matches_turn(&check.turn)
-            || self.0.request.route != check.processor_route
-            || self.0.grant.fact_digest != check.projection_digest
-            || !self.0.is_current()
+        let revision = self.persona.revision;
+        let digest =
+            crate::personal_uia_persona::disclosure_digest(revision, check.projection_digest);
+        if !self.bound.request.matches_turn(&check.turn)
+            || self.bound.request.route != check.processor_route
+            || self.bound.grant.fact_digest != digest
         {
             return None;
         }
-        let bound = Arc::clone(&self.0);
+        let bound = Arc::clone(&self.bound);
+        let expected = self.persona.clone();
+        let revalidate = Arc::new(move || {
+            bound.is_current()
+                && bound
+                    .request
+                    .directory
+                    .current_persona(&bound.request.record)
+                    .is_ok_and(|current| current == expected)
+        });
+        if !revalidate() {
+            return None;
+        }
         Some(PersonalPersonaApproval {
             allow_canonical_readership: true,
-            revalidate: Arc::new(move || bound.is_current()),
+            revalidate,
         })
     }
 }

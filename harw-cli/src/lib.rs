@@ -126,6 +126,8 @@ mod personal_uia_memory;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_model;
 #[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_persona;
+#[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_provision;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod personal_uia_recall;

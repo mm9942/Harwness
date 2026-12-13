@@ -28,7 +28,7 @@ use crate::{
 
 #[cfg(test)]
 pub(crate) use storage::open_fact_store;
-pub(crate) use persona::{PersonaArgs, run as run_persona};
+pub(crate) use persona::{PersonaArgs, installed_base as installed_persona_base, run as run_persona};
 #[cfg(test)]
 pub(crate) use persona::run_json as run_persona_json;
 pub(crate) use storage::{MemoryRecord, RecallDirectory};

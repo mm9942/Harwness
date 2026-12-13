@@ -10,13 +10,16 @@ use harw_protocol::uia::{
 use harw_registry_defaults::ConfigAgents;
 use harw_session_host::{
     AssistantPresentationProvider, HostError, membership::VerifiedUserMembership,
-    uia_catalog::PersonalUiaCatalog,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
 };
 use harw_types::ContentDigest;
 use jiff::Timestamp;
 
 type Availability =
     dyn Fn(&AssistantInstanceRef, NonZeroU64) -> AssistantAvailability + Send + Sync;
+type DisplayName = dyn Fn(&AssistantInstanceRef, &PersonalUiaRecord) -> Result<Option<String>, HostError>
+    + Send
+    + Sync;
 
 /// A read-only adapter for one trusted, pinned snapshot of the installed UIA
 /// definitions. A coordinator reports service availability for the exact
@@ -26,6 +29,7 @@ pub struct CatalogPersonalUiaPresentation {
     definitions: Arc<ConfigAgents>,
     availability: Arc<Availability>,
     history_available: bool,
+    owner_display_name: Option<Arc<DisplayName>>,
 }
 
 impl CatalogPersonalUiaPresentation {
@@ -40,7 +44,21 @@ impl CatalogPersonalUiaPresentation {
             definitions,
             availability,
             history_available: false,
+            owner_display_name: None,
         }
+    }
+
+    /// Read the confirmed name from the selected coordinator's live Persona.
+    #[must_use]
+    pub fn with_owner_display_name(
+        mut self,
+        read: impl Fn(&AssistantInstanceRef, &PersonalUiaRecord) -> Result<Option<String>, HostError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.owner_display_name = Some(Arc::new(read));
+        self
     }
 
     /// Advertise the independently mounted reader subject to the viewer's grant.
@@ -82,11 +100,15 @@ impl AssistantPresentationProvider for CatalogPersonalUiaPresentation {
         {
             return Ok(None);
         }
-        let Some(display_name) = self
+        let approved_name = match &self.owner_display_name {
+            Some(read) => read(instance, &record)?,
+            None => None,
+        };
+        let Some(display_name) = approved_name.as_ref().or_else(|| self
             .definitions
             .agent_irs
             .get(&record.definition.id)
-            .and_then(|definition| definition.name.as_ref())
+            .and_then(|definition| definition.name.as_ref()))
             .filter(|name| is_safe_display_name(name))
         else {
             return Ok(None);

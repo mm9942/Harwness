@@ -200,6 +200,10 @@ pub(super) fn mount_presentation(
         .filter(|mounted| submissions.contains_key(&mounted.instance))
         .map(|mounted| (mounted.instance.clone(), mounted.record.config_revision))
         .collect();
+    let directories: HashMap<_, _> = instances.iter().map(|mounted| (
+        mounted.instance.clone(),
+        crate::personal_uia_memory::RecallDirectory::new(mounted.directory.clone(), Arc::clone(&mounted.instance_state)),
+    )).collect();
     let presentation = Arc::new(
         CatalogPersonalUiaPresentation::new(
             catalog,
@@ -212,7 +216,11 @@ pub(super) fn mount_presentation(
                 }
             }),
         )
-        .with_history(history_available),
+        .with_history(history_available)
+        .with_owner_display_name(move |instance, record| {
+            let directory = directories.get(instance).ok_or(HostError::NotFound)?;
+            Ok(directory.current_persona(record)?.fields.name().map(str::to_owned))
+        }),
     );
     host.install_persistent_uia_presentation(presentation)?;
     Ok((!submissions.is_empty()).then(|| Arc::new(FleetSubmissions(submissions)) as _))

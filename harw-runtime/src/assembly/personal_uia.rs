@@ -311,7 +311,13 @@ impl PersonalUiaComposer {
                 binding: &binding, expected_head, message_id: &message_id, message_digest,
                 provider: &provider, model: &model, purpose,
             };
-            persona.prepare(turn, &route, authority.as_ref())
+            if let Some(fields) = authority.owner_overrides() {
+                persona
+                    .with_owner_overrides(fields)?
+                    .prepare(turn, &route, authority.as_ref())
+            } else {
+                persona.prepare(turn, &route, authority.as_ref())
+            }
         }).await.map_err(|_| persona_unavailable())?.map_err(|_| persona_unavailable())
     }
 

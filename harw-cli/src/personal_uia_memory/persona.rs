@@ -1,11 +1,14 @@
 //! Local owner preview and CAS for the exact compiled persona projection.
 
+use std::path::PathBuf;
+
 use clap::{Args, Subcommand};
 use harw_runtime::{EntryKind, personal_persona::PersonalPersonaProjection};
 use harw_types::{IngressSurface, PermissionTier, Principal, PrincipalKind};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::personal_uia_persona;
 
 #[derive(Args, Debug)]
 pub(crate) struct PersonaArgs {
@@ -20,6 +23,27 @@ pub(crate) struct PersonaArgs {
 
 #[derive(Subcommand, Debug)]
 enum PersonaAction {
+    /// Show the installed definition and its effective Persona revision.
+    Show,
+    /// Preview or confirm a bounded JSON edit to the current Persona.
+    Edit {
+        #[arg(long)]
+        patch: PathBuf,
+        /// Current Discover viewers can see the new effective name.
+        #[arg(long)]
+        allow_discover_readership: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Preview or confirm restoration of a previous descriptive revision.
+    Restore {
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        allow_discover_readership: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Preview or grant the exact compiled Persona fields for a named processor.
     Grant {
         #[arg(long)]
@@ -44,7 +68,54 @@ pub(crate) fn run(global: &GlobalArgs, args: PersonaArgs) -> Result<(), String> 
 }
 
 pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, String> {
+    let home = crate::home::resolve_home(global.home.clone())?;
+    let profile = harw_home::active_profile_name(&home);
+    if global
+        .profile
+        .as_deref()
+        .is_some_and(|requested| requested != profile)
+    {
+        return Err("Die Persona-Verwaltung verwendet das vom Gateway gewählte Profil.".into());
+    }
+    let device = DeviceId::try_from_str(&args.device).map_err(|_| "Ungültige Geräte-ID.")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let target = runtime.block_on(Target::open(&home, &device, args.instance.as_deref()))?;
+    if target.profile_name() != profile {
+        return Err("Das aktive Gateway-Profil hat sich geändert.".into());
+    }
+    use crate::personal_uia_persona::{Edit, apply};
     let (expiry, confirmation) = match &args.action {
+        PersonaAction::Show => return apply(&home, &target, Edit::Show, false, None),
+        PersonaAction::Edit {
+            patch,
+            allow_discover_readership,
+            confirm,
+        } => {
+            let patch = Edit::read_patch(patch)?;
+            return apply(
+                &home,
+                &target,
+                patch,
+                *allow_discover_readership,
+                confirm.as_deref(),
+            );
+        }
+        PersonaAction::Restore {
+            revision,
+            allow_discover_readership,
+            confirm,
+        } => {
+            return apply(
+                &home,
+                &target,
+                Edit::Restore(*revision),
+                *allow_discover_readership,
+                confirm.as_deref(),
+            );
+        }
         PersonaAction::Grant {
             expires_at,
             allow_canonical_readership,
@@ -60,31 +131,15 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
         }
         PersonaAction::Revoke { confirm } => (None, confirm.as_deref()),
     };
-    let home = crate::home::resolve_home(global.home.clone())?;
-    let profile = harw_home::active_profile_name(&home);
-    if global
-        .profile
-        .as_deref()
-        .is_some_and(|requested| requested != profile)
-    {
-        return Err("Die Persona-Freigabe verwendet das vom Gateway gewählte Profil.".into());
-    }
-    let device = DeviceId::try_from_str(&args.device).map_err(|_| "Ungültige Geräte-ID.")?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let target = runtime.block_on(Target::open(&home, &device, args.instance.as_deref()))?;
-    if target.profile_name() != profile {
-        return Err("Das aktive Gateway-Profil hat sich geändert.".into());
-    }
     target.with_current_work_directory(|directory, catalog| {
-        let projection = expiry.map(|_| installed_projection(&home, &target, catalog)).transpose()?;
-        let grant = expiry.zip(projection.as_ref()).map(|(expires_at, (projection, processor))| {
+        let projection = expiry.map(|_| installed_projection(&home, &target, directory, catalog)).transpose()?;
+        let grant = expiry.zip(projection.as_ref()).map(|(expires_at, (projection, processor, revision))| {
             Ok::<_, HostError>(GrantInput {
                 body: None,
                 processor_route: Some(processor.clone()),
-                digest: projection.digest().map_err(|_| HostError::NotFound)?,
+                digest: personal_uia_persona::disclosure_digest(
+                    *revision, projection.digest().map_err(|_| HostError::NotFound)?,
+                ),
                 expires_at,
                 result_source: None,
             })
@@ -96,9 +151,10 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
             "action": report.action,
             "instance": report.instance,
             "device": report.device,
-            "projection": if report.state == "preview" { projection.as_ref().map(|(fields, _)| fields) } else { None },
-            "processor_route": projection.as_ref().map(|(_, route)| route),
-            "projection_digest": report.fact_digest,
+            "projection": if report.state == "preview" { projection.as_ref().map(|(fields, _, _)| fields) } else { None },
+            "processor_route": projection.as_ref().map(|(_, route, _)| route),
+            "persona_revision": projection.as_ref().map(|(_, _, revision)| revision),
+            "disclosure_digest": report.fact_digest,
             "revision": report.revision,
             "expires_at": report.expires_at,
             "allow_canonical_readership": report.allow_canonical_readership,
@@ -109,11 +165,11 @@ pub(crate) fn run_json(global: &GlobalArgs, args: PersonaArgs) -> Result<Value, 
     }).map_err(|error| error.to_string())
 }
 
-fn installed_projection(
+pub(crate) fn installed_base(
     home: &Path,
     target: &Target,
     record: &PersonalUiaRecord,
-) -> Result<(PersonalPersonaProjection, String), HostError> {
+) -> Result<(PersonalPersonaProjection, harw_config::ResolvedConfig), HostError> {
     let profile =
         harw_home::profile_dir(home, target.profile_name()).map_err(|_| HostError::NotFound)?;
     let principal = Principal::trusted_ingress(
@@ -133,6 +189,20 @@ fn installed_projection(
         .ok_or(HostError::NotFound)?;
     let fields = PersonalPersonaProjection::from_catalog_definition(&record.definition, definition)
         .map_err(|_| HostError::NotFound)?;
+    Ok((fields, config))
+}
+
+fn installed_projection(
+    home: &Path,
+    target: &Target,
+    directory: &std::fs::File,
+    record: &PersonalUiaRecord,
+) -> Result<(PersonalPersonaProjection, String, u64), HostError> {
+    let (base, config) = installed_base(home, target, record)?;
+    let current = personal_uia_persona::current(directory, record)?;
+    let fields = base
+        .with_owner_overrides(&current.fields)
+        .map_err(|_| HostError::NotFound)?;
     let route = record.model_route.as_ref().ok_or(HostError::NotFound)?;
     let processor = processor_route_for_config(
         &config,
@@ -141,5 +211,5 @@ fn installed_projection(
         record.config_revision,
     )
     .map_err(|_| HostError::NotFound)?;
-    Ok((fields, processor))
+    Ok((fields, processor, current.revision))
 }
