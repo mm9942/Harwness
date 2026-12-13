@@ -85,35 +85,64 @@ fn current_dimensions_and_launch_reports_keep_independent_meanings() -> TestResu
         egress: RuleReadback::Unavailable,
     };
     let job = WorkId::try_from_str("synthetic-job").map_err(ctx("job"))?;
+    let execution_at = fixture.now - Duration::seconds(1);
+    let network_at = fixture.now - Duration::seconds(2);
+    let filesystem_at = fixture.now - Duration::seconds(3);
+    let report_at = fixture.now - Duration::seconds(29);
+    let audit_at = fixture.now - Duration::seconds(4);
+    let pending = DefenseAuditRow {
+        record_digest: fixture.incident.incident.record_digest,
+        issued_unix: 45,
+        action: DefenseAction::Freeze,
+        outcome: DefenseOutcome::Unresolved,
+    };
     let projection = fixture
         .project(ContainmentEvidence {
             live_target: Some(fixture.sample(())),
-            execution: Some(fixture.sample(ExecutionCoverage {
-                freeze_requested: Some(true),
-                kernel_frozen: Some(false),
-            })),
-            network: Some(fixture.sample(NetworkObservation::RuleReadback(ingress))),
-            launch_filesystem: Some(fixture.sample(FilesystemLaunchReport {
-                job: &job,
-                attempt: NonZeroU64::MIN,
-                report_digest: ContentDigest::of(b"synthetic launcher report"),
-                reported_at: fixture.now - Duration::seconds(29),
-                filesystem: FilesystemEnforcement::Partial,
-            })),
-            audit: None,
+            execution: Some(ContainmentSample {
+                observed_at: execution_at,
+                ..fixture.sample(ExecutionCoverage {
+                    freeze_requested: Some(true),
+                    kernel_frozen: Some(false),
+                })
+            }),
+            network: Some(ContainmentSample {
+                observed_at: network_at,
+                ..fixture.sample(NetworkObservation::RuleReadback(ingress))
+            }),
+            launch_filesystem: Some(ContainmentSample {
+                observed_at: filesystem_at,
+                ..fixture.sample(FilesystemLaunchReport {
+                    job: &job,
+                    attempt: NonZeroU64::MIN,
+                    report_digest: ContentDigest::of(b"synthetic launcher report"),
+                    reported_at: report_at,
+                    filesystem: FilesystemEnforcement::Partial,
+                })
+            }),
+            audit: Some(ContainmentSample {
+                observed_at: audit_at,
+                ..fixture.sample(pending)
+            }),
         })
         .map_err(ctx("project verified evidence"))?;
+    assert_eq!(projection.as_of, fixture.now);
     assert_eq!(projection.target_verified_at, Some(fixture.now));
+    assert_eq!(projection.execution_observed_at, Some(execution_at));
     assert_eq!(projection.execution.freeze_requested, Some(true));
     assert_eq!(projection.execution.kernel_frozen, Some(false));
-    assert_eq!(projection.network_observed_at, Some(fixture.now));
+    assert_eq!(projection.audit_observed_at, Some(audit_at));
+    assert_eq!(projection.historical_audit, Some(pending));
+    assert_eq!(projection.network_observed_at, Some(network_at));
     assert_eq!(projection.network, NetworkCoverage::PartialRules(ingress));
+    assert_eq!(projection.filesystem_observed_at, Some(filesystem_at));
     assert!(matches!(
         projection.filesystem,
         FilesystemCoverage::LaunchReported(FilesystemLaunchReport {
             filesystem: FilesystemEnforcement::Partial,
+            reported_at,
             ..
-        })
+        }) if reported_at == report_at
     ));
     assert_eq!(projection.ipc, UnobservedCoverage::Unknown);
     assert_eq!(projection.devices, UnobservedCoverage::Unknown);
