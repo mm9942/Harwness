@@ -476,3 +476,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod drop_ack;
