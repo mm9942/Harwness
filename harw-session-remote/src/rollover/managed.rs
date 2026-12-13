@@ -1160,10 +1160,15 @@ mod deadline_tests {
     }
 
     #[cfg(all(unix, feature = "onion-vpn"))]
-    #[tokio::test]
-    async fn a_slow_channel_does_not_hold_the_pin_workflow()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use crate::rollover::tests::{fixture, signed_abort, signed_offer};
+    fn mounted_channel_fixture() -> std::result::Result<
+        (
+            tempfile::TempDir,
+            MountedRollover,
+            aws_lc_rs::signature::PqdsaKeyPair,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        use crate::rollover::tests::fixture;
         use crate::{OnionConnectBudgets, PlatformRolloverCarrier};
         use harw_node_transport::{
             LocalNode, NodeIdentity, NodeSigner, PinnedPeers, SignFuture, SignerError,
@@ -1223,6 +1228,56 @@ mod deadline_tests {
             Default::default(),
             OnionConnectBudgets::default(),
         )?;
+        Ok((directory, mounted, signer))
+    }
+
+    #[cfg(all(unix, feature = "onion-vpn"))]
+    #[tokio::test]
+    async fn concurrent_channel_opens_share_the_overlapping_control_poll()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::task::{Context, Waker};
+
+        let (_directory, mounted, _) = mounted_channel_fixture()?;
+        let mut workflow = mounted.workflow.lock().await;
+        let cancellation = ConnectCancellation::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut first = mounted.synchronize_channel_before(deadline, &cancellation);
+        let mut second = mounted.synchronize_channel_before(deadline, &cancellation);
+        {
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut context).is_pending());
+            assert!(second.as_mut().poll(&mut context).is_pending());
+        }
+
+        // Model the completed verified poll the waiters overlapped. There
+        // is no network transport in this fixture for a redundant poll.
+        let completed_at = Instant::now();
+        workflow.synchronized = Some(CompletedSynchronization {
+            completed_at,
+            checkpoint: workflow.retained,
+            network: mounted.carrier.network_generation(),
+        });
+        drop(workflow);
+        tokio::try_join!(first, second)?;
+        assert_eq!(
+            mounted
+                .workflow
+                .lock()
+                .await
+                .synchronized
+                .map(|done| done.completed_at),
+            Some(completed_at),
+        );
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "onion-vpn"))]
+    #[tokio::test]
+    async fn a_slow_channel_does_not_hold_the_pin_workflow()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::rollover::tests::{signed_abort, signed_offer};
+
+        let (_directory, mounted, signer) = mounted_channel_fixture()?;
         let original = mounted.store.current()?;
         let offer = signed_offer(
             mounted.store.enrollment(),

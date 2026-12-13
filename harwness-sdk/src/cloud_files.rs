@@ -90,7 +90,7 @@ impl CloudFilesClient {
             Carrier::Managed(owner) => {
                 let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
                 owner
-                    .synchronize_before(deadline, &stop)
+                    .synchronize_channel_before(deadline, &stop)
                     .await
                     .map_err(managed_failure)?;
                 let purpose = crate::rollover::unique_purpose().map_err(managed_failure)?;
