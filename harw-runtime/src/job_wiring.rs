@@ -531,7 +531,7 @@ mod tests {
             owner: JobOwner::new(worker.as_str(), vec![root.as_str().to_owned()]),
             event: finished("job-child")?,
         };
-        let expected = job_background_result(&child, &worker).ok_or("missing job result")?;
+        let expected = job_background_result(&child, &worker).ok_or(TestError::Missing("job result"))?;
         assert_eq!(job_background_result(&child, &worker), Some(expected.clone()));
         assert_ne!(
             job_background_result(&child, &root).map(|result| result.id().clone()),

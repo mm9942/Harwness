@@ -49,6 +49,7 @@ pub(crate) mod chat_files;
 pub(crate) mod manual_cloud_work;
 pub(crate) mod route;
 mod owner_status;
+pub(crate) mod personal_uia;
 pub(crate) mod cloud_assistant;
 pub(crate) mod auto_title;
 pub(crate) mod local_assistant_sessions;
@@ -123,6 +124,8 @@ struct Shared {
     device: Mutex<DeviceHandles>,
     #[cfg(feature = "onion")]
     owner_status_active: std::sync::OnceLock<Arc<Semaphore>>,
+    #[cfg(feature = "onion")]
+    personal_uia_reader: std::sync::OnceLock<Arc<Semaphore>>,
     #[cfg(feature = "onion")]
     remote_terminal_windows: std::sync::OnceLock<Arc<Semaphore>>,
 }

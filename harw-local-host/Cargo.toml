@@ -9,6 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+harw-agent-dsl = { path = "../harw-agent-dsl" }
 harw-authority = { path = "../harw-authority" }
 harw-config = { path = "../harw-config" }
 harw-core = { path = "../harw-core" }
@@ -26,6 +27,7 @@ harw-tools = { path = "../harw-tools" }
 harw-types = { path = "../harw-types" }
 jiff = { workspace = true }
 thiserror = "2"
+tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

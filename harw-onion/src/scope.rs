@@ -20,6 +20,8 @@ impl IsolationScope {
     pub const OPERATOR_COMMAND: Self = Self([3; 32]);
     /// Dedicated group for DoD application channels.
     pub const DOD: Self = Self([4; 32]);
+    /// Dedicated group for persistent Assistant presentation.
+    pub const ASSISTANT: Self = Self([5; 32]);
 
     /// Derive an application-specific group from a local canonical scope.
     /// Domain-separate the caller's label before supplying it; this does not
@@ -40,6 +42,7 @@ impl IsolationScope {
             Self::TERMINAL,
             Self::OPERATOR_COMMAND,
             Self::DOD,
+            Self::ASSISTANT,
         ]
         .contains(&Self(bytes))
         {

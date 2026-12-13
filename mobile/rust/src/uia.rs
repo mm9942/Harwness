@@ -13,6 +13,8 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use harw_protocol::uia::is_safe_display_name;
+
 use crate::home::{AppHome, PHONE_UIA_ID, create_private_dir, write_private_atomic};
 use crate::types::MobileError;
 
@@ -43,7 +45,7 @@ const DEFAULT_PERSONALITY: &str = "Sei klar, respektvoll und transparent. Erklä
 pub struct UiaProfile {
     /// Definitions-Id, auch Schluessel fuer [`UiaStore::activate_uia`].
     pub id: String,
-    /// Anzeigename.
+    /// Empty when a legacy definition has no safe display name.
     pub name: String,
     /// Ist die aktive UIA des Profils.
     pub active: bool,
@@ -298,8 +300,8 @@ impl UiaStore {
             let name = table
                 .get("name")
                 .and_then(toml::Value::as_str)
-                .unwrap_or(id)
-                .to_owned();
+                .and_then(|name| clean_name(name).ok())
+                .unwrap_or_default();
             found.push((dir.clone(), id.to_owned(), name));
             if found.len() >= MAX_PROFILES {
                 break;
@@ -540,6 +542,47 @@ fn setup_previews_and_persists_neutral_or_explicit_identity()
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn preview_create_and_local_lists_share_the_ui_name_policy()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let dir = tempfile::tempdir()?;
+    let store = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
+    let setup = |name: &str| UiaSetup {
+        name: name.into(),
+        identity: String::new(),
+        personality: String::new(),
+        user_name: String::new(),
+        user_context: String::new(),
+    };
+    let name = "Ari 👩\u{200d}💻";
+    let input = setup(&format!(" {name} "));
+    assert!(store.preview_uia(input.clone())?.contains(&format!("Du bist {name}.")));
+    let profile = store.create_uia(input)?;
+    assert_eq!(profile.name, name);
+    assert_eq!(store.list_uias()?.first(), Some(&profile));
+    for invalid in ["\nAri", "Ari\r", "Ari\u{202e}", "Ari\u{2067}", "Ari\u{2028}", "\u{200d}"] {
+        assert!(store.preview_uia(setup(invalid)).is_err());
+        assert!(store.create_uia(setup(invalid)).is_err());
+    }
+
+    let (path, _, _) = store.scan().into_iter().find(|(_, id, _)| id == &profile.id)
+        .ok_or_else(|| std::io::Error::other("created UIA definition missing"))?;
+    let legacy = render_definition(&profile.id, "Ari\u{202e}")?;
+    let definition = path.join("definition.toml");
+    std::fs::write(&definition, &legacy)?;
+    let rows = store.list_uias()?;
+    let active = rows.first().ok_or_else(|| std::io::Error::other("active UIA missing"))?;
+    assert_eq!(active.id, profile.id);
+    assert!(active.active && active.name.is_empty());
+    store.set_session_uia("chat".into(), Some(profile.id.clone()))?;
+    store.set_project_default_uia("project".into(), Some(profile.id))?;
+    assert_eq!(store.uia_for_session("chat".into())?.as_ref(), Some(active));
+    assert_eq!(store.project_default_uia("project".into())?.as_ref(), Some(active));
+    assert_eq!(std::fs::read_to_string(definition)?, legacy);
+    Ok(())
+}
+
 #[cfg(all(test, feature = "local-host"))]
 #[test]
 fn lean_persona_preserves_identity_and_personality_without_host_tools() {
@@ -594,13 +637,23 @@ fn clean_text(
     Ok(value.to_owned())
 }
 
-fn clean_setup(setup: &UiaSetup) -> Result<CleanSetup, MobileError> {
-    let name = clean_text(&setup.name, MAX_NAME_CHARS, false, "Der Name")?;
+fn clean_name(value: &str) -> Result<String, MobileError> {
+    let name = value.trim_matches(' ');
     if name.is_empty() {
-        return Err(rejected("Bitte einen Namen für den UI-Agenten eingeben."));
+        return Err(rejected("Bitte einen Namen für die UIA eingeben."));
     }
+    if name.chars().take(MAX_NAME_CHARS + 1).count() > MAX_NAME_CHARS {
+        return Err(rejected("Der Name ist zu lang (höchstens 60 Zeichen)."));
+    }
+    if !is_safe_display_name(name) {
+        return Err(rejected("Der Name enthält ungültige Zeichen."));
+    }
+    Ok(name.to_owned())
+}
+
+fn clean_setup(setup: &UiaSetup) -> Result<CleanSetup, MobileError> {
     Ok(CleanSetup {
-        name,
+        name: clean_name(&setup.name)?,
         identity: clean_text(
             &setup.identity,
             MAX_IDENTITY_CHARS,
@@ -684,11 +737,12 @@ fn with_persona_anchor(text: &str) -> Option<String> {
         return None;
     }
     let (first, rest) = text.split_once('\n')?;
-    let name = first.strip_prefix("# ")?.trim();
-    if name.is_empty() || name == "Harw Phone" {
+    let title = first.strip_suffix('\r').unwrap_or(first);
+    let name = clean_name(title.strip_prefix("# ")?).ok()?;
+    if name == "Harw Phone" {
         return None;
     }
-    Some(format!("{first}\n\n{}\n{}", persona_block(name), rest.trim_start_matches('\n')))
+    Some(format!("{first}\n\n{}\n{}", persona_block(&name), rest.trim_start_matches('\n')))
 }
 
 /// Rüstet vorhandene UIA-Systemanweisungen beim Öffnen des App-Homes um den Namensanker nach (idempotent).

@@ -23,7 +23,7 @@ use harw_onion::DialedTerminalOnionStream;
 #[cfg(feature = "onion")]
 use harw_onion::{OnionClient, OnionClientConfig, OnionStream};
 #[cfg(feature = "onion-files")]
-use harw_onion::{DialedDodOnionStream, DialedOnionStream};
+use harw_onion::{DialedAssistantOnionStream, DialedDodOnionStream, DialedOnionStream};
 use harw_onion::{OnionError, OnionFailureKind, OnionStage};
 use harw_onion::rotation::LocatorGeneration;
 #[cfg(any(feature = "onion", feature = "onion-files"))]
@@ -49,6 +49,8 @@ use crate::{ConnectOptions, ConnectionProfile, NodeEndpoint, RemoteConnection};
 
 #[cfg(feature = "onion")]
 use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
+#[cfg(feature = "onion-files")]
+use crate::{AssistantPresentationConnection, assistant_presentation};
 
 /// Cancellation of an individual connect attempt. Clones cancel each other.
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
@@ -467,6 +469,27 @@ impl OnionConnector {
             .await
     }
 
+    /// Connect to the exact pinned Client Onion on its presentation lane.
+    pub async fn connect_assistant_presentation(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantPresentationConnection, ConnectFailure> {
+        let peer = self.node.profile_peer(profile)?;
+        let node = peer.node.clone();
+        let fingerprint = peer.fingerprint.ok_or_else(missing_route)?;
+        let locator = profile.onion().ok_or_else(missing_route)?;
+        let connection = self.connect_onion(
+            locator,
+            peer,
+            OnionPurpose::Assistant,
+            LocatorGeneration::FIRST,
+            assistant_presentation::connect_options(),
+            cancellation,
+        ).await?;
+        Ok(AssistantPresentationConnection::new(connection, node, fingerprint))
+    }
+
     /// Use the same acquisition owner for isolated domain channels. The
     /// caller parameters must describe the exact trusted scope of its port.
     pub async fn acquire_channel(
@@ -684,6 +707,11 @@ impl OnionConnector {
                         .dial_files_retaining_client(locator, bootstrap, dial)
                         .await
                         .map(OnionDial::Files),
+                    OnionPurpose::Assistant => self
+                        .client
+                        .dial_assistant_retaining_client(locator, bootstrap, dial)
+                        .await
+                        .map(OnionDial::Assistant),
                 }
             });
         let dialed = tokio::select! {
@@ -695,6 +723,7 @@ impl OnionConnector {
             OnionDial::Session(io) => (io, ClientChannel::Session),
             OnionDial::Files(io) => (io.into_io(), ClientChannel::Files),
             OnionDial::Dod(io) => (io.into_io(), ClientChannel::Dod),
+            OnionDial::Assistant(io) => (io.into_io(), ClientChannel::Assistant),
         };
         options.limits.hello_timeout = options.limits.hello_timeout.max(Duration::from_secs(60));
         let deadline = checked_deadline(Instant::now(), options.limits.hello_timeout)?;
@@ -976,6 +1005,7 @@ enum OnionPurpose {
     Session,
     Files,
     Dod,
+    Assistant,
 }
 
 #[cfg(feature = "onion")]
@@ -983,6 +1013,7 @@ enum OnionDial {
     Session(OnionStream),
     Files(DialedOnionStream),
     Dod(DialedDodOnionStream),
+    Assistant(DialedAssistantOnionStream),
 }
 
 /// A selected isolated stream from the caller's ordinary or protected Onion runtime.
@@ -1025,6 +1056,37 @@ pub async fn connect_onion_channel_over(
         }
     };
     connect_isolated_channel(stream, &dialed, channel, target, local, verifier, options, transport, cancellation, lifetime).await
+}
+
+/// Authenticate a sealed Assistant dial from the platform's selected Arti
+/// owner. The supplied publication is the exact reviewed Client Onion target.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_presentation_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantPresentationConnection, ConnectFailure> {
+    let node = target.node.clone();
+    let fingerprint = target.key_fingerprint;
+    let locator = stream.locator().clone();
+    let connection = connect_isolated_channel(
+        stream.into_io(),
+        &locator,
+        ClientChannel::Assistant,
+        target,
+        local,
+        verifier,
+        assistant_presentation::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await?;
+    Ok(AssistantPresentationConnection::new(connection, node, fingerprint))
 }
 
 #[cfg(feature = "onion-files")]
@@ -1192,6 +1254,16 @@ async fn finish(
                 ConnectFailureKind::UnsupportedRoute,
             ));
         }
+    }
+    #[cfg(feature = "onion-files")]
+    if channel == ClientChannel::Assistant
+        && !assistant_presentation::negotiated(connection.hello_ack())
+    {
+        connection.abort_transport();
+        return Err(ConnectFailure::new(
+            ConnectStage::SessionHello,
+            ConnectFailureKind::UnsupportedRoute,
+        ));
     }
     Ok(connection)
 }

@@ -231,7 +231,12 @@ mod tests {
         let ciphertext = b"the exact retained ciphertext";
         let request = receipt_query(&mailbox, ciphertext)?;
         assert_eq!(request.uri().path(), INTERNAL_CHILD_INFO_BROKER_RECEIPT);
-        let wire = request.into_body().collect().await?.to_bytes();
+        let wire = request
+            .into_body()
+            .collect()
+            .await
+            .map_err(std::io::Error::other)?
+            .to_bytes();
         assert_eq!(wire.len(), 64);
         assert_eq!(&wire[..32], &mailbox);
         assert_eq!(&wire[32..], ContentDigest::of(ciphertext).as_bytes());

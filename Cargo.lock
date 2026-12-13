@@ -4610,6 +4610,7 @@ dependencies = [
 name = "harw-local-host"
 version = "0.10.0"
 dependencies = [
+ "harw-agent-dsl",
  "harw-authority",
  "harw-config",
  "harw-core",

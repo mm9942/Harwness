@@ -662,6 +662,25 @@ impl RecordStore {
         }
     }
 
+    /// Read the last durable host epoch under its existing lock. This counter
+    /// is a reference for a subsequent authenticated handshake.
+    ///
+    /// # Errors
+    /// Returns storage errors for a missing, replaced or unavailable counter.
+    pub fn durable_epoch(&self) -> Result<NonZeroU64, HostError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let directory = self.epoch_directory()?;
+        let _lock = Self::lock_epoch(&directory, false, |file| file.try_lock().map_err(io::Error::other))?;
+        let pinned = directory.metadata()?;
+        let current = self.epoch_directory()?.metadata()?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(HostError::Storage("host epoch directory changed".into()));
+        }
+        Self::epoch_at(&directory)?.and_then(NonZeroU64::new)
+            .ok_or_else(|| HostError::Storage("durable host epoch unavailable".into()))
+    }
+
     pub(crate) fn is_current_epoch(&self, expected: u64) -> bool {
         self.epoch_directory()
             .and_then(|dir| Self::epoch_at(&dir))

@@ -40,18 +40,8 @@ import uniffi.harw_mobile_ffi.UiaStore
 private const val UIA_FAILED = "Der Vorgang ist fehlgeschlagen."
 private const val DEFAULT_PERSONALITY_HINT = "Neutral ist die Standardpersönlichkeit."
 
-internal fun uiaDisplayName(value: String): String? {
-    // The FFI fields remain data, and this name never participates in navigation identity.
-    if (value.length > 120 || value.codePoints().anyMatch {
-        when (Character.getType(it)) {
-            Character.CONTROL.toInt(), Character.FORMAT.toInt(), Character.SURROGATE.toInt(),
-            Character.LINE_SEPARATOR.toInt(), Character.PARAGRAPH_SEPARATOR.toInt() -> true
-            else -> false
-        }
-    }) return null
-    val name = value.trim()
-    return name.takeIf { it.isNotEmpty() && it.codePointCount(0, it.length) <= 60 }
-}
+/** Rust exports an empty name for legacy definitions whose display name cannot be used. */
+internal fun UiaProfile.displayName(unnamed: String): String = name.ifEmpty { unnamed }
 
 private fun uiaFailure(error: Exception): String = when (error) {
     is MobileException.Session -> error.detail
@@ -124,7 +114,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                 Text("Noch keine UI-Agenten.", style = MaterialTheme.typography.bodyMedium)
             }
             profiles.forEach { profile ->
-                val displayName = uiaDisplayName(profile.name) ?: unnamed
+                val displayName = profile.displayName(unnamed)
                 Surface(
                     tonalElevation = 2.dp,
                     shape = MaterialTheme.shapes.medium,
@@ -164,7 +154,8 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
             Text("Neuen UI-Agenten anlegen", style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it.take(60) },
+                // Keep supplementary Unicode characters intact. Rust validates the name.
+                onValueChange = { if (it.length <= 120) name = it },
                 label = { Text("Name des UI-Agents (erforderlich)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -233,7 +224,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                         preview = null
                         run {
                             val created = withContext(Dispatchers.IO) { store.createUia(request) }
-                            notice = "„${uiaDisplayName(created.name) ?: unnamed}“ wurde erstellt und aktiviert."
+                            notice = "„${created.displayName(unnamed)}“ wurde erstellt und aktiviert."
                             name = ""
                             identity = ""
                             personality = ""
@@ -248,7 +239,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     }
 
     pendingDelete?.let { profile ->
-        val displayName = uiaDisplayName(profile.name) ?: unnamed
+        val displayName = profile.displayName(unnamed)
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("UI-Agent löschen?") },

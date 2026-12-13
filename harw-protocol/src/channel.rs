@@ -48,6 +48,18 @@ pub const CLIENT_FILES_PATH: &str = "/harw/files/v1";
 pub const CLIENT_DOD_PATH: &str = "/harw/dod/v1";
 pub const CLIENT_FILES_SUBPROTOCOL: &str = "harw.files.v1";
 pub const CLIENT_DOD_SUBPROTOCOL: &str = "harw.dod.v1";
+pub const CLIENT_ASSISTANT_PATH: &str = "/harw/assistant/v1";
+pub const CLIENT_ASSISTANT_SUBPROTOCOL: &str = "harw.assistant.v1";
+pub const ASSISTANT_PRESENTATION_FEATURE: &str = "assistant.presentation.v1";
+pub const MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES: usize = 8 * 1024;
+
+/// Presentation lookup selects one instance. Owner and tenant come from the
+/// authenticated connection and its current grant.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantPresentationRequest {
+    pub instance_id: crate::uia::AssistantInstanceId,
+}
 
 impl ClientChannel {
     /// Existing session-wire framing on newly isolated, versioned channels.
@@ -60,6 +72,7 @@ impl ClientChannel {
             )),
             Self::Files => Some((CLIENT_FILES_PATH, CLIENT_FILES_SUBPROTOCOL)),
             Self::Dod => Some((CLIENT_DOD_PATH, CLIENT_DOD_SUBPROTOCOL)),
+            Self::Assistant => Some((CLIENT_ASSISTANT_PATH, CLIENT_ASSISTANT_SUBPROTOCOL)),
             _ => None,
         }
     }
@@ -67,9 +80,13 @@ impl ClientChannel {
     #[must_use]
     pub fn session_method_allowed(self, method: &str) -> bool {
         match self {
-            Self::Session => true,
+            Self::Session => method != crate::methods::METHOD_ASSISTANT_PRESENTATION,
             Self::Files => method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method),
             Self::Dod => method == crate::methods::METHOD_SESSION_HELLO || is_dod_method(method),
+            Self::Assistant => matches!(
+                method,
+                crate::methods::METHOD_SESSION_HELLO | crate::methods::METHOD_ASSISTANT_PRESENTATION
+            ),
             _ => false,
         }
     }
@@ -128,6 +145,32 @@ pub struct InternalProbeReply {
 mod tests {
     use super::*;
     use crate::methods::*;
+
+    #[test]
+    fn assistant_presentation_has_its_own_path_and_closed_method_table() {
+        assert_eq!(
+            ClientChannel::Assistant.session_wire_route(),
+            Some((CLIENT_ASSISTANT_PATH, CLIENT_ASSISTANT_SUBPROTOCOL))
+        );
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_SESSION_HELLO));
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_PRESENTATION));
+        for method in [
+            METHOD_SESSION_LIST,
+            METHOD_TURN_SUBMIT,
+            METHOD_DIRECT_OWNER_STATUS,
+            METHOD_CLOUD_ASSISTANT_STATUS,
+            METHOD_CLOUD_ASSISTANT_SUBMIT,
+            METHOD_DOD_SNAPSHOT,
+            METHOD_CLOUD_FILES,
+        ] {
+            assert!(!ClientChannel::Assistant.session_method_allowed(method));
+        }
+        assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_PRESENTATION));
+        let instance = serde_json::json!({"instance_id": "assistant-1"});
+        assert!(serde_json::from_value::<AssistantPresentationRequest>(instance).is_ok());
+        let forged_owner = serde_json::json!({"instance_id": "assistant-1", "owner": "other"});
+        assert!(serde_json::from_value::<AssistantPresentationRequest>(forged_owner).is_err());
+    }
 
     #[test]
     fn files_and_dod_cannot_cross_channels_or_own_session_actions() {

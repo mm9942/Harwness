@@ -54,7 +54,10 @@ use harw_node_transport::{
     AuthenticatedPeer, NodeBody, NodeTransportServer, OwnerProcessChannelBinding, UpgradeError,
     owner_process_channel_binding_of, peer_of,
 };
-use harw_protocol::channel::{CLIENT_DOD_PATH, CLIENT_FILES_PATH, ClientChannel, is_dod_method, is_files_method};
+use harw_protocol::channel::{
+    CLIENT_ASSISTANT_PATH, CLIENT_DOD_PATH, CLIENT_FILES_PATH, ClientChannel,
+    MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES, is_dod_method, is_files_method,
+};
 use harw_protocol::onion_rollover::hub_observer::HUB_SUCCESSOR_PROOF_PATH;
 #[cfg(all(target_os = "linux", feature = "onion-files"))]
 use harw_protocol::channel::{
@@ -68,6 +71,8 @@ use harw_session_ws::codec::CloseReason;
 use harw_session_ws::conn::{
     ConnectionAdmission, serve_admitted_scoped_connection_until, serve_scoped_connection_until,
 };
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+use harw_session_ws::dispatch::AssistantPresentationPort;
 use harw_session_ws::dispatch::Ports;
 use harw_session_ws::{WsLimits, upgrade};
 use http::{Request, Response, StatusCode};
@@ -300,6 +305,7 @@ impl ClientStreamScope {
 }
 
 struct ClientConnectionAdmission {
+    channel: ClientChannel,
     scope: Arc<ClientStreamScope>,
     revoked: watch::Receiver<bool>,
     port: Arc<HostConnection>,
@@ -320,7 +326,12 @@ impl ConnectionAdmission for ClientConnectionAdmission {
         if *self.revoked.borrow() || !self.port.identity_is_current() {
             return Err(CloseReason::Revoked);
         }
-        if !self.scope.replying() {
+        let current = if self.channel == ClientChannel::Assistant {
+            self.scope.current()
+        } else {
+            self.scope.replying()
+        };
+        if !current {
             return Err(CloseReason::Draining);
         }
         Ok(())
@@ -329,11 +340,40 @@ impl ConnectionAdmission for ClientConnectionAdmission {
     fn retired(&self) -> Pin<Box<dyn Future<Output = CloseReason> + Send + '_>> {
         let mut revoked = self.revoked.clone();
         Box::pin(async move {
+            let retired = async {
+                if self.channel == ClientChannel::Assistant {
+                    self.scope.current_retired().await;
+                } else {
+                    self.scope.retired().await;
+                }
+            };
             tokio::select! {
                 biased;
                 _ = revoked.wait_for(|requested| *requested) => CloseReason::Revoked,
-                () = self.scope.retired() => CloseReason::Draining,
+                () = retired => CloseReason::Draining,
             }
+        })
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+struct AssistantPresentationReader(Arc<HostConnection>);
+
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+impl AssistantPresentationPort for AssistantPresentationReader {
+    fn presentation(
+        &self,
+        instance: harw_protocol::uia::AssistantInstanceId,
+    ) -> harw_protocol::PortFuture<'_, harw_protocol::uia::AssistantPresentationSnapshot> {
+        Box::pin(async move {
+            self.0.read_persistent_uia_presentation(instance).await.map_err(|error| {
+                match error {
+                    HostError::NotFound | HostError::Denied(_) => harw_protocol::PortError::NotFound,
+                    HostError::Revoked => harw_protocol::PortError::Revoked,
+                    HostError::Busy(_) => harw_protocol::PortError::Busy("Assistant presentation is busy".into()),
+                    _ => harw_protocol::PortError::Transport("Assistant presentation unavailable".into()),
+                }
+            })
         })
     }
 }
@@ -469,7 +509,7 @@ impl UpgradeHandler {
             return status(StatusCode::FORBIDDEN, "");
         }
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
-        if channel == ClientChannel::Dod && !identity.caps.observe {
+        if matches!(channel, ClientChannel::Dod | ClientChannel::Assistant) && !identity.caps.observe {
             return status(StatusCode::FORBIDDEN, "");
         }
         #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
@@ -512,6 +552,12 @@ impl UpgradeHandler {
         }
         #[cfg(all(target_os = "linux", feature = "onion-files"))]
         if let Some(ingress) = files_ingress {
+            if channel == ClientChannel::Assistant
+                && (!self.host.persistent_uia_presentation_available()
+                    || !port.bind_persistent_uia_client(&ingress))
+            {
+                return status(StatusCode::NOT_FOUND, "");
+            }
             if channel == ClientChannel::Session {
                 #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
                 if let Some(rollover) = scope.as_ref().and_then(|scope| scope.rollover.as_ref()) {
@@ -583,7 +629,17 @@ impl UpgradeHandler {
         if scope.as_ref().is_some_and(|scope| !scope.current()) {
             return status(StatusCode::SERVICE_UNAVAILABLE, "publication draining");
         }
-        let limits = self.limits;
+        let limits = if channel == ClientChannel::Assistant {
+            let ceiling = MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+            WsLimits {
+                max_message_bytes: self.limits.max_message_bytes.min(ceiling),
+                max_frame_bytes: self.limits.max_frame_bytes.min(ceiling),
+                max_in_flight: self.limits.max_in_flight.min(1),
+                ..self.limits
+            }
+        } else {
+            self.limits
+        };
         match upgrade::upgrade_server_for(
             request,
             limits.tungstenite_config(),
@@ -612,6 +668,12 @@ impl UpgradeHandler {
                 } else {
                     Ports::session_only(port.clone())
                 };
+                #[cfg(all(target_os = "linux", feature = "onion-files"))]
+                let ports = if channel == ClientChannel::Assistant {
+                    Ports::assistant_only(port.clone(), Arc::new(AssistantPresentationReader(port.clone())))
+                } else {
+                    ports
+                };
                 let ports = if channel == ClientChannel::Dod || (channel == ClientChannel::Session && !managed) {
                     let port = Arc::clone(&port);
                     ports.with_dod_carrier(move |gate| port.bind_dod_carrier(gate))
@@ -625,6 +687,7 @@ impl UpgradeHandler {
                 };
                 let end = if let Some(scope) = scope {
                     let authority = Arc::new(ClientConnectionAdmission {
+                        channel,
                         scope,
                         port,
                         revoked: closed,
@@ -862,6 +925,7 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
         let channel = match request.uri().path() {
             CLIENT_FILES_PATH => ClientChannel::Files,
             CLIENT_DOD_PATH => ClientChannel::Dod,
+            CLIENT_ASSISTANT_PATH => ClientChannel::Assistant,
             _ => ClientChannel::Session,
         };
         if channel != ClientChannel::Session {
@@ -875,6 +939,13 @@ impl tower_service::Service<Request<Incoming>> for ListenerService {
             if !allowed {
                 return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
             }
+        }
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        if channel == ClientChannel::Assistant
+            && (!self.handler.host.persistent_uia_presentation_available()
+                || request.uri().query().is_some())
+        {
+            return Box::pin(async { Ok(box_response(status(StatusCode::NOT_FOUND, ""))) });
         }
         let peer = peer_of(&request);
         let handler = Arc::clone(&self.handler);
@@ -964,6 +1035,7 @@ fn managed_client_path(path: &str) -> bool {
         harw_protocol::session_wire::SESSION_WS_PATH,
         CLIENT_FILES_PATH,
         CLIENT_DOD_PATH,
+        CLIENT_ASSISTANT_PATH,
     ]
     .contains(&path)
 }

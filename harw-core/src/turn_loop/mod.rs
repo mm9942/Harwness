@@ -2385,8 +2385,7 @@ async fn run_turn_with_approvals(
     approvals: Option<&ApprovalStore>,
     mut input: TurnInput,
 ) -> CoreResult<TurnOutcome> {
-    let personal_compose = input.control.personal_turn().is_some();
-    if let Some(personal) = input.control.personal_turn() {
+    let personal_message_id = if let Some(personal) = input.control.personal_turn() {
         personal.check_session(session)?;
         if input.user_text.as_deref().is_none_or(|text| text.trim().is_empty())
             || input.background_only
@@ -2400,7 +2399,26 @@ async fn run_turn_with_approvals(
                 "personal compose requires a foreground text message".to_owned(),
             ));
         }
-    }
+        let message_id = personal.message_id.clone().ok_or_else(|| {
+            CoreError::TurnRejected("personal compose requires an admitted message ID".to_owned())
+        })?;
+        // The coordinator's held store supplies the canonical history. Check
+        // it before creating a turn, emitting events or changing local state.
+        let history = store
+            .load_history(session.id())
+            .await
+            .map_err(|error| state_store_error(error, "personal history load"))?;
+        if history.items().iter().any(|item| item.id() == &message_id) {
+            return Err(CoreError::TurnRejected(
+                "personal message ID already exists in this transcript".to_owned(),
+            ));
+        }
+        *session.history_mut() = history;
+        Some(message_id)
+    } else {
+        None
+    };
+    let personal_compose = personal_message_id.is_some();
     if let Some(target) = input.rewind_before.as_deref() {
         let text = input.user_text.take().ok_or_else(|| CoreError::TurnRejected(
             "rewind requires an explicit edit or retry prompt".to_owned(),
@@ -2480,7 +2498,10 @@ async fn run_turn_with_approvals(
         || !input.user_images.is_empty()
         || !input.files.is_empty()
         || !input.file_context.is_empty();
-    if (has_user_input || !input.background_results.is_empty()) && session.history().is_empty() {
+    if !personal_compose
+        && (has_user_input || !input.background_results.is_empty())
+        && session.history().is_empty()
+    {
         let history = match store.load_history(session.id()).await {
             Ok(history) => history,
             Err(error) => {
@@ -2491,9 +2512,7 @@ async fn run_turn_with_approvals(
         };
         *session.history_mut() = history;
         // PL-97 H7: wie `hydrate_from_store` auch den Skill-Injektor.
-        if !personal_compose {
-            session.restore_skill_injector_from_store(store).await;
-        }
+        session.restore_skill_injector_from_store(store).await;
     }
 
     // User-Input in den Verlauf spielen und persistieren.
@@ -2518,7 +2537,9 @@ async fn run_turn_with_approvals(
             session.set_active_turn_control(control.clone());
         }
         let text = input.user_text.unwrap_or_default();
-        if input.user_images.is_empty() && input.files.is_empty() && input.file_context.is_empty() {
+        if let Some(message_id) = personal_message_id {
+            session.history_mut().push_user_text_with_id(message_id, text);
+        } else if input.user_images.is_empty() && input.files.is_empty() && input.file_context.is_empty() {
             session.history_mut().push_user_text(text);
         } else {
             session

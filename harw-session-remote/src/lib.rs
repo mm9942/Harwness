@@ -19,6 +19,8 @@
 #![forbid(unsafe_code)]
 
 pub mod alias;
+#[cfg(feature = "onion-files")]
+mod assistant_presentation;
 pub mod channel_manager;
 #[cfg(feature = "onion")]
 pub mod rollover;
@@ -56,7 +58,12 @@ pub use connector::{
 #[cfg(feature = "onion")]
 pub use connector::{OnionConnectBudgets, OnionConnector, connect_agent_tools};
 #[cfg(feature = "onion-files")]
-pub use connector::{IsolatedOnionChannel, PinnedOnionPublication, connect_onion_channel_over};
+pub use assistant_presentation::AssistantPresentationConnection;
+#[cfg(feature = "onion-files")]
+pub use connector::{
+    IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_presentation_over,
+    connect_onion_channel_over,
+};
 #[cfg(feature = "operator-command")]
 pub use connector::connect_operator_command_over;
 #[cfg(feature = "terminal")]

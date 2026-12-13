@@ -14,6 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -36,15 +37,16 @@ internal fun applyProjectAgent(context: Context, projectKey: String, sessionId: 
 @Composable
 internal fun rememberChatAgentName(sessionId: String, local: Boolean, version: Int): String? {
     val context = LocalContext.current
+    val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
     val name by produceState<String?>(null, sessionId, local, version) {
         value = if (!local) null else withContext(Dispatchers.IO) {
             runCatching {
                 val uias = store(context)
-                (uias.uiaForSession(sessionId) ?: uias.listUias().firstOrNull { it.active })?.name?.takeIf { it.isNotBlank() }
+                (uias.uiaForSession(sessionId) ?: uias.listUias().firstOrNull { it.active })?.name
             }.getOrNull()
         }
     }
-    return name
+    return if (local) name?.ifEmpty { unnamed } else null
 }
 
 internal class ChatAgentControl(
@@ -78,6 +80,7 @@ internal fun rememberChatAgentControl(
         }
     }
     val (all, current, projectDefault) = data ?: return null
+    val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
     fun save(close: () -> Unit, notifyChat: Boolean, update: (UiaStore) -> Unit) {
         if (saving || !canChange()) return
         saving = true
@@ -100,7 +103,7 @@ internal fun rememberChatAgentControl(
             }
         }
     }
-    return ChatAgentControl(current?.name, all.isNotEmpty() || projectDefault != null) { close ->
+    return ChatAgentControl(current?.displayName(unnamed), all.isNotEmpty() || projectDefault != null) { close ->
         DropdownMenuItem(
             text = { Text("Aktive Profil-UIA verwenden") },
             onClick = {
@@ -108,8 +111,9 @@ internal fun rememberChatAgentControl(
             },
         )
         all.forEach { uia ->
+            val name = uia.displayName(unnamed)
             DropdownMenuItem(
-                text = { Text(if (uia.id == current?.id) "✓ ${uia.name}" else uia.name) },
+                text = { Text(if (uia.id == current?.id) "✓ $name" else name) },
                 onClick = {
                     save(close, notifyChat = true) { it.setSessionUia(sessionId, uia.id) }
                 },
@@ -119,14 +123,14 @@ internal fun rememberChatAgentControl(
         if (project != null && current != null) {
             HorizontalDivider()
             DropdownMenuItem(
-                text = { Text("${current.name} als Standard für dieses Projekt") },
+                text = { Text("${current.displayName(unnamed)} als Standard für dieses Projekt") },
                 onClick = {
                     save(close, notifyChat = false) { it.setProjectDefaultUia(project, current.id) }
                 },
             )
             if (projectDefault != null) {
                 DropdownMenuItem(
-                    text = { Text("Projekt-Standard (${projectDefault.name}) entfernen") },
+                    text = { Text("Projekt-Standard (${projectDefault.displayName(unnamed)}) entfernen") },
                     onClick = {
                         save(close, notifyChat = false) { it.setProjectDefaultUia(project, null) }
                     },

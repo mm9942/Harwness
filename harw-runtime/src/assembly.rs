@@ -122,6 +122,12 @@ use harw_types::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+mod personal_uia;
+pub use personal_uia::{
+    PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
+    PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer,
+};
+
 use crate::approval::ApprovalChain;
 use crate::budget::child_limits;
 use crate::ceiling::root_ceiling;
@@ -3885,6 +3891,11 @@ impl RuntimeAssemblyBuilder {
         };
         let tools = registered_tool_names(&registry);
 
+        let configured_uia = if spec.embedded.is_none() {
+            uia_ir.as_ref().map(|ir| (ir.id().as_string(), ir.snapshot_id()))
+        } else {
+            None
+        };
         Ok(RuntimeAssembly {
             spec,
             embedded_transport,
@@ -3908,6 +3919,7 @@ impl RuntimeAssemblyBuilder {
             extra_roots,
             approval_timeout,
             agent_ir,
+            configured_uia,
             root_context_program,
             skill_injection,
             activation,
@@ -7287,6 +7299,7 @@ pub struct RuntimeAssembly {
     /// Effektives Freigabe-Timeout (Projekt > Global > Vorgabe), für die TUI.
     approval_timeout: Duration,
     agent_ir: Option<ExecutableAgentIr>,
+    configured_uia: Option<(String, harw_agent_dsl::executable::SnapshotId)>,
     /// #22 Welle 1B: das Kontextprogramm der Wurzel (explizit gewählter
     /// Agent, sonst UIA), bereits gegen die Wurzeldecke geprüft; `None` ohne
     /// deklariertes Programm.
@@ -9734,6 +9747,228 @@ mod tests {
                 job_store: None,
                 approval_store: None,
             })
+    }
+
+    #[tokio::test]
+    async fn personal_composer_binds_the_configured_root_and_requires_live_authority() -> TestResult {
+        use std::num::NonZeroU64;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use harw_core::cancel::CancelToken;
+        use harw_core::state_store::StateStoreResult;
+        use harw_core::turn_loop::{PersonalTurnPurpose, TurnOutcome};
+        use harw_protocol::items::TurnItem;
+        use harw_protocol::session_wire::Cursor;
+        use harw_protocol::uia::{
+            AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef, AssistantScope,
+            CoordinatorRef, DefinitionRef,
+        };
+        use harw_types::{ContentDigest, ItemId, NodeId};
+
+        struct TestAuthority {
+            available: AtomicBool,
+            reject_reply: AtomicBool,
+            canonical: Arc<harw_core::InMemoryStateStore>,
+        }
+
+        struct TestLease<'a> {
+            authority: &'a TestAuthority,
+            session: &'a SessionId,
+        }
+
+        impl PersonalTurnLease for TestLease<'_> {
+            fn revalidate(&self) -> PersonalTurnFuture<'_, ()> {
+                Box::pin(async {
+                    if self.authority.available.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err(RuntimeError::Trust { detail: "revoked fixture".to_owned() })
+                    }
+                })
+            }
+
+            fn load_history(&self) -> ExtFuture<'_, StateStoreResult<harw_core::ConversationHistory>> {
+                self.authority.canonical.load_history(self.session)
+            }
+
+            fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>> {
+                Box::pin(async move {
+                    if matches!(item, TurnItem::AssistantMessage(_))
+                        && self.authority.reject_reply.swap(false, Ordering::SeqCst)
+                    {
+                        return Err(harw_session_store::SessionStoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "fixture revoked at the ordered append",
+                        )).into());
+                    }
+                    self.authority.canonical.save_turn(self.session, item).await
+                })
+            }
+        }
+
+        impl PersonalTurnAuthority for TestAuthority {
+            fn acquire<'a>(
+                &'a self,
+                check: PersonalTurnCheck<'a>,
+            ) -> PersonalTurnFuture<'a, Box<dyn PersonalTurnLease + 'a>> {
+                Box::pin(async move {
+                    assert_eq!(check.binding.instance.key.instance_id.as_str(), "personal-fixture");
+                    assert_eq!(check.expected_head.generation, 1);
+                    assert_eq!(check.expected_head.live, 0);
+                    assert_eq!(check.purpose, PersonalTurnPurpose::Converse);
+                    assert_eq!(check.provider.as_str(), "fixture-provider");
+                    assert_eq!(check.model.as_str(), "fixture-model");
+                    let history = self.canonical
+                        .load_history(&check.binding.canonical_session)
+                        .await
+                        .map_err(|_| RuntimeError::Store { detail: "fixture transcript unavailable".to_owned() })?;
+                    assert_eq!(check.expected_head.durable, history.len() as u64);
+                    let text = match check.expected_head.durable {
+                        0 => "Hello",
+                        2 => "Another device",
+                        4 => "Continue",
+                        _ => return Err(RuntimeError::Trust { detail: "unexpected fixture head".to_owned() }),
+                    };
+                    assert_eq!(check.message_digest, ContentDigest::of(text.as_bytes()));
+                    let lease: Box<dyn PersonalTurnLease + 'a> = Box::new(TestLease {
+                        authority: self,
+                        session: &check.binding.canonical_session,
+                    });
+                    Ok(lease)
+                })
+            }
+        }
+
+        let fixture = build_fixture_with_default_provider_effort("low")?;
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let assembly = fixture_builder(EntryKind::Tui, &fixture)
+            .session_events(events)
+            .build()?;
+        let (definition_id, snapshot) = assembly
+            .configured_uia
+            .as_ref()
+            .ok_or(TestError::Missing("configured UIA definition"))?;
+        let node = NodeId::try_from_str("fixture-node").map_err(ctx("fixture node"))?;
+        let binding = PersonalUiaBinding {
+            instance: AssistantInstanceRef {
+                key: AssistantInstanceKey {
+                    scope: AssistantScope {
+                        issuer: node.clone(),
+                        issuer_key_fingerprint: [1; 32],
+                        tenant: TenantId::from_str("fixture-tenant"),
+                        user_id: "fixture-user".to_owned(),
+                    },
+                    instance_id: AssistantInstanceId::parse("personal-fixture")
+                        .map_err(ctx("fixture instance"))?,
+                },
+                coordinator: CoordinatorRef {
+                    node,
+                    key_fingerprint: [2; 32],
+                    epoch: NonZeroU64::MIN,
+                },
+            },
+            canonical_session: assembly.root_session_id().clone(),
+            definition: DefinitionRef {
+                id: definition_id.clone(),
+                revision: NonZeroU64::MIN,
+                digest: snapshot.to_string().parse::<ContentDigest>().map_err(ctx("fixture digest"))?,
+            },
+            config_revision: NonZeroU64::MIN,
+        };
+        let canonical = Arc::new(harw_core::InMemoryStateStore::new());
+        let first_device = TestAuthority {
+            available: AtomicBool::new(false),
+            reject_reply: AtomicBool::new(false),
+            canonical: Arc::clone(&canonical),
+        };
+        let second_device = TestAuthority {
+            available: AtomicBool::new(true),
+            reject_reply: AtomicBool::new(false),
+            canonical: Arc::clone(&canonical),
+        };
+        let mut wrong = binding.clone();
+        wrong.definition.digest = ContentDigest::of(b"another definition");
+        assert!(assembly.new_personal_composer(wrong).is_err());
+        let mut wrong = binding.clone();
+        wrong.canonical_session = SessionId::new();
+        assert!(assembly.new_personal_composer(wrong).is_err());
+        let mut composer = assembly.new_personal_composer(binding.clone())?;
+        assert!(assembly.new_personal_composer(binding.clone()).is_err());
+        let first_message_id = ItemId::new();
+
+        let denied = composer
+            .compose(
+                &first_device,
+                Cursor::start(1),
+                PersonalTurnPurpose::Converse,
+                PersonalTurnMessage { id: first_message_id.clone(), text: "Hello".into() },
+                CancelToken::new(),
+            )
+            .await;
+        assert!(denied.is_err());
+        assert!(canonical.load_history(&binding.canonical_session).await
+            .map_err(ctx("denied transcript"))?.is_empty());
+
+        first_device.available.store(true, Ordering::SeqCst);
+        let outcome = composer
+            .compose(
+                &first_device,
+                Cursor::start(1),
+                PersonalTurnPurpose::Converse,
+                PersonalTurnMessage { id: first_message_id.clone(), text: "Hello".into() },
+                CancelToken::new(),
+            )
+            .await
+            .map_err(ctx("authorized compose"))?;
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        let first_transcript = canonical.load_history(&binding.canonical_session).await
+            .map_err(ctx("authorized transcript"))?;
+        assert_eq!(first_transcript.last_user_text(), Some("Hello"));
+        assert_eq!(first_transcript.len(), 2);
+        assert_eq!(first_transcript.items()[0].id(), &first_message_id);
+
+        first_device.available.store(false, Ordering::SeqCst);
+        let head = Cursor { durable: 2, ..Cursor::start(1) };
+        let second_message_id = ItemId::new();
+        let outcome = composer
+            .compose(
+                &second_device,
+                head,
+                PersonalTurnPurpose::Converse,
+                PersonalTurnMessage { id: second_message_id.clone(), text: "Another device".into() },
+                CancelToken::new(),
+            )
+            .await
+            .map_err(ctx("second device compose"))?;
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        let transcript = canonical.load_history(&binding.canonical_session).await
+            .map_err(ctx("second device transcript"))?;
+        assert_eq!(transcript.len(), 4);
+        assert!(transcript.items().iter().zip(first_transcript.items())
+            .all(|(item, first_item)| item.id() == first_item.id()));
+        assert_eq!(transcript.items()[2].id(), &second_message_id);
+        assert_eq!(transcript.last_user_text(), Some("Another device"));
+
+        second_device.reject_reply.store(true, Ordering::SeqCst);
+        let head = Cursor { durable: 4, ..Cursor::start(1) };
+        let revoked = composer
+            .compose(
+                &second_device,
+                head,
+                PersonalTurnPurpose::Converse,
+                PersonalTurnMessage { id: ItemId::new(), text: "Continue".into() },
+                CancelToken::new(),
+            )
+            .await;
+        assert!(revoked.is_err());
+        assert!(!second_device.reject_reply.load(Ordering::SeqCst));
+        let transcript = canonical.load_history(&binding.canonical_session).await
+            .map_err(ctx("transcript after append refusal"))?;
+        assert_eq!(transcript.len(), 5);
+        assert_eq!(transcript.last_user_text(), Some("Continue"));
+        assert!(assembly.state_store().load_history(&binding.canonical_session).await
+            .map_err(ctx("assembly store must not be used by personal compose"))?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

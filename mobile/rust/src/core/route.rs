@@ -279,6 +279,49 @@ impl Dialer {
     }
 
     #[cfg(feature = "onion")]
+    pub(super) async fn connect_assistant_presentation(
+        &self,
+        route: &OptionalOnionRoute,
+        profile: &ValidatedProfile,
+        local: &LocalNode,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantPresentationConnection, ConnectFailure> {
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if let Some(managed) = self.managed_for(profile, local) {
+            return self.connect_managed_assistant(profile, &managed, deadline, cancellation).await;
+        }
+        let _ = deadline;
+        let locator = profile.onion.as_ref().ok_or_else(missing_onion)?;
+        let dial = async {
+            #[cfg(all(unix, feature = "android-vpn"))]
+            if let Some(client) = route.protected.as_ref() {
+                return client.dial_hub_assistant(locator, ONION_DIAL_TIMEOUT)
+                    .await.map_err(ConnectFailure::from_onion);
+            }
+            let client = lock(&self.inner.tor).clone().ok_or_else(onion_unavailable)?;
+            client.dial_assistant_retaining_client(locator, ONION_BOOTSTRAP_TIMEOUT, ONION_DIAL_TIMEOUT)
+                .await.map_err(ConnectFailure::from_onion)
+        };
+        let stream = tokio::select! {
+            biased;
+            () = route.lifetime.retired() => return Err(route_retired()),
+            () = cancellation.cancelled() => return Err(route_retired()),
+            result = dial => result?,
+        };
+        let target = PinnedOnionPublication {
+            locator,
+            locator_generation: LocatorGeneration::FIRST,
+            node: &profile.expected_node,
+            key_fingerprint: profile_key(profile)?,
+        };
+        harw_session_remote::connect_assistant_presentation_over(
+            stream, target, local, &profile.verifier, &onion_transport_options(), cancellation,
+            route.lifetime.clone(),
+        ).await
+    }
+
+    #[cfg(feature = "onion")]
     pub(super) async fn dial_terminal(
         &self,
         route: &OptionalOnionRoute,
@@ -729,7 +772,7 @@ pub(super) fn onion_transport_options() -> ClientOptions {
 }
 
 #[cfg(feature = "onion")]
-fn profile_key(profile: &ValidatedProfile) -> Result<[u8; 32], ConnectFailure> {
+pub(super) fn profile_key(profile: &ValidatedProfile) -> Result<[u8; 32], ConnectFailure> {
     let peer = hex::decode(&profile.profile.server_public_key_hex).map_err(|_| pin_mismatch())?;
     harw_node_transport::node_key_fingerprint(&peer).ok_or_else(pin_mismatch)
 }

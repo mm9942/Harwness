@@ -313,6 +313,7 @@ impl TurnControl {
     ///
     /// The caller must already have selected and authorized the personal
     /// conversation. The role section has to fit the session's current ceiling.
+    /// Use [`Self::with_personal_message`] before starting a foreground turn.
     ///
     /// # Errors
     /// Returns an error when the session is not an eligible UIA root.
@@ -322,6 +323,25 @@ impl TurnControl {
         purpose: super::PersonalTurnPurpose,
     ) -> CoreResult<Self> {
         self.personal_turn = Some(super::personal::PersonalTurn::select(session, purpose)?);
+        Ok(self)
+    }
+
+    /// Binds an admitted personal message to its canonical transcript ID.
+    ///
+    /// The coordinator owns this identity binding. It must qualify the ID
+    /// for the authenticated caller and the exact message before admission.
+    ///
+    /// # Errors
+    /// Returns an error when the session is not an eligible UIA root.
+    pub fn with_personal_message(
+        mut self,
+        session: &AgentSession,
+        purpose: super::PersonalTurnPurpose,
+        message_id: harw_types::ItemId,
+    ) -> CoreResult<Self> {
+        let mut personal = super::personal::PersonalTurn::select(session, purpose)?;
+        personal.message_id = Some(message_id);
+        self.personal_turn = Some(personal);
         Ok(self)
     }
 

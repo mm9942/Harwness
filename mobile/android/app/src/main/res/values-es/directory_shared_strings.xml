@@ -66,9 +66,16 @@
     <string name="directory_gateway_disconnected">Conectar con la puerta de enlace</string>
     <string name="directory_gateway_feature_unavailable">No disponible para esta conexión</string>
     <string name="personal_uia_title">UIA personal</string>
-    <string name="personal_uia_unavailable">Aquí todavía no hay ninguna UIA personal disponible.</string>
+    <string name="personal_uia_unavailable">No se ha seleccionado una UIA personal.</string>
     <string name="personal_uia_private_local">Abrir el chat privado local</string>
     <string name="personal_uia_private_cloud">Abrir el chat privado del servidor</string>
     <string name="personal_uia_local_definitions">Definiciones de UIA locales</string>
     <string name="personal_uia_unnamed_local_definition">UIA local sin nombre</string>
+    <string name="personal_uia_import_selection">Elegir referencia de UIA personal</string>
+    <string name="personal_uia_requires_onion">Conéctate al perfil Onion guardado para verificar una UIA personal.</string>
+    <string name="personal_uia_checking">Verificando la UIA seleccionada…</string>
+    <string name="personal_uia_check_failed">No se pudo verificar la UIA seleccionada.</string>
+    <string name="personal_uia_presentation_available">Instancia verificada</string>
+    <string name="personal_uia_presentation_connecting">Conectando la instancia</string>
+    <string name="personal_uia_presentation_offline">Instancia sin conexión</string>
 </resources>

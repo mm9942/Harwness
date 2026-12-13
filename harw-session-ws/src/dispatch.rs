@@ -70,6 +70,9 @@ use harw_protocol::{
     ClientCaps, FrameSource, GatewayPort, PortError, RequestEnvelope, ResponseEnvelope,
     SessionPort, ToolPort,
 };
+use harw_protocol::channel::{ASSISTANT_PRESENTATION_FEATURE, AssistantPresentationRequest};
+use harw_protocol::methods::METHOD_ASSISTANT_PRESENTATION;
+use harw_protocol::uia::{AssistantCapability, AssistantInstanceId, AssistantPresentationSnapshot};
 use harw_types::SessionId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -112,7 +115,16 @@ pub struct Ports {
     pub tools: Option<Arc<dyn ToolPort>>,
     pub gateway: Option<Arc<dyn GatewayPort>>,
     pub agent_tools: Option<Arc<dyn AgentToolPort>>,
+    pub assistant_presentation: Option<Arc<dyn AssistantPresentationPort>>,
     pub dod_carrier: Option<Arc<dyn Fn(CarrierDecisionGate) + Send + Sync>>,
+}
+
+/// The dedicated Assistant carrier has exactly one application read.
+pub trait AssistantPresentationPort: Send + Sync {
+    fn presentation(
+        &self,
+        instance: AssistantInstanceId,
+    ) -> harw_protocol::PortFuture<'_, AssistantPresentationSnapshot>;
 }
 
 /// A short synchronous decision ordered against this WebSocket's retirement.
@@ -139,6 +151,7 @@ impl Ports {
             tools: None,
             gateway: None,
             agent_tools: None,
+            assistant_presentation: None,
             dod_carrier: None,
         }
     }
@@ -147,7 +160,14 @@ impl Ports {
     /// methods are dispatched. Session and gateway management stay closed.
     #[must_use]
     pub fn agent_only(session: Arc<dyn SessionPort>, agent_tools: Arc<dyn AgentToolPort>) -> Self {
-        Self { session, tools: None, gateway: None, agent_tools: Some(agent_tools), dod_carrier: None }
+        Self {
+            session,
+            tools: None,
+            gateway: None,
+            agent_tools: Some(agent_tools),
+            assistant_presentation: None,
+            dod_carrier: None,
+        }
     }
 
     /// One port object serving all three tables (the host's connection).
@@ -161,7 +181,20 @@ impl Ports {
             tools: Some(Arc::clone(&port) as Arc<dyn ToolPort>),
             gateway: Some(port as Arc<dyn GatewayPort>),
             agent_tools: None,
+            assistant_presentation: None,
             dod_carrier: None,
+        }
+    }
+
+    /// Select only the presentation port and the narrowed session hello.
+    #[must_use]
+    pub fn assistant_only(
+        session: Arc<dyn SessionPort>,
+        presentation: Arc<dyn AssistantPresentationPort>,
+    ) -> Self {
+        Self {
+            assistant_presentation: Some(presentation),
+            ..Self::session_only(session)
         }
     }
 
@@ -229,6 +262,13 @@ pub(crate) async fn dispatch_ports_with_background_results(
     background_results: bool,
     request: RequestEnvelope,
 ) -> Dispatched {
+    if let Some(presentation) = &ports.assistant_presentation {
+        return Dispatched::Response(
+            dispatch_assistant_presentation(
+                ports.session.as_ref(), presentation.as_ref(), granted, request,
+            ).await,
+        );
+    }
     if let Some(agent_tools) = &ports.agent_tools {
         return Dispatched::Response(dispatch_agent_tools(agent_tools.as_ref(), granted, request).await);
     }
@@ -275,6 +315,57 @@ pub(crate) async fn dispatch_ports_with_background_results(
         ),
     };
     Dispatched::Response(response)
+}
+
+async fn dispatch_assistant_presentation(
+    session: &dyn SessionPort,
+    presentation: &dyn AssistantPresentationPort,
+    granted: ClientCaps,
+    request: RequestEnvelope,
+) -> ResponseEnvelope {
+    let RequestEnvelope {
+        id, method, params, ..
+    } = request;
+    match method.as_str() {
+        METHOD_SESSION_HELLO => {
+            decoded_call(id, params, |mut params: HelloParams| async move {
+                if !params.features.iter().any(|feature| feature == ASSISTANT_PRESENTATION_FEATURE)
+                    || params.requested_caps.is_some_and(|caps| !caps.observe)
+                {
+                    return Err(PortError::Denied("Assistant presentation was not requested".into()));
+                }
+                params.requested_caps = Some(ClientCaps::OBSERVE);
+                params.features.clear();
+                let mut ack = session.hello(params).await?;
+                if ack.granted != ClientCaps::OBSERVE {
+                    return Err(PortError::Denied("Assistant presentation unavailable".into()));
+                }
+                ack.features = vec![ASSISTANT_PRESENTATION_FEATURE.into()];
+                Ok(ack)
+            }).await
+        }
+        METHOD_ASSISTANT_PRESENTATION if granted == ClientCaps::OBSERVE => {
+            let Ok(params) = serde_json::from_value::<AssistantPresentationRequest>(params) else {
+                return error_response(id, error_codes::INVALID_PARAMS, "invalid Assistant presentation request");
+            };
+            let requested = params.instance_id;
+            let response = presentation.presentation(requested.clone()).await.and_then(|mut snapshot| {
+                if snapshot.instance.key.instance_id != requested {
+                    return Err(PortError::NotFound);
+                }
+                snapshot.capabilities.retain(|capability| *capability == AssistantCapability::Discover);
+                snapshot.unread_count = None;
+                snapshot.avatar = None;
+                snapshot.validate().map_err(|_| PortError::Protocol("invalid Assistant presentation".into()))?;
+                Ok(snapshot)
+            });
+            encode(id, response)
+        }
+        METHOD_ASSISTANT_PRESENTATION => {
+            error_response(id, error_codes::DENIED, "Assistant presentation unavailable")
+        }
+        _ => error_response(id, error_codes::METHOD_NOT_FOUND, "method not admitted on this channel"),
+    }
 }
 
 async fn dispatch_agent_tools(
@@ -1457,6 +1548,112 @@ mod tests {
         assert!(is_hello(METHOD_SESSION_HELLO));
         assert!(!is_hello(METHOD_SESSION_LIST));
         assert!(!is_hello("session.hello "));
+    }
+
+    #[tokio::test]
+    async fn assistant_dispatch_is_exact_and_presentation_only() -> TestResult {
+        use std::{num::NonZeroU64, sync::atomic::{AtomicUsize, Ordering}};
+
+        use harw_protocol::uia::{
+            AssistantAvailability, AssistantInstanceKey, AssistantInstanceRef, AssistantScope,
+            CoordinatorRef, DefinitionRef,
+        };
+        use harw_types::{ContentDigest, NodeId, TenantId};
+
+        struct Reader {
+            snapshot: AssistantPresentationSnapshot,
+            calls: AtomicUsize,
+        }
+
+        impl AssistantPresentationPort for Reader {
+            fn presentation(
+                &self,
+                _: AssistantInstanceId,
+            ) -> PortFuture<'_, AssistantPresentationSnapshot> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(self.snapshot.clone()) })
+            }
+        }
+
+        let session = Arc::new(FakePort::new(false)?);
+        let reader = Arc::new(Reader {
+            calls: AtomicUsize::new(0),
+            snapshot: AssistantPresentationSnapshot {
+                instance: AssistantInstanceRef {
+                    key: AssistantInstanceKey {
+                        scope: AssistantScope {
+                            issuer: ctx(NodeId::try_from_str("owner-hub"), "issuer")?,
+                            issuer_key_fingerprint: [1; 32],
+                            tenant: ctx(TenantId::try_from_str("tenant"), "tenant")?,
+                            user_id: "member-1".into(),
+                        },
+                        instance_id: ctx(AssistantInstanceId::parse("uia-1"), "instance")?,
+                    },
+                    coordinator: CoordinatorRef {
+                        node: ctx(NodeId::try_from_str("coordinator"), "coordinator")?,
+                        key_fingerprint: [2; 32],
+                        epoch: NonZeroU64::MIN,
+                    },
+                },
+                display_name: "Mira".into(),
+                description: None,
+                avatar: None,
+                definition: DefinitionRef {
+                    id: "persona".into(),
+                    revision: NonZeroU64::MIN,
+                    digest: ContentDigest::of(b"definition"),
+                },
+                config_revision: NonZeroU64::MIN,
+                availability: AssistantAvailability::Available,
+                last_verified_unix: NonZeroU64::MIN,
+                capabilities: vec![
+                    AssistantCapability::Discover,
+                    AssistantCapability::ReadConversation,
+                    AssistantCapability::SendMessage,
+                ],
+                unread_count: Some(5),
+            },
+        });
+        let regular = Ports::session_only(session.clone());
+        let selected = Ports::assistant_only(session.clone(), reader.clone());
+        let call = |method, params| request(method, params);
+        let presentation = || call(METHOD_ASSISTANT_PRESENTATION, json!({"instance_id": "uia-1"}));
+
+        let reply = plain(dispatch_ports(&regular, ClientCaps::OBSERVE, presentation()).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
+        let reply = plain(dispatch_ports(&selected, ClientCaps::NONE, presentation()).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::DENIED));
+        for method in [METHOD_SESSION_LIST, METHOD_TURN_SUBMIT] {
+            let reply = plain(dispatch_ports(&selected, ClientCaps::OBSERVE, call(method, json!({}))).await)?;
+            assert_eq!(error_code(&reply), Some(error_codes::METHOD_NOT_FOUND));
+        }
+        let invalid = call(METHOD_ASSISTANT_PRESENTATION, json!({"instance_id": "uia-1", "owner": "other"}));
+        let reply = plain(dispatch_ports(&selected, ClientCaps::OBSERVE, invalid).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::INVALID_PARAMS));
+        assert_eq!(reader.calls.load(Ordering::Relaxed), 0);
+        assert!(session.calls().is_empty());
+
+        let hello = call(METHOD_SESSION_HELLO, json!({
+            "client_label": "fixture", "wire_minor": 1,
+            "features": [ASSISTANT_PRESENTATION_FEATURE, "other"],
+        }));
+        let reply = plain(dispatch_ports(&selected, ClientCaps::NONE, hello).await)?;
+        let ack: HelloAck = ctx(serde_json::from_value(reply.result.ok_or("missing hello")?), "hello")?;
+        assert_eq!(ack.features, vec![ASSISTANT_PRESENTATION_FEATURE]);
+        assert_eq!(ack.granted, ClientCaps::OBSERVE);
+
+        let mismatch = call(METHOD_ASSISTANT_PRESENTATION, json!({"instance_id": "uia-2"}));
+        let reply = plain(dispatch_ports(&selected, ack.granted, mismatch).await)?;
+        assert_eq!(error_code(&reply), Some(error_codes::NOT_FOUND));
+        let reply = plain(dispatch_ports(&selected, ack.granted, presentation()).await)?;
+        let snapshot: AssistantPresentationSnapshot = ctx(
+            serde_json::from_value(reply.result.ok_or("missing presentation")?), "presentation",
+        )?;
+        assert_eq!(snapshot.capabilities, vec![AssistantCapability::Discover]);
+        assert!(snapshot.unread_count.is_none());
+        assert_eq!(reader.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(session.calls(), vec!["hello"]);
+        Ok(())
     }
 
     #[tokio::test]

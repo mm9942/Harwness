@@ -1058,6 +1058,8 @@ internal open class MainActivity : HarwLocaleActivity() {
         when {
             settingsRoute == SettingsRoute.PersonalUia -> {
                 PersonalUiaScreen(
+                    connection = cloud,
+                    source = personalUiaSource(cloudState),
                     viewingLocal = viewLocal,
                     privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
                     onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,

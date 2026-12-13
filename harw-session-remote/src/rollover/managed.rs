@@ -591,6 +591,35 @@ impl MountedRollover {
         self.carrier.retire_visit(channel, purpose, options);
     }
 
+    /// Connect a dedicated presentation lane on the currently committed Client
+    /// publication. Its lease is unique to this visit.
+    pub async fn connect_assistant_presentation(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantPresentationConnection> {
+        self.synchronize_channel_before(deadline, cancellation).await?;
+        let purpose = harw_types::SessionId::new();
+        let mut lease = None;
+        let connection = self.acquire_visit(
+            ClientChannel::Assistant,
+            purpose.as_str().as_bytes(),
+            crate::assistant_presentation::connect_options(),
+            deadline,
+            cancellation,
+            &mut lease,
+        ).await?;
+        let lease = lease.ok_or(RolloverError::Stale)?;
+        let enrollment = self.store.enrollment();
+        Ok(crate::AssistantPresentationConnection::managed(
+            connection,
+            enrollment.peer.clone(),
+            enrollment.scope.transport_fingerprint,
+            lease,
+            Arc::clone(self),
+        ))
+    }
+
     #[cfg(feature = "operator-command")]
     pub async fn connect_operator_command(
         &self,

@@ -1,0 +1,473 @@
+//! Local, explicitly confirmed presentation-only device grants for Personal UIA.
+
+use std::{
+    fs::File,
+    io,
+    num::NonZeroU64,
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use harw_fsutil::{ensure_owned_directory, open_dir_at};
+use harw_protocol::uia::{
+    AssistantCapability, AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef,
+};
+use harw_session_host::HostError;
+use harw_session_host::membership::{UserMembershipResolver as _, VerifiedUserMembership};
+use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
+use harw_session_host::uia_grants::{
+    AssistantMembershipGate, PersonalUiaGrantState, PersonalUiaGrantStore,
+};
+use harw_types::{ContentDigest, DeviceId};
+use jiff::{SignedDuration, Timestamp};
+use serde::Serialize;
+
+use crate::{
+    admin::membership::Registry,
+    cli::GlobalArgs,
+    output::Printer,
+    personal_uia_provision::{
+        INVALID_CONFIRMATION, STORAGE_ERROR, STORE, local_coordinator, lock_current_remote,
+        open_private,
+    },
+    session_serve::STATE_DIR_NAME,
+    session_serve_remote::personal_uia::load_config,
+};
+
+const MAX_GRANT_TTL: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
+const CAPABILITIES: &[AssistantCapability] = &[AssistantCapability::Discover];
+
+#[derive(Clone, Copy)]
+enum Action {
+    Grant { expires_at: Timestamp },
+    Revoke,
+}
+
+impl Action {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Grant { .. } => "grant",
+            Self::Revoke => "revoke",
+        }
+    }
+
+    fn expiry(self) -> Option<Timestamp> {
+        match self {
+            Self::Grant { expires_at } => Some(expires_at),
+            Self::Revoke => None,
+        }
+    }
+
+    fn capabilities(self) -> &'static [AssistantCapability] {
+        match self {
+            Self::Grant { .. } => CAPABILITIES,
+            Self::Revoke => &[],
+        }
+    }
+}
+
+/// Preview or confirm a presentation-only grant ending within 24 hours.
+pub(crate) fn grant(
+    global: &GlobalArgs,
+    device: &str,
+    expires_at: &str,
+    confirm: Option<&str>,
+) -> Result<(), String> {
+    let expires_at = expires_at
+        .parse::<Timestamp>()
+        .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?;
+    run(global, device, Action::Grant { expires_at }, confirm)
+}
+
+/// Preview or confirm a revocation against the current exact device binding.
+pub(crate) fn revoke(
+    global: &GlobalArgs,
+    device: &str,
+    confirm: Option<&str>,
+) -> Result<(), String> {
+    run(global, device, Action::Revoke, confirm)
+}
+
+/// Export the current durable reference for one already granted device. The
+/// device must still authenticate the coordinator and prove its grant online.
+pub(crate) fn export_reference(global: &GlobalArgs, device: &str) -> Result<(), String> {
+    let home = crate::home::resolve_home(global.home.clone())?;
+    let device = DeviceId::try_from_str(device)
+        .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
+    let target = runtime.block_on(Target::open(&home, &device))?;
+    let state = target
+        .store
+        .administrative_state(&device)
+        .map_err(|_| STORAGE_ERROR)?
+        .filter(|state| {
+            !state.revoked
+                && Timestamp::now() < state.expires_at
+                && state.node == target.member.node
+                && state.key_fingerprint == target.member.key_fingerprint
+                && state.membership_revision == target.member.issued_revision
+                && state.capabilities.contains(&AssistantCapability::Discover)
+        })
+        .ok_or("Für dieses Gerät ist keine aktuelle UIA-Ansicht freigegeben.")?;
+    let records = harw_session_host::record::RecordStore::new(&target.remote_dir.join("host"));
+    let epoch = records
+        .durable_epoch()
+        .map_err(|_| "Die dauerhafte Coordinator-Epoche ist nicht verfügbar.")?;
+    target.verify_layout().map_err(|_| STORAGE_ERROR)?;
+    if !target
+        .registry
+        .binding_is_current(&target.member)
+        .map_err(|_| STORAGE_ERROR)?
+    {
+        return Err("Die Mitgliedschaft hat sich während des Exports geändert.".into());
+    }
+    if target
+        .store
+        .administrative_state(&device)
+        .map_err(|_| STORAGE_ERROR)?
+        .as_ref()
+        != Some(&state)
+    {
+        return Err("Die Gerätefreigabe hat sich während des Exports geändert.".into());
+    }
+    let reference = AssistantInstanceRef {
+        key: target.record.instance,
+        coordinator: CoordinatorRef {
+            node: target.record.coordinator_node,
+            key_fingerprint: target.record.coordinator_key,
+            epoch,
+        },
+    };
+    reference.validate().map_err(|_| STORAGE_ERROR)?;
+    let json = serde_json::to_value(&reference).map_err(|_| STORAGE_ERROR)?;
+    let text = serde_json::to_string_pretty(&json).map_err(|_| STORAGE_ERROR)?;
+    Printer::new(global.output()).value(&text, json)
+}
+
+fn run(
+    global: &GlobalArgs,
+    device: &str,
+    action: Action,
+    confirm: Option<&str>,
+) -> Result<(), String> {
+    if confirm.is_some_and(|token| {
+        token.len() != 64
+            || !token
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(INVALID_CONFIRMATION.into());
+    }
+    if let Some(expires_at) = action.expiry() {
+        check_expiry(Timestamp::now(), expires_at).map_err(|error| error.to_string())?;
+    }
+    let home = crate::home::resolve_home(global.home.clone())?;
+    let device = DeviceId::try_from_str(device)
+        .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
+    let target = runtime.block_on(Target::open(&home, &device))?;
+    let current = target
+        .store
+        .administrative_state(&device)
+        .map_err(|error| error.to_string())?;
+    let expected = current.as_ref().map(|state| state.revision);
+    if matches!(action, Action::Revoke) && expected.is_none() {
+        return Err("Für dieses Gerät gibt es keine Personal-UIA-Freigabe.".into());
+    }
+    let token = target.confirmation(action, current.as_ref())?;
+    let applied = match confirm {
+        Some(confirmed) if confirmed == token.as_str() => Some(
+            target
+                .apply(action, expected)
+                .map_err(|error| error.to_string())?,
+        ),
+        Some(_) => return Err(INVALID_CONFIRMATION.into()),
+        None => None,
+    };
+    let report = Report {
+        version: 1,
+        state: if applied.is_some() {
+            "applied"
+        } else {
+            "preview"
+        },
+        action: action.label(),
+        profile: &target.profile_name,
+        node: target.record.coordinator_node.as_str(),
+        instance_id: target.record.instance.instance_id.as_str(),
+        device: target.member.device.as_str(),
+        membership_revision: target.member.issued_revision,
+        expected_grant_revision: expected,
+        previous_grant_revoked: current.as_ref().map(|state| state.revoked),
+        grant_revision: applied,
+        expires_at: action.expiry(),
+        capabilities: action.capabilities(),
+        confirmation: confirm.is_none().then_some(token.as_str()),
+    };
+    let json = serde_json::to_value(&report)
+        .map_err(|_| "Die Gerätefreigabe konnte nicht ausgegeben werden.")?;
+    Printer::new(global.output()).value(&report.text(), json)
+}
+
+struct Target {
+    profile_name: String,
+    remote_dir: PathBuf,
+    remote: File,
+    state: File,
+    grants: File,
+    record: PersonalUiaRecord,
+    registry: Arc<Registry>,
+    member: VerifiedUserMembership,
+    store: PersonalUiaGrantStore,
+}
+
+impl Target {
+    async fn open(home: &Path, device: &DeviceId) -> Result<Self, String> {
+        let profile_name = harw_home::active_profile_name(home);
+        let profile = harw_home::profile_dir(home, &profile_name)
+            .map_err(|_| "Aktives Profil nicht verfügbar.")?;
+        let remote_dir = profile.join(STATE_DIR_NAME).join("remote");
+        let remote = open_private(&remote_dir).map_err(|_| STORAGE_ERROR)?;
+        let registry = Arc::new(Registry::open(remote_dir.clone())?);
+        let member = registry.owner_provisioning_membership(device)?;
+        let host_config = harw_config::discover_config(&[home.to_path_buf(), profile])
+            .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
+        let (node, fingerprint) = local_coordinator(&host_config).await?;
+        let config = load_config(&remote)
+            .map_err(|_| STORAGE_ERROR)?
+            .ok_or("Dieses Profil hat keine provisionierte Personal UIA.")?;
+        if config.version != 1
+            || config.owner.issuer != node
+            || config.owner.issuer_key_fingerprint != fingerprint
+            || config.owner.tenant != member.tenant
+            || config.owner.user_id != member.user_id
+        {
+            return Err(
+                "Die Mitgliedschaft oder der lokale Coordinator passt nicht zur Personal UIA."
+                    .into(),
+            );
+        }
+        let key = AssistantInstanceKey {
+            scope: config.owner,
+            instance_id: config.instance,
+        };
+        let state = open_child(&remote, STORE).map_err(|_| STORAGE_ERROR)?;
+        let catalog = PersonalUiaCatalog::from_directory(
+            open_child(&state, "catalog").map_err(|_| STORAGE_ERROR)?,
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+        let record = catalog
+            .read(&key)
+            .map_err(|_| STORAGE_ERROR)?
+            .ok_or("Personal-UIA-Katalogeintrag fehlt.")?;
+        if record.coordinator_node != node || record.coordinator_key != fingerprint {
+            return Err(
+                "Der lokale Coordinator stimmt mit dem Personal-UIA-Katalog nicht überein.".into(),
+            );
+        }
+        let grants = open_child(&state, "grants").map_err(|_| STORAGE_ERROR)?;
+        let store = PersonalUiaGrantStore::from_maintenance_directory(
+            grants.try_clone().map_err(|_| STORAGE_ERROR)?,
+            key,
+            node,
+            fingerprint,
+            registry.clone(),
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+        let target = Self {
+            profile_name,
+            remote_dir,
+            remote,
+            state,
+            grants,
+            record,
+            registry,
+            member,
+            store,
+        };
+        target.verify_layout().map_err(|error| error.to_string())?;
+        Ok(target)
+    }
+
+    fn confirmation(
+        &self,
+        action: Action,
+        current: Option<&PersonalUiaGrantState>,
+    ) -> Result<String, String> {
+        let remote = directory_identity(&self.remote).map_err(|_| STORAGE_ERROR)?;
+        let grants = directory_identity(&self.grants).map_err(|_| STORAGE_ERROR)?;
+        let exact = serde_json::to_vec(&(
+            "harw.personal-uia.presentation-grant/v1",
+            &self.profile_name,
+            remote,
+            grants,
+            action.label(),
+            action.expiry(),
+            action.capabilities(),
+            &self.member.device,
+            &self.member.node,
+            self.member.key_fingerprint,
+            self.member.issued_revision,
+            &self.record.instance,
+            &self.record.coordinator_node,
+            self.record.coordinator_key,
+            &self.record.canonical_session,
+            current,
+        ))
+        .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+        Ok(ContentDigest::of(&exact).to_string())
+    }
+
+    fn verify_layout(&self) -> Result<(), HostError> {
+        let config = load_config(&self.remote)?.ok_or(HostError::Revoked)?;
+        let current_state = open_child(&self.remote, STORE)?;
+        let current_grants = open_child(&current_state, "grants")?;
+        if config.version != 1
+            || config.owner != self.record.instance.scope
+            || config.instance != self.record.instance.instance_id
+            || directory_identity(&current_state)? != directory_identity(&self.state)?
+            || directory_identity(&current_grants)? != directory_identity(&self.grants)?
+        {
+            return Err(HostError::Revoked);
+        }
+        let catalog = PersonalUiaCatalog::from_directory(open_child(&current_state, "catalog")?)?;
+        let current = catalog
+            .read(&self.record.instance)?
+            .ok_or(HostError::Revoked)?;
+        if current.coordinator_node != self.record.coordinator_node
+            || current.coordinator_key != self.record.coordinator_key
+            || current.canonical_session != self.record.canonical_session
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    }
+
+    fn apply(&self, action: Action, expected: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> {
+        let _policy =
+            lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
+        self.verify_layout()?;
+        match action {
+            Action::Grant { expires_at } => {
+                check_expiry(Timestamp::now(), expires_at)?;
+                self.store
+                    .grant(&self.member, expected, expires_at, action.capabilities())
+            }
+            Action::Revoke => {
+                let expected = expected.ok_or(HostError::NotFound)?;
+                let mut revision = None;
+                self.registry.with_current_member(&self.member, &mut || {
+                    revision = Some(self.store.revoke(&self.member.device, expected)?);
+                    Ok(())
+                })?;
+                revision.ok_or(HostError::Revoked)
+            }
+        }
+    }
+}
+
+fn check_expiry(now: Timestamp, expires_at: Timestamp) -> Result<(), HostError> {
+    if expires_at <= now || expires_at.duration_since(now) > MAX_GRANT_TTL {
+        return Err(HostError::Denied(
+            "Die Freigabe muss in der Zukunft und spätestens in 24 Stunden ablaufen.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_child(parent: &File, name: &str) -> io::Result<File> {
+    let child = open_dir_at(parent.as_fd(), Path::new(name))?;
+    ensure_owned_directory(&child)?;
+    if child.metadata()?.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            STORAGE_ERROR,
+        ));
+    }
+    Ok(child)
+}
+
+fn directory_identity(directory: &File) -> io::Result<(u64, u64)> {
+    let metadata = directory.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    version: u8,
+    state: &'static str,
+    action: &'static str,
+    profile: &'a str,
+    node: &'a str,
+    instance_id: &'a str,
+    device: &'a str,
+    membership_revision: u64,
+    expected_grant_revision: Option<NonZeroU64>,
+    previous_grant_revoked: Option<bool>,
+    grant_revision: Option<NonZeroU64>,
+    expires_at: Option<Timestamp>,
+    capabilities: &'a [AssistantCapability],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmation: Option<&'a str>,
+}
+
+impl Report<'_> {
+    fn text(&self) -> String {
+        let action = if self.action == "grant" {
+            "Ansicht freigeben"
+        } else {
+            "Freigabe widerrufen"
+        };
+        let confirm = self.confirmation.map_or_else(
+            || "Bestätigte Änderung gespeichert.".to_owned(),
+            |token| format!("Bestätigung für --confirm: {token}"),
+        );
+        let expiry = self
+            .expires_at
+            .map_or_else(String::new, |time| format!("\nAblauf: {time}"));
+        let revision = self
+            .grant_revision
+            .or(self.expected_grant_revision)
+            .map_or_else(|| "keine".to_owned(), |revision| revision.to_string());
+        format!(
+            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{expiry}\n{confirm}",
+            self.profile.escape_default(),
+            self.node.escape_default(),
+            self.instance_id.escape_default(),
+            self.device.escape_default(),
+            self.membership_revision,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TestResult, ctx};
+
+    #[test]
+    fn presentation_grant_expiry_is_explicit_and_bounded() -> TestResult {
+        let now = "2026-12-13T10:00:00Z"
+            .parse::<Timestamp>()
+            .map_err(ctx("fixture timestamp"))?;
+        let limit = now
+            .checked_add(MAX_GRANT_TTL)
+            .map_err(ctx("fixture expiry"))?;
+        let past_limit = limit
+            .checked_add(SignedDuration::from_nanos(1))
+            .map_err(ctx("outside expiry limit"))?;
+        assert!(check_expiry(now, now).is_err());
+        assert!(check_expiry(now, limit).is_ok());
+        assert!(check_expiry(now, past_limit).is_err());
+        assert!(check_expiry(now, Timestamp::UNIX_EPOCH).is_err());
+        assert_eq!(CAPABILITIES, &[AssistantCapability::Discover]);
+        Ok(())
+    }
+}

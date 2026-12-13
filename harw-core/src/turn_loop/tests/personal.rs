@@ -3,6 +3,8 @@ use harw_agent_dsl::roles::AgentRoleId;
 use harw_context::{ContextBudgetSpec, ContextCeiling, SectionName, TrustClass};
 use harw_instructions::{AgentIdentity, BaselineInstructionsProvider};
 
+use crate::history::ConversationHistory;
+
 const LEGACY_WORKING_DIRECTORY: &str = "/legacy-only-cwd";
 const LEGACY_PROJECT_ROOT: &str = "/legacy-only-project-root";
 const LEGACY_EXTRA_INSTRUCTION: &str = "legacy-only-project-instructions";
@@ -120,7 +122,11 @@ async fn personal_compose_rejects_rebinding_and_model_generated_tool_calls() -> 
     let activation = SessionActivation::new(ToolProfile::Minimal);
     let mut session = personal_session(calls.clone(), activation.clone())?;
     let mut other = personal_session(calls, activation)?;
-    let control = TurnControl::new().with_personal_purpose(&session, PersonalTurnPurpose::Draft)?;
+    let control = TurnControl::new().with_personal_message(
+        &session,
+        PersonalTurnPurpose::Draft,
+        harw_types::ItemId::new(),
+    )?;
     let model = RecordingModel::new(vec![response_with(vec![ToolCall {
         id: ToolCallId::new(),
         name: ToolName::new("fs.read"),
@@ -154,5 +160,76 @@ async fn personal_compose_rejects_rebinding_and_model_generated_tool_calls() -> 
         TurnItem::ToolCall(_) | TurnItem::ToolResult(_),
     )));
     assert_eq!(session.activation().profile(), ToolProfile::Minimal);
+    Ok(())
+}
+
+#[tokio::test]
+async fn personal_compose_preserves_the_message_id_and_rejects_reuse_before_the_model() -> TestResult {
+    let mut session = personal_session(
+        Arc::new(AtomicUsize::new(0)),
+        SessionActivation::new(ToolProfile::Minimal),
+    )?;
+    let store = crate::state_store::InMemoryStateStore::new();
+    let model = RecordingModel::new(vec![
+        crate::model::ModelResponse::text("First reply"),
+        crate::model::ModelResponse::text("Second reply"),
+    ]);
+    let message_id = harw_types::ItemId::new();
+    let control = TurnControl::new().with_personal_message(
+        &session,
+        PersonalTurnPurpose::Converse,
+        message_id.clone(),
+    )?;
+    let result = run_turn(
+        &mut session,
+        &model,
+        &store,
+        TurnInput::user("Hello").with_control(control.clone()),
+    )
+    .await?;
+    assert!(matches!(result, TurnOutcome::Completed));
+    let requests = model.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(
+        requests[0].items.as_slice(),
+        [TurnItem::UserMessage(user)] if user.id == message_id
+    ));
+
+    // A resumed or stale in-process history must not bypass the held store.
+    *session.history_mut() = ConversationHistory::new();
+    for text in ["Hello", "Different text"] {
+        let duplicate = run_turn(
+            &mut session,
+            &model,
+            &store,
+            TurnInput::user(text).with_control(control.clone()),
+        )
+        .await;
+        assert!(matches!(duplicate, Err(CoreError::TurnRejected(_))));
+        assert!(session.history().is_empty());
+        assert!(session.current_turn().is_none());
+    }
+    assert!(model.take_requests().is_empty());
+    let history = store.load_history(session.id()).await?;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history.items()[0].id(), &message_id);
+
+    let next_id = harw_types::ItemId::new();
+    let control = TurnControl::new().with_personal_message(
+        &session,
+        PersonalTurnPurpose::Converse,
+        next_id.clone(),
+    )?;
+    let result = run_turn(
+        &mut session,
+        &model,
+        &store,
+        TurnInput::user("Hello").with_control(control),
+    )
+    .await?;
+    assert!(matches!(result, TurnOutcome::Completed));
+    let history = store.load_history(session.id()).await?;
+    assert_eq!(history.len(), 4);
+    assert_eq!(history.items()[2].id(), &next_id);
     Ok(())
 }

@@ -61,8 +61,9 @@ mod test_support;
 
 pub use approval::ApprovalChain;
 pub use assembly::{
-    RootSession, RuntimeAssembly, RuntimeAssemblyBuilder, RuntimeNarrowing, RuntimeStores,
-    SessionLifecycleHook, TurnLimits, default_approval_mode,
+    PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
+    PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder,
+    RuntimeNarrowing, RuntimeStores, SessionLifecycleHook, TurnLimits, default_approval_mode,
 };
 // Runde 5, Teil E.
 pub use auto_classifier::{AutoModeHandle, ModelClassifierBackend, PrefilterContext};

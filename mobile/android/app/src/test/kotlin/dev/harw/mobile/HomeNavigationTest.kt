@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.harw_mobile_ffi.UiaProfile
 
 class HomeNavigationTest {
     @Test
@@ -87,13 +88,9 @@ class HomeNavigationTest {
     }
 
     @Test
-    fun persistedLocalUiaNamesMustBeBoundedSingleLineText() {
-        assertEquals("Áine", uiaDisplayName("  Áine  "))
-        assertEquals("アルフレート", uiaDisplayName("アルフレート"))
-        assertEquals("🦉".repeat(60), uiaDisplayName("🦉".repeat(60)))
-        assertNull(uiaDisplayName(""))
-        assertNull(uiaDisplayName("x".repeat(61)))
-        assertNull(uiaDisplayName("Alice\nBob"))
-        assertNull(uiaDisplayName("Alice\u202e"))
+    fun localUiaNamePresentationUsesTheNativeProjection() {
+        val row = UiaProfile(id = "local-definition", name = "Ari 👩‍💻", active = true)
+        assertEquals("Ari 👩‍💻", row.displayName("Unnamed"))
+        assertEquals("Unnamed", row.copy(name = "").displayName("Unnamed"))
     }
 }

@@ -149,6 +149,8 @@ mod writer_creation;
 
 #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
 mod writer_readiness_lane;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) mod personal_uia;
 
 #[cfg(all(unix, feature = "onion-agent-tools"))]
 pub(crate) mod agent_tools;
@@ -1392,8 +1394,18 @@ async fn start_remote_composed(
     // Current membership is host-internal metadata, not a new admission path.
     // Bind the authority to the exact mounted ingress, not a mutable active selector.
     match crate::admin::membership::Registry::open(remote_dir.clone()) {
-        Ok(resolver) => host.install_user_memberships(Arc::new(resolver))
-            .map_err(|error| format!("remote membership composition: {error}"))?,
+        Ok(resolver) => {
+            let resolver = Arc::new(resolver);
+            host.install_user_memberships(resolver.clone())
+                .map_err(|error| format!("remote membership composition: {error}"))?;
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            if personal_uia::mount_presentation(
+                &host, &remote_dir, &config.home, &authenticated_local_node,
+                server.local_public_key(), resolver,
+            ).is_err() {
+                tracing::warn!("Personal UIA presentation could not be mounted");
+            }
+        }
         Err(_) if config.direct_owner_status_instance.is_some() => {
             return Err("direct owner status requires the current user membership authority".into());
         }

@@ -425,11 +425,12 @@ internal fun NewChatScreen(
                     label = { Text(localLabel, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 )
                 val selectedAgent = agents?.first?.firstOrNull { it.id == (draft.uiaId ?: agents?.second) }
+                val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
                 Box {
                     AssistChip(
                         onClick = { agentsOpen = true },
                         enabled = !busy && agents?.first?.isNotEmpty() == true,
-                        label = { Text(selectedAgent?.name?.let { "UIA · $it" } ?: "UIA") },
+                        label = { Text(selectedAgent?.displayName(unnamed)?.let { "UIA · $it" } ?: "UIA") },
                     )
                     DropdownMenu(expanded = agentsOpen && draft.local, onDismissRequest = { agentsOpen = false }) {
                         DropdownMenuItem(text = { Text("Projekt-/Profil-Standard") }, onClick = {
@@ -437,7 +438,7 @@ internal fun NewChatScreen(
                             agentsOpen = false
                         })
                         agents?.first.orEmpty().forEach { agent ->
-                            DropdownMenuItem(text = { Text(agent.name) }, onClick = {
+                            DropdownMenuItem(text = { Text(agent.displayName(unnamed)) }, onClick = {
                                 onUia(agent.id)
                                 agentsOpen = false
                             })

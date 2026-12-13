@@ -507,6 +507,20 @@ impl Dialer {
         Ok(super::super::Backend::remote_managed(connection, managed.owner.clone()))
     }
 
+    pub(super) async fn connect_managed_assistant(
+        &self,
+        anchor: &ValidatedProfile,
+        managed: &ProfileRollover,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantPresentationConnection, ConnectFailure> {
+        let lifetime = self.bind_managed(anchor, managed)?;
+        on_bound_route(
+            &lifetime, cancellation, deadline,
+            managed.owner.connect_assistant_presentation(deadline, cancellation),
+        ).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn acquire_managed(
         &self,

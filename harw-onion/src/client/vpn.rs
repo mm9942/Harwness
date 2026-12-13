@@ -126,6 +126,20 @@ impl ProtectedOnionClient {
             .map(|io| crate::DialedDodOnionStream { io, locator: target.clone() })
     }
 
+    /// Dial the exact Assistant locator using the protected relay sockets.
+    pub async fn dial_hub_assistant(
+        &self,
+        target: &OnionLocator,
+        timeout: Duration,
+    ) -> Result<crate::DialedAssistantOnionStream, OnionError> {
+        self.dial_hub_isolated(target, IsolationScope::ASSISTANT, timeout)
+            .await
+            .map(|io| crate::DialedAssistantOnionStream {
+                io,
+                locator: target.clone(),
+            })
+    }
+
     /// Use the protected relay sockets and a separate Terminal circuit group.
     pub async fn dial_hub_terminal(
         &self,

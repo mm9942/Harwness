@@ -168,6 +168,8 @@ pub enum RemoteCallErrorKind {
     AuthorityDenied,
     /// The host explicitly revoked access.
     AuthorityRevoked,
+    /// The selected Assistant's authenticated coordinator epoch has changed.
+    AssistantCoordinatorChanged,
     /// The host did not find the requested session or approval.
     NotFound,
     /// The session or service was busy.

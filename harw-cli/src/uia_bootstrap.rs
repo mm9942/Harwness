@@ -269,20 +269,23 @@ fn run_uia_setup_dialog(home: &Path, context: DialogContext) -> Result<String, S
 
     match context {
         DialogContext::NoUiaConfigured => {
-            eprintln!("Keine Benutzeroberflächen-Agentin (UIA) konfiguriert.");
+            eprintln!("Keine UIA konfiguriert.");
             eprintln!("Kurze Einrichtung, bevor der Chat startet:");
         }
         DialogContext::AdditionalUia => {
-            eprintln!("Einrichtung einer zusätzlichen Benutzeroberflächen-Agentin (UIA):");
+            eprintln!("Eine weitere UIA einrichten");
         }
     }
     eprintln!();
 
-    let name = prompt_required("Name/Identität der UIA (z. B. \"Ada\", \"Terminal-Assistent\")")?;
+    let name = prompt_required("Name der UIA")?;
+    if !harw_protocol::uia::is_safe_display_name(&name) {
+        return Err("Der UIA-Name ist zu lang oder enthält unzulässige Zeichen.".into());
+    }
 
     eprintln!();
     eprintln!("Selbstverständnis — frei formuliert, z. B.:");
-    eprintln!("  - \"Ich bin Ada. Ich koordiniere Coding-Aufträge als eigenständige Assistenz.\"");
+    eprintln!("  - \"Ich helfe bei Ideen, Fragen und Aufgaben.\"");
     let identity_input =
         prompt_optional("Wer/was ist diese UIA selbst? (optional, leer = neutraler Standard)")?;
 
@@ -308,11 +311,7 @@ fn run_uia_setup_dialog(home: &Path, context: DialogContext) -> Result<String, S
     let slug = unique_agent_slug(&agents_dir, &slugify(&name));
     let id = format!("harwness.agent.{slug}@1");
 
-    let identity_md = if identity_input.is_empty() {
-        format!("# UIA-Identität\n\nIch bin {name}, eine lokale Benutzeroberflächen-Agentin.\n")
-    } else {
-        format!("# UIA-Identität\n\n{identity_input}\n")
-    };
+    let identity_md = render_identity(&name, &identity_input);
     let personality_md = format!("# Persönlichkeit und Antwortverhalten\n\n{personality}\n");
     let mut user_md = String::from(
         "# Nutzerkontext\n\n<!-- Trage hier freiwillig bereitgestellte Präferenzen, Arbeitsweisen und relevante Kontextinformationen ein. Keine Geheimnisse eintragen. -->\n",
@@ -350,6 +349,14 @@ fn run_uia_setup_dialog(home: &Path, context: DialogContext) -> Result<String, S
         &user_md,
     )?;
     Ok(id)
+}
+
+fn render_identity(name: &str, description: &str) -> String {
+    if description.is_empty() {
+        format!("# UIA-Identität\n\nIch bin {name} und unterstütze dich in Harwness.\n")
+    } else {
+        format!("# UIA-Identität\n\n{description}\n")
+    }
 }
 
 /// Schreibt eine neue UIA-Definition (`definition.toml`, `agent.toml`,
@@ -404,7 +411,7 @@ fn write_uia_files(
     let escaped_name = escape_toml_basic_string(name);
     let definition = dir.join("definition.toml");
     let source = format!(
-        "schema = \"harwness.agent/v1\"\nid = \"{id}\"\nversion = \"1.0.0\"\nrole = \"user-interface\"\nspecialization = \"terminal-ui\"\nname = \"{escaped_name}\"\ndescription = \"Lokale Benutzeroberflächen-Agentin, interaktiv eingerichtet.\"\n"
+        "schema = \"harwness.agent/v1\"\nid = \"{id}\"\nversion = \"1.0.0\"\nrole = \"user-interface\"\nspecialization = \"terminal-ui\"\nname = \"{escaped_name}\"\ndescription = \"Lokale UIA, interaktiv eingerichtet.\"\n"
     );
     std::fs::write(&definition, source)
         .map_err(|error| format!("UIA-Definition {}: {error}", definition.display()))?;
@@ -413,7 +420,7 @@ fn write_uia_files(
     std::fs::write(
         &agent,
         format!(
-            "name = \"{escaped_name}\"\nrole = \"user-interface\"\ndescription = \"Lokale Benutzeroberflächen-Agentin, interaktiv eingerichtet.\"\n"
+            "name = \"{escaped_name}\"\nrole = \"user-interface\"\ndescription = \"Lokale UIA, interaktiv eingerichtet.\"\n"
         ),
     )
     .map_err(|error| format!("UIA-Agentenmetadaten {}: {error}", agent.display()))?;
@@ -730,7 +737,7 @@ mod tests {
             &target,
             "harwness.agent.ada@1",
             "Ada",
-            "# UIA-Identität\n\nIch bin Ada, eine lokale Benutzeroberflächen-Agentin.\n",
+            &render_identity("Ada", ""),
             "personality\n",
             "user\n",
         )

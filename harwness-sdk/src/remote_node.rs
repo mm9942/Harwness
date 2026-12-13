@@ -253,6 +253,24 @@ impl NodeContext {
         Ok(crate::DodClient::new(profile.clone(), self.clone()))
     }
 
+    /// Select a separately granted presentation reader on this pinned Client
+    /// Onion profile.
+    #[cfg(feature = "onion")]
+    pub fn assistant_presentation(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Result<crate::AssistantPresentationClient> {
+        if profile.0.onion().is_none() {
+            return Err(SdkError::RemoteConnect(RemoteConnectError::new(
+                RemoteConnectStage::Configuration, RemoteConnectErrorKind::MissingRoute,
+            )));
+        }
+        DirectConnector::new(self.local.clone(), self.verifier.clone())
+            .validate_profile_pin(&profile.0)
+            .map_err(RemoteConnectError::from_remote)?;
+        Ok(crate::AssistantPresentationClient::new(self.clone(), profile.clone()))
+    }
+
     /// Select a pinned Onion publisher for independently granted Cloud Files.
     ///
     /// # Errors

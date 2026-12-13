@@ -641,6 +641,7 @@ async fn r18_methods_follow_the_caps_granted_at_hello() -> TestResult {
             tools: None,
             gateway: Some(Arc::clone(&gateway) as Arc<dyn GatewayPort>),
             agent_tools: None,
+            assistant_presentation: None,
             dod_carrier: None,
         };
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -214,6 +214,7 @@ pub mod deny;
 pub mod diary;
 pub mod diff;
 pub mod dod;
+pub mod dod_assignment;
 // PL-100 WP 1.9: `/dod model show|set|clear` (Subbefehl von `/dod`, nur für
 // Menschen) und die Lokalitätsregel des Triage-Providers.
 pub mod dod_model;

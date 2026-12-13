@@ -1,0 +1,323 @@
+//! Read-only personal assistant presentation over one authenticated Client
+//! Onion channel. This handle cannot attach to or send messages to a session.
+
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+use harw_protocol::PortError;
+use harw_protocol::channel::{
+    ASSISTANT_PRESENTATION_FEATURE, AssistantPresentationRequest,
+    MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+};
+use harw_protocol::methods::METHOD_ASSISTANT_PRESENTATION;
+use harw_protocol::session_wire::{ClientCaps, HelloAck};
+use harw_protocol::uia::{AssistantCapability, AssistantInstanceRef, AssistantPresentationSnapshot};
+use harw_types::NodeId;
+
+use crate::{ConnectCancellation, ConnectOptions, RemoteConnection, conn::Effect};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// One verified Client Onion publication and its read-only presentation lane.
+pub struct AssistantPresentationConnection {
+    connection: Arc<RemoteConnection>,
+    node: NodeId,
+    key_fingerprint: [u8; 32],
+    #[cfg(feature = "onion")]
+    _managed: Option<ManagedVisit>,
+}
+
+#[cfg(feature = "onion")]
+struct ManagedVisit {
+    _lease: crate::channel_manager::UniqueChannelLease<RemoteConnection>,
+    _owner: Arc<crate::rollover::MountedRollover>,
+}
+
+impl AssistantPresentationConnection {
+    pub(crate) fn new(
+        connection: RemoteConnection,
+        node: NodeId,
+        key_fingerprint: [u8; 32],
+    ) -> Self {
+        Self {
+            connection: Arc::new(connection),
+            node,
+            key_fingerprint,
+            #[cfg(feature = "onion")]
+            _managed: None,
+        }
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn managed(
+        connection: Arc<RemoteConnection>,
+        node: NodeId,
+        key_fingerprint: [u8; 32],
+        lease: crate::channel_manager::UniqueChannelLease<RemoteConnection>,
+        owner: Arc<crate::rollover::MountedRollover>,
+    ) -> Self {
+        Self {
+            connection,
+            node,
+            key_fingerprint,
+            _managed: Some(ManagedVisit { _lease: lease, _owner: owner }),
+        }
+    }
+
+    /// Fetch one owner-selected presentation. Only the opaque instance ID is
+    /// sent after the selected coordinator pin and authority epoch match.
+    pub async fn presentation(
+        &self,
+        expected: &AssistantInstanceRef,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantPresentationSnapshot, PortError> {
+        require_target(
+            expected,
+            &self.node,
+            self.key_fingerprint,
+            self.connection.hello_ack().host_epoch,
+        )?;
+        self.require_live()?;
+        let query = AssistantPresentationRequest {
+            instance_id: expected.key.instance_id.clone(),
+        };
+        let read = self.connection.call(METHOD_ASSISTANT_PRESENTATION, &query, Effect::None);
+        let response = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(PortError::Transport("Assistant presentation cancelled".into())),
+            result = tokio::time::timeout(READ_TIMEOUT, read) => {
+                result.map_err(|_| PortError::Transport("Assistant presentation timed out".into()))?
+            }
+        };
+        self.require_live()?;
+        let snapshot = response?;
+        validate_reply(expected, &snapshot)?;
+        self.require_live()?;
+        if cancellation.is_cancelled() {
+            return Err(PortError::Transport("Assistant presentation cancelled".into()));
+        }
+        Ok(snapshot)
+    }
+
+    fn require_live(&self) -> Result<(), PortError> {
+        let live = self.connection.require_live();
+        if self.connection.peer_revoked() {
+            return Err(PortError::Revoked);
+        }
+        live
+    }
+
+    /// Authority epoch reported by the pinned coordinator during negotiation.
+    #[must_use]
+    pub fn coordinator_epoch(&self) -> u64 {
+        self.connection.hello_ack().host_epoch
+    }
+
+    /// Explicitly reauthorize a previously selected stable key after a restart.
+    /// The new authenticated epoch must be strictly above the retained epoch,
+    /// and the server must return that same owner and instance.
+    pub async fn reauthorize_same_coordinator(
+        &self,
+        previous: &AssistantInstanceRef,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantPresentationSnapshot, PortError> {
+        previous.validate()
+            .map_err(|_| PortError::Protocol("invalid selected Assistant reference".into()))?;
+        let epoch = NonZeroU64::new(self.coordinator_epoch())
+            .filter(|epoch| *epoch > previous.coordinator.epoch)
+            .ok_or_else(|| PortError::Denied("Assistant epoch did not advance".into()))?;
+        let mut next = previous.clone();
+        next.coordinator.epoch = epoch;
+        // The exact lookup still verifies the previous node and pin before
+        // sending the selected instance ID.
+        self.presentation(&next, cancellation).await
+    }
+}
+
+impl Drop for AssistantPresentationConnection {
+    fn drop(&mut self) {
+        self.connection.abort_transport();
+    }
+}
+
+pub(crate) fn connect_options() -> ConnectOptions {
+    let mut options = ConnectOptions::new("Harwness Assistant presentation");
+    options.requested_caps = Some(ClientCaps::OBSERVE);
+    options.features = vec![ASSISTANT_PRESENTATION_FEATURE.into()];
+    options.limits.max_message_bytes = MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+    options.limits.max_frame_bytes = MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+    options.limits.hello_timeout = Duration::from_secs(30);
+    options.limits.max_in_flight = 1;
+    options
+}
+
+pub(crate) fn negotiated(ack: &HelloAck) -> bool {
+    ack.host_epoch != 0
+        && ack.granted == ClientCaps::OBSERVE
+        && ack.features.len() == 1
+        && ack.features[0] == ASSISTANT_PRESENTATION_FEATURE
+}
+
+fn require_target(
+    expected: &AssistantInstanceRef,
+    node: &NodeId,
+    key_fingerprint: [u8; 32],
+    epoch: u64,
+) -> Result<(), PortError> {
+    expected
+        .validate()
+        .map_err(|_| PortError::Protocol("invalid selected Assistant reference".into()))?;
+    if &expected.coordinator.node != node
+        || expected.coordinator.key_fingerprint != key_fingerprint
+        || expected.coordinator.epoch.get() != epoch
+    {
+        return Err(PortError::Denied("selected Assistant coordinator changed".into()));
+    }
+    Ok(())
+}
+
+fn validate_reply(
+    expected: &AssistantInstanceRef,
+    result: &AssistantPresentationSnapshot,
+) -> Result<(), PortError> {
+    if &result.instance != expected
+        || result.capabilities.as_slice() != [AssistantCapability::Discover]
+        || result.unread_count.is_some()
+        || result.avatar.is_some()
+        || result.validate().is_err()
+    {
+        return Err(PortError::Protocol("invalid Assistant presentation".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::{SinkExt, StreamExt};
+    use harw_protocol::session_wire::{HelloParams, SESSION_WIRE_MINOR};
+    use harw_protocol::uia::{
+        AssistantAvailability, AssistantInstanceId, AssistantInstanceKey, AssistantScope,
+        CoordinatorRef, DefinitionRef,
+    };
+    use harw_session_ws::codec::{Inbound, decode, encode_response, ok_response};
+    use harw_session_ws::{Role, WebSocketStream, WsLimits};
+    use harw_types::{ContentDigest, TenantId};
+
+    use super::*;
+
+    fn snapshot() -> Result<AssistantPresentationSnapshot, Box<dyn std::error::Error>> {
+        Ok(AssistantPresentationSnapshot {
+            instance: AssistantInstanceRef {
+                key: AssistantInstanceKey {
+                    instance_id: AssistantInstanceId::parse("assistant-1")?,
+                    scope: AssistantScope {
+                        issuer: NodeId::try_from_str("issuer")?,
+                        issuer_key_fingerprint: [1; 32],
+                        tenant: TenantId::try_from_str("tenant")?,
+                        user_id: "owner".into(),
+                    },
+                },
+                coordinator: CoordinatorRef {
+                    node: NodeId::try_from_str("coordinator")?,
+                    key_fingerprint: [2; 32],
+                    epoch: NonZeroU64::new(2).ok_or("test epoch")?,
+                },
+            },
+            display_name: "Alice".into(),
+            description: None,
+            avatar: None,
+            definition: DefinitionRef {
+                id: "alice".into(),
+                revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"alice"),
+            },
+            config_revision: NonZeroU64::MIN,
+            availability: AssistantAvailability::Available,
+            last_verified_unix: NonZeroU64::MIN,
+            capabilities: vec![AssistantCapability::Discover],
+            unread_count: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn presentation_sends_only_selected_id_and_rejects_foreign_owner()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        let snapshot = snapshot()?;
+        let expected = snapshot.instance.clone();
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (finish, held) = tokio::sync::oneshot::channel();
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let task = tokio::spawn(async move {
+            let limits = WsLimits::default();
+            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
+            let Inbound::Request(hello) = decode(hello, &limits).map_err(|_| "decode hello")? else {
+                return Err("expected hello");
+            };
+            let params: HelloParams = serde_json::from_value(hello.params).map_err(|_| "hello params")?;
+            assert_eq!(hello.method, harw_protocol::methods::METHOD_SESSION_HELLO);
+            assert_eq!(params.features.as_slice(), [ASSISTANT_PRESENTATION_FEATURE]);
+            assert_eq!(params.requested_caps, Some(ClientCaps::OBSERVE));
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: vec![ASSISTANT_PRESENTATION_FEATURE.to_owned()],
+                host_epoch: 2,
+                granted: ClientCaps::OBSERVE,
+            };
+            assert!(negotiated(&ack));
+            let reply = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "ack")?);
+            server.send(encode_response(&reply).map_err(|_| "encode hello ack")?)
+                .await.map_err(|_| "send hello ack")?;
+
+            let mut foreign = snapshot.clone();
+            foreign.instance.key.scope.user_id = "another-owner".into();
+            for presentation in [snapshot.clone(), foreign, snapshot] {
+                let request = server.next().await.ok_or("missing read")?.map_err(|_| "read query")?;
+                let Inbound::Request(request) = decode(request, &limits).map_err(|_| "decode query")? else {
+                    return Err("expected presentation");
+                };
+                assert_eq!(request.method, METHOD_ASSISTANT_PRESENTATION);
+                assert_eq!(request.params, serde_json::json!({"instance_id": "assistant-1"}));
+                let reply = ok_response(
+                    request.id,
+                    serde_json::to_value(presentation).map_err(|_| "encode presentation")?,
+                );
+                server.send(encode_response(&reply).map_err(|_| "response")?)
+                    .await.map_err(|_| "send presentation")?;
+            }
+            held.await.map_err(|_| "client fixture ended")?;
+            Ok::<_, &'static str>(())
+        });
+
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let options = connect_options();
+        let node = expected.coordinator.node.clone();
+        let connection = crate::conn::start(ws, &options, Some(node.clone()), false).await?;
+        let channel = AssistantPresentationConnection::new(connection, node, [2; 32]);
+        let cancel = ConnectCancellation::new();
+        let mut wrong_epoch = expected.clone();
+        wrong_epoch.coordinator.epoch = NonZeroU64::new(3).ok_or("test epoch")?;
+        assert!(matches!(
+            channel.presentation(&wrong_epoch, &cancel).await,
+            Err(PortError::Denied(_))
+        ));
+        let answer = channel.presentation(&expected, &cancel).await?;
+        assert!(answer.instance == expected);
+        assert!(matches!(
+            channel.presentation(&expected, &cancel).await,
+            Err(PortError::Protocol(_))
+        ));
+        assert!(matches!(
+            channel.reauthorize_same_coordinator(&wrong_epoch, &cancel).await,
+            Err(PortError::Denied(_))
+        ));
+        let mut previous = expected.clone();
+        previous.coordinator.epoch = NonZeroU64::MIN;
+        let refreshed = channel.reauthorize_same_coordinator(&previous, &cancel).await?;
+        assert!(refreshed.instance == expected);
+        finish.send(()).map_err(|_| "server fixture ended")?;
+        task.await??;
+        Ok(())
+    }
+}

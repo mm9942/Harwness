@@ -2,6 +2,10 @@
 
 use std::{num::NonZeroU64, sync::{Arc, OnceLock}};
 
+mod writer;
+pub use writer::{AssistantSendGate, AssistantTurnTarget, AssistantTurnWriter};
+
+
 use harw_protocol::{
     ClientCaps,
     uia::{
@@ -58,6 +62,22 @@ pub trait AssistantGrantAuthority: Send + Sync {
         instance: &AssistantInstanceRef,
         member: &VerifiedUserMembership,
     ) -> Result<Option<AssistantDeviceGrant>, HostError>;
+
+    /// Hold current membership and device grant policy through one write.
+    /// Implementations must verify the exact binding, SendMessage and
+    /// ReadConversation capabilities, revision and expiry under the same
+    /// guards used by policy mutation. The composer reads personal history.
+    /// A snapshot or a policy backend without a held guard cannot write.
+    fn with_current_send(
+        &self,
+        _instance: &AssistantInstanceRef,
+        _member: &VerifiedUserMembership,
+        _revision: NonZeroU64,
+        _expires_at: Timestamp,
+        _commit: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        Err(HostError::Revoked)
+    }
 }
 
 /// Trusted reader for one already authorized instance. Calculate viewer
@@ -77,6 +97,7 @@ pub(super) struct MountedAssistantAuthority {
     coordinator: CoordinatorRef,
     grants: Arc<dyn AssistantGrantAuthority>,
     presentation: OnceLock<Arc<dyn AssistantPresentationProvider>>,
+    writer: OnceLock<Arc<writer::WriterMount>>,
 }
 
 /// One checked request and connection. Future adapters must revalidate at
@@ -145,8 +166,17 @@ impl SessionHost {
                 coordinator,
                 grants,
                 presentation: OnceLock::new(),
+                writer: OnceLock::new(),
             })
             .map_err(|_| unavailable())
+    }
+
+    /// Whether a dedicated presentation listener can serve its scoped route.
+    #[must_use]
+    pub fn persistent_uia_presentation_available(&self) -> bool {
+        self.inner.persistent_uia.get().is_some_and(|authority| {
+            authority.presentation.get().is_some() && self.admits_owner_epoch(authority.coordinator.epoch)
+        })
     }
 
     /// Install one exact-instance presentation reader on the existing local
@@ -172,20 +202,45 @@ impl HostConnection {
     pub fn bind_persistent_uia_client(
         &mut self,
         ingress: &harw_onion::AcceptedOnionIngress,
-    ) {
+    ) -> bool {
         use std::sync::atomic::Ordering;
 
-        if self.persistent_uia_client.is_none()
-            && self.wire_minor.load(Ordering::Acquire) == 0
-            && self.host.persistent_uia.get().is_some()
-            && self.transport_admission.is_some()
-            && self.require_transport_admission().is_ok()
-            && ingress.is_client()
-            && ingress.publication().is_live()
+        let mounted = self.host.persistent_uia.get().is_some_and(|authority| {
+            authority.presentation.get().is_some()
+                && self.host.records.is_current_epoch(authority.coordinator.epoch.get())
+        });
+        if !mounted
+            || self.host.is_draining()
+            || self.persistent_uia_client.is_some()
+            || self.wire_minor.load(Ordering::Acquire) != 0
+            || self.transport_admission.is_none()
+            || self.require_transport_admission().is_err()
+            || !self.is_persistent_uia_device()
+            || !self.identity_is_current()
+            || !ingress.is_client()
+            || !ingress.publication().is_live()
         {
-            let publication = ingress.publication().clone();
-            self.persistent_uia_client = Some(Arc::new(move || publication.is_live()));
+            return false;
         }
+        let publication = ingress.publication().clone();
+        self.persistent_uia_client = Some(Arc::new(move || publication.is_live()));
+        true
+    }
+
+    fn is_persistent_uia_device(&self) -> bool {
+        let identity = &self.identity;
+        self.ordinary_presence
+            && identity.zone == TrustZone::Remote
+            && identity.strength == AuthStrength::MutualTls
+            && identity.principal.kind() == PrincipalKind::Human
+            && identity.principal.surface() == IngressSurface::Gateway
+            && identity.agent.is_none()
+            && identity.tenant.is_some()
+            && identity.authenticated_node.is_some()
+            && identity.device.as_ref().is_some_and(|device| {
+                identity.principal.id() == format!("device:{device}")
+            })
+            && identity.authenticated_key_fingerprint.is_some_and(|pin| pin != [0; 32])
     }
 
     fn persistent_uia_authority(
@@ -193,19 +248,7 @@ impl HostConnection {
         capability: AssistantCapability,
     ) -> Result<&MountedAssistantAuthority, HostError> {
         let caps = self.granted()?;
-        let identity = &self.identity;
-        if !self.ordinary_presence
-            || identity.zone != TrustZone::Remote
-            || identity.strength != AuthStrength::MutualTls
-            || identity.principal.kind() != PrincipalKind::Human
-            || identity.principal.surface() != IngressSurface::Gateway
-            || identity.agent.is_some()
-            || !identity.device.as_ref().is_some_and(|device| {
-                identity.principal.id() == format!("device:{device}")
-            })
-            || !identity.authenticated_key_fingerprint.is_some_and(|pin| pin != [0; 32])
-            || !permits_client_capability(caps, capability)
-        {
+        if !self.is_persistent_uia_device() || !permits_client_capability(caps, capability) {
             return Err(unavailable());
         }
         let authority = self.host.persistent_uia.get().ok_or_else(unavailable)?;

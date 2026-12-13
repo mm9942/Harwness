@@ -492,6 +492,7 @@ impl ManagedOnionRollover {
             ClientChannel::Session => b"session".as_slice(),
             ClientChannel::Files => b"files".as_slice(),
             ClientChannel::Dod => b"dod".as_slice(),
+            ClientChannel::Assistant => b"assistant-presentation".as_slice(),
             _ => return Err(RolloverError::Unsupported),
         };
         let enrollment = self.store.enrollment();

@@ -119,13 +119,17 @@ impl ConversationHistory {
     /// zurück, damit Aufrufer sie referenzieren können.
     pub fn push_user_text(&mut self, text: impl Into<String>) -> ItemId {
         let id = ItemId::new();
+        self.push_user_text_with_id(id.clone(), text.into());
+        id
+    }
+
+    pub(crate) fn push_user_text_with_id(&mut self, id: ItemId, text: String) {
         self.items.push(TurnItem::UserMessage(UserMessageItem {
             files: Vec::new(),
             file_context: String::new(),
-            id: id.clone(),
-            content: vec![ContentPart::Text { text: text.into() }],
+            id,
+            content: vec![ContentPart::Text { text }],
         }));
-        id
     }
 
     /// Komfort: eine User-Nachricht mit Text und gespeicherten Bildern anhängen.

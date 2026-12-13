@@ -17,7 +17,7 @@ use harw_fsutil::{
 use harw_protocol::uia::{
     AssistantInstanceKey, AssistantInstanceRef, CoordinatorRef, DefinitionRef,
 };
-use harw_types::{ContentDigest, NodeId, SessionId};
+use harw_types::{ContentDigest, ModelId, NodeId, ProviderId, SessionId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::HostError;
@@ -37,6 +37,27 @@ pub struct PersonalUiaRecord {
     pub canonical_session: SessionId,
     pub definition: DefinitionRef,
     pub config_revision: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_route: Option<PersonalUiaModelRoute>,
+}
+
+/// Exact owner-approved model route. The executing provider keeps credentials.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalUiaModelRoute {
+    pub provider: ProviderId,
+    pub model: ModelId,
+}
+
+impl PersonalUiaModelRoute {
+    fn valid(&self) -> bool {
+        [self.provider.as_str(), self.model.as_str()].into_iter().all(|id| {
+            !id.is_empty()
+                && id.len() <= 256
+                && id.trim() == id
+                && !id.chars().any(|ch| ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,7 +104,14 @@ impl PersonalUiaCatalog {
     /// # Errors
     /// Returns storage errors for a missing directory or invalid ownership.
     pub fn open(path: &Path) -> Result<Self, HostError> {
-        let directory = File::from(open_dir_nofollow(path)?);
+        Self::from_directory(File::from(open_dir_nofollow(path)?))
+    }
+
+    /// Validate an already pinned catalog directory supplied by composition.
+    ///
+    /// # Errors
+    /// Refuses a directory that is not private and owned by this process user.
+    pub fn from_directory(directory: File) -> Result<Self, HostError> {
         ensure_owned_directory(&directory)?;
         if directory.metadata()?.mode() & 0o077 != 0 {
             return Err(HostError::Storage(
@@ -118,6 +146,30 @@ impl PersonalUiaCatalog {
             record.coordinator_node == instance.coordinator.node
                 && record.coordinator_key == instance.coordinator.key_fingerprint
         }))
+    }
+
+    /// Keep the exact coordinator and configuration binding stable for one
+    /// short canonical transcript operation. The operation must not mutate
+    /// this catalog or invoke another call holding its lock.
+    pub(crate) fn with_current_turn<T>(
+        &self,
+        instance: &AssistantInstanceRef,
+        expected: NonZeroU64,
+        session: &SessionId,
+        definition: &DefinitionRef,
+        model_route: &PersonalUiaModelRoute,
+        operation: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let _lock = self.lock()?;
+        let current = self.read_for_coordinator(instance)?.ok_or(HostError::NotFound)?;
+        if current.config_revision != expected
+            || &current.canonical_session != session
+            || &current.definition != definition
+            || current.model_route.as_ref() != Some(model_route)
+        {
+            return Err(HostError::Revoked);
+        }
+        operation()
     }
 
     /// Create at revision one or replace exactly the supplied current revision.
@@ -234,7 +286,11 @@ impl PersonalUiaCatalog {
             epoch: NonZeroU64::MIN,
         };
         coordinator.validate().map_err(|_| ())?;
-        record.definition.validate().map_err(|_| ())
+        record.definition.validate().map_err(|_| ())?;
+        if record.model_route.as_ref().is_some_and(|route| !route.valid()) {
+            return Err(());
+        }
+        Ok(())
     }
 
     fn read_entry(
@@ -352,6 +408,7 @@ mod tests {
                 digest: ContentDigest::of(b"alice"),
             },
             config_revision: first,
+            model_route: None,
         };
 
         writer.compare_and_set(None, &record)?;
@@ -369,6 +426,10 @@ mod tests {
         ));
 
         record.config_revision = second;
+        record.model_route = Some(PersonalUiaModelRoute {
+            provider: ProviderId::try_from_str("approved-provider")?,
+            model: ModelId::try_from_str("approved-model")?,
+        });
         let mut moved = record.clone();
         moved.canonical_session = SessionId::try_from_str("other-chat")?;
         assert!(matches!(

@@ -90,6 +90,25 @@ mod tests {
     }
 
     #[test]
+    fn assistant_circuit_is_isolated_at_the_same_locator() -> Result<(), crate::OnionError> {
+        let locator: OnionLocator =
+            "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".parse()?;
+        let assistant = ServiceIsolation(locator.clone(), IsolationScope::ASSISTANT);
+        for separate in [
+            IsolationScope::SESSION,
+            IsolationScope::FILES,
+            IsolationScope::TERMINAL,
+            IsolationScope::OPERATOR_COMMAND,
+            IsolationScope::DOD,
+            owner_status_scope()?,
+        ] {
+            assert!(assistant.join_same_type(&ServiceIsolation(locator.clone(), separate)).is_none());
+        }
+        assert!(assistant.join_same_type(&assistant).is_some());
+        Ok(())
+    }
+
+    #[test]
     fn files_chat_and_terminal_use_separate_groups_for_the_same_service()
     -> Result<(), crate::OnionError> {
         let locator: OnionLocator =

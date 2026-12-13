@@ -1,0 +1,163 @@
+//! Pinned presentation refresh for the explicitly selected personal assistant.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use harw_node_transport::node_key_fingerprint;
+use harw_session_remote::{
+    AssistantPresentationConnection, ConnectCancellation, rollover::MountedRollover,
+};
+
+use crate::{
+    AssistantInstanceRef, AssistantPresentationSnapshot, ConnectionProfile, NodeContext,
+    PersonalUiaSelection, PersonalUiaUpdate, RemoteCallErrorKind, RemoteConnectError,
+    RemoteConnectErrorKind, SdkError,
+};
+
+/// Read-only presentation client for one reviewed Client Onion profile.
+pub struct AssistantPresentationClient {
+    context: NodeContext,
+    profile: ConnectionProfile,
+    managed: Option<Arc<MountedRollover>>,
+}
+
+impl AssistantPresentationClient {
+    pub(crate) fn new(context: NodeContext, profile: ConnectionProfile) -> Self {
+        Self { context, profile, managed: None }
+    }
+
+    /// Require the signed Client Onion route for this client and its existing
+    /// enrolled identity. A bound client keeps the same mounted owner.
+    pub fn with_managed_rollover(mut self, owner: Arc<MountedRollover>) -> crate::Result<Self> {
+        if !owner.matches_profile(&self.profile.0)
+            || !owner.matches_recipient(self.context.rollover_identity())
+            || self.managed.as_ref().is_some_and(|selected| !Arc::ptr_eq(selected, &owner))
+        {
+            return Err(SdkError::from_rollover(crate::RolloverError::Scope));
+        }
+        self.managed = Some(owner);
+        Ok(self)
+    }
+
+    /// Fetch one exact owner-authorized selection from its pinned coordinator.
+    /// The input must come from authorized discovery or exact owner enrollment.
+    pub async fn presentation(
+        &self,
+        expected: &AssistantInstanceRef,
+    ) -> crate::Result<AssistantPresentationSnapshot> {
+        let cancellation = ConnectCancellation::new();
+        let _stop = cancellation.clone().drop_guard();
+        let channel = self.connect(expected, &cancellation).await?;
+        if channel.coordinator_epoch() != expected.coordinator.epoch.get() {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
+        }
+        channel.presentation(expected, &cancellation).await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
+    async fn connect(
+        &self,
+        expected: &AssistantInstanceRef,
+        cancellation: &ConnectCancellation,
+    ) -> crate::Result<AssistantPresentationConnection> {
+        expected.validate().map_err(|_| {
+            SdkError::invalid("assistant", "invalid selected Assistant reference")
+        })?;
+        if expected.coordinator.node.as_str() != self.profile.node_id()
+            || node_key_fingerprint(self.profile.public_key())
+                != Some(expected.coordinator.key_fingerprint)
+        {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied));
+        }
+        match &self.managed {
+            Some(owner) => {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+                Box::pin(owner.connect_assistant_presentation(deadline, cancellation))
+                    .await
+                    .map_err(SdkError::from_rollover)
+            }
+            None => {
+                let connector = self.context.onion_connector().await?;
+                Box::pin(connector.connect_assistant_presentation(&self.profile.0, cancellation))
+                    .await
+                    .map_err(RemoteConnectError::from_remote)
+            }
+        }
+    }
+
+    /// Refresh the current selection and apply its existing revision rules.
+    /// An authorization refusal invalidates the previously selected view.
+    pub async fn refresh_selection(
+        &self,
+        selection: &mut PersonalUiaSelection,
+    ) -> crate::Result<PersonalUiaUpdate> {
+        let Some(expected) = selection.selected_ref().cloned() else {
+            return Ok(PersonalUiaUpdate::Unselected);
+        };
+        let Some(ticket) = selection.begin_refresh() else {
+            return Ok(PersonalUiaUpdate::Superseded);
+        };
+        match self.presentation(&expected).await {
+            Ok(snapshot) => selection.refresh(ticket, snapshot)
+                .map_err(|_| SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
+            Err(error) => {
+                if loses_selection(&error) {
+                    selection.clear();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Reauthorize the selected instance on its same pinned coordinator after
+    /// an epoch advance. A move to another coordinator requires rediscovery.
+    pub async fn reauthorize_same_coordinator(
+        &self,
+        selection: &mut PersonalUiaSelection,
+    ) -> crate::Result<PersonalUiaUpdate> {
+        let Some(previous) = selection.selected_ref().cloned() else {
+            return Ok(PersonalUiaUpdate::Unselected);
+        };
+        let Some(ticket) = selection.begin_refresh() else {
+            return Ok(PersonalUiaUpdate::Superseded);
+        };
+        let cancellation = ConnectCancellation::new();
+        let _stop = cancellation.clone().drop_guard();
+        let channel = self.connect(&previous, &cancellation).await?;
+        if channel.coordinator_epoch() <= previous.coordinator.epoch.get() {
+            return Err(SdkError::RemoteCall(RemoteCallErrorKind::AssistantCoordinatorChanged));
+        }
+        let result = channel.reauthorize_same_coordinator(&previous, &cancellation).await;
+        match result {
+            Ok(snapshot) => selection.apply_reauthorization(ticket, snapshot)
+                .map_err(|_| SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
+            Err(error) => {
+                let error = SdkError::RemoteCall(RemoteCallErrorKind::from_port(error));
+                if loses_selection(&error) {
+                    selection.clear();
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+fn loses_selection(error: &SdkError) -> bool {
+    match error {
+        SdkError::RemoteCall(kind) => matches!(
+            kind,
+            RemoteCallErrorKind::AuthorityDenied
+                | RemoteCallErrorKind::AuthorityRevoked
+                | RemoteCallErrorKind::NotFound
+        ),
+        SdkError::RemoteConnect(failure)
+        | SdkError::Rollover(crate::RolloverFailure::Connect(failure)) => matches!(
+            failure.kind(),
+            RemoteConnectErrorKind::AuthorityDenied
+                | RemoteConnectErrorKind::AuthorityRevoked
+                | RemoteConnectErrorKind::PinMismatch
+        ),
+        SdkError::Rollover(crate::RolloverFailure::Scope) => true,
+        _ => false,
+    }
+}

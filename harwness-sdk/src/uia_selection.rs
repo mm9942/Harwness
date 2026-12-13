@@ -1,6 +1,8 @@
 //! Presentation state for one explicitly selected personal assistant.
 
-use harw_protocol::uia::{AssistantInstanceKey, AssistantPresentationSnapshot, UiaProtocolError};
+use harw_protocol::uia::{
+    AssistantInstanceKey, AssistantInstanceRef, AssistantPresentationSnapshot, UiaProtocolError,
+};
 
 /// Outcome of applying a presentation from the authenticated coordinator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,6 +58,12 @@ impl PersonalUiaSelection {
         self.presentation.as_ref().map(|view| &view.instance.key)
     }
 
+    /// Exact selected identity and the last authorized coordinator epoch.
+    #[must_use]
+    pub fn selected_ref(&self) -> Option<&AssistantInstanceRef> {
+        self.presentation.as_ref().map(|view| &view.instance)
+    }
+
     /// Last accepted presentation for the selection.
     #[must_use]
     pub fn presentation(&self) -> Option<&AssistantPresentationSnapshot> {
@@ -81,6 +89,24 @@ impl PersonalUiaSelection {
         ticket: PersonalUiaRefresh,
         next: AssistantPresentationSnapshot,
     ) -> Result<PersonalUiaUpdate, UiaProtocolError> {
+        self.apply(ticket, next, false)
+    }
+
+    #[cfg(feature = "onion")]
+    pub(crate) fn apply_reauthorization(
+        &mut self,
+        ticket: PersonalUiaRefresh,
+        next: AssistantPresentationSnapshot,
+    ) -> Result<PersonalUiaUpdate, UiaProtocolError> {
+        self.apply(ticket, next, true)
+    }
+
+    fn apply(
+        &mut self,
+        ticket: PersonalUiaRefresh,
+        next: AssistantPresentationSnapshot,
+        require_new_epoch: bool,
+    ) -> Result<PersonalUiaUpdate, UiaProtocolError> {
         let Some(current) = &self.presentation else {
             return Ok(PersonalUiaUpdate::Unselected);
         };
@@ -92,7 +118,17 @@ impl PersonalUiaSelection {
         if current.instance.key != next.instance.key {
             return Ok(PersonalUiaUpdate::DifferentInstance);
         }
-        if current.instance.coordinator != next.instance.coordinator {
+        let current_coordinator = &current.instance.coordinator;
+        let next_coordinator = &next.instance.coordinator;
+        let accepted_epoch = if require_new_epoch {
+            next_coordinator.epoch > current_coordinator.epoch
+        } else {
+            next_coordinator.epoch == current_coordinator.epoch
+        };
+        if current_coordinator.node != next_coordinator.node
+            || current_coordinator.key_fingerprint != next_coordinator.key_fingerprint
+            || !accepted_epoch
+        {
             return Ok(PersonalUiaUpdate::DifferentCoordinator);
         }
         if current.config_revision > next.config_revision
@@ -224,6 +260,43 @@ mod tests {
             PersonalUiaUpdate::Unselected
         );
         assert!(selection.presentation().is_none());
+        Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    #[test]
+    fn reauthorization_advances_only_the_same_coordinator_epoch()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        let initial = snapshot()?;
+        let mut later = initial.clone();
+        later.instance.coordinator.epoch = NonZeroU64::new(2).ok_or("later epoch")?;
+        let mut selection = PersonalUiaSelection::default();
+        selection.select(initial.clone())?;
+
+        let ticket = selection.begin_refresh().ok_or("refresh missing")?;
+        assert_eq!(
+            selection.refresh(ticket, later.clone())?,
+            PersonalUiaUpdate::DifferentCoordinator
+        );
+        let mut other_pin = later.clone();
+        other_pin.instance.coordinator.key_fingerprint = [9; 32];
+        let ticket = selection.begin_refresh().ok_or("refresh missing")?;
+        assert_eq!(
+            selection.apply_reauthorization(ticket, other_pin)?,
+            PersonalUiaUpdate::DifferentCoordinator
+        );
+        let ticket = selection.begin_refresh().ok_or("refresh missing")?;
+        assert_eq!(
+            selection.apply_reauthorization(ticket, later.clone())?,
+            PersonalUiaUpdate::Applied
+        );
+        let ticket = selection.begin_refresh().ok_or("refresh missing")?;
+        assert_eq!(
+            selection.apply_reauthorization(ticket, initial)?,
+            PersonalUiaUpdate::DifferentCoordinator
+        );
+        assert!(selection.selected_ref() == Some(&later.instance));
         Ok(())
     }
 }

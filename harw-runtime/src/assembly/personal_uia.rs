@@ -1,0 +1,355 @@
+//! Foreground compose for an explicitly mounted personal UIA.
+
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+use harw_context::SectionName;
+use harw_core::cancel::CancelToken;
+use harw_core::state_store::StateStoreResult;
+use harw_core::turn_loop::{PersonalTurnPurpose, TurnControl, TurnInput, TurnOutcome, run_turn};
+use harw_core::{
+    AgentSession, ConversationHistory, CoreError, CoreResult, ModelError, ModelFuture, ModelProvider,
+    ModelRequest, SessionActivation, StateStore, ToolProfile,
+};
+use harw_extension_api::{ExtFuture, ExtensionRegistryBuilder};
+use harw_protocol::items::{ContentPart, TurnItem};
+use harw_protocol::session_wire::Cursor;
+use harw_protocol::uia::{AssistantInstanceRef, DefinitionRef};
+use harw_session_store::SessionStoreError;
+use harw_types::{AgentRole, ContentDigest, ItemId, ModelId, ProviderId, SessionId};
+
+use super::{RuntimeAssembly, context_budget_for_window, session_model_limits};
+use crate::{RuntimeError, RuntimeResult};
+
+/// Exact identity metadata from the trusted coordinator's personal catalog.
+/// The definition digest is the digest of the lowered executable snapshot.
+/// This value describes the target. Admission is acquired separately.
+#[derive(Clone)]
+pub struct PersonalUiaBinding {
+    pub instance: AssistantInstanceRef,
+    pub canonical_session: SessionId,
+    pub definition: DefinitionRef,
+    pub config_revision: NonZeroU64,
+}
+
+/// One foreground message bound to its coordinator-derived transcript ID.
+pub struct PersonalTurnMessage {
+    pub id: ItemId,
+    pub text: String,
+}
+
+/// The entire scope whose current authority the coordinator must validate.
+pub struct PersonalTurnCheck<'a> {
+    pub binding: &'a PersonalUiaBinding,
+    pub expected_head: Cursor,
+    pub message_id: &'a ItemId,
+    pub message_digest: ContentDigest,
+    pub provider: &'a ProviderId,
+    pub model: &'a ModelId,
+    pub purpose: PersonalTurnPurpose,
+}
+
+pub type PersonalTurnFuture<'a, T> = ExtFuture<'a, RuntimeResult<T>>;
+
+/// Coordinator authority for one caller's foreground message. Implementations
+/// bind the live owner/device grant, canonical writer, expected transcript
+/// head, configuration and approved disclosure route to the same turn.
+pub trait PersonalTurnAuthority: Send + Sync {
+    fn acquire<'a>(
+        &'a self,
+        check: PersonalTurnCheck<'a>,
+    ) -> PersonalTurnFuture<'a, Box<dyn PersonalTurnLease + 'a>>;
+}
+
+/// An ordered coordinator admission held until the turn is durable. The
+/// implementation must fence concurrent writer changes and revocation against
+/// commits under this lease. A point-in-time grant lookup is insufficient.
+pub trait PersonalTurnLease: Send + Sync {
+    /// Revalidates disclosure to the exact model route before and after the
+    /// provider call. Transcript operations have their own ordered fence.
+    fn revalidate(&self) -> PersonalTurnFuture<'_, ()>;
+
+    /// Reads the canonical transcript at the head held by this lease.
+    fn load_history(&self) -> ExtFuture<'_, StateStoreResult<ConversationHistory>>;
+
+    /// Appends through the canonical writer while its admission, head and
+    /// revocation checks remain ordered with the durable write. A returned
+    /// success advances the lease's expected head. If durability is uncertain,
+    /// the coordinator must reconcile under the same writer before any retry.
+    fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>>;
+}
+
+/// One private driver for the canonical personal transcript.
+pub struct PersonalUiaComposer {
+    session: AgentSession,
+    provider: Arc<dyn ModelProvider>,
+    provider_id: ProviderId,
+    model_id: ModelId,
+    binding: PersonalUiaBinding,
+}
+
+impl RuntimeAssembly {
+    /// Reserve this assembly's root slot for the exact configured personal UIA.
+    ///
+    /// This method is for a trusted coordinator using the canonical store and
+    /// the authenticated catalog binding. It starts no turn and exposes no
+    /// transport. Ordinary root construction has its own entrypoint.
+    ///
+    /// # Errors
+    /// Rejects inconsistent bindings, an unspecified model route, or a root
+    /// slot that has already been used.
+    pub fn new_personal_composer(
+        &self,
+        binding: PersonalUiaBinding,
+    ) -> RuntimeResult<PersonalUiaComposer> {
+        self.check_embedded_transport()?;
+        binding.instance.validate().map_err(|_| unbound())?;
+        binding.definition.validate().map_err(|_| unbound())?;
+        let exact_definition = self.configured_uia.as_ref().is_some_and(|(id, snapshot)| {
+            id == &binding.definition.id
+                && snapshot.to_string().parse::<ContentDigest>().ok() == Some(binding.definition.digest)
+        });
+        if !exact_definition
+            || !self.root_is_uia()
+            || self.root_session_id() != &binding.canonical_session
+        {
+            return Err(unbound());
+        }
+        let (Some(provider), Some(model)) = self.resolved_root_route(None, None) else {
+            return Err(RuntimeError::Provider {
+                detail: "personal UIA needs an explicit resolved provider and model".to_owned(),
+            });
+        };
+
+        let mut spawn = self.spawn_context.clone();
+        let ceiling = spawn.ceiling.as_mut().ok_or_else(unbound)?;
+        ceiling.sections = [SectionName::try_new("personal.role").map_err(|_| unbound())?].into();
+        spawn.allowed_child_orchestrators.clear();
+        spawn.approval_actor = None;
+        spawn.trace = None;
+        if self.model().pinned_provider_id().is_some_and(|id| id != provider)
+            || self.model().pinned_model_id().is_some_and(|id| id != model)
+        {
+            return Err(RuntimeError::Provider {
+                detail: "personal UIA provider and model must match the configured route".to_owned(),
+            });
+        }
+        let limits = session_model_limits(
+            &self.config,
+            self.offline_echo,
+            Some(&model),
+            None,
+            Some(&provider),
+        );
+        let provider_id = ProviderId::from(provider);
+        let model_id = ModelId::from(model);
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = AgentSession::new_with_id(
+            binding.canonical_session.clone(),
+            AgentRole::Assistant,
+            None,
+            ExtensionRegistryBuilder::default().build(),
+            events,
+        )
+        .with_spawn_context(spawn)
+        .with_activation(self.activation.intersect(&SessionActivation::new(ToolProfile::Minimal)))
+        .with_context_budget(context_budget_for_window(&self.config, limits.context_window))
+        .with_configured_max_history_bytes(self.config.harness.compaction.max_history_bytes)
+        .with_default_turn_limits(harw_core::turn_loop::TurnLimits {
+            max_tool_calls: 0,
+            ..self.turn_limits.to_core()
+        });
+        session.set_max_output_tokens(Some(limits.output_reserve_tokens()));
+        // Check the existing Core ceiling/activation contract before taking the
+        // single root slot. This starts no turn and consumes no host grant.
+        TurnControl::new()
+            .with_personal_purpose(&session, PersonalTurnPurpose::Converse)
+            .map_err(|_| unbound())?;
+        self.registry
+            .lock()
+            .map_err(|_| unbound())?
+            .take()
+            .ok_or_else(unbound)?;
+        Ok(PersonalUiaComposer {
+            session,
+            provider: Arc::clone(self.model()),
+            provider_id,
+            model_id,
+            binding,
+        })
+    }
+}
+
+impl PersonalUiaComposer {
+    /// Returns the canonical binding used for this composer's admissions.
+    #[must_use]
+    pub const fn binding(&self) -> &PersonalUiaBinding {
+        &self.binding
+    }
+
+    /// Compose one authorized foreground reply in the canonical transcript.
+    ///
+    /// The trusted coordinator supplies the authority for the authenticated
+    /// caller on this request and independently admits delivery and transcript
+    /// reads. This driver sends no live provider deltas.
+    /// # Errors
+    /// Rejects a missing or stale grant, a changed session, or a failed turn.
+    pub async fn compose(
+        &mut self,
+        authority: &dyn PersonalTurnAuthority,
+        expected_head: Cursor,
+        purpose: PersonalTurnPurpose,
+        message: PersonalTurnMessage,
+        cancel: CancelToken,
+    ) -> CoreResult<TurnOutcome> {
+        if expected_head.live != 0 || message.text.trim().is_empty() {
+            return Err(CoreError::TurnRejected(
+                "personal compose requires a foreground message and durable transcript head"
+                    .to_owned(),
+            ));
+        }
+        let control = TurnControl::new()
+            .with_cancel(cancel)
+            .with_personal_message(&self.session, purpose, message.id.clone())?;
+        let message_digest = ContentDigest::of(message.text.as_bytes());
+        let lease = authority
+            .acquire(PersonalTurnCheck {
+                binding: &self.binding,
+                expected_head,
+                message_id: &message.id,
+                message_digest,
+                provider: &self.provider_id,
+                model: &self.model_id,
+                purpose,
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        lease.revalidate().await.map_err(|_| unavailable())?;
+        let state = AdmittedState {
+            session: &self.binding.canonical_session,
+            message_id: &message.id,
+            message_digest,
+            lease: lease.as_ref(),
+        };
+        let model = AdmittedModel {
+            inner: self.provider.as_ref(),
+            lease: lease.as_ref(),
+            provider: &self.provider_id,
+            model: &self.model_id,
+        };
+        run_turn(
+            &mut self.session,
+            &model,
+            &state,
+            TurnInput::user(message.text).with_control(control),
+        )
+        .await
+    }
+}
+
+struct AdmittedState<'a> {
+    session: &'a SessionId,
+    message_id: &'a ItemId,
+    message_digest: ContentDigest,
+    lease: &'a dyn PersonalTurnLease,
+}
+
+impl StateStore for AdmittedState<'_> {
+    fn save_turn<'a>(
+        &'a self,
+        sid: &'a SessionId,
+        item: &'a TurnItem,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
+        Box::pin(async move {
+            self.check_session(sid)?;
+            let admitted = match item {
+                TurnItem::UserMessage(user) => {
+                    &user.id == self.message_id
+                        && user.files.is_empty()
+                        && user.file_context.is_empty()
+                        && matches!(user.content.as_slice(), [ContentPart::Text { text }]
+                            if ContentDigest::of(text.as_bytes()) == self.message_digest)
+                }
+                TurnItem::AssistantMessage(_) | TurnItem::Error(_) => item.id() != self.message_id,
+                _ => false,
+            };
+            if !admitted {
+                return Err(denied_transcript_operation().into());
+            }
+            self.lease.append_turn(item).await
+        })
+    }
+
+    fn load_history<'a>(
+        &'a self,
+        sid: &'a SessionId,
+    ) -> ExtFuture<'a, StateStoreResult<ConversationHistory>> {
+        Box::pin(async move {
+            self.check_session(sid)?;
+            self.lease.load_history().await
+        })
+    }
+
+    fn save_history<'a>(
+        &'a self,
+        _sid: &'a SessionId,
+        _history: &'a ConversationHistory,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
+        Box::pin(async { Err(denied_transcript_operation().into()) })
+    }
+}
+
+impl AdmittedState<'_> {
+    fn check_session(&self, sid: &SessionId) -> StateStoreResult<()> {
+        if self.session != sid {
+            return Err(denied_transcript_operation().into());
+        }
+        Ok(())
+    }
+}
+
+struct AdmittedModel<'a> {
+    inner: &'a dyn ModelProvider,
+    lease: &'a dyn PersonalTurnLease,
+    provider: &'a ProviderId,
+    model: &'a ModelId,
+}
+
+impl ModelProvider for AdmittedModel<'_> {
+    fn respond<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
+        Box::pin(async move {
+            self.lease.revalidate().await.map_err(|_| model_revoked())?;
+            request.provider_id = Some(self.provider.clone());
+            request.model_id = Some(self.model.clone());
+            request.stream = None;
+            request.identity = None;
+            let mut response = self.inner.respond(request).await?;
+            self.lease.revalidate().await.map_err(|_| model_revoked())?;
+            response.reasoning = None;
+            Ok(response)
+        })
+    }
+}
+
+fn unbound() -> RuntimeError {
+    RuntimeError::Trust {
+        detail: "personal UIA binding is unavailable for this canonical root".to_owned(),
+    }
+}
+
+fn unavailable() -> CoreError {
+    CoreError::TurnRejected("personal UIA turn admission unavailable".to_owned())
+}
+
+fn denied_transcript_operation() -> SessionStoreError {
+    SessionStoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "operation is outside the personal transcript admission",
+    ))
+}
+
+fn model_revoked() -> ModelError {
+    ModelError::Auth {
+        message: "personal UIA turn admission unavailable".to_owned(),
+    }
+}

@@ -3418,6 +3418,7 @@ dependencies = [
 name = "harw-local-host"
 version = "0.10.0"
 dependencies = [
+ "harw-agent-dsl",
  "harw-authority",
  "harw-config",
  "harw-core",
@@ -3434,6 +3435,7 @@ dependencies = [
  "harw-types",
  "jiff 0.2.37",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

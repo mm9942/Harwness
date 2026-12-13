@@ -66,9 +66,16 @@
     <string name="directory_gateway_disconnected">Connect to the gateway</string>
     <string name="directory_gateway_feature_unavailable">Unavailable for this connection</string>
     <string name="personal_uia_title">Personal UIA</string>
-    <string name="personal_uia_unavailable">No personal UIA is available here yet.</string>
+    <string name="personal_uia_unavailable">No personal UIA selected.</string>
     <string name="personal_uia_private_local">Open local private chat</string>
     <string name="personal_uia_private_cloud">Open server private chat</string>
     <string name="personal_uia_local_definitions">Local UIA definitions</string>
     <string name="personal_uia_unnamed_local_definition">Unnamed local UIA</string>
+    <string name="personal_uia_import_selection">Choose personal UIA reference</string>
+    <string name="personal_uia_requires_onion">Connect to the pinned Onion profile to check a personal UIA.</string>
+    <string name="personal_uia_checking">Checking the selected UIA…</string>
+    <string name="personal_uia_check_failed">The selected UIA could not be verified.</string>
+    <string name="personal_uia_presentation_available">Instance verified</string>
+    <string name="personal_uia_presentation_connecting">Instance connecting</string>
+    <string name="personal_uia_presentation_offline">Instance offline</string>
 </resources>

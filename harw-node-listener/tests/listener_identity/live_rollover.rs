@@ -215,6 +215,7 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
             candidate: Some(offer.candidate.clone()),
             draining: None,
             handover: None,
+            completed: Arc::from([]),
         },
     )?;
     let intake = listener.intake();
@@ -463,20 +464,22 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         decision,
         signature,
     };
+    let committed_handover = HandoverState {
+        offer: signed,
+        decision: Some(decision.clone()),
+        progress: HandoverProgress {
+            required: 1,
+            staged: 1,
+            committed: 0,
+        },
+    };
     admission.replace_durable_routes(CommittedRoutes {
         active: offer.candidate.clone(),
         admit_mutations: true,
         candidate: None,
         draining: None,
-        handover: Some(HandoverState {
-            offer: signed,
-            decision: Some(decision.clone()),
-            progress: HandoverProgress {
-                required: 1,
-                staged: 1,
-                committed: 0,
-            },
-        }),
+        handover: Some(committed_handover.clone()),
+        completed: Arc::from([committed_handover]),
     });
     let committed = managed
         .commit(staged.revision(), decision, &cancellation)

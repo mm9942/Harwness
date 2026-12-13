@@ -66,9 +66,16 @@
     <string name="directory_gateway_disconnected">Connecter la passerelle</string>
     <string name="directory_gateway_feature_unavailable">Indisponible pour cette connexion</string>
     <string name="personal_uia_title">UIA personnelle</string>
-    <string name="personal_uia_unavailable">Aucune UIA personnelle disponible ici pour le moment.</string>
+    <string name="personal_uia_unavailable">Aucune UIA personnelle sélectionnée.</string>
     <string name="personal_uia_private_local">Ouvrir la conversation privée locale</string>
     <string name="personal_uia_private_cloud">Ouvrir la conversation privée du serveur</string>
     <string name="personal_uia_local_definitions">Définitions UIA locales</string>
     <string name="personal_uia_unnamed_local_definition">UIA locale sans nom</string>
+    <string name="personal_uia_import_selection">Choisir la référence de l’UIA personnelle</string>
+    <string name="personal_uia_requires_onion">Connectez-vous au profil Onion enregistré pour vérifier une UIA personnelle.</string>
+    <string name="personal_uia_checking">Vérification de l’UIA sélectionnée…</string>
+    <string name="personal_uia_check_failed">L’UIA sélectionnée n’a pas pu être vérifiée.</string>
+    <string name="personal_uia_presentation_available">Instance vérifiée</string>
+    <string name="personal_uia_presentation_connecting">Connexion de l’instance</string>
+    <string name="personal_uia_presentation_offline">Instance hors ligne</string>
 </resources>

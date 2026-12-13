@@ -2140,6 +2140,23 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     /** Snapshot one explicit status read without changing the ordinary route or profile identity. */
+    fun personalUiaSourceCurrent(expected: PersonalUiaSource): Boolean =
+        !localBackend && personalUiaSource(state.value) == expected
+
+    suspend fun readPersonalUiaPresentation(
+        expected: PersonalUiaSource,
+        uri: Uri,
+    ): uniffi.harw_mobile_ffi.MobilePersonalUiaPresentation? {
+        val native = core ?: return null
+        if (!personalUiaSourceCurrent(expected)) return null
+        val selection = withContext(Dispatchers.IO) {
+            requireNotNull(context.contentResolver.openInputStream(uri)).use(::readPersonalUiaSelection)
+        }
+        if (core !== native || !personalUiaSourceCurrent(expected)) return null
+        return native.readPersonalUiaPresentation(expected.profile, selection)
+            .takeIf { core === native && personalUiaSourceCurrent(expected) }
+    }
+
     fun ownerStatusTarget(sessionId: String): OwnerStatusTarget? {
         val before = state.value
         val profile = before.profile ?: return null

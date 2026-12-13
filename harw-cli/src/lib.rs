@@ -114,6 +114,11 @@ mod telegram_launcher;
 mod test_support;
 mod tool_cmd;
 mod uia_bootstrap;
+mod uia_cmd;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_grant;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_provision;
 mod update_cmd;
 mod verify_sandbox;
 mod web;
@@ -648,21 +653,25 @@ pub(crate) fn main_entry_with_first_use(first_use: impl FnOnce()) -> ExitCode {
         parsed => parsed,
     };
     let (cli, log_explicit) = cli;
-    let setup_status = matches!(&cli.command, Some(Command::Setup { .. }));
-    if !setup_status {
+    let independent_configuration = match &cli.command {
+        Some(Command::Setup { .. }) => true,
+        Some(Command::Uia { action }) => action.uses_own_configuration_flow(),
+        _ => false,
+    };
+    if !independent_configuration {
         first_use();
     }
     // `-C` und `--profile` gelten prozessweit und müssen vor dem ersten
     // Pfadzugriff (auch dem Laden von `[logging]`) wirken.
     if let Err(error) = apply_process_globals(&cli.global) {
-        if setup_status {
+        if independent_configuration {
             eprintln!("harw: Arbeitsverzeichnis oder Profil konnte nicht ausgewählt werden.");
         } else {
             eprintln!("harw: {error}");
         }
         return ExitCode::from(2);
     }
-    if setup_status {
+    if independent_configuration {
         return match dispatch(cli) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -905,6 +914,7 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
     }
     let printer = Printer::new(global.output());
     match command {
+        Some(Command::Uia { action }) if action.uses_own_configuration_flow() => Ok(()),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => printer.require_text("harw session resume"),
@@ -1331,6 +1341,23 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             lifecycle::uninstall(home_override, &scope, dry_run, yes)
         }
         Some(Command::Uia { action }) => match action {
+            cli::UiaAction::List => uia_cmd::list(&global),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::ProvisionPersonal { definition_id, owner_device, confirm } => {
+                personal_uia_provision::run(&global, &definition_id, &owner_device, confirm.as_deref())
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::GrantPersonal { device, expires_at, confirm } => {
+                personal_uia_grant::grant(&global, &device, &expires_at, confirm.as_deref())
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::RevokePersonal { device, confirm } => {
+                personal_uia_grant::revoke(&global, &device, confirm.as_deref())
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::ExportPersonalReference { device } => {
+                personal_uia_grant::export_reference(&global, &device)
+            }
             cli::UiaAction::New => {
                 legacy_hint("uia new", "agent uia-new");
                 agent_cmd::run(&global, AgentAction::UiaNew)
@@ -1358,6 +1385,7 @@ fn run_startup_migrations(
     home_override: Option<PathBuf>,
 ) -> Result<(), String> {
     let layers = match command {
+        Some(Command::Uia { action }) if action.uses_own_configuration_flow() => return Ok(()),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         Some(Command::Agent { action: AgentAction::Tools { .. } }) => return Ok(()),
         #[cfg(all(unix, feature = "onion-terminal-client"))]

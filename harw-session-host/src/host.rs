@@ -716,6 +716,7 @@ impl SessionHost {
             direct_owner_status_negotiated: AtomicBool::new(false),
             fleet_turn_onion: None,
             persistent_uia_client: None,
+            persistent_uia_send: None,
             fleet_turn_negotiated: AtomicBool::new(false),
             fenced_direct_owner_status_negotiated: AtomicBool::new(false),
         })
@@ -2154,6 +2155,7 @@ pub struct HostConnection {
     fenced_direct_owner_status_negotiated: AtomicBool,
     fleet_turn_onion: Option<String>,
     persistent_uia_client: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    persistent_uia_send: Option<persistent_uia::AssistantSendGate>,
     fleet_turn_negotiated: AtomicBool,
 }
 
@@ -5815,9 +5817,15 @@ mod session_files;
 mod owner_relay;
 mod fleet_turn;
 mod persistent_uia;
+mod endpoint_diagnostics;
+pub use endpoint_diagnostics::{
+    EndpointDiagnosticIdentity, EndpointDiagnosticScope, EndpointDiagnosticTransport,
+    EndpointDiagnostics, PassiveEndpointGrant, PassiveEndpointGrants, PassiveEndpointStatus,
+    PassiveMetadataState,
+};
 pub use persistent_uia::{
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
-    AssistantTrust,
+    AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
 };
 pub use fleet_turn::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
 pub use owner_relay::{

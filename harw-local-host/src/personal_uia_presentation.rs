@@ -1,0 +1,105 @@
+//! Presentation from the exact locally approved definition and catalog entry.
+
+use std::{num::NonZeroU64, sync::Arc};
+
+use harw_agent_dsl::roles::AgentRoleId;
+use harw_protocol::uia::{
+    AssistantAvailability, AssistantCapability, AssistantInstanceRef,
+    AssistantPresentationSnapshot, is_safe_display_name,
+};
+use harw_registry_defaults::ConfigAgents;
+use harw_session_host::{
+    AssistantPresentationProvider, HostError, membership::VerifiedUserMembership,
+    uia_catalog::PersonalUiaCatalog,
+};
+use harw_types::ContentDigest;
+use jiff::Timestamp;
+
+type Availability =
+    dyn Fn(&AssistantInstanceRef, NonZeroU64) -> AssistantAvailability + Send + Sync;
+
+/// A read-only adapter for one trusted, pinned snapshot of the installed UIA
+/// definitions. A coordinator reports service availability for the exact
+/// instance and configuration revision it has already mounted.
+pub struct CatalogPersonalUiaPresentation {
+    catalog: Arc<PersonalUiaCatalog>,
+    definitions: Arc<ConfigAgents>,
+    availability: Arc<Availability>,
+}
+
+impl CatalogPersonalUiaPresentation {
+    #[must_use]
+    pub fn new(
+        catalog: Arc<PersonalUiaCatalog>,
+        definitions: Arc<ConfigAgents>,
+        availability: Arc<Availability>,
+    ) -> Self {
+        Self {
+            catalog,
+            definitions,
+            availability,
+        }
+    }
+}
+
+impl AssistantPresentationProvider for CatalogPersonalUiaPresentation {
+    fn read_presentation(
+        &self,
+        instance: &AssistantInstanceRef,
+        viewer: &VerifiedUserMembership,
+        _include_unread: bool,
+    ) -> Result<Option<AssistantPresentationSnapshot>, HostError> {
+        let scope = &instance.key.scope;
+        if viewer.tenant != scope.tenant || viewer.user_id != scope.user_id {
+            return Ok(None);
+        }
+        let Some(record) = self.catalog.read_for_coordinator(instance)? else {
+            return Ok(None);
+        };
+        let Some(executable) = self
+            .definitions
+            .executable_agents
+            .get(&record.definition.id)
+        else {
+            return Ok(None);
+        };
+        if executable.role() != AgentRoleId::UserInterface
+            || executable
+                .snapshot_id()
+                .to_string()
+                .parse::<ContentDigest>()
+                .ok()
+                != Some(record.definition.digest)
+        {
+            return Ok(None);
+        }
+        let Some(display_name) = self
+            .definitions
+            .agent_irs
+            .get(&record.definition.id)
+            .and_then(|definition| definition.name.as_ref())
+            .filter(|name| is_safe_display_name(name))
+        else {
+            return Ok(None);
+        };
+        let last_verified_unix = u64::try_from(Timestamp::now().as_second())
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| {
+                HostError::Storage("personal UIA presentation time unavailable".into())
+            })?;
+        let availability = (self.availability)(instance, record.config_revision);
+        Ok(Some(AssistantPresentationSnapshot {
+            instance: instance.clone(),
+            display_name: display_name.clone(),
+            description: None,
+            avatar: None,
+            definition: record.definition,
+            config_revision: record.config_revision,
+            availability,
+            last_verified_unix,
+            capabilities: vec![AssistantCapability::Discover],
+            unread_count: None,
+        }))
+    }
+}

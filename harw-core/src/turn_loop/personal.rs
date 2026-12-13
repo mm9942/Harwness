@@ -3,7 +3,7 @@
 use harw_agent_dsl::roles::AgentRoleId;
 use harw_context::{Fragment, TrustClass};
 use harw_extension_api::LoadedInstructions;
-use harw_types::SessionId;
+use harw_types::{ItemId, SessionId};
 
 use crate::error::{CoreError, CoreResult};
 use crate::session::AgentSession;
@@ -27,6 +27,7 @@ pub enum PersonalTurnPurpose {
 pub(super) struct PersonalTurn {
     session_id: SessionId,
     purpose: PersonalTurnPurpose,
+    pub(super) message_id: Option<ItemId>,
 }
 
 impl PersonalTurn {
@@ -37,6 +38,7 @@ impl PersonalTurn {
         let selected = Self {
             session_id: session.id().clone(),
             purpose,
+            message_id: None,
         };
         selected.check_session(session)?;
         Ok(selected)

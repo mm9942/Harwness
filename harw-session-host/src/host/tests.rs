@@ -2068,6 +2068,7 @@ fn human_effect_orders_host_drain_and_refuses_following_effects() -> TestResult 
 #[tokio::test]
 async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestResult {
     use std::{num::NonZeroU64, sync::atomic::{AtomicBool, AtomicU64}};
+    use harw_protocol::items::AssistantMessageItem;
     use harw_protocol::uia::{
         AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceRef,
         AssistantPresentationSnapshot, DefinitionRef,
@@ -2077,6 +2078,7 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     };
     use crate::{
         AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider, AssistantTrust,
+        AssistantTurnTarget,
     };
     use crate::membership::{UserMembershipResolver, VerifiedUserMembership};
 
@@ -2095,6 +2097,8 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         instance: AssistantInstanceId,
         revision: AtomicU64,
         read_conversation: AtomicBool,
+        send_conversation: AtomicBool,
+        policy: std::sync::Mutex<()>,
         wrong_device: AtomicBool,
         wrong_epoch: AtomicBool,
         expired: AtomicBool,
@@ -2129,12 +2133,36 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
                 } else {
                     jiff::Timestamp::MAX
                 },
-                capabilities: if self.read_conversation.load(Ordering::Acquire) {
-                    vec![AssistantCapability::Discover, AssistantCapability::ReadConversation]
-                } else {
-                    vec![AssistantCapability::Discover]
+                capabilities: {
+                    let mut capabilities = vec![AssistantCapability::Discover];
+                    if self.read_conversation.load(Ordering::Acquire) {
+                        capabilities.push(AssistantCapability::ReadConversation);
+                    }
+                    if self.send_conversation.load(Ordering::Acquire) {
+                        capabilities.push(AssistantCapability::SendMessage);
+                    }
+                    capabilities
                 },
             }))
+        }
+
+        fn with_current_send(
+            &self,
+            instance: &AssistantInstanceRef,
+            member: &VerifiedUserMembership,
+            revision: NonZeroU64,
+            expires_at: jiff::Timestamp,
+            commit: &mut dyn FnMut() -> Result<(), HostError>,
+        ) -> Result<(), HostError> {
+            let _guard = self.policy.lock().map_err(|_| HostError::Revoked)?;
+            let grant = self.current_grant(instance, member)?.ok_or(HostError::Revoked)?;
+            if grant.revision != revision || grant.expires_at != expires_at
+                || !grant.capabilities.contains(&AssistantCapability::SendMessage)
+                || !grant.capabilities.contains(&AssistantCapability::ReadConversation)
+            {
+                return Err(HostError::Revoked);
+            }
+            commit()
         }
     }
 
@@ -2201,6 +2229,8 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         instance: instance.clone(),
         revision: AtomicU64::new(1),
         read_conversation: AtomicBool::new(true),
+        send_conversation: AtomicBool::new(false),
+        policy: std::sync::Mutex::new(()),
         wrong_device: AtomicBool::new(false),
         wrong_epoch: AtomicBool::new(false),
         expired: AtomicBool::new(false),
@@ -2286,6 +2316,108 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     presentation.revoked_during_read.store(true, Ordering::Release);
     assert!(client.read_persistent_uia_presentation(instance.clone()).await.is_err());
     grants.revision.store(2, Ordering::Release);
+
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+    use crate::uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute, PersonalUiaRecord};
+    use harw_types::{ModelId, ProviderId};
+
+    let catalog_dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
+    let transcript_dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
+    let catalog = Arc::new(PersonalUiaCatalog::open(catalog_dir.path())?);
+    let transcripts = Arc::new(harw_session_store::TranscriptStore::new(transcript_dir.path()));
+    fx.host.install_persistent_uia_writer(Arc::clone(&catalog), Arc::clone(&transcripts))?;
+    let route = PersonalUiaModelRoute {
+        provider: ProviderId::try_from_str("approved-provider")?,
+        model: ModelId::try_from_str("approved-model")?,
+    };
+    let mut record = PersonalUiaRecord {
+        instance: admitted.instance().key.clone(),
+        coordinator_node: admitted.instance().coordinator.node.clone(),
+        coordinator_key: admitted.instance().coordinator.key_fingerprint,
+        canonical_session: SessionId::new(),
+        definition: snapshot.definition,
+        config_revision: NonZeroU64::MIN,
+        model_route: Some(route.clone()),
+    };
+    catalog.compare_and_set(None, &record)?;
+    let target = |expected_head| AssistantTurnTarget {
+        instance: admitted.instance().clone(),
+        canonical_session: record.canonical_session.clone(),
+        definition: record.definition.clone(),
+        config_revision: record.config_revision,
+        model_route: route.clone(),
+        expected_head,
+    };
+
+    grants.send_conversation.store(true, Ordering::Release);
+    // Stand-in for the dedicated carrier's ordered gate. This is separate
+    // from the ordinary transport liveness callback used for reads.
+    let carrier = Arc::new(std::sync::Mutex::new(true));
+    let carrier_live = Arc::clone(&carrier);
+    client.persistent_uia_send = Some(Arc::new(move |commit| {
+        let guard = carrier_live.lock().map_err(|_| HostError::Revoked)?;
+        if *guard { commit() } else { Err(HostError::Revoked) }
+    }));
+    let client = Arc::new(client);
+    let send = AssistantCapability::SendMessage;
+    let stale = Cursor { durable: 1, ..Cursor::default() };
+    assert!(client.acquire_persistent_uia_writer(
+        client.admit_persistent_uia(instance.clone(), send).await?,
+        target(stale),
+    ).is_err());
+    let mut wrong_route = target(Cursor::default());
+    wrong_route.model_route.model = ModelId::try_from_str("unapproved-model")?;
+    assert!(client.acquire_persistent_uia_writer(
+        client.admit_persistent_uia(instance.clone(), send).await?,
+        wrong_route,
+    ).is_err());
+    let writer = client.acquire_persistent_uia_writer(
+        client.admit_persistent_uia(instance.clone(), send).await?,
+        target(Cursor::default()),
+    )?;
+    assert!(client.acquire_persistent_uia_writer(
+        client.admit_persistent_uia(instance.clone(), send).await?,
+        target(Cursor::default()),
+    ).is_err());
+    assert!(writer.read_history(NonZeroU64::MIN)?.is_empty());
+    let input = TurnItem::UserMessage(UserMessageItem {
+        id: ItemId::new(),
+        content: vec![ContentPart::Text { text: "hello".into() }],
+        files: Vec::new(),
+        file_context: String::new(),
+    });
+    let reply = TurnItem::AssistantMessage(AssistantMessageItem {
+        id: ItemId::new(),
+        content: vec![ContentPart::Text { text: "hello back".into() }],
+        phase: None,
+    });
+    writer.append_turn(&input)?;
+    assert_eq!(writer.read_history(NonZeroU64::new(4096).ok_or("history budget")?)?.len(), 1);
+    record.config_revision = NonZeroU64::MIN.checked_add(1).ok_or("catalog revision")?;
+    catalog.compare_and_set(Some(NonZeroU64::MIN), &record)?;
+    assert!(writer.append_turn(&reply).is_err());
+    drop(writer);
+    let renewed = client.acquire_persistent_uia_writer(
+        client.admit_persistent_uia(instance.clone(), send).await?,
+        AssistantTurnTarget {
+            instance: admitted.instance().clone(),
+            canonical_session: record.canonical_session.clone(),
+            definition: record.definition.clone(),
+            config_revision: record.config_revision,
+            model_route: route,
+            expected_head: stale,
+        },
+    )?;
+    {
+        let mut current = carrier.lock().map_err(|_| "test carrier poisoned")?;
+        *current = false;
+    }
+    assert!(matches!(renewed.append_turn(&reply), Err(HostError::Revoked)));
+    assert_eq!(harw_session_store::head(&transcripts, &record.canonical_session)?.next_sequence, 1);
 
     live.store(false, Ordering::Release);
     assert!(client.admit_persistent_uia(instance.clone(), read).await.is_err());

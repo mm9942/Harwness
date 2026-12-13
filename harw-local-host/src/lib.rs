@@ -46,6 +46,12 @@ use std::sync::Arc;
 
 mod projects;
 mod read_ops;
+#[cfg(unix)]
+pub mod personal_uia;
+#[cfg(unix)]
+mod personal_uia_presentation;
+#[cfg(unix)]
+pub use personal_uia_presentation::CatalogPersonalUiaPresentation;
 pub use projects::FolderProfileIndex;
 
 use harw_authority::FileWriteScope;

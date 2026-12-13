@@ -1140,7 +1140,7 @@ mod tests {
         assert_eq!(input.cycle_id, id.as_str());
         assert_eq!(input.spec.limits.max_transitions, 8);
         assert!(input.spec.plan(&input.intent_id).is_ok());
-        assert_eq!(record.job.retry.max_attempts, INTENT_CYCLE_MAX_ATTEMPTS);
+        assert_eq!(record.job.retry.max_attempts, 2);
         Ok(())
     }
 

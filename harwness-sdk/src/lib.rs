@@ -50,6 +50,8 @@
 
 mod adapter;
 mod approval;
+#[cfg(feature = "onion")]
+mod assistant_presentation;
 mod builder;
 #[cfg(feature = "cloud-files")]
 mod cloud_files;
@@ -108,6 +110,13 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub use approval::{
     AUTO_DENY_REASON, ApprovalHandler, ApprovalPolicy, ApprovalRequest, AutoDeny, Decision,
     FnApproval, approval_fn,
+};
+#[cfg(feature = "onion")]
+pub use assistant_presentation::AssistantPresentationClient;
+pub use harw_protocol::uia::{
+    AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,
+    AssistantInstanceRef, AssistantPresentationSnapshot, AssistantScope, CoordinatorRef,
+    DefinitionRef, UiaProtocolError,
 };
 pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
 #[cfg(feature = "cloud-files")]

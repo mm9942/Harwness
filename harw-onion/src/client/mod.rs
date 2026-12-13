@@ -212,6 +212,27 @@ impl OnionClient {
         })
     }
 
+    /// Dial the selected Assistant route and keep this client alive across upgrades.
+    pub async fn dial_assistant_retaining_client(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+    ) -> Result<crate::DialedAssistantOnionStream, OnionError> {
+        self.dial_inner(
+            locator,
+            IsolationScope::ASSISTANT,
+            bootstrap_timeout,
+            true,
+            Some(dial_timeout),
+        )
+        .await
+        .map(|io| crate::DialedAssistantOnionStream {
+            io: self.retain_stream(io),
+            locator: locator.clone(),
+        })
+    }
+
     /// Dial the pinned service on its separate Terminal circuit group.
     pub async fn dial_terminal(
         &self,

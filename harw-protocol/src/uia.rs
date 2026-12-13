@@ -187,7 +187,7 @@ impl AssistantPresentationSnapshot {
     pub fn validate(&self) -> Result<(), UiaProtocolError> {
         self.instance.validate()?;
         self.definition.validate()?;
-        if !safe_text(&self.display_name, MAX_DISPLAY_NAME_CHARS)
+        if !is_safe_display_name(&self.display_name)
             || self
                 .description
                 .as_deref()
@@ -396,6 +396,14 @@ fn opaque_token(text: &str) -> bool {
 
 fn scope_id(text: &str) -> bool {
     text.len() <= MAX_SCOPE_ID_BYTES && safe_text(text, MAX_SCOPE_ID_BYTES)
+}
+
+/// Whether a canonical UIA name can be rendered as bounded single-line text.
+/// Joiners remain available for names in scripts and emoji that need them.
+#[must_use]
+pub fn is_safe_display_name(name: &str) -> bool {
+    safe_text(name, MAX_DISPLAY_NAME_CHARS)
+        && name.chars().any(|ch| !ch.is_whitespace() && !matches!(ch, '\u{200c}' | '\u{200d}'))
 }
 
 fn safe_text(text: &str, max_chars: usize) -> bool {
