@@ -10,7 +10,7 @@ use std::{
 };
 
 use harw_core::{
-    ConversationHistory,
+    ConversationHistory, CoreError, ModelError,
     cancel::CancelToken,
     state_store::StateStoreResult,
     turn_loop::{PersonalTurnPurpose, TurnOutcome},
@@ -54,6 +54,8 @@ const FOREIGN: &str = "fixture-foreign-value";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Withdrawal {
     BeforeDispatch,
+    DeleteFactBeforeDispatch,
+    RevokeSenderBeforeDispatch,
     AfterDispatch,
     Never,
 }
@@ -120,13 +122,16 @@ impl PersonalRecallAuthority for Approval {
     }
 }
 
-// The sender stays authorized throughout. Only the fact grant changes.
 #[derive(Clone, Default)]
-struct Transcript(Arc<Mutex<Vec<TurnItem>>>);
+struct Transcript {
+    rows: Arc<Mutex<Vec<TurnItem>>>,
+    sender_revoked: Arc<AtomicBool>,
+    send_checks: Arc<AtomicUsize>,
+}
 
 impl Transcript {
     fn append(&self, item: &TurnItem) {
-        self.0
+        self.rows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(item.clone());
@@ -151,13 +156,18 @@ impl PersonalTurnLease for Transcript {
     }
 
     fn provider_pre_send(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
-        Some(Arc::new(|| true))
+        let revoked = Arc::clone(&self.sender_revoked);
+        let checks = Arc::clone(&self.send_checks);
+        Some(Arc::new(move || {
+            checks.fetch_add(1, Ordering::Relaxed);
+            !revoked.load(Ordering::Acquire)
+        }))
     }
 
     fn load_history(&self) -> ExtFuture<'_, StateStoreResult<ConversationHistory>> {
         Box::pin(async move {
             let rows = self
-                .0
+                .rows
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Ok(ConversationHistory::from_items(rows.clone()))
@@ -243,6 +253,12 @@ async fn personal_recall_dispatch_rechecks_selected_fact_at_http_send_and_reply(
         exercise(case).await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn personal_recall_dispatch_denies_deleted_fact_or_revoked_sender_after_queueing() -> Result {
+    exercise(Withdrawal::DeleteFactBeforeDispatch).await?;
+    exercise(Withdrawal::RevokeSenderBeforeDispatch).await
 }
 
 async fn exercise(withdrawal: Withdrawal) -> Result {
@@ -354,6 +370,7 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
     );
     assert_eq!(approval.checks.load(Ordering::Acquire), 0);
     let selected = mount(&binding.instance.key, PERMITTED)?;
+    let store = Arc::clone(&selected.store);
     let prepared = composer
         .prepare_recall(head, purpose, &message, selected)
         .await?;
@@ -366,11 +383,21 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
     let attempts = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&attempts);
     let grant = Arc::clone(&live);
+    let revoked = Arc::clone(&transcript.sender_revoked);
+    let deleted = Arc::new(AtomicBool::new(false));
+    let removed = Arc::clone(&deleted);
     let turn = ExactRequestAdmission::with_scope(
         move || {
             count.fetch_add(1, Ordering::SeqCst);
-            if withdrawal == Withdrawal::BeforeDispatch {
-                grant.store(false, Ordering::Release);
+            match withdrawal {
+                Withdrawal::BeforeDispatch => grant.store(false, Ordering::Release),
+                // Leave the disclosure grant live. Losing either the mounted
+                // source or independent sender authority must still stop send.
+                Withdrawal::DeleteFactBeforeDispatch => {
+                    removed.store(matches!(store.delete(FACT), Ok(true)), Ordering::Release);
+                }
+                Withdrawal::RevokeSenderBeforeDispatch => revoked.store(true, Ordering::Release),
+                Withdrawal::Never | Withdrawal::AfterDispatch => {}
             }
             true
         },
@@ -383,12 +410,18 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
             prepared,
         ),
     );
+    let withheld = matches!(
+        withdrawal,
+        Withdrawal::BeforeDispatch
+            | Withdrawal::DeleteFactBeforeDispatch
+            | Withdrawal::RevokeSenderBeforeDispatch
+    );
     let outcome = tokio::time::timeout(Duration::from_secs(10), async {
-        if withdrawal == Withdrawal::BeforeDispatch {
+        if withheld {
             tokio::select! {
                 accepted = listener.accept() => {
                     let _connection = accepted?;
-                    Err::<_, Box<dyn std::error::Error>>("withdrawn fact reached transport".into())
+                    Err::<_, Box<dyn std::error::Error>>("withdrawn recall reached transport".into())
                 },
                 result = turn => Ok(result),
             }
@@ -400,6 +433,21 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
     })
     .await??;
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(transcript.send_checks.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        deleted.load(Ordering::Acquire),
+        withdrawal == Withdrawal::DeleteFactBeforeDispatch
+    );
+    if withheld {
+        assert_eq!(
+            live.load(Ordering::Acquire),
+            withdrawal != Withdrawal::BeforeDispatch
+        );
+        assert!(matches!(
+            &outcome,
+            Err(CoreError::Model(ModelError::Auth { .. }))
+        ));
+    }
     // No negative waiting interval: the turn is terminal. A forbidden or
     // extra connection would still be queued on the nonblocking listener.
     assert!(matches!(
@@ -413,7 +461,7 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
     }
     assert_eq!(matches!(outcome, Ok(TurnOutcome::Completed)), committed);
     let rows = transcript
-        .0
+        .rows
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(matches!(rows.first(), Some(TurnItem::UserMessage(_))));
