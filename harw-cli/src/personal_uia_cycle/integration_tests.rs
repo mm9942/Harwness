@@ -66,6 +66,9 @@ use crate::{
     session_serve_remote::personal_uia::{CONFIG_FILE, Config, FLEET_FILE, StoreSlot},
 };
 
+#[path = "../personal_uia_memory/correction/integration.rs"]
+mod memory_corrections;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const OWNER: &str = "u_10000000000000000000000000000000";
@@ -1286,7 +1289,25 @@ fn write_completed_message(
     member: &VerifiedUserMembership,
     text: &str,
 ) -> TestResult<AssistantOwnerWorkReference> {
-    let request = ItemId::try_from_str("fixture-client-request")?;
+    write_fixture_message(state, record, instance, member, text, true)
+}
+
+fn write_fixture_message(
+    state: &Path,
+    record: &PersonalUiaRecord,
+    instance: AssistantInstanceRef,
+    member: &VerifiedUserMembership,
+    text: &str,
+    completed: bool,
+) -> TestResult<AssistantOwnerWorkReference> {
+    let store = TranscriptStore::new(&state.join("transcripts"));
+    let start = harw_session_store::head(&store, &record.canonical_session)?.next_sequence;
+    let suffix = if start == 0 {
+        String::new()
+    } else {
+        format!("-{start}")
+    };
+    let request = ItemId::try_from_str(&format!("fixture-client-request{suffix}"))?;
     let caller = ClientIdentity {
         principal: Principal::trusted_ingress(
             PrincipalKind::Human,
@@ -1309,7 +1330,7 @@ fn write_completed_message(
         agent: None,
     };
     let user = canonical_persistent_uia_user_message_id(&record.instance, &caller, &request)?;
-    let assistant = ItemId::try_from_str("fixture-final-reply")?;
+    let assistant = ItemId::try_from_str(&format!("fixture-final-reply{suffix}"))?;
     let text_digest = ContentDigest::of(text.as_bytes());
     let user_item = TurnItem::UserMessage(UserMessageItem {
         id: user.clone(),
@@ -1326,8 +1347,8 @@ fn write_completed_message(
         }],
         phase: Some(MessagePhase::FinalAnswer),
     });
-    // Seed a completed persisted turn from the v1 transcript format so this
-    // test can exercise the production verifier without a Tor connection.
+    // An assistant item alone leaves the turn unconfirmed. The v1 lifecycle
+    // marker records the author's actual sequence in this conversation.
     let rows = [
         (RecordKind::Item, serde_json::to_value(user_item)?),
         (RecordKind::Item, serde_json::to_value(reply_item)?),
@@ -1335,13 +1356,16 @@ fn write_completed_message(
             RecordKind::Lifecycle,
             json!({
                 "marker": "personal_uia_submit_complete", "version": 1,
-                "config_revision": record.config_revision, "user_sequence": 0,
+                "config_revision": record.config_revision, "user_sequence": start,
                 "user_message": user, "assistant_message": assistant, "text_digest": text_digest,
             }),
         ),
     ];
-    let store = TranscriptStore::new(&state.join("transcripts"));
-    for (sequence, (kind, payload)) in rows.into_iter().enumerate() {
+    for (offset, (kind, payload)) in rows.into_iter().enumerate() {
+        if !completed && kind == RecordKind::Lifecycle {
+            break;
+        }
+        let sequence = start + u64::try_from(offset)?;
         let snapshot = (sequence != 0)
             .then(|| store.snapshot_reader(&record.canonical_session, 32 * 1024))
             .transpose()?;
@@ -1349,7 +1373,7 @@ fn write_completed_message(
             &TranscriptRecord {
                 session_id: record.canonical_session.clone(),
                 thread: ThreadRef::try_from_str(record.canonical_session.as_str())?,
-                sequence: sequence as u64,
+                sequence,
                 recorded_at: Timestamp::now(),
                 kind,
                 payload,
