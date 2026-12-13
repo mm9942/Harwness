@@ -23,6 +23,7 @@ pub enum DodAction {
     Findings(DodFindingsArgs),
     /// Zeigt die verifizierten modellverfassten Verdicts des Host-Dispatchers.
     Verdicts {
+        /// Höchstzahl der angezeigten Verdicts (1 bis 64), neueste zuerst.
         #[arg(short = 'n', long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=64))]
         limit: u32,
         /// Modellverfasste Begründung ausgeben.
@@ -92,6 +93,7 @@ pub struct DodAnswerArgs {
     /// Diese Datei für die Auflösung eines unklaren Ergebnisses behalten.
     #[arg(value_hint = ValueHint::FilePath)]
     pub request: PathBuf,
+    /// Pfad zum lokalen Gateway-Socket. Ohne Angabe gilt der Standard des Profils.
     #[arg(long, value_hint = ValueHint::FilePath)]
     pub socket: Option<PathBuf>,
 }

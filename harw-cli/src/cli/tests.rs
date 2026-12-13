@@ -3168,7 +3168,10 @@ fn probe_argv(node: &CommandNode) -> Vec<String> {
         #[cfg(all(target_os = "linux", feature = "onion"))]
         if command == "uia"
             && let [group, ..] = subcommands
-            && matches!(group.as_str(), "memory" | "cycle-personal" | "team")
+            && matches!(
+                group.as_str(),
+                "memory" | "persona" | "cycle-personal" | "team"
+            )
         {
             argv.extend([
                 group.to_owned(),
