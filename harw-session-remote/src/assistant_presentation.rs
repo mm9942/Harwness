@@ -299,6 +299,15 @@ pub(crate) fn read_connect_options(
     options
 }
 
+pub(crate) fn negotiated_connection(
+    connection: &RemoteConnection,
+    offered: &ConnectOptions,
+) -> bool {
+    connection
+        .exact_hello_ack()
+        .is_some_and(|ack| negotiated(ack, offered))
+}
+
 pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     let mut legacy_feature = None;
     let required = match offered.features.as_slice() {
@@ -507,6 +516,7 @@ mod tests {
         let options = connect_options();
         let node = expected.coordinator.node.clone();
         let connection = crate::conn::start(ws, &options, Some(node.clone()), false).await?;
+        assert!(negotiated_connection(&connection, &options));
         let channel = AssistantPresentationConnection::new(
             connection, node, [2; 32], AssistantReceiptSource::fixture(),
         );

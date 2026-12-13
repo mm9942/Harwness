@@ -112,25 +112,28 @@ fn page_for(
     visible: &[AssistantAdmission],
     entries: Vec<AssistantPresentationSnapshot>,
 ) -> Result<DiscoveryPage, HostError> {
-    // Bind cursors to the same visible grants and recipient across reconnects.
-    // Hidden mounts, changing display strings and wall clocks never enter them.
-    let grants: Vec<_> = visible
+    // Bind every visible row, including those before and after this page.
+    // Display strings, verification times and hidden mounts stay out of cursors.
+    let rows: Vec<_> = visible
         .iter()
-        .map(|admission| {
+        .zip(&entries)
+        .map(|(admission, entry)| {
             (
                 &admission.instance,
                 admission.grant_revision,
                 admission.expires_at,
+                entry.config_revision,
+                &entry.definition,
             )
         })
         .collect();
     let binding = serde_json::to_vec(&(
-        "harw.personal-uia.discovery/v1",
+        "harw.personal-uia.discovery/v2",
         &member.device,
         &member.node,
         member.key_fingerprint,
         member.issued_revision,
-        &grants,
+        &rows,
     ))
     .map_err(|_| unavailable())?;
     let mut cursors = Vec::new();

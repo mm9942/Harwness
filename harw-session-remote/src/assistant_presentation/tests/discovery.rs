@@ -39,6 +39,49 @@ fn discovery_negotiates_only_on_a_bounded_observe_presentation_visit() {
     assert!(!negotiated(&ack, &options));
 }
 
+#[tokio::test]
+async fn filtered_files_ack_is_neither_legacy_presentation_nor_discovery() -> TestResult {
+    let options = connect_options();
+    for mut features in [
+        vec![ASSISTANT_PRESENTATION_FEATURE.to_owned()],
+        options.features.clone(),
+    ] {
+        features.push(harw_protocol::session_wire::features::CLOUD_FILES_V1.into());
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let respond = async {
+            let frame = server.next().await.ok_or("missing hello")??;
+            let Inbound::Request(hello) = decode(frame, &options.limits)? else {
+                return Err("expected hello".into());
+            };
+            let ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features,
+                host_epoch: 2,
+                granted: ClientCaps::OBSERVE,
+            };
+            let reply = ok_response(hello.id, serde_json::to_value(ack)?);
+            server.send(encode_response(&reply)?).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let node = NodeId::try_from_str("node")?;
+        let (sent, connection) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                respond,
+                crate::conn::start(client, &options, Some(node), false)
+            )
+        })
+        .await?;
+        sent?;
+        let connection = connection?;
+        // Generic Session compatibility hides the unoffered Files claim.
+        assert!(negotiated(connection.hello_ack(), &options));
+        assert!(!negotiated_connection(&connection, &options));
+    }
+    Ok(())
+}
+
 #[test]
 fn discovery_checks_every_row_before_binding_the_viewer() -> TestResult {
     let first = local_row()?;
@@ -183,6 +226,7 @@ async fn discovery_sends_only_page_parameters_and_rejects_a_changed_owner() -> T
     let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
     let node = expected.instance.coordinator.node.clone();
     let connection = crate::conn::start(ws, &connect_options(), Some(node.clone()), false).await?;
+    assert!(negotiated_connection(&connection, &connect_options()));
     let channel = AssistantPresentationConnection::new(
         connection,
         node,

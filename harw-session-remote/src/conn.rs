@@ -597,6 +597,8 @@ pub struct RemoteConnection {
     out: mpsc::Sender<RequestEnvelope>,
     driver: AbortHandle,
     hello: HelloAck,
+    #[cfg(feature = "onion-files")]
+    hello_features_filtered: bool,
     // Only set by the successful NodeTransport upgrade, never from a hello
     // field, a Unix socket, or a caller-provided raw I/O stream.
     authenticated_node: Option<NodeId>,
@@ -620,6 +622,13 @@ impl RemoteConnection {
     #[must_use]
     pub fn hello_ack(&self) -> &HelloAck {
         &self.hello
+    }
+
+    /// Strict channel negotiation must check the peer's original feature list.
+    /// The compatibility view exposed by `hello_ack` can omit a Files claim.
+    #[cfg(feature = "onion-files")]
+    pub(crate) fn exact_hello_ack(&self) -> Option<&HelloAck> {
+        (!self.hello_features_filtered).then_some(&self.hello)
     }
 
     /// The peer identity authenticated before the node transport upgraded.
@@ -939,6 +948,8 @@ where
             host_epoch: 0,
             granted: ClientCaps::NONE,
         },
+        #[cfg(feature = "onion-files")]
+        hello_features_filtered: false,
         authenticated_node,
         offered_onion_files,
         offered_direct_owner_status: options.features.iter().any(|feature| {
@@ -960,7 +971,13 @@ where
         .call::<_, HelloAck>(METHOD_SESSION_HELLO, &params, Effect::None)
         .await?;
     if !offered_onion_files || connection.hello.wire_minor < harw_protocol::cloud_files::WIRE_MINOR {
+        #[cfg(feature = "onion-files")]
+        let received = connection.hello.features.len();
         connection.hello.features.retain(|f| f != features::CLOUD_FILES_V1);
+        #[cfg(feature = "onion-files")]
+        {
+            connection.hello_features_filtered = received != connection.hello.features.len();
+        }
     }
     // Before hello, the RAII supervisor aborts a canceled or failed attempt.
     // After hello, retain an explicit abort handle for bounded optional-stream retirement.

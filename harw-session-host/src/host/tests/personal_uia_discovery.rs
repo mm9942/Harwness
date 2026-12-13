@@ -1,12 +1,13 @@
 //! Discovery exercises the same disk-backed device grants as exact open.
 
 use std::{
+    collections::HashMap,
     fs::DirBuilder,
     num::NonZeroU64,
     os::unix::fs::DirBuilderExt as _,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -56,11 +57,20 @@ impl AssistantMembershipGate for Roster {
     }
 }
 
+type Catalog = HashMap<AssistantInstanceRef, AssistantPresentationSnapshot>;
+
 struct Directory {
+    catalog: Mutex<Catalog>,
     stores: Vec<(AssistantInstanceRef, PersonalUiaGrantStore)>,
     reads: AtomicUsize,
     unread_reads: AtomicUsize,
     revoke_first: AtomicBool,
+}
+
+impl Directory {
+    fn catalog(&self) -> Result<MutexGuard<'_, Catalog>, HostError> {
+        self.catalog.lock().map_err(|_| HostError::Revoked)
+    }
 }
 
 impl AssistantGrantAuthority for Directory {
@@ -103,22 +113,7 @@ impl AssistantPresentationProvider for Directory {
         if id == "delta" && self.revoke_first.swap(false, Ordering::SeqCst) {
             self.stores[0].1.revoke(&viewer.device, NonZeroU64::MIN)?;
         }
-        Ok(Some(AssistantPresentationSnapshot {
-            instance: instance.clone(),
-            display_name: format!("{}-{id}", "🌿".repeat(60)),
-            description: Some("private description".into()),
-            avatar: None,
-            definition: DefinitionRef {
-                id: "d".repeat(192),
-                revision: NonZeroU64::MIN,
-                digest: ContentDigest::of(b"fixture"),
-            },
-            config_revision: NonZeroU64::MIN,
-            availability: AssistantAvailability::Available,
-            last_verified_unix: NonZeroU64::MIN,
-            capabilities: vec![Discover, ReadConversation, SendMessage],
-            unread_count: Some(11),
-        }))
+        Ok(self.catalog()?.get(instance).cloned())
     }
 }
 
@@ -170,6 +165,7 @@ fn mount(
         coordinator_key_fingerprint: [177; 32],
     };
     let mut stores = Vec::new();
+    let mut catalog = Catalog::new();
     for &(id, owner) in keys {
         let member = &roster.0[owner];
         let instance = AssistantInstanceRef {
@@ -191,9 +187,27 @@ fn mount(
         let dir = root.join(id);
         DirBuilder::new().mode(0o700).create(&dir)?;
         let store = PersonalUiaGrantStore::open(&dir, instance.clone(), roster.clone())?;
+        let snapshot = AssistantPresentationSnapshot {
+            instance: instance.clone(),
+            display_name: format!("{}-{id}", "🌿".repeat(60)),
+            description: Some("private description".into()),
+            avatar: None,
+            definition: DefinitionRef {
+                id: "d".repeat(192),
+                revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"fixture"),
+            },
+            config_revision: NonZeroU64::MIN,
+            availability: AssistantAvailability::Available,
+            last_verified_unix: NonZeroU64::MIN,
+            capabilities: vec![Discover, ReadConversation, SendMessage],
+            unread_count: Some(11),
+        };
+        catalog.insert(instance.clone(), snapshot);
         stores.push((instance, store));
     }
     let directory = Arc::new(Directory {
+        catalog: Mutex::new(catalog),
         stores,
         reads: AtomicUsize::new(0),
         unread_reads: AtomicUsize::new(0),
@@ -337,6 +351,100 @@ async fn discovery_is_scoped_to_live_device_grants_and_rechecks_prior_rows() -> 
         ids(&first.discover_persistent_uias(Default::default()).await?),
         ["delta"]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_cursors_bind_config_and_definition_across_all_visible_pages() -> TestResult {
+    let fx = fixture()?;
+    let root = tempfile::tempdir()?;
+    let a = member("phone", "alice", "one", 1)?;
+    let directory = mount(
+        &fx.host,
+        root.path(),
+        vec![a.clone()],
+        &[("alpha", 0), ("delta", 0)],
+    )?;
+    for (_, store) in &directory.stores {
+        store.grant(&a, None, Timestamp::MAX, &[Discover])?;
+    }
+    let client = phone(&fx.host, &a, 907).await?;
+    let first = DiscoveryRequest {
+        cursor: None,
+        limit: 1u16.try_into()?,
+    };
+    let page = client.discover_persistent_uias(first.clone()).await?;
+    assert_eq!(ids(&page), ["alpha"]);
+    assert_eq!(page.entries[0].config_revision, NonZeroU64::MIN);
+    let alpha = &page.entries[0].instance;
+    let mut more = DiscoveryRequest {
+        cursor: Some(page.next.ok_or("missing first cursor")?),
+        ..first.clone()
+    };
+
+    // The device grants and exact instances stay unchanged throughout.
+    let revision = NonZeroU64::new(2).ok_or("revision")?;
+    directory
+        .catalog()?
+        .get_mut(alpha)
+        .ok_or("alpha")?
+        .config_revision = revision;
+    assert!(matches!(
+        client.discover_persistent_uias(more.clone()).await,
+        Err(HostError::Revoked)
+    ));
+    let fresh = client.discover_persistent_uias(first.clone()).await?;
+    assert_eq!(ids(&fresh), ["alpha"]);
+    assert!(&fresh.entries[0].instance == alpha);
+    assert_eq!(fresh.entries[0].config_revision, revision);
+    more.cursor = Some(fresh.next.ok_or("missing refreshed cursor")?);
+
+    // Re-verification alone must still allow the next page.
+    directory
+        .catalog()?
+        .get_mut(alpha)
+        .ok_or("alpha")?
+        .last_verified_unix = revision;
+    let tail = client.discover_persistent_uias(more.clone()).await?;
+    assert_eq!(ids(&tail), ["delta"]);
+    assert!(tail.next.is_none());
+    let delta = &tail.entries[0].instance;
+    let digest = ContentDigest::of(b"changed definition");
+    assert_ne!(tail.entries[0].definition.digest, digest);
+    directory
+        .catalog()?
+        .get_mut(delta)
+        .ok_or("delta")?
+        .definition
+        .digest = digest;
+    assert!(matches!(
+        client.discover_persistent_uias(more.clone()).await,
+        Err(HostError::Revoked)
+    ));
+    let current = client.discover_persistent_uias(first.clone()).await?;
+    assert_eq!(ids(&current), ["alpha"]);
+    assert_eq!(current.entries[0].config_revision, revision);
+    more.cursor = Some(current.next.ok_or("missing current cursor")?);
+    let tail = client.discover_persistent_uias(more.clone()).await?;
+    assert_eq!(ids(&tail), ["delta"]);
+    assert_eq!(tail.entries[0].definition.digest, digest);
+    assert!(tail.next.is_none());
+
+    // A mounted, granted instance without a current presentation disappears.
+    directory.catalog()?.remove(alpha).ok_or("alpha")?;
+    assert!(matches!(
+        client.discover_persistent_uias(more).await,
+        Err(HostError::Revoked)
+    ));
+    let remaining = client.discover_persistent_uias(first).await?;
+    assert_eq!(ids(&remaining), ["delta"]);
+    assert!(remaining.next.is_none());
+    assert!(matches!(
+        client
+            .read_persistent_uia_presentation(alpha.key.instance_id.clone())
+            .await,
+        Err(HostError::NotFound)
+    ));
     Ok(())
 }
 

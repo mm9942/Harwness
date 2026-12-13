@@ -1460,7 +1460,7 @@ async fn finish(
     }
     #[cfg(feature = "onion-files")]
     if channel == ClientChannel::Assistant
-        && !assistant_presentation::negotiated(connection.hello_ack(), options)
+        && !assistant_presentation::negotiated_connection(&connection, options)
     {
         connection.abort_transport();
         return Err(ConnectFailure::new(
