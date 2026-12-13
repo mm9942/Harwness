@@ -8675,6 +8675,8 @@ impl RuntimeAssembly {
 
 #[cfg(test)]
 mod tests {
+    mod personal_recall_dispatch;
+
     use super::*;
     use crate::spec::ChildBackendHandle;
     use crate::test_support::{TestError, TestResult, ctx};

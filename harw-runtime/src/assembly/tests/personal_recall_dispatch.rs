@@ -1,0 +1,429 @@
+//! Exercise the real composer and exact HTTP dispatch gate without a live gateway.
+
+use std::{
+    num::NonZeroU64,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use harw_core::{
+    ConversationHistory,
+    cancel::CancelToken,
+    state_store::StateStoreResult,
+    turn_loop::{PersonalTurnPurpose, TurnOutcome},
+};
+use harw_extension_api::ExtFuture;
+use harw_memory::{Fact, FactScope, FactStore, FactType};
+use harw_protocol::{
+    Cursor,
+    items::TurnItem,
+    uia::{
+        AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef, AssistantScope,
+        CoordinatorRef, DefinitionRef,
+    },
+};
+use harw_provider_http::ExactRequestAdmission;
+use harw_types::{ContentDigest, ItemId, ModelId, NodeId, ProviderId, SessionId, TenantId};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+use super::{build_fixture_with_default_provider_effort, fixture_builder};
+use crate::{
+    EntryKind, ModelSource, PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture,
+    PersonalTurnLease, PersonalTurnMessage, PersonalUiaBinding, load_config_with_agents,
+    personal_recall::{
+        CurrentFactAccess, PersonalFactNamespace, PersonalRecallAuthority, PersonalRecallCheck,
+        PersonalRecallCommitGate, PersonalRecallInput, PersonalRecallSendCheck,
+        ProcessorDestination, RemoteProcessingAuthority, fact_text_projection_digest,
+    },
+};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+const FACT: &str = "selected";
+const DESCRIPTION: &str = "Fixture marker";
+const PERMITTED: &str = "fixture-permitted-value";
+const FOREIGN: &str = "fixture-foreign-value";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Withdrawal {
+    BeforeDispatch,
+    AfterDispatch,
+    Never,
+}
+
+struct Approval {
+    checks: AtomicUsize,
+    live: Arc<AtomicBool>,
+    route: String,
+    digest: ContentDigest,
+}
+
+impl PersonalRecallAuthority for Approval {
+    fn current_access<'a>(&self, check: &PersonalRecallCheck<'a>) -> Option<CurrentFactAccess<'a>> {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        let ProcessorDestination::RemoteInference(processor) = check.route.destination else {
+            return None;
+        };
+        if !self.live.load(Ordering::Acquire)
+            || check.name != FACT
+            || processor.route != self.route.as_str()
+        {
+            return None;
+        }
+        Some(CurrentFactAccess {
+            processor: Some(RemoteProcessingAuthority::from_verified_route(
+                check.source,
+                check.source.storage_node,
+                processor,
+            )),
+        })
+    }
+
+    fn provider_pre_send(
+        &self,
+        check: &PersonalRecallCheck<'_>,
+        digest: ContentDigest,
+    ) -> Option<PersonalRecallSendCheck> {
+        self.current_access(check)?;
+        if digest != self.digest {
+            return None;
+        }
+        let live = Arc::clone(&self.live);
+        Some(Arc::new(move || live.load(Ordering::Acquire)))
+    }
+
+    fn commit_gate(
+        &self,
+        check: &PersonalRecallCheck<'_>,
+        digest: ContentDigest,
+    ) -> Option<(PersonalRecallCommitGate, jiff::Timestamp)> {
+        let current = self.provider_pre_send(check, digest)?;
+        let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+            if !current() {
+                return Err(
+                    harw_session_store::SessionStoreError::Io(std::io::Error::other(
+                        "fixture disclosure withdrawn",
+                    ))
+                    .into(),
+                );
+            }
+            append()
+        });
+        Some((gate, jiff::Timestamp::MAX))
+    }
+}
+
+// The sender stays authorized throughout. Only the fact grant changes.
+#[derive(Clone, Default)]
+struct Transcript(Arc<Mutex<Vec<TurnItem>>>);
+
+impl Transcript {
+    fn append(&self, item: &TurnItem) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(item.clone());
+    }
+}
+
+impl PersonalTurnAuthority for Transcript {
+    fn acquire<'a>(
+        &'a self,
+        _: PersonalTurnCheck<'a>,
+    ) -> PersonalTurnFuture<'a, Box<dyn PersonalTurnLease + 'a>> {
+        Box::pin(async move {
+            let lease: Box<dyn PersonalTurnLease + 'a> = Box::new(self.clone());
+            Ok(lease)
+        })
+    }
+}
+
+impl PersonalTurnLease for Transcript {
+    fn revalidate(&self) -> PersonalTurnFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn provider_pre_send(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        Some(Arc::new(|| true))
+    }
+
+    fn load_history(&self) -> ExtFuture<'_, StateStoreResult<ConversationHistory>> {
+        Box::pin(async move {
+            let rows = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok(ConversationHistory::from_items(rows.clone()))
+        })
+    }
+
+    fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>> {
+        Box::pin(async move {
+            self.append(item);
+            Ok(())
+        })
+    }
+
+    fn append_disclosed_reply<'a>(
+        &'a self,
+        item: &'a TurnItem,
+        gate: PersonalRecallCommitGate,
+    ) -> ExtFuture<'a, StateStoreResult<()>> {
+        Box::pin(async move {
+            gate(&mut || {
+                self.append(item);
+                Ok(())
+            })
+        })
+    }
+}
+
+async fn serve_once(listener: &TcpListener, withdrawal: Withdrawal, live: &AtomicBool) -> Result {
+    let (mut socket, _) = listener.accept().await?;
+    let mut bytes = Vec::new();
+    let body: Value = loop {
+        if socket.read_buf(&mut bytes).await? == 0 || bytes.len() > 128 * 1024 {
+            return Err("invalid or oversized fixture request".into());
+        }
+        let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = std::str::from_utf8(&bytes[..end])?;
+        assert!(headers.starts_with("POST /v1/chat/completions "));
+        let length = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .ok_or("missing fixture length")?
+            .1
+            .trim()
+            .parse::<usize>()?;
+        let body = &bytes[end + 4..];
+        if body.len() >= length {
+            break serde_json::from_slice(&body[..length])?;
+        }
+    };
+    assert_eq!(body["model"], "fixture-model");
+    assert!(body["messages"].to_string().contains(PERMITTED));
+    assert!(!body.to_string().contains(FOREIGN));
+    if withdrawal == Withdrawal::AfterDispatch {
+        // The authorized request has already arrived. Suppress only the reply.
+        live.store(false, Ordering::Release);
+    }
+    let payload = json!({
+        "id": "fixture-reply", "object": "chat.completion", "created": 1,
+        "model": "fixture-model",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Fixture reply."},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+    })
+    .to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len(),
+    );
+    socket.write_all(response.as_bytes()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn personal_recall_dispatch_rechecks_selected_fact_at_http_send_and_reply() -> Result {
+    for case in [
+        Withdrawal::BeforeDispatch,
+        Withdrawal::Never,
+        Withdrawal::AfterDispatch,
+    ] {
+        exercise(case).await?;
+    }
+    Ok(())
+}
+
+async fn exercise(withdrawal: Withdrawal) -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fixture = build_fixture_with_default_provider_effort("low")?;
+    let provider_file = fixture
+        .home
+        .join("profiles/default/providers/fixture-provider.toml");
+    std::fs::write(
+        &provider_file,
+        format!(
+            "name = 'fixture-provider'\napi = 'openai-chat'\nbase_url = 'http://{}/v1'\nauth_header = 'none'\n",
+            listener.local_addr()?,
+        ),
+    )?;
+    let builder = fixture_builder(EntryKind::OneShot, &fixture);
+    let (_, definitions, _) = load_config_with_agents(&builder.spec)?;
+    let id = "harwness.agent.fixture-uia@1";
+    let snapshot = definitions
+        .executable_agents
+        .get(id)
+        .ok_or("missing fixture UIA")?;
+    let node = NodeId::try_from_str("fixture-node")?;
+    let binding = PersonalUiaBinding {
+        instance: AssistantInstanceRef {
+            key: AssistantInstanceKey {
+                scope: AssistantScope {
+                    issuer: node.clone(),
+                    issuer_key_fingerprint: [1; 32],
+                    tenant: TenantId::from_str("fixture-tenant"),
+                    user_id: "fixture-user".to_owned(),
+                },
+                instance_id: AssistantInstanceId::parse("personal-fixture")?,
+            },
+            coordinator: CoordinatorRef {
+                node,
+                key_fingerprint: [2; 32],
+                epoch: NonZeroU64::MIN,
+            },
+        },
+        canonical_session: SessionId::new(),
+        definition: DefinitionRef {
+            id: id.into(),
+            revision: NonZeroU64::MIN,
+            digest: snapshot
+                .snapshot_id()
+                .to_string()
+                .parse::<ContentDigest>()?,
+        },
+        config_revision: NonZeroU64::MIN,
+    };
+    let assembly = builder
+        .model(ModelSource::Configured)
+        .personal_compose(
+            binding.clone(),
+            ProviderId::from("fixture-provider"),
+            ModelId::from("fixture-model"),
+        )
+        .build()?;
+    let mut composer = assembly.new_personal_composer(binding.clone())?;
+    let live = Arc::new(AtomicBool::new(true));
+    let approval = Arc::new(Approval {
+        live: Arc::clone(&live),
+        route: composer
+            .recall_processor_route()
+            .ok_or("missing exact HTTP gate")?
+            .to_owned(),
+        digest: fact_text_projection_digest(DESCRIPTION, &format!("{PERMITTED}\n"))?,
+        checks: AtomicUsize::new(0),
+    });
+    let mount = |key: &AssistantInstanceKey, text: &str| -> Result<PersonalRecallInput> {
+        let space = PersonalFactNamespace::from_instance(key).space;
+        let root = fixture.home.canonicalize()?.join(space);
+        let store = Arc::new(FactStore::open(root, FactScope::Project)?);
+        store.write(&Fact {
+            name: FACT.to_owned(),
+            description: DESCRIPTION.to_owned(),
+            fact_type: FactType::Fact,
+            scope: FactScope::Project,
+            created: OffsetDateTime::UNIX_EPOCH,
+            updated: OffsetDateTime::UNIX_EPOCH,
+            confidence: 1.0,
+            sources: Vec::new(),
+            tags: Vec::new(),
+            body: text.to_owned(),
+        })?;
+        Ok(PersonalRecallInput {
+            fact_name: FACT.to_owned(),
+            store,
+            authority: approval.clone(),
+        })
+    };
+    let head = Cursor::start(1);
+    let purpose = PersonalTurnPurpose::Converse;
+    let message = PersonalTurnMessage {
+        id: ItemId::new(),
+        text: "/recall selected What is the approved marker?".to_owned(),
+    };
+    // Same visible instance, owner, fact name and question. A foreign mount
+    // must fail even before the coordinator is asked for read authority.
+    let mut foreign = binding.instance.key.clone();
+    foreign.scope.tenant = TenantId::from_str("foreign-tenant");
+    let other = mount(&foreign, FOREIGN)?;
+    assert!(
+        composer
+            .prepare_recall(head, purpose, &message, other)
+            .await
+            .is_err()
+    );
+    assert_eq!(approval.checks.load(Ordering::Acquire), 0);
+    let selected = mount(&binding.instance.key, PERMITTED)?;
+    let prepared = composer
+        .prepare_recall(head, purpose, &message, selected)
+        .await?;
+    assert!(approval.checks.load(Ordering::Acquire) > 0);
+
+    // An outer scope runs on the HTTP worker after the request is built and
+    // queued, immediately before the composer's own admission checks. It
+    // always allows dispatch, so only the real inner check can withhold it.
+    let transcript = Transcript::default();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let grant = Arc::clone(&live);
+    let turn = ExactRequestAdmission::with_scope(
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            if withdrawal == Withdrawal::BeforeDispatch {
+                grant.store(false, Ordering::Release);
+            }
+            true
+        },
+        composer.compose_with_recall(
+            &transcript,
+            head,
+            purpose,
+            message,
+            CancelToken::new(),
+            prepared,
+        ),
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        if withdrawal == Withdrawal::BeforeDispatch {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let _connection = accepted?;
+                    Err::<_, Box<dyn std::error::Error>>("withdrawn fact reached transport".into())
+                },
+                result = turn => Ok(result),
+            }
+        } else {
+            let (result, received) = tokio::join!(turn, serve_once(&listener, withdrawal, &live));
+            received?;
+            Ok(result)
+        }
+    })
+    .await??;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    // No negative waiting interval: the turn is terminal. A forbidden or
+    // extra connection would still be queued on the nonblocking listener.
+    assert!(matches!(
+        listener.into_std()?.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    let committed = withdrawal == Withdrawal::Never;
+    if let Err(error) = &outcome {
+        assert!(!error.to_string().contains(PERMITTED));
+        assert!(!error.to_string().contains(FOREIGN));
+    }
+    assert_eq!(matches!(outcome, Ok(TurnOutcome::Completed)), committed);
+    let rows = transcript
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(matches!(rows.first(), Some(TurnItem::UserMessage(_))));
+    let replies = rows
+        .iter()
+        .filter(|row| matches!(row, TurnItem::AssistantMessage(_)));
+    assert_eq!(replies.count(), usize::from(committed));
+    let transcript = serde_json::to_string(&*rows)?;
+    assert!(!transcript.contains(PERMITTED));
+    assert!(!transcript.contains(FOREIGN));
+    assert_eq!(transcript.contains("Fixture reply."), committed);
+    Ok(())
+}
