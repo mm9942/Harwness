@@ -11,7 +11,7 @@ use std::{
 use harw_onion::OnionAggregateLimits;
 use harw_protocol::onion_rollover::CommittedAck;
 use harw_session_remote::{
-    ConnectCancellation,
+    AssistantActivityConnection, ConnectCancellation,
     rollover::{LocatorAuthority, MountedRollover, RolloverPhase},
 };
 use tokio::time::Instant;
@@ -231,12 +231,12 @@ impl SignedRoutes {
         }
     }
 
-    pub(crate) async fn commit(
+    pub(crate) async fn commit_and_open_activity(
         &mut self,
-        client: &MountedRollover,
+        client: &Arc<MountedRollover>,
         cancel: &ConnectCancellation,
         deadline: Instant,
-    ) -> TestResult {
+    ) -> TestResult<AssistantActivityConnection> {
         let published = self
             .published
             .as_ref()
@@ -264,23 +264,42 @@ impl SignedRoutes {
         self.owner
             .replace_durable_routes(routes(&committed, false, true));
 
-        // Drive the normal authenticated, durable receipt path while the
-        // mounted SDK is negotiating this exact decision.
-        let mut sync = client.synchronize_before(deadline, cancel);
-        let status = loop {
+        // Opening the SDK visit already synchronizes the staged decision,
+        // probes the successor and confirms its receipt before acquiring the
+        // channel. A separate sequential sync would force another isolated
+        // Tor state poll inside the same parked-worker deadline.
+        self.check_cutover()?;
+        let open = client.connect_assistant_activity(deadline, cancel);
+        tokio::pin!(open);
+        let mut serviced = 0_usize;
+        let activity = loop {
             tokio::select! {
-                result = &mut sync => break result?,
+                result = &mut open => match result {
+                    Ok(activity) => break activity,
+                    Err(error) => {
+                        let receipt = self.controller.journal
+                            .read_confirmation(expected.commitment()?)?;
+                        let confirmed = receipt.as_ref() == Some(&expected);
+                        return Err(format!(
+                            "{error} ({serviced} receipt requests, durable ACK {confirmed})"
+                        ).into());
+                    }
+                },
                 request = self.receipts.recv() => {
                     let request = request.ok_or("cycle receipt channel closed")?;
                     self.controller.receipt(request, &self.owner, false, true).await;
+                    serviced += 1;
                 }
             }
         };
+        let status = client.status().await?;
         assert_eq!(status.phase, RolloverPhase::Committed);
         assert_eq!(status.active_generation.get(), 2);
         assert!(status.commit_confirmed);
         self.expected = Some(expected);
-        self.check_cutover()
+        self.check_cutover()?;
+        self.check_confirmation()?;
+        Ok(activity)
     }
 
     // Re-read the same signed transition and authenticated receipt while

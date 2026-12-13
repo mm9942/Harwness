@@ -250,8 +250,10 @@ impl<'a> Cutover<'a> {
         let routes = self.server.routes()?;
         let (activity, successor) = runtime.block_on(async {
             timeout_at(deadline, async {
-                routes.commit(&self.client, &self.cancel, deadline).await
-                    .map_err(|error| format!("publish and confirm the signed Client decision: {error}"))?;
+                let activity = routes
+                    .commit_and_open_activity(&self.client, &self.cancel, deadline)
+                    .await
+                    .map_err(|error| format!("confirm signed Client and open successor: {error}"))?;
 
                 let refused = self.predecessor.create(CreateParams::default()).await;
                 // A failed dial or unrelated disconnect is not a drain verdict.
@@ -268,11 +270,6 @@ impl<'a> Cutover<'a> {
                     retired.err(),
                     Some(PortError::Transport("channel route retired".into()))
                 );
-                let activity = self
-                    .client
-                    .connect_assistant_activity(deadline, &self.cancel)
-                    .await
-                    .map_err(|error| format!("open successor activity after confirmation: {error}"))?;
                 assert_eq!(
                     activity.coordinator_epoch(),
                     self.activity.coordinator_epoch()
