@@ -245,6 +245,22 @@ impl PlanStore for ScopedPlanStore<'_> {
         }
     }
 
+    fn admission_snapshot(
+        &self,
+        admission: &crate::parent_progress::ParentAdmission,
+    ) -> PlanResult<Plan> {
+        if self.scope.is_some() {
+            self.admitted_by_id(&admission.plan_id)?;
+        }
+        let plan = self.inner.admission_snapshot(admission)?;
+        if plan.id != admission.plan_id || !self.admits(&plan) {
+            return Err(PlanError::PlanUnknown {
+                id: admission.plan_id.clone(),
+            });
+        }
+        Ok(plan)
+    }
+
     fn reconcile_parent_progress(
         &self,
         admission: &crate::parent_progress::ParentAdmission,

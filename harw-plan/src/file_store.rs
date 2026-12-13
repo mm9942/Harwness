@@ -368,6 +368,7 @@ struct Slot {
     plan: Plan,
     /// Event-History (gecacht).
     history: Vec<PlanEvent>,
+    committed_revisions: Vec<RevisionId>,
     /// Nächste Revisionsnummer dieses Plans.
     next_revision: RevisionId,
     /// Letztes Glied der Siegelkette (`None` vor dem ersten Siegel).
@@ -498,6 +499,7 @@ struct LoadedPlan {
     receipts: Vec<crate::parent_progress::ParentProgressReceipt>,
     plan: Plan,
     history: Vec<PlanEvent>,
+    committed_revisions: Vec<RevisionId>,
     next_revision: RevisionId,
     seal: Option<seal::SealLink>,
     wal_offset: u64,
@@ -738,6 +740,7 @@ impl FilePlanStore {
                     plans.push(Slot {
                         plan: loaded.plan,
                         history: loaded.history,
+                        committed_revisions: loaded.committed_revisions,
                         bootstrap: loaded.bootstrap,
                         receipts: loaded.receipts,
                         next_revision: loaded.next_revision,
@@ -863,6 +866,7 @@ impl FilePlanStore {
         Ok(LoadedPlan {
             plan,
             history: wal.events,
+            committed_revisions: wal.committed_revisions,
             bootstrap: wal.bootstrap,
             receipts: wal.receipts,
             next_revision,
@@ -985,6 +989,7 @@ impl FilePlanStore {
                 }
                 slot.next_revision = Self::next_revision(slot.plan.revision)?;
                 slot.history.extend(wal.events);
+                slot.committed_revisions.extend(wal.committed_revisions);
                 slot.receipts.extend(wal.receipts);
                 slot.wal_offset = wal.valid_len;
             } else {
@@ -1002,6 +1007,7 @@ impl FilePlanStore {
                 inner.plans.push(Slot {
                     plan: loaded.plan,
                     history: loaded.history,
+                    committed_revisions: loaded.committed_revisions,
                     bootstrap: loaded.bootstrap,
                     receipts: loaded.receipts,
                     next_revision: loaded.next_revision,
@@ -1485,6 +1491,7 @@ impl FilePlanStore {
             inner.plans.push(Slot {
                 plan: plan.clone(),
                 history: vec![event.clone()],
+                committed_revisions: vec![revision],
                 bootstrap: Some(plan.clone()),
                 receipts: Vec::new(),
                 next_revision: revision.next(),
@@ -1534,11 +1541,34 @@ impl FilePlanStore {
         }
         slot.wal_offset = published.wal_offset;
         slot.history.push(event.clone());
+        slot.committed_revisions.push(slot.plan.revision);
         Ok(event)
     }
 }
 
 impl PlanStore for FilePlanStore {
+    fn admission_snapshot(
+        &self,
+        admission: &crate::parent_progress::ParentAdmission,
+    ) -> PlanResult<Plan> {
+        let inner = self.read_inner()?;
+        let slot = inner
+            .plans
+            .iter()
+            .find(|slot| slot.plan.id == admission.plan_id)
+            .ok_or_else(|| PlanError::PlanUnknown {
+                id: admission.plan_id.clone(),
+            })?;
+        crate::parent_progress::historical_plan(
+            slot.bootstrap.as_ref(),
+            &slot.history,
+            &slot.committed_revisions,
+            &slot.plan,
+            admission,
+            &self.config,
+        )
+    }
+
     fn reconcile_parent_progress(
         &self,
         admission: &crate::parent_progress::ParentAdmission,
@@ -1593,6 +1623,7 @@ impl PlanStore for FilePlanStore {
                 }
                 slot.wal_offset = published.wal_offset;
                 slot.history.extend(events);
+                slot.committed_revisions.push(slot.plan.revision);
                 slot.receipts.push(receipt.clone());
                 Ok(receipt)
             }
@@ -1699,6 +1730,7 @@ impl PlanStore for FilePlanStore {
         }
         slot.wal_offset = published.wal_offset;
         slot.history.extend(events.iter().cloned());
+        slot.committed_revisions.push(slot.plan.revision);
         info!(
             plan_id = %plan,
             revision = %revision,

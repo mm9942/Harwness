@@ -620,9 +620,111 @@ impl AdmittedPlanBaseline {
     }
 }
 
-/// Frozen, human-approved plan/TODO scope of a WorkDriver run (h23 gap 4,
-/// first variant: revision plus free-text summary; later refinements may
-/// sharpen this into typed step ids). Immutable after enqueue.
+// This is an evidence read. Never substitute its result for a current plan in
+// worker validation, progress reconciliation, or authorization of effects.
+fn pinned_graph(
+    plans: &dyn PlanStore,
+    work_id: &WorkId,
+    baseline: &AdmittedPlanBaseline,
+) -> Option<Plan> {
+    if baseline.schema_version != 1 {
+        return None;
+    }
+    let admission = harw_plan::parent_progress::ParentAdmission {
+        parent_work_id: work_id.as_str().to_owned(),
+        plan_id: harw_plan::PlanId::parse(&baseline.plan_id).ok()?,
+        revision: harw_plan::RevisionId::new(baseline.plan_revision),
+        snapshot_digest: baseline.snapshot_digest,
+    };
+    let plan = plans.admission_snapshot(&admission).ok()?;
+    let verified = AdmittedPlanBaseline::capture(&plan).ok()?;
+    (verified == *baseline).then_some(plan)
+}
+
+fn unavailable_graph() -> OpError {
+    OpError::NotAvailable("approved plan history unavailable for this job".to_owned())
+}
+
+/// Read the exact graph of a stored frozen job for a trusted operator review.
+/// The host supplies its normal launch ownership check. No operation, model
+/// output, status sidecar or diagnostic receives the private graph. All
+/// missing, denied, malformed and unreadable cases have the same outcome.
+pub fn owned_frozen_plan_for_review(
+    ctx: &OpContext,
+    work_id: &WorkId,
+    matches_launch: impl Fn(&WorkId) -> bool,
+) -> Option<Plan> {
+    let principal = crate::plan::require_principal(ctx).ok()?;
+    let caller = ctx.service::<Arc<WorkDriverCaller>>()?;
+    let workspace = ctx.sandbox().workspace();
+    if principal.kind() != PrincipalKind::Human
+        || principal.tier() < harw_types::PermissionTier::Operator
+        || !ctx
+            .sandbox()
+            .permissions()
+            .contains(Permission::ReadWorkspace)
+        || ctx.plan_config()?.require_enabled().is_err()
+    {
+        return None;
+    }
+    let jobs = ctx.service::<Arc<JobStore>>()?;
+    let record = crate::job_tenant::get_bound_workspace_job(ctx, jobs, work_id).ok()?;
+    if &record.job.id != work_id
+        || !matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == principal.id())
+        || !matches_launch(work_id)
+    {
+        return None;
+    }
+    let store = ctx.plan_store()?;
+    let plans = ScopedPlanStore::new(store.as_ref(), ctx.tenant().cloned());
+    let plan = match WorkDriverRunInput::from_job(&record).ok()? {
+        WorkDriverRunInput::Plan(input) => {
+            if input.orchestrator_role != caller.role
+                || input.requested_by != principal.id()
+                || &plan_proposal_id(workspace, &input.target).ok()? != work_id
+            {
+                return None;
+            }
+            let plan = pinned_graph(&plans, work_id, &input.admitted_plan)?;
+            input.validate_snapshot(&plan).ok()?;
+            plan
+        }
+        WorkDriverRunInput::Goal(input) => {
+            let baseline = input.admitted_plan.as_ref()?;
+            if input.schema_version != WORK_DRIVER_INPUT_SCHEMA_VERSION
+                || input.orchestrator_role != caller.role
+                || input.requested_by != principal.id()
+                || input.tenant.as_ref() != ctx.tenant()
+                || input.plan_id.as_ref() != Some(&baseline.plan_id)
+                || input.plan_revision != Some(baseline.plan_revision)
+                || input.frozen_scope.as_ref()?.plan_revision != baseline.plan_revision
+            {
+                return None;
+            }
+            let plan = pinned_graph(&plans, work_id, baseline)?;
+            if plan
+                .goal_id
+                .as_deref()
+                .is_some_and(|id| id != input.goal_id)
+            {
+                return None;
+            }
+            plan
+        }
+    };
+    if plan
+        .tenant
+        .as_ref()
+        .is_some_and(|tenant| tenant != workspace.tenant())
+        || !matches_launch(work_id)
+    {
+        return None;
+    }
+    Some(plan)
+}
+
+/// Frozen approval summary. The adjacent admitted baseline pins the exact
+/// graph, independently retrievable via the Plan store's committed history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrozenPlanScope {
@@ -1404,6 +1506,21 @@ async fn work_driver_enqueue(
         let plan = input.plan_id.as_deref().zip(input.plan_revision);
         record.job.id = proposal_id(ctx.sandbox().workspace(), &goal_id, revision, plan)?;
     }
+    if input.frozen_scope.is_some() {
+        let baseline = input.admitted_plan.as_ref().ok_or_else(unavailable_graph)?;
+        let handle = ctx.plan_store().ok_or_else(unavailable_graph)?;
+        let plans = ScopedPlanStore::new(handle.as_ref(), ctx.tenant().cloned());
+        pinned_graph(&plans, &record.job.id, baseline).ok_or_else(unavailable_graph)?;
+        let live = plans.current().map_err(|_| unavailable_graph())?;
+        if AdmittedPlanBaseline::capture(&live).ok().as_ref() != Some(baseline)
+            || live
+                .tenant
+                .as_ref()
+                .is_some_and(|tenant| tenant != record.scope.tenant())
+        {
+            return Err(unavailable_graph());
+        }
+    }
     let work_id = record.job.id.clone();
     jobs.admit(&record).map_err(|error| {
         OpError::Execution(format!("could not admit the work_driver job: {error}"))
@@ -1492,6 +1609,7 @@ fn admit_plan_only(
     let mut record = admission_record(ctx, principal, &input.spec, &input)?;
     let id = plan_proposal_id(ctx.sandbox().workspace(), &input.target)?;
     record.job.id = id.clone();
+    pinned_graph(&plans, &id, &input.admitted_plan).ok_or_else(unavailable_graph)?;
     let current = plans
         .current()
         .map_err(|error| OpError::Execution(format!("plan store: {error}")))?;
@@ -1954,13 +2072,20 @@ fn load_driver_job(
     jobs: &JobStore,
     raw: Option<&str>,
 ) -> Result<StoredJob, OpError> {
+    read_driver_job(raw, |id| crate::job_tenant::get_visible_job(ctx, jobs, id))
+}
+
+fn read_driver_job(
+    raw: Option<&str>,
+    lookup: impl FnOnce(&WorkId) -> Result<StoredJob, SessionStoreError>,
+) -> Result<StoredJob, OpError> {
     let raw = raw
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| OpError::InvalidArguments("job_id is required".to_owned()))?;
     let work_id = WorkId::try_from_str(raw)
         .map_err(|_| OpError::InvalidArguments(format!("malformed job id `{raw}`")))?;
-    let record = match crate::job_tenant::get_visible_job(ctx, jobs, &work_id) {
+    let record = match lookup(&work_id) {
         Ok(record) => record,
         Err(SessionStoreError::JobNotFound { .. }) => {
             return Err(OpError::InvalidArguments(format!(
@@ -2161,15 +2286,110 @@ async fn work_driver_status(
     let jobs = ctx
         .service::<Arc<JobStore>>()
         .ok_or_else(|| OpError::NotAvailable("durable job store is not configured".to_owned()))?;
-    let record = load_driver_job(ctx, jobs, args.job_id.as_deref())?;
-    let input = WorkDriverRunInput::from_job(&record).ok();
-    let state = read_state_sidecar(jobs, &record.job.id).map_err(|error| {
-        OpError::Execution(format!(
-            "could not read the work_driver state of `{}`: {error}",
-            record.job.id
-        ))
+    let record = read_driver_job(args.job_id.as_deref(), |id| {
+        crate::job_tenant::get_bound_workspace_job(ctx, jobs, id)
     })?;
+    let input = WorkDriverRunInput::from_job(&record).ok();
+    let state = read_state_sidecar(jobs, &record.job.id)
+        .map_err(|_| OpError::Execution("could not read the work_driver state".to_owned()))?;
+    if state.as_ref().is_some_and(|state| {
+        state.work_id != record.job.id || state.schema_version != WORK_DRIVER_STATE_SCHEMA_VERSION
+    }) {
+        return Err(OpError::Execution(
+            "incompatible work_driver state".to_owned(),
+        ));
+    }
     Ok(render_status(&record, input.as_ref(), state.as_ref()))
+}
+
+/// Allow-list only. A raw lease contains a nonce and outcome details may
+/// contain untrusted worker output or the operator's cancellation reason.
+#[derive(Serialize)]
+struct DriverLifecycle {
+    lease_state: &'static str,
+    lease_expires_at: Option<Timestamp>,
+    attempts: u32,
+    max_attempts: u32,
+    current_attempt: Option<u32>,
+    terminal_reason: Option<&'static str>,
+    startup_recovery: &'static str,
+}
+
+fn driver_lifecycle(record: &StoredJob, now: Timestamp) -> DriverLifecycle {
+    let job = &record.job;
+    let lease = record.lease.as_ref().filter(|lease| {
+        job.state == JobState::Running
+            && record.completion.is_none()
+            && record.cancellation.is_none()
+            && lease.work_id == job.id
+            && lease.epoch != 0
+            && lease.epoch == record.lease_epoch
+    });
+    let lease_state = match lease {
+        Some(lease) if lease.is_expired(now) => "expired",
+        Some(_) => "unexpired",
+        None if job.state == JobState::Running || record.lease.is_some() => "unknown",
+        None => "none",
+    };
+    // Only the local launcher can check the original operator, prepared
+    // workspace, profile and routing. A proposal id alone grants no rights.
+    let proposal = job
+        .id
+        .as_str()
+        .strip_prefix("work-driver-")
+        .is_some_and(|raw| {
+            raw.parse::<harw_types::ContentDigest>()
+                .is_ok_and(|digest| digest.to_string() == raw)
+        });
+    let startup_recovery = if job.state != JobState::Ready || !proposal {
+        "ineligible"
+    } else if record.lease.is_some()
+        || record.lease_epoch != 0
+        || job.attempts != 0
+        || record.completion.is_some()
+        || record.cancellation.is_some()
+    {
+        "unknown"
+    } else {
+        "requires_launcher_check"
+    };
+    DriverLifecycle {
+        lease_state,
+        lease_expires_at: lease.map(|lease| lease.expires_at),
+        attempts: job.attempts,
+        max_attempts: job.retry.max_attempts,
+        // Claiming a job leaves its recorded failure count unchanged.
+        current_attempt: lease.and_then(|_| job.attempts.checked_add(1)),
+        terminal_reason: terminal_reason(record),
+        startup_recovery,
+    }
+}
+
+fn terminal_reason(record: &StoredJob) -> Option<&'static str> {
+    let disposition = record.disposition();
+    if !disposition.is_final() {
+        return None;
+    }
+    let outcome = record.completion.as_ref().map(|done| &done.outcome);
+    let actor = record
+        .cancellation
+        .as_ref()
+        .map(|cancel| &cancel.cancelled_by);
+    match (outcome, actor) {
+        (Some(JobOutcome::Cancelled { .. }), Some(ApprovalActor::Operator { id }))
+            if id == "work_driver.stop" =>
+        {
+            Some("stopped")
+        }
+        // Keep this exact store marker pinned by the reconciliation test.
+        (Some(JobOutcome::Failed { reason }), None)
+            if record.job.attempts >= record.job.retry.max_attempts
+                && reason == "worker lease expired and retry budget is exhausted" =>
+        {
+            Some("lease_expired_exhausted")
+        }
+        _ => Some(disposition.as_str()),
+    }
 }
 
 fn render_status(
@@ -2177,10 +2397,25 @@ fn render_status(
     input: Option<&WorkDriverRunInput>,
     state: Option<&WorkDriverState>,
 ) -> OpOutput {
-    let mut lines = vec![format!(
-        "WorkDriver job {} — {:?}",
-        record.job.id, record.job.state
-    )];
+    let lifecycle = driver_lifecycle(record, Timestamp::now());
+    let mut lines = vec![
+        format!("WorkDriver job {} — {:?}", record.job.id, record.job.state),
+        format!(
+            "lease {}, recorded failed attempts {}/{}, startup recovery: {}",
+            lifecycle.lease_state,
+            lifecycle.attempts,
+            lifecycle.max_attempts,
+            lifecycle.startup_recovery
+        ),
+    ];
+    if let (Some(attempt), Some(expiry)) = (lifecycle.current_attempt, lifecycle.lease_expires_at) {
+        lines.push(format!(
+            "claimed attempt {attempt}, lease deadline {expiry}"
+        ));
+    }
+    if let Some(reason) = lifecycle.terminal_reason {
+        lines.push(format!("terminal reason: {reason}"));
+    }
     if let Some(input) = input {
         let (target, role, spec) = match input {
             WorkDriverRunInput::Goal(input) => (
@@ -2260,6 +2495,7 @@ fn render_status(
     let mut data = serde_json::json!({
         "job_id": record.job.id.as_str(),
         "job_state": record.job.state,
+        "lifecycle": lifecycle,
         "input": input,
         "iteration": state.map(|state| state.iteration),
         "workers": state.map(|state| &state.workers),
@@ -2887,6 +3123,81 @@ judge_role = "critic"
     }
 
     #[tokio::test]
+    async fn frozen_review_requires_job_owner_and_launch_after_archival() -> TestResult {
+        use harw_plan::{FilePlanStore, PlanAction, PlanId};
+        let fx = fixture(true, GoalStatus::Active)?;
+        let goals = fx
+            .ctx
+            .goal_store()
+            .ok_or(TestError::Missing("goal store"))?;
+        let dir = tempfile::tempdir().map_err(ctx("plan dir"))?;
+        let plans: Arc<dyn PlanStore> =
+            Arc::new(FilePlanStore::new(dir.path()).map_err(ctx("plan store"))?);
+        let id = PlanId::new("frozen-review");
+        for action in [
+            PlanAction::Create {
+                plan_id: id.clone(),
+                goal: "private objective".into(),
+            },
+            PlanAction::AddNode {
+                node: harw_plan::testing::base_node("writer"),
+            },
+            PlanAction::SetStatus {
+                id: TaskId::new("writer"),
+                status: PlanNodeStatus::Ready,
+                reason: None,
+            },
+        ] {
+            plans.apply(action, "test").map_err(ctx("plan"))?;
+        }
+        let context = |owner: &'static str| {
+            let mut services = ServiceMap::new();
+            services.insert(Arc::clone(&fx.jobs));
+            services.insert(Arc::clone(&goals));
+            services.insert(Arc::clone(&plans));
+            services.insert(PlanToolConfig::enabled_defaults());
+            services.insert(Principal::trusted_ingress(
+                PrincipalKind::Human,
+                owner,
+                IngressSurface::Cli,
+                PermissionTier::Operator,
+            ));
+            services.insert(Arc::new(WorkDriverCaller {
+                role: "driver".into(),
+                spec: spec(),
+            }));
+            let sandbox = SandboxSpec::from_resolved(
+                fx.ctx.sandbox().workspace().clone(),
+                PermissionSet::from_policy([Permission::ReadWorkspace, Permission::WriteWorkspace]),
+            );
+            OpContext::new(SessionId::new(), TurnId::new(), sandbox, services)
+        };
+        let owner = context("human:owner");
+        let output = run_model(
+            &WorkDriverEnqueueOperation,
+            &owner,
+            serde_json::json!({
+                "plan_target": {"plan_id": id.as_str(), "plan_revision": 3},
+                "frozen_scope": {"plan_revision": 3, "scope_summary": "writer"}
+            }),
+        )
+        .await
+        .map_err(ctx("enqueue"))?;
+        let work = job_id_of(&output)?;
+        let job = fx.jobs.get(&work).map_err(ctx("job"))?;
+        assert!(!job.input.to_string().contains("private objective"));
+        plans.archive_plan(&id, "test").map_err(ctx("archive"))?;
+        assert!(owned_frozen_plan_for_review(&owner, &work, |_| false).is_none());
+        let other = context("human:other");
+        assert!(owned_frozen_plan_for_review(&other, &work, |_| true).is_none());
+        let graph = owned_frozen_plan_for_review(&owner, &work, |id| id == &work)
+            .ok_or(TestError::Missing("approved graph"))?;
+        assert_eq!(graph.goal_statement, "private objective");
+        assert!(plans.current().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn collection_enqueue_requires_reciprocal_binding_and_captures_contract() -> TestResult {
         use harw_plan::{Criterion, InMemoryPlanStore, PlanAction, PlanId, VerificationStep};
         let plans = Arc::new(InMemoryPlanStore::new());
@@ -3255,6 +3566,117 @@ judge_role = "critic"
     }
 
     #[tokio::test]
+    async fn status_hides_jobs_outside_the_bound_tenant_or_workspace() -> TestResult {
+        let fx = fixture(true, GoalStatus::Active)?;
+        for (tenant, workspace) in [("other", "ws"), ("test-tenant", "elsewhere")] {
+            let id = format!("job-{tenant}-{workspace}");
+            let mut record = foreign_active_job(&id, tenant, GOAL);
+            record.scope = JobScope::new(
+                TenantId::from_str(tenant),
+                WorkspaceId::from_str(workspace),
+                record.scope.submitter().clone(),
+            );
+            fx.jobs.admit(&record).map_err(ctx("admit foreign job"))?;
+            let result = run_model(
+                &WorkDriverStatusOperation,
+                &fx.ctx,
+                serde_json::json!({ "job_id": id }),
+            )
+            .await;
+            assert!(matches!(result, Err(OpError::InvalidArguments(message))
+                if message == format!("unknown work_driver job `{id}`")));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_status_distinguishes_expired_claim_from_terminal_failure() -> TestResult {
+        let fx = fixture(true, GoalStatus::Active)?;
+        let args: WorkDriverEnqueueArgs = serde_json::from_value(serde_json::json!({
+            "plan_target": { "plan_id": "p-review", "plan_revision": 7 },
+            "frozen_scope": { "plan_revision": 7, "scope_summary": "Update docs/guide.md" }
+        }))
+        .map_err(ctx("decode guide example"))?;
+        let target = args.plan_target.ok_or(TestError::Missing("plan_target"))?;
+        let id = plan_proposal_id(fx.ctx.sandbox().workspace(), &target).map_err(ctx("id"))?;
+        let principal = crate::plan::require_principal(&fx.ctx).map_err(ctx("principal"))?;
+        let input = WorkDriverPlanJobInput {
+            schema_version: WORK_DRIVER_INPUT_SCHEMA_VERSION,
+            target,
+            frozen_scope: args
+                .frozen_scope
+                .ok_or(TestError::Missing("frozen_scope"))?,
+            admitted_plan: AdmittedPlanBaseline {
+                schema_version: 1,
+                plan_id: "p-review".to_owned(),
+                plan_revision: 7,
+                snapshot_digest: harw_types::ContentDigest::of(b"test plan"),
+            },
+            orchestrator_role: "driver".to_owned(),
+            requested_by: principal.id().to_owned(),
+            spec: spec(),
+            tenant: None,
+        };
+        let mut record = admission_record(&fx.ctx, principal, &input.spec, &input)
+            .map_err(ctx("plan record"))?;
+        record.job.id = id.clone();
+        fx.jobs.admit(&record).map_err(ctx("admit plan"))?;
+        let query = serde_json::json!({ "job_id": id.as_str() });
+        let ready = run_model(&WorkDriverStatusOperation, &fx.ctx, query.clone())
+            .await
+            .map_err(ctx("ready plan"))?;
+        let data = ready.data.ok_or(TestError::Missing("status"))?;
+        assert_eq!(data["input"]["target"]["plan_revision"], 7);
+        assert_eq!(
+            data["lifecycle"]["startup_recovery"],
+            "requires_launcher_check"
+        );
+        assert!(!data["lifecycle"].to_string().contains("docs/guide.md"));
+
+        let claim = fx
+            .jobs
+            .claim(
+                &id,
+                &harw_session_store::ClaimRequest {
+                    worker_id: "private-holder".to_owned(),
+                    lease_ttl: SignedDuration::from_secs(60),
+                    now: Timestamp::now(),
+                },
+            )
+            .map_err(ctx("claim plan"))?;
+        let running = fx.jobs.get(&id).map_err(ctx("running plan"))?;
+        let expired = driver_lifecycle(&running, claim.lease.expires_at);
+        assert_eq!(expired.lease_state, "expired");
+        assert_eq!(expired.terminal_reason, None);
+        assert_eq!(expired.startup_recovery, "ineligible");
+        assert_eq!(running.job.state, JobState::Running);
+
+        let mut stale = running;
+        stale.lease_epoch += 1;
+        let unknown = driver_lifecycle(&stale, claim.lease.acquired_at);
+        assert_eq!(unknown.lease_state, "unknown");
+        assert_eq!(unknown.lease_expires_at, None);
+        assert_eq!(unknown.current_attempt, None);
+
+        fx.jobs
+            .reconcile_expired(claim.lease.expires_at, 10, None)
+            .map_err(ctx("reconcile plan"))?;
+        let failed = run_model(&WorkDriverStatusOperation, &fx.ctx, query)
+            .await
+            .map_err(ctx("failed plan"))?;
+        let data = failed.data.ok_or(TestError::Missing("status"))?;
+        let lifecycle = &data["lifecycle"];
+        assert_eq!(lifecycle["attempts"], 1);
+        assert_eq!(lifecycle["max_attempts"], 1);
+        assert_eq!(lifecycle["lease_state"], "none");
+        assert_eq!(lifecycle["terminal_reason"], "lease_expired_exhausted");
+        assert_eq!(lifecycle["startup_recovery"], "ineligible");
+        assert!(!failed.text.contains("retry budget"));
+        assert!(!data.to_string().contains("retry budget"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn status_reports_the_state_sidecar_and_stop_cancels() -> TestResult {
         let fx = fixture(true, GoalStatus::Active)?;
         let output = run_model(
@@ -3274,6 +3696,10 @@ judge_role = "critic"
         .await
         .map_err(ctx("status before a round"))?;
         assert!(before.text.contains("no driver round recorded yet"));
+        let data = before.data.ok_or(TestError::Missing("status"))?;
+        assert_eq!(data["input"]["goal_id"], GOAL);
+        assert_eq!(data["lifecycle"]["lease_state"], "none");
+        assert_eq!(data["lifecycle"]["startup_recovery"], "ineligible");
 
         let claim = fx.jobs.claim(
             &work_id,
@@ -3341,6 +3767,24 @@ judge_role = "critic"
         )
         .await
         .map_err(ctx("status after a round"))?;
+        let data = after.data.ok_or(TestError::Missing("status"))?;
+        assert_eq!(data["workers"][0]["worker_id"], "w-1");
+        assert_eq!(data["lifecycle"]["lease_state"], "unexpired");
+        assert_eq!(
+            data["lifecycle"]["lease_expires_at"],
+            serde_json::json!(claim.lease.expires_at)
+        );
+        assert_eq!(data["lifecycle"]["attempts"], 0);
+        assert_eq!(data["lifecycle"]["current_attempt"], 1);
+        assert!(data["lifecycle"]["terminal_reason"].is_null());
+        for private in [claim.token.nonce.as_str(), "sidecar-test"] {
+            assert!(!data.to_string().contains(private));
+            assert!(!after.text.contains(private));
+        }
+        assert_eq!(
+            fx.jobs.get(&work_id).map_err(ctx("read after status"))?,
+            stored
+        );
         for needle in [
             "iteration 2",
             "w-1",
@@ -3362,13 +3806,25 @@ judge_role = "critic"
         let stopped = run_model(
             &WorkDriverStopOperation,
             &fx.ctx,
-            serde_json::json!({ "job_id": work_id.as_str() }),
+            serde_json::json!({ "job_id": work_id.as_str(), "reason": "private stop note" }),
         )
         .await
         .map_err(ctx("stop"))?;
         assert!(stopped.text.contains("Stopped"));
         let record = fx.jobs.get(&work_id).map_err(ctx("get"))?;
         assert_eq!(record.job.state, JobState::Cancelled);
+        let status = run_model(
+            &WorkDriverStatusOperation,
+            &fx.ctx,
+            serde_json::json!({ "job_id": work_id.as_str() }),
+        )
+        .await
+        .map_err(ctx("status after stop"))?;
+        let data = status.data.ok_or(TestError::Missing("status"))?;
+        assert_eq!(data["lifecycle"]["terminal_reason"], "stopped");
+        assert_eq!(data["lifecycle"]["startup_recovery"], "ineligible");
+        assert!(!data.to_string().contains("private stop note"));
+        assert!(!status.text.contains("private stop note"));
 
         // Once stopped, a new run on the same goal may start.
         run_model(

@@ -16,7 +16,7 @@ use crate::parent_progress::ParentProgressReceipt;
 use crate::types::Plan;
 
 /// Hard limit including LF, bounding read and serialization buffers.
-const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -170,7 +170,7 @@ fn validate_bootstrap(payload: &Payload) -> PlanResult<()> {
     validate_create(plan, event, &payload.plan_id, payload.events.len())
 }
 
-fn validate_create(
+pub(crate) fn validate_create(
     plan: &Plan,
     event: &PlanEvent,
     expected_id: &PlanId,
