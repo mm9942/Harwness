@@ -129,6 +129,8 @@ struct Shared {
     #[cfg(feature = "onion")]
     personal_uia_activity: std::sync::OnceLock<Arc<Semaphore>>,
     #[cfg(feature = "onion")]
+    personal_uia_carriers: std::sync::OnceLock<Arc<Semaphore>>,
+    #[cfg(feature = "onion")]
     remote_terminal_windows: std::sync::OnceLock<Arc<Semaphore>>,
 }
 

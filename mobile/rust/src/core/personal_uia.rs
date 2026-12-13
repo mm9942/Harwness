@@ -304,15 +304,59 @@ pub struct MobilePersonalUiaVisit {
     conversation: Arc<Mutex<Option<ConversationLane>>>,
 }
 
+// A cursor or a one-use proof can outlive the operation that obtained it.
+// Drop the transport before making its device slot available again.
+#[cfg(feature = "onion")]
+struct PersonalUiaCarrier<T> {
+    connection: T,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[cfg(feature = "onion")]
+impl<T> PersonalUiaCarrier<T> {
+    async fn open<E>(
+        shared: &Shared,
+        current: impl FnOnce() -> bool,
+        dial: impl Future<Output = Result<T, E>>,
+    ) -> Result<Self, MobileError> {
+        // Match the listener's two Assistant channels per device. The two
+        // operation lanes bound waiters, and run_on owns the original deadline
+        // and cancellation. Do not start a dial before capacity is available.
+        let slots = shared.personal_uia_carriers.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
+        let slot = Arc::clone(slots).acquire_owned().await.map_err(|_| unavailable())?;
+        if !current() {
+            return Err(MobileError::Disconnected);
+        }
+        let connection = dial.await.map_err(|_| unavailable())?;
+        Ok(Self { connection, _slot: slot })
+    }
+}
+
+#[cfg(feature = "onion")]
+impl<T> std::ops::Deref for PersonalUiaCarrier<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.connection
+    }
+}
+
+#[cfg(feature = "onion")]
+impl<T> std::ops::DerefMut for PersonalUiaCarrier<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.connection
+    }
+}
+
 #[cfg(feature = "onion")]
 struct HistoryLane {
-    connection: AssistantHistoryConnection,
+    connection: PersonalUiaCarrier<AssistantHistoryConnection>,
     before: AssistantHistoryCursor,
 }
 
 #[cfg(feature = "onion")]
 struct ConversationLane {
-    connection: AssistantConversationConnection,
+    connection: PersonalUiaCarrier<AssistantConversationConnection>,
     before: Option<AssistantHistoryCursor>,
     newest: bool,
 }
@@ -365,9 +409,9 @@ impl MobileCore {
                     }
                 })?;
             reader.run(move |reader, deadline, cancellation| async move {
-                let connection = reader.shared.dialer.connect_assistant_submit_status(
+                let connection = reader.carrier(reader.shared.dialer.connect_assistant_submit_status(
                     &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                ).await.map_err(|_| unavailable())?;
+                )).await?;
                 if !reader.current() {
                     return Err(MobileError::Disconnected);
                 }
@@ -401,9 +445,9 @@ impl MobileCore {
             }
             let reader = self.personal_uia_reader(expected_profile, receipt.expected.clone())?;
             reader.run(move |reader, deadline, cancellation| async move {
-                let connection = reader.shared.dialer.connect_assistant_submit_status(
+                let connection = reader.carrier(reader.shared.dialer.connect_assistant_submit_status(
                     &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                ).await.map_err(|_| unavailable())?;
+                )).await?;
                 if !reader.current() {
                     return Err(MobileError::Disconnected);
                 }
@@ -580,18 +624,9 @@ impl MobileCore {
         let reader = self.personal_uia_reader(expected_profile, expected)?;
         let (snapshot, recovery_scope) = reader
             .run_on(lane, Duration::from_secs(45), |reader, deadline, cancellation| async move {
-                let connection = reader
-                    .shared
-                    .dialer
-                    .connect_assistant_presentation(
-                        &reader.route,
-                        &reader.profile,
-                        &reader.local,
-                        deadline,
-                        &cancellation,
-                    )
-                    .await
-                    .map_err(|_| unavailable())?;
+                let connection = reader.carrier(reader.shared.dialer.connect_assistant_presentation(
+                    &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
+                )).await?;
                 if !reader.current() {
                     return Err(MobileError::Disconnected);
                 }
@@ -782,9 +817,9 @@ impl MobilePersonalUiaVisit {
                 } else {
                     // Restarting from the newest page invalidates the old cursor.
                     drop(previous);
-                    let connection = reader.shared.dialer.connect_assistant_history(
+                    let connection = reader.carrier(reader.shared.dialer.connect_assistant_history(
                         &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                    ).await.map_err(|_| unavailable())?;
+                    )).await?;
                     (connection, None)
                 };
                 if !reader.current() {
@@ -830,9 +865,9 @@ impl MobilePersonalUiaVisit {
                 } else {
                     // A fresh user read can recover a retired send carrier. It never submits.
                     drop(previous);
-                    let connection = reader.shared.dialer.connect_assistant_conversation(
+                    let connection = reader.carrier(reader.shared.dialer.connect_assistant_conversation(
                         &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                    ).await.map_err(|_| unavailable())?;
+                    )).await?;
                     (connection, None)
                 };
                 if !reader.current() {
@@ -954,6 +989,13 @@ impl PersonalUiaLane {
 
 #[cfg(feature = "onion")]
 impl PersonalUiaReader {
+    async fn carrier<T, E>(
+        &self,
+        dial: impl Future<Output = Result<T, E>>,
+    ) -> Result<PersonalUiaCarrier<T>, MobileError> {
+        PersonalUiaCarrier::open(&self.shared, || self.current(), dial).await
+    }
+
     fn current(&self) -> bool {
         let state = self.shared.state();
         !self.stop.is_cancelled()
@@ -1289,6 +1331,77 @@ mod tests {
         assert!(!activity_status_progresses(&unknown, &completed));
         completed.job_revision += 1;
         assert!(activity_status_progresses(&unknown, &completed));
+        Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    #[tokio::test]
+    async fn retained_conversation_and_activity_delay_receipt_before_dial() -> Result<(), MobileError> {
+        use std::{cell::Cell, task::{Context, Poll, Waker}};
+
+        let shared = Shared::default();
+        let dials = Cell::new(0);
+        let dial = || async {
+            dials.set(dials.get() + 1);
+            Ok::<_, ()>(())
+        };
+        let open = || PersonalUiaCarrier::open(&shared, || true, dial());
+        let conversation = PersonalUiaLane::Conversation.acquire(&shared)?;
+        let retained = open().await?;
+        drop(conversation); // History resolved, but its cursor or proof still owns the transport.
+        let activity = PersonalUiaLane::Activity.acquire(&shared)?;
+        let checking = open().await?;
+        let _receipt = PersonalUiaLane::Conversation.acquire(&shared)?;
+        let mut lookup = Box::pin(open());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(lookup.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(dials.get(), 2);
+
+        drop(checking);
+        drop(activity);
+        let result = lookup.as_mut().poll(&mut cx);
+        assert!(matches!(result, Poll::Ready(Ok(_))));
+        assert_eq!(dials.get(), 3);
+        drop(result);
+        drop(retained);
+        let slots = shared.personal_uia_carriers.get().ok_or_else(unavailable)?;
+        assert_eq!(slots.available_permits(), 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "onion")]
+    #[tokio::test]
+    async fn abandoned_or_stale_assistant_reads_never_dial_or_leak_slots() -> Result<(), MobileError> {
+        use std::{cell::Cell, task::{Context, Poll, Waker}};
+
+        let shared = Shared::default();
+        let open = || PersonalUiaCarrier::open(&shared, || true, std::future::ready(Ok::<_, ()>(())));
+        let one = open().await?;
+        let two = open().await?;
+        let mut cx = Context::from_waker(Waker::noop());
+        let current = Cell::new(true);
+        let dialed = Cell::new(false);
+        let next = || PersonalUiaCarrier::open(&shared, || current.get(), async {
+            dialed.set(true);
+            Ok::<_, ()>(())
+        });
+        let mut abandoned = Box::pin(next());
+        assert!(abandoned.as_mut().poll(&mut cx).is_pending());
+        drop(abandoned);
+        let mut stale = Box::pin(next());
+        assert!(stale.as_mut().poll(&mut cx).is_pending());
+        current.set(false);
+        drop(one);
+        assert!(matches!(stale.as_mut().poll(&mut cx), Poll::Ready(Err(MobileError::Disconnected))));
+        assert!(!dialed.get());
+        drop(two);
+
+        let mut failed = Box::pin(PersonalUiaCarrier::open(&shared, || true, std::future::pending::<Result<(), ()>>()));
+        assert!(failed.as_mut().poll(&mut cx).is_pending());
+        let slots = shared.personal_uia_carriers.get().ok_or_else(unavailable)?;
+        assert_eq!(slots.available_permits(), 1);
+        drop(failed);
+        assert_eq!(slots.available_permits(), 2);
         Ok(())
     }
 

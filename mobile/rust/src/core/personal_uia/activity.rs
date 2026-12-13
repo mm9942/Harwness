@@ -94,16 +94,15 @@ impl ScopedActivity {
         let dialer = &reader.shared.dialer;
         match self {
             Self::IntentCycle { request, last } => {
-                let connection = dialer
-                    .connect_assistant_activity(
+                let connection = reader
+                    .carrier(dialer.connect_assistant_activity(
                         &reader.route,
                         &reader.profile,
                         &reader.local,
                         deadline,
                         cancel,
-                    )
-                    .await
-                    .map_err(|_| unavailable())?;
+                    ))
+                    .await?;
                 check_epoch(reader, connection.coordinator_epoch())?;
                 let reply = connection
                     .job_status(request.clone(), cancel)
@@ -120,16 +119,15 @@ impl ScopedActivity {
                 Ok(status)
             }
             Self::WorkDriver { request, last } => {
-                let connection = dialer
-                    .connect_assistant_work_driver(
+                let connection = reader
+                    .carrier(dialer.connect_assistant_work_driver(
                         &reader.route,
                         &reader.profile,
                         &reader.local,
                         deadline,
                         cancel,
-                    )
-                    .await
-                    .map_err(|_| unavailable())?;
+                    ))
+                    .await?;
                 check_epoch(reader, connection.coordinator_epoch())?;
                 let reply = connection
                     .work_driver_status(request.clone(), cancel)
