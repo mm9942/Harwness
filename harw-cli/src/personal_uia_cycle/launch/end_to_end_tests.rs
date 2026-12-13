@@ -55,6 +55,9 @@ use crate::{
     session_serve::STATE_DIR_NAME,
 };
 
+#[path = "onion_overlap.rs"]
+mod onion_overlap;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const PROCESS_PROFILE: &str = "detached-fixture-profile";
@@ -64,7 +67,7 @@ const README: &str = "# Fixture\n\n## Usage\n\nfixture-file-excerpt-4711\n";
 
 #[test]
 fn detached_personal_cycle_consumes_one_ticket_and_persists_verified_completion() -> TestResult {
-    run_fixture(None)
+    run_fixture(None, false)
 }
 
 #[test]
@@ -72,10 +75,19 @@ fn detached_personal_cycle_consumes_one_ticket_and_persists_verified_completion(
 fn real_detached_cli_survives_submit_process_exit() -> TestResult {
     let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
         .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
-    run_fixture(Some(&PathBuf::from(binary).canonicalize()?))
+    run_fixture(Some(&PathBuf::from(binary).canonicalize()?), false)
 }
 
-fn run_fixture(binary: Option<&Path>) -> TestResult {
+#[test]
+#[ignore = "requires live Tor and HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
+fn real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_restart()
+-> TestResult {
+    let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
+        .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
+    run_fixture(Some(&PathBuf::from(binary).canonicalize()?), true)
+}
+
+fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let profile_name = if binary.is_some() {
@@ -109,6 +121,7 @@ fn run_fixture(binary: Option<&Path>) -> TestResult {
         host_root.clone(),
         profile.clone(),
         first_reply_gate,
+        live_overlap,
     )?;
 
     // Only the reviewed catalog route is configured to answer the cycle.
@@ -138,9 +151,24 @@ fn run_fixture(binary: Option<&Path>) -> TestResult {
     let tenant = TenantId::try_from_str("detached-fixture-tenant")?;
     let registry = enroll_fixture(&remote, &tenant)?;
     let origin = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
-    let record = publish_catalog(&remote, &tenant, &public_key)?;
+    let mut record = publish_catalog(&remote, &tenant, &public_key)?;
     let records = HostRecords::new(&host_root);
-    let epoch = NonZeroU64::new(records.next_epoch()?).ok_or("fixture epoch must be nonzero")?;
+    let mut overlap = if live_overlap {
+        onion_overlap::install_definition(&home, &profile, &state, &mut record)?;
+        Some(authhub.block_on(onion_overlap::LiveHost::start(
+            root.path(),
+            &home,
+            &profile,
+            &remote,
+        ))?)
+    } else {
+        None
+    };
+    let epoch = if overlap.is_some() {
+        records.durable_epoch()?
+    } else {
+        NonZeroU64::new(records.next_epoch()?).ok_or("fixture epoch must be nonzero")?
+    };
     let instance = instance(&record, epoch);
     let grants = PersonalUiaGrantStore::from_directory(
         open_private(&state.join("grants"))?,
@@ -173,8 +201,13 @@ fn run_fixture(binary: Option<&Path>) -> TestResult {
     let document = root.path().join("completed-turn.json");
     fs::write(
         &document,
-        write_completed_turn(&state, &record, instance, &origin)?.encode_document()?,
+        write_completed_turn(&state, &record, instance.clone(), &origin)?.encode_document()?,
     )?;
+    // Warm both real carriers before starting the detached HTTP barrier.
+    let visits = overlap
+        .as_ref()
+        .map(|live| authhub.block_on(live.prepare(&instance, record.config_revision)))
+        .transpose()?;
     let spec = root.path().join("read-only-cycle.json");
     fs::write(
         &spec,
@@ -266,6 +299,31 @@ fn run_fixture(binary: Option<&Path>) -> TestResult {
         let running = jobs.get(&work)?;
         assert_eq!(running.job.state, JobState::Running);
         assert!(running.lease.is_some());
+        if let (Some(visits), Some(live)) = (visits, overlap.as_mut()) {
+            authhub.block_on(visits.exercise(&instance, record.config_revision, &work))?;
+            let held = jobs.get(&work)?;
+            assert_eq!(held.job.state, JobState::Running);
+            assert_eq!(held.lease_epoch, running.lease_epoch);
+            assert!(
+                held.lease
+                    .as_ref()
+                    .zip(running.lease.as_ref())
+                    .is_some_and(|(current, original)| current.nonce == original.nonce)
+            );
+            // The same Onion publication stays reachable. Only its actual
+            // SessionHost is replaced while the original worker waits.
+            authhub.block_on(live.restart())?;
+            assert_eq!(records.durable_epoch()?.get(), epoch.get() + 1);
+            let held = jobs.get(&work)?;
+            assert_eq!(held.job.state, JobState::Running);
+            assert_eq!(held.lease_epoch, running.lease_epoch);
+            assert!(
+                held.lease
+                    .as_ref()
+                    .zip(running.lease.as_ref())
+                    .is_some_and(|(current, original)| current.nonce == original.nonce)
+            );
+        }
         release
             .send(())
             .map_err(|_| "worker's loopback request was dropped")?;
@@ -388,6 +446,17 @@ fn run_fixture(binary: Option<&Path>) -> TestResult {
     assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
     assert_eq!(fs::read_to_string(readme)?, README);
 
+    if let Some(live) = overlap {
+        let fresh = crate::personal_uia_cycle::instance(&record, records.durable_epoch()?);
+        authhub.block_on(live.complete(
+            &fresh,
+            record.config_revision,
+            &work,
+            completed.revision,
+            completed.lease_epoch,
+        ))?;
+    }
+
     seen.extend(requests.try_iter());
     assert_eq!(seen.len(), 3);
     assert!(
@@ -437,41 +506,54 @@ fn serve_script(
     host_root: PathBuf,
     profile: PathBuf,
     first_reply_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    live_overlap: bool,
 ) -> TestResult<(SocketAddr, Receiver<Value>)> {
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address = listener.local_addr()?;
     let (sender, receiver) = mpsc::sync_channel(8);
     runtime.spawn(async move {
-        let request_count = AtomicUsize::new(0);
-        let first_reply_gate = tokio::sync::Mutex::new(first_reply_gate);
+        let script = Arc::new(ModelScript {
+            seen_cycle_requests: sender,
+            request_count: AtomicUsize::new(0),
+            first_reply_gate: tokio::sync::Mutex::new(first_reply_gate),
+            running_work,
+            host_root,
+            profile,
+            live_overlap,
+            foreground_requests: AtomicUsize::new(0),
+        });
         while let Ok((stream, _)) = listener.accept().await {
-            let service = service_fn(|request| {
-                script_reply(
-                    request,
-                    &sender,
-                    &request_count,
-                    &first_reply_gate,
-                    &running_work,
-                    &host_root,
-                    &profile,
-                )
-            });
-            let _ = http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
+            let script = Arc::clone(&script);
+            let connection = async move {
+                let service = service_fn(|request| script_reply(request, &script));
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            };
+            if live_overlap {
+                tokio::spawn(connection);
+            } else {
+                connection.await;
+            }
         }
     });
     Ok((address, receiver))
 }
 
+struct ModelScript {
+    seen_cycle_requests: SyncSender<Value>,
+    request_count: AtomicUsize,
+    first_reply_gate: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    running_work: Arc<OnceLock<WorkId>>,
+    host_root: PathBuf,
+    profile: PathBuf,
+    live_overlap: bool,
+    foreground_requests: AtomicUsize,
+}
+
 async fn script_reply(
     request: Request<Incoming>,
-    sender: &SyncSender<Value>,
-    request_count: &AtomicUsize,
-    first_reply_gate: &tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    running_work: &OnceLock<WorkId>,
-    host_root: &Path,
-    profile: &Path,
+    script: &ModelScript,
 ) -> Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
     if request.method() != Method::POST
         || request.uri().path() != "/v1/chat/completions"
@@ -491,15 +573,37 @@ async fn script_reply(
             .status(StatusCode::BAD_REQUEST)
             .body(Full::new(Bytes::new()))?);
     }
-    sender.try_send(value)?;
-    let proposal = match request_count.fetch_add(1, Ordering::Relaxed) {
+    if script.live_overlap && onion_overlap::is_conversation(&value) {
+        if script.request_count.load(Ordering::Acquire) != 1
+            || script.foreground_requests.fetch_add(1, Ordering::Relaxed) != 0
+        {
+            return Err("foreground request did not overlap exactly one cycle proposal".into());
+        }
+        return model_reply(onion_overlap::REPLY.to_owned());
+    }
+    let request_index = script.request_count.fetch_add(1, Ordering::AcqRel);
+    script.seen_cycle_requests.try_send(value)?;
+    let proposal = match request_index {
         0 => {
-            if let Some(gate) = first_reply_gate.lock().await.take() {
-                tokio::time::timeout(PROCESS_TIMEOUT, gate).await??;
+            if let Some(gate) = script.first_reply_gate.lock().await.take() {
+                let budget = if script.live_overlap {
+                    onion_overlap::BARRIER
+                } else {
+                    PROCESS_TIMEOUT
+                };
+                tokio::time::timeout(budget, gate).await??;
             }
-            let work = running_work.get().ok_or("fixture Work ID missing")?.clone();
-            let profile = profile.to_owned();
-            let host_root = host_root.to_owned();
+            if script.live_overlap && script.foreground_requests.load(Ordering::Acquire) != 1 {
+                return Err("cycle released without one foreground response".into());
+            }
+            let work = script
+                .running_work
+                .get()
+                .ok_or("fixture Work ID missing")?
+                .clone();
+            let profile = script.profile.clone();
+            let host_root = script.host_root.clone();
+            let live_overlap = script.live_overlap;
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -513,9 +617,11 @@ async fn script_reply(
                     {
                         return Err("fixture request had no original live claim".into());
                     }
-                    HostRecords::new(&host_root)
-                        .next_epoch()
-                        .map_err(|error| error.to_string())?;
+                    if !live_overlap {
+                        HostRecords::new(&host_root)
+                            .next_epoch()
+                            .map_err(|error| error.to_string())?;
+                    }
                     Ok(())
                 }),
             )
@@ -523,7 +629,7 @@ async fn script_reply(
             json!({"kind": "advance", "segments": [{"kind": "read", "target": "readme"}]})
         }
         1 => {
-            let work = running_work.get().ok_or("fixture Work ID missing")?;
+            let work = script.running_work.get().ok_or("fixture Work ID missing")?;
             json!({"kind": "verify", "evidence_id": format!("{work}-0:readme")})
         }
         2 => json!({"kind": "complete"}),
@@ -533,9 +639,15 @@ async fn script_reply(
                 .body(Full::new(Bytes::new()))?);
         }
     };
+    model_reply(proposal.to_string())
+}
+
+fn model_reply(
+    text: String,
+) -> Result<Response<Full<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
     let body = json!({
         "id": "cycle-script", "object": "chat.completion", "created": 1, "model": PERSONAL_MODEL,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": proposal.to_string()}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 12, "completion_tokens": 12, "total_tokens": 24},
     });
     Ok(Response::builder()

@@ -1,0 +1,378 @@
+//! Live fixture only: one real Host, one published Client Onion and the
+//! original enrolled device, replaced Host after the foreground receipt.
+
+use std::{num::NonZeroU16, sync::Mutex};
+
+use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
+use harw_node_listener::StreamIntake;
+use harw_node_transport::{
+    LocalNode, ML_DSA_65_SIGNATURE_LEN, NodeIdentity, NodeSigner, NodeVerifier, PinnedPeers,
+    SignFuture, SignerError, TranscriptWrappedSigner, TranscriptWrappedVerifier,
+};
+use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig};
+use harw_protocol::uia::{
+    AssistantHistoryRole, AssistantInstanceRef, AssistantJobState, AssistantJobStatusRequest,
+    AssistantSubmitOutcome,
+};
+use harw_registry_defaults::ConfigAgents;
+use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
+use harw_session_remote::{
+    AssistantActivityConnection, AssistantConversationConnection, ConnectCancellation,
+    ConnectionProfile, OnionConnectBudgets, OnionConnector,
+};
+use harw_types::NodeId;
+
+use super::*;
+use crate::session_serve_remote::{RemoteIngress, RemoteServeConfig, start_remote_ingress};
+
+const TOR_BOOTSTRAP: Duration = Duration::from_secs(240);
+const TOR_STEP: Duration = Duration::from_secs(60);
+pub(super) const BARRIER: Duration = Duration::from_secs(100);
+const FOREGROUND: Duration = Duration::from_secs(40);
+const RESTART: Duration = Duration::from_secs(20);
+const MESSAGE: &str = "Overlap test: please reply with the usual sun canary.";
+pub(super) const REPLY: &str = "The usual sun canary is here.";
+
+pub(super) fn is_conversation(request: &Value) -> bool {
+    request["messages"]
+        .as_array()
+        .and_then(|messages| messages.iter().rfind(|message| message["role"] == "user"))
+        .is_some_and(|message| message["content"].to_string().contains(MESSAGE))
+}
+
+pub(super) fn install_definition(
+    home: &Path,
+    profile: &Path,
+    state: &Path,
+    record: &mut PersonalUiaRecord,
+) -> TestResult {
+    // The real host resolves the profile from its dedicated fixture home.
+    fs::write(home.join("active_profile"), PROCESS_PROFILE)?;
+    if harw_home::active_profile_name(home) != PROCESS_PROFILE {
+        return Err("run the live fixture without an in-process profile override".into());
+    }
+    let source = profile.join("agents/fixture-uia");
+    fs::create_dir_all(&source)?;
+    fs::write(
+        source.join("definition.toml"),
+        format!(
+            "schema = \"harwness.agent/v1\"\nid = {:?}\nversion = \"1.0.0\"\nrole = \"user-interface\"\nspecialization = \"chat\"\nname = \"Overlap Fixture\"\n",
+            record.definition.id,
+        ),
+    )?;
+    let config = harw_config::discover_config(&[home.to_path_buf(), profile.to_path_buf()])?;
+    let definitions = ConfigAgents::from_config(&config)?;
+    let actual = definitions
+        .executable_agents
+        .get(&record.definition.id)
+        .ok_or("missing overlap fixture definition")?;
+    let previous = record.config_revision;
+    record.definition.digest = actual.snapshot_id().to_string().parse()?;
+    record.definition.revision = record
+        .definition
+        .revision
+        .checked_add(1)
+        .ok_or("definition revision overflow")?;
+    record.config_revision = previous.checked_add(1).ok_or("config revision overflow")?;
+    PersonalUiaCatalog::open(&state.join("catalog"))?.compare_and_set(Some(previous), record)?;
+    Ok(())
+}
+
+pub(super) struct LiveHost {
+    connector: OnionConnector,
+    profile: ConnectionProfile,
+    server: OnionServer,
+    ingress: Option<RemoteIngress>,
+    intake: Arc<Mutex<Option<StreamIntake>>>,
+    config: RemoteServeConfig,
+    node: LocalNode,
+    verifier: Arc<dyn NodeVerifier>,
+}
+
+impl LiveHost {
+    pub(super) async fn start(
+        root: &Path,
+        home: &Path,
+        profile: &Path,
+        remote: &Path,
+    ) -> TestResult<Self> {
+        let node = fixture_node(COORDINATOR, 30)?;
+        let phone = fixture_node(ORIGIN, 31)?;
+        let mut pins = PinnedPeers::new();
+        pins.pin_identity(&phone.identity)?;
+        let verifier: Arc<dyn NodeVerifier> = Arc::new(TranscriptWrappedVerifier::new(pins));
+        let mut config = RemoteServeConfig::new(&profile.join(STATE_DIR_NAME), home, profile);
+        let peer_file = fs::read(remote.join(crate::session_listener::PEERS_FILE))?;
+        config.peer_pins_digest = Some(*blake3::hash(&peer_file).as_bytes());
+        let ingress = open_host(&config, &node, &verifier).await?;
+        let intake = Arc::new(Mutex::new(Some(ingress.intake())));
+        let published = Arc::clone(&intake);
+        let server = OnionServer::launch_verified(
+            OnionServerConfig::new(
+                root.join("overlap-server-state"),
+                root.join("overlap-server-cache"),
+            ),
+            |_| {},
+            move |stream| {
+                let current = published.lock().ok().and_then(|intake| intake.clone());
+                async move {
+                    if let Some(intake) = current {
+                        let _ = intake.serve_onion(stream, TOR_STEP).await;
+                    }
+                }
+            },
+        )
+        .await?;
+        if !server.wait_reachable(TOR_BOOTSTRAP).await {
+            server.stop_and_join().await;
+            return Err("overlap fixture Onion never became reachable".into());
+        }
+        let profile = ConnectionProfile::from_json(
+            &json!({
+                "version": 1, "label": "Personal UIA overlap",
+                "server_node_id": node.identity.node_id,
+                "server_public_key_hex": node.identity.public_key.iter()
+                    .map(|byte| format!("{byte:02x}")).collect::<String>(),
+                "onion": server.locator().to_string(),
+            })
+            .to_string(),
+        )?;
+        let mut server_pin = PinnedPeers::new();
+        server_pin.pin_identity(&node.identity)?;
+        let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
+            root.join("overlap-client-state"),
+            root.join("overlap-client-cache"),
+        ))?);
+        let connector = OnionConnector::with_client(
+            phone,
+            Arc::new(TranscriptWrappedVerifier::new(server_pin)),
+            client,
+        )
+        .with_budgets(OnionConnectBudgets {
+            bootstrap: TOR_BOOTSTRAP,
+            dial: TOR_STEP,
+            node_handshake: TOR_STEP,
+        });
+        Ok(Self {
+            connector,
+            profile,
+            server,
+            ingress: Some(ingress),
+            intake,
+            config,
+            node,
+            verifier,
+        })
+    }
+
+    pub(super) async fn prepare(
+        &self,
+        instance: &AssistantInstanceRef,
+        revision: NonZeroU64,
+    ) -> TestResult<LiveVisits> {
+        let cancel = ConnectCancellation::new();
+        let (mut chat, activity) = tokio::try_join!(
+            self.connector
+                .connect_assistant_conversation(&self.profile, &cancel),
+            self.connector
+                .connect_assistant_activity(&self.profile, &cancel),
+        )?;
+        let page = chat
+            .history(instance, revision, None, NonZeroU16::MIN, &cancel)
+            .await?;
+        assert!(page.can_submit);
+        Ok(LiveVisits {
+            chat,
+            activity,
+            cancel,
+        })
+    }
+
+    pub(super) async fn restart(&mut self) -> TestResult {
+        tokio::time::timeout(RESTART, async {
+            self.intake
+                .lock()
+                .map_err(|_| "overlap intake lock")?
+                .take();
+            self.ingress
+                .take()
+                .ok_or("missing initial Host")?
+                .shutdown()
+                .await;
+            let fresh = open_host(&self.config, &self.node, &self.verifier).await?;
+            *self.intake.lock().map_err(|_| "overlap intake lock")? = Some(fresh.intake());
+            self.ingress = Some(fresh);
+            Ok(())
+        })
+        .await?
+    }
+
+    pub(super) async fn complete(
+        mut self,
+        fresh: &AssistantInstanceRef,
+        revision: NonZeroU64,
+        work: &WorkId,
+        expected_revision: u64,
+        attempt: u64,
+    ) -> TestResult {
+        let verify = async {
+            let cancel = ConnectCancellation::new();
+            let activity = self
+                .connector
+                .connect_assistant_activity(&self.profile, &cancel)
+                .await?;
+            let status = activity
+                .job_status(job_request(fresh, revision, work), &cancel)
+                .await?;
+            assert_eq!(status.work_id, *work);
+            assert_eq!(status.state, AssistantJobState::Completed);
+            assert_eq!(status.job_revision, expected_revision);
+            let result = status.result.ok_or("fixture omitted verified result")?;
+            assert_eq!(result.attempt_epoch.get(), attempt);
+            assert_eq!(result.verified_criteria.get(), 1);
+            assert!(result.requires_owner_acceptance);
+            Ok(())
+        }
+        .await;
+        self.server.stop_and_join().await;
+        if let Some(ingress) = self.ingress.take() {
+            ingress.shutdown().await;
+        }
+        verify
+    }
+}
+
+async fn open_host(
+    config: &RemoteServeConfig,
+    node: &LocalNode,
+    verifier: &Arc<dyn NodeVerifier>,
+) -> TestResult<RemoteIngress> {
+    Ok(start_remote_ingress(
+        config,
+        // The ordinary gateway fallback is irrelevant. The persistent
+        // composer mounts the approved catalog route to the loopback model.
+        Arc::new(harw_core::EchoModelProvider::new("unused fixture fallback")),
+        node.clone(),
+        Arc::clone(verifier),
+        None,
+    )
+    .await?)
+}
+
+pub(super) struct LiveVisits {
+    chat: AssistantConversationConnection,
+    activity: AssistantActivityConnection,
+    cancel: ConnectCancellation,
+}
+
+impl LiveVisits {
+    pub(super) async fn exercise(
+        mut self,
+        instance: &AssistantInstanceRef,
+        revision: NonZeroU64,
+        work: &WorkId,
+    ) -> TestResult {
+        tokio::time::timeout(FOREGROUND, async {
+            let status = self
+                .activity
+                .job_status(job_request(instance, revision, work), &self.cancel)
+                .await?;
+            // Reissue the exact proof over the already-open carrier. Time
+            // spent starting the external CLI cannot age out the proof used.
+            let page = self
+                .chat
+                .history(instance, revision, None, NonZeroU16::MIN, &self.cancel)
+                .await?;
+            assert!(page.can_submit);
+            let outcome = self
+                .chat
+                .submit(instance, revision, MESSAGE, &self.cancel)
+                .await?;
+            let AssistantSubmitOutcome::Completed {
+                user_message,
+                assistant_message,
+            } = outcome
+            else {
+                return Err("foreground turn did not commit a completed receipt".into());
+            };
+            assert_eq!(status.work_id, *work);
+            assert_eq!(status.state, AssistantJobState::Running);
+            assert!(status.result.is_none());
+            let page = self
+                .chat
+                .history(
+                    instance,
+                    revision,
+                    None,
+                    NonZeroU16::new(2).ok_or("page size")?,
+                    &self.cancel,
+                )
+                .await?;
+            let messages = page.history.messages;
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|row| row.role == AssistantHistoryRole::User
+                        && row.id == user_message
+                        && row.text == MESSAGE)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|row| row.role == AssistantHistoryRole::Assistant
+                        && row.id == assistant_message
+                        && row.text == REPLY)
+                    .count(),
+                1
+            );
+            Ok(())
+        })
+        .await?
+    }
+}
+
+fn job_request(
+    instance: &AssistantInstanceRef,
+    revision: NonZeroU64,
+    work: &WorkId,
+) -> AssistantJobStatusRequest {
+    AssistantJobStatusRequest {
+        instance: instance.clone(),
+        config_revision: revision,
+        trigger_id: WorkId::from_str(TRIGGER),
+        work_id: work.clone(),
+    }
+}
+
+struct SeedSigner(PqdsaKeyPair);
+
+impl NodeSigner for SeedSigner {
+    fn sign<'a>(&'a self, transcript: &'a [u8]) -> SignFuture<'a> {
+        let mut signature = vec![0u8; ML_DSA_65_SIGNATURE_LEN];
+        let result = self
+            .0
+            .sign(transcript, &mut signature)
+            .map(|len| {
+                signature.truncate(len);
+                signature
+            })
+            .map_err(|_| SignerError::new("fixture signing failed"));
+        Box::pin(std::future::ready(result))
+    }
+}
+
+fn fixture_node(name: &str, seed: u8) -> TestResult<LocalNode> {
+    let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[seed; 32])
+        .map_err(|_| "fixture node seed invalid")?;
+    let identity = NodeIdentity {
+        node_id: NodeId::try_from_str(name)?,
+        public_key: key.public_key().as_ref().to_vec(),
+        key_ref: format!("fixture/{name}"),
+    };
+    Ok(LocalNode::new(
+        identity,
+        Arc::new(TranscriptWrappedSigner::new(SeedSigner(key))),
+    ))
+}
