@@ -399,6 +399,7 @@ pub struct MobileDodSnapshot {
     pub warden: String,
     pub health: String,
     pub health_written_unix: Option<i64>,
+    pub health_schema_version: Option<u32>,
     pub health_stale: Option<bool>,
     pub sensors: Vec<MobileDodSensor>,
     pub sensors_truncated: bool,
@@ -473,6 +474,7 @@ impl From<dod::Snapshot> for MobileDodSnapshot {
             }.into(),
             health: read_state(value.health),
             health_written_unix: value.health_written_unix,
+            health_schema_version: value.health_schema_version,
             health_stale: value.health_stale,
             sensors_truncated: value.sensors_truncated,
             sensors: value.sensors.into_iter().map(|row| MobileDodSensor {
@@ -651,15 +653,18 @@ mod tests {
             "findings_state": "missing", "findings_complete": false, "findings": [],
         });
         let legacy = MobileDodSnapshot::from(serde_json::from_value::<dod::Snapshot>(wire.clone()).unwrap());
+        assert_eq!(legacy.health_schema_version, None);
         assert_eq!(legacy.sensors[0].readings, None);
         assert_eq!(legacy.probes.unwrap().decode_errors, None);
         assert!(legacy.coverage.is_none());
         wire["sensors"][0]["readings_reported"] = true.into();
+        wire["health_schema_version"] = 1.into();
         wire["probes"]["reported"] = serde_json::json!({
             "connected": false, "events": false, "dropped": false,
             "rejected": false, "decode_errors": true,
         });
         let current = MobileDodSnapshot::from(serde_json::from_value::<dod::Snapshot>(wire).unwrap());
+        assert_eq!(current.health_schema_version, Some(1));
         assert_eq!(current.sensors[0].readings, Some(0));
         assert_eq!(current.sensors[0].errors, None);
         assert_eq!(current.probes.unwrap().decode_errors, Some(0));

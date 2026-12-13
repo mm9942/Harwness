@@ -20,6 +20,7 @@ pub mod clock;
 pub mod confidence;
 pub mod digest;
 pub mod dod_audit;
+pub mod dod_health;
 pub mod error;
 pub mod ids;
 pub mod impact;

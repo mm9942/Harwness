@@ -54,6 +54,8 @@ import uniffi.harw_mobile_ffi.MobileDodAnswer
 import uniffi.harw_mobile_ffi.MobileDodAnswerRequest
 import uniffi.harw_mobile_ffi.MobileDodAnswerReceipt
 import uniffi.harw_mobile_ffi.MobileDodDefenseAction
+import uniffi.harw_mobile_ffi.MobileDodDefenseAudit
+import uniffi.harw_mobile_ffi.MobileDodDefenseAuditRow
 import uniffi.harw_mobile_ffi.MobileDodDefenseAuditState
 import uniffi.harw_mobile_ffi.MobileDodDefenseOutcome
 import uniffi.harw_mobile_ffi.MobileDodDisposition
@@ -390,8 +392,10 @@ private fun DodSourceCard(snapshot: MobileDodSnapshot, node: String?) {
         Text("Snapshot · ${dodTime(snapshot.asOfUnix)}", style = MaterialTheme.typography.bodyMedium)
         snapshot.healthWrittenUnix?.let { Text("Sensor health · ${dodTime(it)}", style = MaterialTheme.typography.bodyMedium) }
         snapshot.ownerStatus?.let { Text("Dispatcher · $it", style = MaterialTheme.typography.bodyMedium) }
-        Text("${snapshot.sensors.count { it.state == "bound" }} / ${snapshot.sensors.size} reported sensors bound",
-            style = MaterialTheme.typography.labelLarge)
+        if (snapshot.health == "readable") {
+            Text("${snapshot.sensors.count { it.state == "bound" }} / ${snapshot.sensors.size} reported sensors bound",
+                style = MaterialTheme.typography.labelLarge)
+        }
         snapshot.inbox?.let { Text("Operator questions · ${it.pendingTotal} · queued ${it.queued}", style = MaterialTheme.typography.labelLarge) }
     }
 }
@@ -419,7 +423,17 @@ private fun LazyListScope.overview(snapshot: MobileDodSnapshot) {
             Text("Installation · " + if (snapshot.installed) "detected" else "not detected")
             Text("Warden enablement · ${snapshot.warden}")
             Text("Health export · ${snapshot.health}")
-            Text("Retrying, degraded or unknown · ${snapshot.sensors.count { it.state != "bound" }}")
+            val healthSchema = snapshot.healthSchemaVersion
+            Text(
+                when {
+                    healthSchema == null -> stringResource(R.string.dod_health_schema_unknown)
+                    snapshot.health == "readable" -> stringResource(R.string.dod_health_schema, healthSchema.toString())
+                    else -> stringResource(R.string.dod_health_schema_unsupported, healthSchema.toString())
+                },
+            )
+            if (snapshot.health == "readable") {
+                Text("Retrying, degraded or unknown · ${snapshot.sensors.count { it.state != "bound" }}")
+            }
             Text("Findings export · ${snapshot.findingsState}")
             Text("Recent findings · ${snapshot.findings.size}" + if (snapshot.findingsComplete) "" else " (partial page)")
         }
@@ -555,7 +569,9 @@ private fun LazyListScope.decisions(
             DodTerminalCard(it)
         }
     }
-    item { DodDefenseAuditSummary(snapshot) }
+    val verifiedAudit = verifiedDodDefenseAudit(snapshot.defenseAuditState, snapshot.defenseAudit)
+    item { DodDefenseAuditSummary(snapshot.defenseAuditState, verifiedAudit) }
+    items(verifiedAudit?.rows.orEmpty()) { row -> DodDefenseAuditRow(row) }
     verdicts(snapshot, verdictBefore, onVerdictPage)
 }
 
@@ -712,22 +728,40 @@ private fun DodCard(content: @Composable () -> Unit) {
     }
 }
 
+internal fun verifiedDodDefenseAudit(
+    state: MobileDodDefenseAuditState,
+    audit: MobileDodDefenseAudit?,
+): MobileDodDefenseAudit? = audit.takeIf { state == MobileDodDefenseAuditState.VERIFIED }
+
 @Composable
-private fun DodDefenseAuditSummary(snapshot: MobileDodSnapshot) {
+private fun DodDefenseAuditSummary(state: MobileDodDefenseAuditState, verified: MobileDodDefenseAudit?) {
     DodCard {
         Text(stringResource(R.string.dod_defense_audit), style = MaterialTheme.typography.titleMedium)
-        val state = when (snapshot.defenseAuditState) {
+        val label = when (state) {
             MobileDodDefenseAuditState.MISSING -> R.string.dod_defense_missing
             MobileDodDefenseAuditState.INVALID -> R.string.dod_defense_invalid
             MobileDodDefenseAuditState.STALE -> R.string.dod_defense_stale
             MobileDodDefenseAuditState.VERIFIED -> R.string.dod_defense_verified
         }
-        Text(stringResource(state))
-        snapshot.defenseAudit?.let { audit ->
+        Text(stringResource(label))
+        verified?.let { audit ->
             Text(stringResource(R.string.dod_defense_written, dodTime(audit.writtenUnix)))
             if (audit.truncated) Text(stringResource(R.string.dod_defense_truncated))
             if (audit.rows.isEmpty()) Text(stringResource(R.string.dod_defense_empty))
         }
+    }
+}
+
+@Composable
+private fun DodDefenseAuditRow(row: MobileDodDefenseAuditRow) {
+    DodCard {
+        val action = when (row.action) {
+            MobileDodDefenseAction.FREEZE -> R.string.dod_defense_freeze
+            MobileDodDefenseAction.THAW -> R.string.dod_defense_thaw
+        }
+        Text(stringResource(R.string.dod_defense_action_time, stringResource(action), dodTime(row.issuedUnix)))
+        Text(stringResource(row.outcome.label))
+        Text(stringResource(R.string.dod_defense_record, row.recordDigest), style = MaterialTheme.typography.bodySmall)
     }
 }
 

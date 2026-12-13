@@ -715,6 +715,7 @@ impl HostedDod {
         if let Some(written) = view.health_written_unix {
             lines.push(format!("Health publication {written}"));
         }
+        lines.push(health_schema(view));
         if !view.installed {
             lines.push("DoD producer is not installed.".into());
         }
@@ -826,6 +827,7 @@ impl HostedDod {
                 "unverified source"
             },
         )];
+        lines.push(health_schema(view));
         if view.sensors_truncated {
             lines.push("Some sensor rows were omitted from this snapshot.".into());
         }
@@ -973,6 +975,14 @@ fn health_freshness(view: &DodSnapshot) -> &'static str {
         Some(false) => "current",
         Some(true) => "stale",
         None => "freshness unknown",
+    }
+}
+
+fn health_schema(view: &DodSnapshot) -> String {
+    match view.health_schema_version {
+        Some(version) if view.health == "readable" => format!("Sentinel health schema {version}"),
+        Some(version) => format!("Unsupported Sentinel health schema {version}"),
+        None => "Sentinel health schema unknown".into(),
     }
 }
 

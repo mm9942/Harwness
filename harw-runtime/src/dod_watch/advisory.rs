@@ -103,7 +103,7 @@ impl DodAdvisoryWorker {
 
 fn current_health(health: Option<&HealthReport>, now: OffsetDateTime) -> bool {
     health.is_some_and(|report| {
-        report.schema_version == 1
+        report.schema_version == harw_types::dod_health::SCHEMA_V1
             && !report.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)
     })
 }

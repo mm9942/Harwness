@@ -216,9 +216,10 @@ async fn local_dod_uses_only_the_explicit_kernel_uid_and_separate_answer_opt_in(
                     source: wire::ExportSource::System,
                     installed: true,
                     warden: wire::WardenState::Unknown,
-                    health: wire::ReadState::Missing,
-                    health_written_unix: None,
-                    health_stale: None,
+                    health: wire::ReadState::Readable,
+                    health_schema_version: Some(1),
+                    health_written_unix: Some(1),
+                    health_stale: Some(false),
                     sensors: Vec::new(),
                     sensors_truncated: false,
                     probes: None,
@@ -286,6 +287,11 @@ async fn local_dod_uses_only_the_explicit_kernel_uid_and_separate_answer_opt_in(
         )
         .await?;
         assert_eq!(read.result.is_some(), matches_uid, "{read:?}");
+        if let Some(result) = read.result {
+            let snapshot: Snapshot = serde_json::from_value(result)?;
+            assert_eq!(snapshot.health_schema_version, Some(1));
+            assert_eq!(snapshot.health, wire::ReadState::Readable);
+        }
         let request = AnswerRequest {
             request_id: "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d".into(),
             ticket: wire::QuestionTicket {

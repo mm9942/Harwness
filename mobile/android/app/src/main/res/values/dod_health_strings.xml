@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_health_schema">Sentinel health schema %1$s</string>
+    <string name="dod_health_schema_unknown">Sentinel health schema unknown</string>
+    <string name="dod_health_schema_unsupported">Unsupported Sentinel health schema %1$s</string>
+</resources>

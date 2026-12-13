@@ -785,6 +785,9 @@ fn health_summary_view(snapshot: &DodSnapshot) -> Value {
     };
     if let Some(object) = view.as_object_mut() {
         object.insert("verified".to_owned(), json!(source.is_verified()));
+        if let Some(version) = snapshot.status.health_schema_version() {
+            object.insert("schema_version".to_owned(), json!(version));
+        }
     }
     view
 }
@@ -2412,6 +2415,9 @@ pub fn sensors_view(snapshot: &DodSnapshot) -> Value {
     };
     if let Some(object) = view.as_object_mut() {
         object.insert("path".to_owned(), Value::String(path));
+        if let Some(version) = snapshot.status.health_schema_version() {
+            object.insert("schema_version".to_owned(), json!(version));
+        }
     }
     with_source_fields(view, source)
 }
@@ -3863,6 +3869,7 @@ mod tests {
 
     fn fixture_status(lines: &[FindingLine]) -> DodStatus {
         DodStatus {
+            unsupported_health_schema_version: None,
             install: InstallState::Installed {
                 libexec_dir: PathBuf::from("/usr/local/libexec/harw-dod"),
             },

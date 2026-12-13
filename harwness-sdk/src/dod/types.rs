@@ -147,6 +147,8 @@ pub struct DodSnapshot {
     pub installed: bool,
     /// Health export read state.
     pub health: String,
+    /// Exact Sentinel producer schema, when reported by the host.
+    pub health_schema_version: Option<u32>,
     /// Producer report age classification, if known.
     pub health_stale: Option<bool>,
     /// Last health publication time, if reported.
@@ -238,6 +240,7 @@ impl DodSnapshot {
             health: status(view.health),
             health_stale: view.health_stale,
             health_written_unix: view.health_written_unix,
+            health_schema_version: view.health_schema_version,
             coverage: view.coverage.map(|coverage| DodCoverage {
                 filesystem: status(coverage.filesystem),
                 advisory_db: status(coverage.advisory_db),

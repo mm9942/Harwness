@@ -746,6 +746,15 @@ impl VerifiedFindingsExport {
 
     /// Verified health read used for the owner's recency gate.
     pub fn read_health(&self) -> Result<Option<crate::HealthReport>, DodClientError> {
+        let path = self.path.join(crate::paths::HEALTH_FILE);
+        self.read_health_document()?.into_report(&path)
+    }
+
+    /// Read the health document and preserve an unsupported version after
+    /// confirming that the export directory still names the pinned source.
+    pub fn read_health_document(
+        &self,
+    ) -> Result<crate::health::HealthDocumentRead, DodClientError> {
         self.check_directory()?;
         let path = self.path.join(crate::paths::HEALTH_FILE);
         let report = crate::health::read_health_file(&path, self.open_file(&path)?)?;

@@ -89,11 +89,21 @@ impl DodSystemSource {
         self.export.read_health().map_err(io::Error::other)
     }
 
+    pub(super) fn health_document(
+        &self,
+    ) -> io::Result<harw_dod_client::health::HealthDocumentRead> {
+        self.export.read_health_document().map_err(io::Error::other)
+    }
+
     pub(super) fn health(
         &self,
         now: OffsetDateTime,
     ) -> io::Result<Option<harw_dod_client::HealthReport>> {
-        let report = self.health_report()?;
+        use harw_dod_client::health::HealthDocumentRead;
+        let report = match self.health_document()? {
+            HealthDocumentRead::Supported(report) => Some(report),
+            HealthDocumentRead::Missing | HealthDocumentRead::Unsupported { .. } => None,
+        };
         Ok(report.filter(|report| {
             report.written_at <= now && !report.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)
         }))
@@ -124,6 +134,7 @@ impl DodSystemSource {
             units: Vec::new(),
             warden: WardenState::Unknown,
             health,
+            unsupported_health_schema_version: None,
             health_export,
             findings: summary,
             findings_export: ExportState::Readable,

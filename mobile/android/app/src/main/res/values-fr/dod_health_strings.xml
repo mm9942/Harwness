@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_health_schema">Schéma d’état de Sentinel %1$s</string>
+    <string name="dod_health_schema_unknown">Schéma d’état de Sentinel inconnu</string>
+    <string name="dod_health_schema_unsupported">Schéma d’état de Sentinel %1$s non pris en charge</string>
+</resources>

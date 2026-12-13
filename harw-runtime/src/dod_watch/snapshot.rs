@@ -10,6 +10,7 @@ pub(super) fn snapshot(
 ) -> Result<harw_protocol::dod::Snapshot, harw_protocol::PortError> {
     use harw_dod_client::{DodClientContext, ExportState, SensorHealthState};
     use harw_protocol::dod as wire;
+    use harw_types::dod_health::SCHEMA_V1;
     let now = time::OffsetDateTime::now_utc();
     let ctx = DodClientContext::new(home, now);
     let mut snapshot = harw_ops::dod::read_snapshot(&ctx);
@@ -34,6 +35,7 @@ pub(super) fn snapshot(
             reason: "pinned findings unavailable".into(),
         };
         snapshot.status.health = None;
+        snapshot.status.unsupported_health_schema_version = None;
         snapshot.status.health_export = ExportState::Unreadable {
             reason: "pinned health unavailable".into(),
         };
@@ -50,26 +52,36 @@ pub(super) fn snapshot(
         } else {
             ExportState::Missing
         };
-        match source.health_report() {
-            Ok(health) => {
-                snapshot.status.health_export = if health.is_some() {
-                    ExportState::Readable
-                } else {
-                    ExportState::Missing
-                };
-                snapshot.status.health = health;
+        let (health, unsupported_schema_version, health_export) = match source.health_document() {
+            Ok(HealthDocumentRead::Supported(report)) => {
+                (Some(report), None, ExportState::Readable)
             }
-            Err(_) => {
-                snapshot.status.health_export = ExportState::Unreadable {
+            Ok(HealthDocumentRead::Missing) => (None, None, ExportState::Missing),
+            Ok(HealthDocumentRead::Unsupported { version }) => (
+                None,
+                Some(version.get()),
+                ExportState::Unreadable {
+                    reason: format!("unsupported health schema {version}"),
+                },
+            ),
+            Err(_) => (
+                None,
+                None,
+                ExportState::Unreadable {
                     reason: "verified health unavailable".into(),
-                };
-                snapshot.status.health = None;
-            }
-        }
+                },
+            ),
+        };
+        snapshot.status.health = health;
+        snapshot.status.unsupported_health_schema_version = unsupported_schema_version;
+        snapshot.status.health_export = health_export;
     }
     let status = &snapshot.status;
     // Unknown producer layouts do not establish current sensor evidence or counts.
-    let health = status.health.as_ref().filter(|report| report.schema_version == 1);
+    let health = status
+        .health
+        .as_ref()
+        .filter(|report| report.schema_version == SCHEMA_V1);
     let verified_current_capture = verified
         && !source_unstable
         && snapshot.findings.is_some()
@@ -281,6 +293,7 @@ pub(super) fn snapshot(
         } else {
             state(&status.health_export)
         },
+        health_schema_version: status.health_schema_version(),
         health_written_unix: health.map(|r| r.written_at.unix_timestamp()),
         health_stale: health.map(|r| r.is_stale(now, harw_ops::dod::HEALTH_MAX_AGE)),
         sensors,

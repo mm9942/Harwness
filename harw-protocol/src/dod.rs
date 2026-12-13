@@ -1,5 +1,6 @@
 //! Bounded, transport-neutral mobile security snapshot. No Warden keys,
 //! execution methods, or model authority. The server owns identity/grants.
+use harw_types::dod_health::SCHEMA_V1;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_SENSORS: usize = 64;
@@ -734,6 +735,10 @@ pub struct Snapshot {
     pub installed: bool,
     pub warden: WardenState,
     pub health: ReadState,
+    /// Exact producer schema when the host identified it. Absent on older
+    /// endpoints and when no valid producer header was available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_schema_version: Option<u32>,
     pub health_written_unix: Option<i64>,
     pub health_stale: Option<bool>,
     pub sensors: Vec<SensorRow>,
@@ -861,6 +866,15 @@ impl Snapshot {
     }
 
     fn valid_health(&self) -> bool {
+        let version_matches_state = match self.health_schema_version {
+            None => true,
+            Some(0) => false,
+            Some(SCHEMA_V1) => self.health == ReadState::Readable,
+            Some(_) => matches!(self.health, ReadState::Unreadable | ReadState::Unknown),
+        };
+        if !version_matches_state {
+            return false;
+        }
         let attributes_present = self.health_written_unix.is_some() && self.health_stale.is_some();
         if self.health != ReadState::Readable {
             return self.sensors.is_empty()
@@ -1020,6 +1034,7 @@ mod tests {
             installed: false,
             warden: WardenState::Unknown,
             health: ReadState::Missing,
+            health_schema_version: None,
             health_written_unix: None,
             health_stale: None,
             sensors: Vec::new(),
@@ -1038,6 +1053,55 @@ mod tests {
             feed: None,
             inbox: None,
         }
+    }
+
+    #[test]
+    fn health_schema_is_optional_for_legacy_snapshots() -> Result<(), Box<dyn std::error::Error>> {
+        let mut readable = empty();
+        readable.health = ReadState::Readable;
+        readable.health_written_unix = Some(1);
+        readable.health_stale = Some(false);
+        let legacy = serde_json::to_value(&readable)?;
+        assert!(legacy.get("health_schema_version").is_none());
+        assert_eq!(
+            serde_json::from_value::<Snapshot>(legacy.clone())?,
+            readable
+        );
+        readable.validate()?;
+
+        readable.health_schema_version = Some(SCHEMA_V1);
+        let mut current = serde_json::to_value(&readable)?;
+        assert_eq!(current["health_schema_version"], SCHEMA_V1);
+        readable.validate()?;
+        if let Some(fields) = current.as_object_mut() {
+            fields.remove("health_schema_version");
+        }
+        assert_eq!(current, legacy);
+        Ok(())
+    }
+
+    #[test]
+    fn future_health_schema_does_not_authorize_health_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = empty();
+        snapshot.health_schema_version = Some(2);
+        snapshot.health = ReadState::Unreadable;
+        snapshot.source = ExportSource::System;
+        snapshot.findings_state = ReadState::Readable;
+        snapshot.findings_complete = true;
+        snapshot.verified_empty = true;
+        snapshot.validate()?;
+        let decoded: Snapshot = serde_json::from_value(serde_json::to_value(&snapshot)?)?;
+        assert_eq!(decoded.health_schema_version, Some(2));
+        assert!(decoded.verified_empty);
+        snapshot.health_written_unix = Some(1);
+        snapshot.health_stale = Some(false);
+        assert!(snapshot.validate().is_err());
+        snapshot.health = ReadState::Readable;
+        assert!(snapshot.validate().is_err());
+        snapshot.health_schema_version = Some(0);
+        assert!(snapshot.validate().is_err());
+        Ok(())
     }
 
     #[test]

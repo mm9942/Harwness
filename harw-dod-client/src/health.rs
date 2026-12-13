@@ -9,8 +9,8 @@
 //! ```
 //!
 //! The reader is bounded ([`MAX_HEALTH_BYTES`], at most [`MAX_SENSORS`]
-//! sensors), refuses symlinks, tolerates unknown fields and unknown health
-//! states (additive evolution), and sanitizes every string it keeps.
+//! sensors), refuses symlinks, tolerates additive fields and health states
+//! within schema V1, and sanitizes every string it keeps.
 //!
 //! Since PL-100 WP0.7 the sentinel also reports its Landlock
 //! self-restriction (additive object, schema version unchanged):
@@ -24,9 +24,11 @@
 //! [`LandlockOutcome::Unknown`].
 
 use std::io::Read as _;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
+use harw_types::dod_health::SCHEMA_V1;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -281,6 +283,34 @@ impl HealthReport {
     }
 }
 
+/// Result of inspecting a health document, retaining only the version of an
+/// unsupported document.
+#[derive(Debug)]
+pub enum HealthDocumentRead {
+    /// No health export is present.
+    Missing,
+    /// The supported schema passed bounded decoding and sanitization.
+    Supported(HealthReport),
+    /// Only the version is available from this document.
+    Unsupported {
+        /// Exact positive producer version.
+        version: NonZeroU32,
+    },
+}
+
+impl HealthDocumentRead {
+    pub(crate) fn into_report(self, path: &Path) -> Result<Option<HealthReport>, DodClientError> {
+        match self {
+            Self::Missing => Ok(None),
+            Self::Supported(report) => Ok(Some(report)),
+            Self::Unsupported { version } => Err(DodClientError::Parse {
+                path: path.to_path_buf(),
+                reason: format!("unsupported schema_version {version}"),
+            }),
+        }
+    }
+}
+
 /// Reads the sentinel health report.
 ///
 /// Returns `Ok(None)` when the file does not exist.
@@ -292,15 +322,19 @@ impl HealthReport {
 /// [`DodClientError::Parse`] when the content does not match the schema and
 /// [`DodClientError::Io`] for read failures.
 pub fn read_health(path: &Path) -> Result<Option<HealthReport>, DodClientError> {
+    read_health_document(path)?.into_report(path)
+}
+
+pub(crate) fn read_health_document(path: &Path) -> Result<HealthDocumentRead, DodClientError> {
     read_health_file(path, open_regular_nofollow(path)?)
 }
 
 pub(crate) fn read_health_file(
     path: &Path,
     opened: Option<OpenedFile>,
-) -> Result<Option<HealthReport>, DodClientError> {
+) -> Result<HealthDocumentRead, DodClientError> {
     let Some(OpenedFile { file, size, .. }) = opened else {
-        return Ok(None);
+        return Ok(HealthDocumentRead::Missing);
     };
     let too_large = || DodClientError::TooLarge {
         path: path.to_path_buf(),
@@ -316,18 +350,33 @@ pub(crate) fn read_health_file(
     if bytes.len() as u64 > MAX_HEALTH_BYTES {
         return Err(too_large());
     }
-    let report: HealthReport =
-        serde_json::from_slice(&bytes).map_err(|error| DodClientError::Parse {
-            path: path.to_path_buf(),
-            reason: sanitize(&error.to_string(), MAX_REASON_BYTES, ' '),
-        })?;
-    if report.schema_version == 0 {
+    if bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        != Some(b'{')
+    {
         return Err(DodClientError::Parse {
             path: path.to_path_buf(),
-            reason: "unsupported schema_version 0".to_owned(),
+            reason: "health document must be a JSON object".to_owned(),
         });
     }
-    Ok(Some(report.sanitized()))
+    #[derive(Deserialize)]
+    struct Header {
+        schema_version: NonZeroU32,
+    }
+    let parse_error = |error: serde_json::Error| DodClientError::Parse {
+        path: path.to_path_buf(),
+        reason: sanitize(&error.to_string(), MAX_REASON_BYTES, ' '),
+    };
+    let header: Header = serde_json::from_slice(&bytes).map_err(&parse_error)?;
+    if header.schema_version.get() != SCHEMA_V1 {
+        return Ok(HealthDocumentRead::Unsupported {
+            version: header.schema_version,
+        });
+    }
+    let report: HealthReport = serde_json::from_slice(&bytes).map_err(parse_error)?;
+    Ok(HealthDocumentRead::Supported(report.sanitized()))
 }
 
 #[cfg(test)]
@@ -556,6 +605,40 @@ mod tests {
             read_health(&zero),
             Err(DodClientError::Parse { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_schema_preserves_only_the_header() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("health.json");
+        fs::write(
+            &path,
+            r#"{"schema_version":12,"written_at":{},"sensors":"changed layout"}"#,
+        )?;
+        assert!(matches!(
+            read_health_document(&path)?,
+            HealthDocumentRead::Unsupported { version } if version.get() == 12
+        ));
+        assert!(matches!(
+            read_health(&path),
+            Err(DodClientError::Parse { .. })
+        ));
+
+        for invalid in [
+            r#"{"written_at":"2026-10-28T10:00:00Z"}"#,
+            r#"{"schema_version":0}"#,
+            r#"{"schema_version":"12"}"#,
+            r#"{"schema_version":12,"schema_version":1}"#,
+            r#"{"schema_version":4294967296}"#,
+            "[12]",
+        ] {
+            fs::write(&path, invalid)?;
+            assert!(matches!(
+                read_health_document(&path),
+                Err(DodClientError::Parse { .. })
+            ));
+        }
         Ok(())
     }
 

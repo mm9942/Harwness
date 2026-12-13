@@ -146,7 +146,7 @@ use crate::sandbox::LandlockReport;
 use crate::spool_writer::{SpoolCounters, SpoolFailure, SpoolStats};
 
 /// Schema version of the health document (`schema_version`).
-pub const HEALTH_SCHEMA_VERSION: u32 = 1;
+pub const HEALTH_SCHEMA_VERSION: u32 = harw_types::dod_health::SCHEMA_V1;
 
 /// File name of the default health export next to `--findings-export`.
 pub const DEFAULT_HEALTH_FILE_NAME: &str = "health.json";

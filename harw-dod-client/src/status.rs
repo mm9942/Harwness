@@ -20,7 +20,7 @@ use crate::findings::{
     DEFAULT_FINDINGS_WINDOW, FindingsSummary, MAX_TAIL_BYTES, read_findings_tail,
 };
 use crate::fsio::sanitize;
-use crate::health::{HealthReport, read_health};
+use crate::health::{HealthDocumentRead, HealthReport, read_health_document};
 use crate::paths::{ExportPaths, SYSTEM_EXPORT_DIR, resolve_export_paths_with};
 use crate::units::{UnitState, UnitStatus, unit_states_in};
 
@@ -170,6 +170,9 @@ pub struct DodStatus {
     pub warden: WardenState,
     /// Sentinel health report, if present and readable.
     pub health: Option<HealthReport>,
+    /// Schema of a health export whose report could not be interpreted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_health_schema_version: Option<u32>,
     /// Read state of the health report.
     pub health_export: ExportState,
     /// Findings inside the window.
@@ -181,6 +184,15 @@ pub struct DodStatus {
 }
 
 impl DodStatus {
+    /// Exact producer schema, including an unsupported version if observed.
+    #[must_use]
+    pub fn health_schema_version(&self) -> Option<u32> {
+        self.health
+            .as_ref()
+            .map(|report| report.schema_version)
+            .or(self.unsupported_health_schema_version)
+    }
+
     /// `true` when any part of the suite is installed: a daemon in the
     /// checked libexec directory, a unit file systemd knows for any DoD unit,
     /// or an active DoD unit. The units also recognize installs built with
@@ -248,10 +260,15 @@ pub fn status(ctx: &DodClientContext) -> DodStatus {
             .collect()
     });
     let warden = warden_state(&ctx.warden_flag, &units);
-    let (health, health_export) = match read_health(&export_paths.health) {
-        Ok(Some(report)) => (Some(report), ExportState::Readable),
-        Ok(None) => (None, ExportState::Missing),
-        Err(error) => (None, ExportState::from_error(&error)),
+    let (health, unsupported_health_schema_version, health_export) = match read_health_document(&export_paths.health) {
+        Ok(HealthDocumentRead::Supported(report)) => (Some(report), None, ExportState::Readable),
+        Ok(HealthDocumentRead::Missing) => (None, None, ExportState::Missing),
+        Ok(HealthDocumentRead::Unsupported { version }) => (
+            None,
+            Some(version.get()),
+            ExportState::Unreadable { reason: format!("unsupported health schema {version}") },
+        ),
+        Err(error) => (None, None, ExportState::from_error(&error)),
     };
     let (findings, findings_export) =
         match read_findings_tail(&export_paths.findings, MAX_TAIL_BYTES, ctx.now) {
@@ -284,6 +301,7 @@ pub fn status(ctx: &DodClientContext) -> DodStatus {
         units,
         warden,
         health,
+        unsupported_health_schema_version,
         health_export,
         findings,
         findings_export,
@@ -480,6 +498,7 @@ mod tests {
         );
         assert_eq!(snapshot.warden, WardenState::Disabled);
         assert_eq!(snapshot.health_export, ExportState::Readable);
+        assert_eq!(snapshot.health_schema_version(), Some(1));
         assert_eq!(
             snapshot.health.as_ref().and_then(|h| h.profile.as_deref()),
             Some("harw-jobs")
@@ -493,6 +512,20 @@ mod tests {
         let json = serde_json::to_string(&snapshot)?;
         let again: DodStatus = serde_json::from_str(&json)?;
         assert_eq!(again, snapshot);
+
+        fs::write(
+            export.join("health.json"),
+            r#"{"schema_version":2,"sensors":true}"#,
+        )?;
+        let unsupported = status(&ctx);
+        assert_eq!(unsupported.health_schema_version(), Some(2));
+        assert!(unsupported.health.is_none());
+        assert!(matches!(
+            unsupported.health_export,
+            ExportState::Unreadable { .. }
+        ));
+        assert_eq!(unsupported.findings_export, ExportState::Readable);
+        assert_eq!(unsupported.findings.total(), 2);
 
         // A guard file alone, with systemd out of reach, confirms nothing.
         fs::write(&ctx.warden_flag, "")?;
