@@ -34,10 +34,12 @@ use harw_types::{NodeId, SessionId, TenantId};
 use http::{Request, Response};
 use hyper::body::Incoming;
 use tokio::sync::{Semaphore, watch};
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
 use super::PeerPolicyGate;
+
+mod cadence;
 
 #[cfg(all(target_os = "linux", feature = "onion"))]
 mod observer;
@@ -482,20 +484,6 @@ pub(super) struct ConfiguredOwnerReporter {
     assignments: Vec<ReportAssignment>,
 }
 
-/// One local warning per outage, shared across all configured assignments.
-#[derive(Default)]
-struct ReportHealth {
-    unconfirmed: bool,
-}
-
-impl ReportHealth {
-    fn should_warn(&mut self, all_confirmed: bool) -> bool {
-        let warn = !all_confirmed && !self.unconfirmed;
-        self.unconfirmed = !all_confirmed;
-        warn
-    }
-}
-
 impl ConfiguredOwnerReporter {
     #[cfg(test)]
     pub(super) fn fixture_client(&self) -> &OwnerPlacementLookupClient {
@@ -504,74 +492,42 @@ impl ConfiguredOwnerReporter {
 
     /// The caller starts this only after the selected owner ingress is up.
     /// No Report ever allocates a placement or modifies the selected host.
-    pub(super) async fn run(self, listener: AbortHandle, mut stop: watch::Receiver<bool>) {
-        let mut tick = tokio::time::interval(REPORT_PERIOD);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut health = ReportHealth::default();
-        loop {
-            tokio::select! {
-                biased;
-                _ = stop.wait_for(|stop| *stop) => return,
-                _ = tick.tick() => {}
-            }
-            if listener.is_finished() {
-                return;
-            }
-            let mut work = JoinSet::new();
-            for assignment in self.assignments.iter().cloned() {
-                let client = Arc::clone(&self.client);
-                let gate = Arc::clone(&self.gate);
-                let pin = Arc::clone(&self.pin);
-                let listener = listener.clone();
-                work.spawn(async move {
-                    let fence = assignment.fence.clone();
-                    let check = || async {
-                        let gate = Arc::clone(&gate);
-                        let pin = Arc::clone(&pin);
-                        let entry = assignment.clone();
-                        let listener = listener.clone();
-                        pin_read(move || {
-                            if listener.is_finished() {
-                                return Err(unavailable());
-                            }
-                            gate.current()?;
-                            let epoch = NonZeroU64::new(entry.fence.owner_epoch).ok_or_else(unavailable)?;
-                            pin.validate_publication(&entry.fence.node_id, &entry.fence.host_instance,
-                                epoch, &entry.session, &entry.tenant).map_err(|_| unavailable())
-                        }).await.is_ok()
-                    };
-                    if !check().await {
-                        return false;
-                    }
-                    // A second independent point-in-time check takes
-                    // place after the pin-authenticated dial, before POST.
-                    client
-                        .publish_owner_report_once(&fence, check)
-                        .await
-                        .is_ok()
-                });
-            }
-            let mut all_confirmed = true;
-            while !work.is_empty() {
-                tokio::select! {
-                    biased;
-                    _ = stop.wait_for(|stop| *stop) => return,
-                    result = work.join_next() => {
-                        all_confirmed &= matches!(result, Some(Ok(true)));
-                    }
+    pub(super) async fn run(self, listener: AbortHandle, stop: watch::Receiver<bool>) {
+        let Self { gate, client, pin, assignments } = self;
+        cadence::run(assignments, listener, stop, move |assignment, listener, stop| {
+            let client = Arc::clone(&client);
+            let gate = Arc::clone(&gate);
+            let pin = Arc::clone(&pin);
+            async move {
+                let check = || async {
+                    let gate = Arc::clone(&gate);
+                    let pin = Arc::clone(&pin);
+                    let entry = assignment.clone();
+                    let read_listener = listener.clone();
+                    let read_stop = stop.clone();
+                    let result = pin_read(move || {
+                        if !cadence::active(&read_listener, &read_stop) {
+                            return Err(unavailable());
+                        }
+                        gate.current()?;
+                        let epoch = NonZeroU64::new(entry.fence.owner_epoch).ok_or_else(unavailable)?;
+                        pin.validate_publication(
+                            &entry.fence.node_id,
+                            &entry.fence.host_instance,
+                            epoch,
+                            &entry.session,
+                            &entry.tenant,
+                        ).map_err(|_| unavailable())
+                    }).await;
+                    result.is_ok() && cadence::active(&listener, &stop)
+                };
+                if !check().await {
+                    return false;
                 }
+                // Recheck the live assignment after authenticated dial, before POST.
+                client.publish_owner_report_once(&assignment.fence, check).await.is_ok()
             }
-            if listener.is_finished() || *stop.borrow() || stop.has_changed().is_err() {
-                return;
-            }
-            if health.should_warn(all_confirmed) {
-                tracing::warn!(
-                    target: "harw::owner_status",
-                    parent: None,
-                    "Owner Hub report confirmation unavailable"
-                );
-            }
-        }
+        }).await;
     }
 }
 
@@ -666,16 +622,6 @@ impl DirectOwnerPlacementAuthority for ConfiguredPlacementAuthority {
 mod tests {
     use super::*;
     use crate::test_support::{TestResult, ctx, some_or};
-
-    #[test]
-    fn owner_report_warns_once_until_all_reports_are_confirmed() {
-        let mut health = ReportHealth::default();
-        assert!(!health.should_warn(true));
-        assert!(health.should_warn(false));
-        assert!(!health.should_warn(false));
-        assert!(!health.should_warn(true));
-        assert!(health.should_warn(false));
-    }
 
     #[test]
     fn owner_status_opt_in_refuses_downgrade_when_observer_is_missing_or_invalid() -> TestResult {
