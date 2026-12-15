@@ -815,17 +815,20 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         if provision {
             let old = OwnerStatusDevice::from_enrolled_node(&phone.local)?;
             let io = wait_for_fixture_onion(&onion.phone, &onion.owner_locator).await?;
-            assert!(
-                old.connect_owner_over(
+            // Only a completed legacy Hello without the fenced feature is
+            // evidence here. An unrelated Tor or authentication failure is not.
+            let legacy = old
+                .connect_owner_over(
                     io,
                     &owner.id,
                     &TranscriptWrappedVerifier::new(pinned(&owner.identity)?),
                     ConnectOptions::new("legacy downgrade attempt"),
                     &Default::default(),
                 )
-                .await
-                .is_err(),
-                "managed Owner must refuse the legacy status upgrade"
+                .await;
+            assert!(
+                matches!(legacy, Err(harw_protocol::PortError::Denied(_))),
+                "legacy status must reach the authenticated Owner and fail negotiation"
             );
 
             harw_fsutil::write_atomic(
@@ -848,10 +851,21 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
                 floor.failed_reads.load(Ordering::Acquire) > failures,
                 "the Hub must observe the withdrawn floor during the report"
             );
+            // A failed dial, handshake or reservation cannot demonstrate that
+            // this Hub saw the exact phone after the observer was withdrawn.
+            let before = checks.load(Ordering::Acquire);
+            match read_status().await {
+                Err(RolloverError::ManagedStatus(
+                    harw_session_remote::rollover::ManagedStatusStage::HubExchange,
+                )) => {}
+                Err(error) => {
+                    return Err(format!("withdrawn-floor check missed the Hub ({error})").into());
+                }
+                Ok(_) => return Err("old Hub accepted a replaced observer artifact".into()),
+            }
             assert!(
-                read_status().await
-                    .is_err(),
-                "the old Hub incarnation must reject a replaced observer artifact"
+                checks.load(Ordering::Acquire) > before,
+                "the old Hub must check the exact phone grant on the denied status read"
             );
             assert!(
                 phone_port
