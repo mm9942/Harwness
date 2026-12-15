@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import com.google.gson.JsonObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +26,33 @@ internal fun checkFilePin(candidate: ServerProfile, existing: Collection<ServerP
                 pin.serverPublicKeyHex != candidate.serverPublicKeyHex) fileFailure(CloudFileIssue.IdentityChanged)
         }
     }
+}
+
+// Files consumes a public server pin. Parse the entire input before discarding
+// enrollment and status-only fields, then verify the exact bytes to be stored.
+internal fun publicFilePin(document: String, parse: (String) -> ServerProfile): Pair<ServerProfile, String> {
+    if (document.length > 128 * 1024) fileFailure(CloudFileIssue.InvalidProfile)
+    fun checked(text: String): ServerProfile = try {
+        parse(text)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        fileFailure(CloudFileIssue.InvalidProfile)
+    }
+
+    val expected = checked(document).copy(adminUrl = null, ownerStatusHub = null)
+    val onion = expected.onion ?: fileFailure(CloudFileIssue.OnionRequired)
+    val projected = JsonObject().apply {
+        addProperty("version", expected.version.toLong())
+        addProperty("label", expected.label)
+        if (expected.endpoint.isNotEmpty()) addProperty("endpoint", expected.endpoint)
+        addProperty("server_node_id", expected.serverNodeId)
+        addProperty("server_public_key_hex", expected.serverPublicKeyHex)
+        addProperty("onion", onion)
+    }.toString()
+    val verified = checked(projected)
+    if (verified != expected) fileFailure(CloudFileIssue.IdentityChanged)
+    return verified to projected
 }
 
 /** Only owner-selected public profile documents are durable. Cached entries retain object
@@ -64,15 +92,16 @@ internal class CloudFilePins(private val store: DeviceStore) {
         }
     }
 
-    @Synchronized fun add(owner: String, anchor: ServerProfile, document: String) {
-        if (document.length > 128 * 1024) fileFailure(CloudFileIssue.InvalidProfile)
-        val candidate = try { parseServerProfile(document) } catch (_: Exception) { fileFailure(CloudFileIssue.InvalidProfile) }
+    @Synchronized fun add(owner: String, anchor: ServerProfile, document: String, requireVisit: () -> Unit) {
+        val (candidate, projected) = publicFilePin(document, ::parseServerProfile)
         val pins = all(owner)
         checkFilePin(candidate, pins.values + anchor)
         if (candidate.serverNodeId == anchor.serverNodeId || candidate.serverNodeId in pins) return
         if (pins.size >= 8) fileFailure(CloudFileIssue.TooLarge)
         val db = read()
-        store.writeFilePins(db.put(owner, JSONArray(documents(db, owner) + document)).toString())
+        val updated = db.put(owner, JSONArray(documents(db, owner) + projected)).toString()
+        requireVisit()
+        store.writeFilePins(updated)
         cache[owner] = pins + (candidate.serverNodeId to candidate)
         revision.value += 1
     }
@@ -174,7 +203,10 @@ internal class AndroidCloudFilesSources(
         (listOf(anchor) + pins.all(owner).values.filter { it.serverNodeId != anchor.serverNodeId })
             .map { CloudFileSource(it.serverNodeId, serverProfileLabel(it.label), it !== anchor) }
     }
-    override suspend fun addProfile(document: String) = fileCall { requireVisit(); pins.add(owner, anchor, document) }
+    override suspend fun addProfile(document: String) = fileCall {
+        requireVisit()
+        pins.add(owner, anchor, document, ::requireVisit)
+    }
     override suspend fun forget(sourceId: String) = fileCall {
         requireVisit()
         if (sourceId == anchor.serverNodeId) fileFailure(CloudFileIssue.InvalidProfile)
