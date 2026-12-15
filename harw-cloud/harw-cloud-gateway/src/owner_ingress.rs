@@ -30,6 +30,7 @@ use crate::owner_direct_link::{DirectOwnerStatusPlan, OwnerDirectLinks};
 use crate::owner_directory::valid_id;
 use crate::owner_liveness::{
     ActiveOwnerLifecycle, FRESH_FOR, HubOwnerRoutes, LiveRouteAdmission, OwnerReportError,
+    OwnerReportUpdate,
 };
 #[cfg(feature = "hub-owner-process-proof")]
 use crate::owner_process_proof::{OwnerProcessTrustSet, ProcessChallenge, ProcessProofError};
@@ -465,7 +466,9 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         B::Data: AsRef<[u8]> + Send,
     {
         let bound = self.bind_owner_report(&request)?;
-        self.dispatch_bound_owner_report(request, bound, || true).await
+        self.dispatch_bound_owner_report(request, bound, || true)
+            .await
+            .map(|_| ())
     }
 
     async fn dispatch_bound_owner_report<B>(
@@ -473,7 +476,7 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
         mut request: Request<B>,
         bound: OwnerReportRequest,
         current_transport: impl Fn() -> bool + Send + 'static,
-    ) -> Result<(), HubIngressError>
+    ) -> Result<OwnerReportUpdate, HubIngressError>
     where
         B: BodyExt + Unpin + Send,
         B::Data: AsRef<[u8]> + Send,
@@ -603,8 +606,14 @@ impl<L: ActiveOwnerLifecycle + 'static, A: HubSessionGrants> HubTransportIngress
             };
             self.dispatch_bound_owner_report(request, bound, current_transport).await
         }.await;
-        if result.is_err() {
-            return owner_placement_listener::refusal();
+        match result {
+            Ok(OwnerReportUpdate::BecameCurrent) => tracing::info!(
+                target: "harw::owner_status",
+                parent: None,
+                "Owner Hub accepted a fresh authenticated owner report"
+            ),
+            Ok(OwnerReportUpdate::AlreadyCurrent) => {}
+            Err(_) => return owner_placement_listener::refusal(),
         }
         let mut response = Response::new(harw_node_transport::empty_body());
         *response.status_mut() = StatusCode::NO_CONTENT;

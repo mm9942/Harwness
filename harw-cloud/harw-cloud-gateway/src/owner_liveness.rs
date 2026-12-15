@@ -69,6 +69,13 @@ impl fmt::Display for OwnerReportError {
 
 impl std::error::Error for OwnerReportError {}
 
+/// Local diagnostic outcome only. Neither variant is a routing grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OwnerReportUpdate {
+    BecameCurrent,
+    AlreadyCurrent,
+}
+
 #[derive(Debug)]
 struct Observation {
     fence: OwnerFence,
@@ -194,7 +201,7 @@ impl<L: ActiveOwnerLifecycle> HubOwnerRoutes<L> {
         reported: &OwnerFence,
         current_route: impl FnOnce() -> bool,
         current_transport: impl FnOnce() -> bool,
-    ) -> Result<(), OwnerReportError> {
+    ) -> Result<OwnerReportUpdate, OwnerReportError> {
         activation.check_deadline()?;
         if !Arc::ptr_eq(&activation.authority, &self.authority)
             || activation.node_id != reported.node_id
@@ -255,13 +262,19 @@ impl<L: ActiveOwnerLifecycle> HubOwnerRoutes<L> {
                 && old.active_epoch == active_epoch
                 && old.heard_at > heard_at
             {
-                return Ok(());
+                return Ok(OwnerReportUpdate::AlreadyCurrent);
             }
         } else if live.len() >= MAX_OWNER_OBSERVATIONS {
             return Err(OwnerReportError::Capacity);
         }
-        live.insert(scope, observation);
-        Ok(())
+        // Expired entries were removed above. Classify the transition under
+        // the same lock as insertion, then let the pinned listener report it.
+        let prior = live.insert(scope, observation);
+        if prior.is_some_and(|old| old.active_epoch == active_epoch && &old.fence == reported) {
+            Ok(OwnerReportUpdate::AlreadyCurrent)
+        } else {
+            Ok(OwnerReportUpdate::BecameCurrent)
+        }
     }
 
     /// Resolve one session for a fresh, already authorized caller grant.

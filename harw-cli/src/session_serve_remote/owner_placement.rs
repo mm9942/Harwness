@@ -482,6 +482,20 @@ pub(super) struct ConfiguredOwnerReporter {
     assignments: Vec<ReportAssignment>,
 }
 
+/// One local warning per outage, shared across all configured assignments.
+#[derive(Default)]
+struct ReportHealth {
+    unconfirmed: bool,
+}
+
+impl ReportHealth {
+    fn should_warn(&mut self, all_confirmed: bool) -> bool {
+        let warn = !all_confirmed && !self.unconfirmed;
+        self.unconfirmed = !all_confirmed;
+        warn
+    }
+}
+
 impl ConfiguredOwnerReporter {
     #[cfg(test)]
     pub(super) fn fixture_client(&self) -> &OwnerPlacementLookupClient {
@@ -493,6 +507,7 @@ impl ConfiguredOwnerReporter {
     pub(super) async fn run(self, listener: AbortHandle, mut stop: watch::Receiver<bool>) {
         let mut tick = tokio::time::interval(REPORT_PERIOD);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut health = ReportHealth::default();
         loop {
             tokio::select! {
                 biased;
@@ -525,19 +540,36 @@ impl ConfiguredOwnerReporter {
                                 epoch, &entry.session, &entry.tenant).map_err(|_| unavailable())
                         }).await.is_ok()
                     };
-                    if check().await {
-                        // A second independent point-in-time check takes
-                        // place after the pin-authenticated dial, before POST.
-                        let _ = client.publish_owner_report_once(&fence, check).await;
+                    if !check().await {
+                        return false;
                     }
+                    // A second independent point-in-time check takes
+                    // place after the pin-authenticated dial, before POST.
+                    client
+                        .publish_owner_report_once(&fence, check)
+                        .await
+                        .is_ok()
                 });
             }
+            let mut all_confirmed = true;
             while !work.is_empty() {
                 tokio::select! {
                     biased;
                     _ = stop.wait_for(|stop| *stop) => return,
-                    _ = work.join_next() => {}
+                    result = work.join_next() => {
+                        all_confirmed &= matches!(result, Some(Ok(true)));
+                    }
                 }
+            }
+            if listener.is_finished() || *stop.borrow() || stop.has_changed().is_err() {
+                return;
+            }
+            if health.should_warn(all_confirmed) {
+                tracing::warn!(
+                    target: "harw::owner_status",
+                    parent: None,
+                    "Owner Hub report confirmation unavailable"
+                );
             }
         }
     }
@@ -634,6 +666,16 @@ impl DirectOwnerPlacementAuthority for ConfiguredPlacementAuthority {
 mod tests {
     use super::*;
     use crate::test_support::{TestResult, ctx, some_or};
+
+    #[test]
+    fn owner_report_warns_once_until_all_reports_are_confirmed() {
+        let mut health = ReportHealth::default();
+        assert!(!health.should_warn(true));
+        assert!(health.should_warn(false));
+        assert!(!health.should_warn(false));
+        assert!(!health.should_warn(true));
+        assert!(health.should_warn(false));
+    }
 
     #[test]
     fn owner_status_opt_in_refuses_downgrade_when_observer_is_missing_or_invalid() -> TestResult {

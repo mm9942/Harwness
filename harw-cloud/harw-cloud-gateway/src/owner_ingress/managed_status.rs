@@ -507,6 +507,45 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn owner_report_transition_requires_final_transport_check_and_new_observation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::owner_liveness::OwnerReportUpdate;
+        use std::sync::atomic::AtomicU64;
+
+        let dir = PrivateTestDir::create()?;
+        let directory = OwnerDirectory::provision(&dir.0.join("owners"))?;
+        let fence = directory.assign_initial(InitialOwner {
+            tenant: "tenant",
+            session_id: "session",
+            node_id: "owner",
+            host_instance: "host",
+            owner_epoch: 1,
+        })?;
+        let peer = AuthenticatedPeer {
+            node_id: serde_json::from_value(serde_json::json!(fence.node_id))?,
+            protocol_version: 1,
+        };
+        let epoch = AtomicU64::new(1);
+        let routes = HubOwnerRoutes::new(directory, |_: &str| {
+            NonZeroU64::new(epoch.load(Ordering::Acquire))
+        });
+        let record = |verified: bool| {
+            let now = Instant::now();
+            let activation =
+                routes.bind_owner_report_activation(&peer, now, now + Duration::from_secs(5))?;
+            routes.record_from_owner_transport(activation, &fence, || true, || verified)
+        };
+        assert_eq!(record(false), Err(OwnerReportError::WrongPeer));
+        assert_eq!(record(true), Ok(OwnerReportUpdate::BecameCurrent));
+        assert_eq!(record(true), Ok(OwnerReportUpdate::AlreadyCurrent));
+        epoch.store(2, Ordering::Release);
+        assert_eq!(record(false), Err(OwnerReportError::WrongPeer));
+        assert_eq!(record(true), Ok(OwnerReportUpdate::BecameCurrent));
+        assert_eq!(record(true), Ok(OwnerReportUpdate::AlreadyCurrent));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn withdrawn_observer_blocks_owner_reports_without_disrupting_static_reports()
     -> Result<(), Box<dyn std::error::Error>> {
