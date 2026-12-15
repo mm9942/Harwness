@@ -825,6 +825,7 @@ impl TerminalService {
         let access = TerminalAccess {
             broker: Arc::clone(self),
             identity,
+            detached_current: Arc::clone(&current),
             current,
             release_gate,
         };
@@ -1043,11 +1044,29 @@ impl Drop for TerminalSocketPermit {
 pub struct TerminalAccess {
     broker: Arc<TerminalService>,
     identity: TerminalIdentity,
+    detached_current: Arc<dyn Fn() -> bool + Send + Sync>,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
     release_gate: Option<Arc<OwnerExecutionGate>>,
 }
 
 impl TerminalAccess {
+    /// Bind this access to the exact socket registration. A sender dropped on
+    /// normal disconnect retires the writer. Explicit revocation also follows
+    /// a detached lease, alongside the original identity and route checks.
+    pub fn bind_socket(
+        &mut self,
+        revoked: watch::Receiver<bool>,
+    ) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let authorized = Arc::clone(&self.current);
+        let retained = Arc::clone(&authorized);
+        let decision = revoked.clone();
+        self.detached_current = Arc::new(move || !*decision.borrow() && retained());
+        self.current = Arc::new(move || {
+            !*revoked.borrow() && revoked.has_changed().is_ok() && authorized()
+        });
+        Arc::clone(&self.current)
+    }
+
     pub fn requires_owner(&self) -> bool {
         self.broker.requires_owner()
     }
@@ -1654,6 +1673,7 @@ impl TerminalAttachment {
         self.with_session(|session| {
             if session.snapshot().state == TerminalState::Attached {
                 session.snapshot_mut().state = TerminalState::Detached;
+                session.current = Some(Arc::clone(&self.access.detached_current));
                 let now = Instant::now();
                 session.timers.detached = Some(now);
                 session.timers.activity = now;

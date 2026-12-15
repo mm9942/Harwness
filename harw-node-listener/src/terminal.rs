@@ -142,8 +142,6 @@ impl TerminalRoute {
         };
         let current = Arc::new(move || {
             carrier.current()
-                && !*revoked.borrow()
-                && revoked.has_changed().is_ok()
                 && !access_host.is_draining()
                 && port.identity_is_current()
                 && (!requires_owner || port.identity().principal.tier() == PermissionTier::Owner)
@@ -158,12 +156,15 @@ impl TerminalRoute {
         };
         let service = self.service;
         let (access, slot) = match blocking(move || {
-            let available = current.clone();
-            let access = if let Some(gate) = release_gate {
+            if *revoked.borrow() || revoked.has_changed().is_err() {
+                return Err(Refusal::Denied);
+            }
+            let mut access = if let Some(gate) = release_gate {
                 service.access_with_owner_gate(terminal_identity, current, gate)?
             } else {
                 service.access(terminal_identity, current)?
             };
+            let available = access.bind_socket(revoked);
             let permit = access.reserve_socket()?;
             Ok((access, SocketAdmission { permit, available }))
         })

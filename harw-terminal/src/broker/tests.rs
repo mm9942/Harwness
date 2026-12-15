@@ -280,6 +280,116 @@ fn lifecycle_audit_distinguishes_detach_disconnect_and_revocation() -> Test {
 }
 
 #[test]
+fn detached_socket_cannot_be_claimed_after_writer_retirement() -> Test {
+    let dir = tempfile::tempdir()?;
+    let (mut previous, _) = fixture(dir.path())?;
+    let (registration, closed) = watch::channel(false);
+    let available = previous.bind_socket(closed);
+    let handle = TerminalHandle {
+        id: ID.into(),
+        epoch: 1,
+    };
+    let (writer, _) = previous.attach(&handle, 0)?;
+    drop(registration);
+    assert!(!available());
+    assert!(matches!(writer.detach(), Err(Refusal::Denied)));
+    assert!(matches!(
+        writer.input(&TerminalBlock {
+            offset: 5,
+            bytes: b"k".to_vec()
+        }),
+        Err(Refusal::Denied)
+    ));
+    Ok(())
+}
+
+#[test]
+fn detached_socket_releases_writer_but_keeps_an_authorized_lease() -> Test {
+    for explicit_detach in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (fresh, _) = fixture(dir.path())?;
+        let (lease, _shell, _launcher) = local::Lease::output_fixture()?;
+        {
+            let mut sessions = fresh.broker.sessions.lock().expect("terminal sessions");
+            let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+            session.lease = Some(lease);
+            session.current = Some(Arc::clone(&fresh.current));
+        }
+        let mut previous = fresh.clone();
+        let (registration, closed) = watch::channel(false);
+        let available = previous.bind_socket(closed);
+        let original = TerminalHandle {
+            id: ID.into(),
+            epoch: 1,
+        };
+        let (writer, attached) = previous.attach(&original, 0)?;
+        if explicit_detach {
+            assert_eq!(writer.detach()?.state, TerminalState::Detached);
+        }
+        drop(writer);
+        // The listener removes its live table entry after the socket ends.
+        drop(registration);
+        assert!(!available());
+        assert!(matches!(
+            previous.attach(&attached.handle, 0),
+            Err(Refusal::Denied)
+        ));
+        assert_eq!(
+            fresh.status(&attached.handle)?.state,
+            TerminalState::Detached
+        );
+        let (_writer, resumed) = fresh.attach(&attached.handle, 0)?;
+        assert_eq!(resumed.handle.epoch, attached.handle.epoch + 1);
+        assert_eq!(resumed.input_offset, attached.input_offset);
+    }
+    Ok(())
+}
+
+#[test]
+fn detached_socket_never_preserves_withdrawn_authority() -> Test {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for explicit_revocation in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (fresh, _) = fixture(dir.path())?;
+        let route = Arc::new(AtomicBool::new(true));
+        let current = Arc::clone(&route);
+        let mut previous = fresh.broker.access(
+            fresh.identity.clone(),
+            Arc::new(move || current.load(Ordering::Acquire)),
+        )?;
+        let (lease, _shell, _launcher) = local::Lease::output_fixture()?;
+        {
+            let mut sessions = fresh.broker.sessions.lock().expect("terminal sessions");
+            let session = sessions.get_mut(ID).ok_or(Refusal::NotFound)?;
+            session.lease = Some(lease);
+            session.current = Some(Arc::clone(&previous.current));
+        }
+        let (registration, closed) = watch::channel(false);
+        let available = previous.bind_socket(closed);
+        let original = TerminalHandle {
+            id: ID.into(),
+            epoch: 1,
+        };
+        let (writer, attached) = previous.attach(&original, 0)?;
+        drop(writer);
+        if explicit_revocation {
+            registration.send_replace(true);
+        }
+        drop(registration);
+        if !explicit_revocation {
+            route.store(false, Ordering::Release);
+        }
+        assert!(!available());
+        assert!(matches!(
+            fresh.attach(&attached.handle, 0),
+            Err(Refusal::Denied)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn retired_route_cannot_revoke_a_reattached_terminal() -> Test {
     use std::sync::atomic::{AtomicBool, Ordering};
 
