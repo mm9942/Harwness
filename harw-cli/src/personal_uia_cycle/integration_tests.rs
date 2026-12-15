@@ -230,26 +230,7 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
     harw_home::trust::trust_project(&home, &workspace)?;
     let spec_path = root.path().join("owner-cycle.json");
     let spec_file = spec_path.to_str().ok_or("spec path is not UTF-8")?;
-    let mut spec = json!({
-        "trigger_id": TRIGGER,
-        "workspace": workspace,
-        "due_at": now.checked_sub(SignedDuration::from_secs(60))?,
-        "expires_at": expiry,
-        "token_budget": 2048,
-        "cycle": {
-            "schema_version": 1,
-            "objective": OBJECTIVE,
-            "read_targets": {"readme": "README.md"},
-            "acceptance": {"heading": {"target": "readme", "must_contain": ["## Usage"]}},
-            "limits": {
-                "max_transitions": 8,
-                "max_chain_depth": 0,
-                "max_spawn_depth": 0,
-                "max_parallel_segments": 1,
-                "max_stall_transitions": 2,
-            },
-        },
-    });
+    let mut spec = cycle_spec(&workspace, now, expiry)?;
     fs::write(&spec_path, serde_json::to_vec(&spec)?)?;
     let submit = ["submit", "--source", document, "--spec", spec_file];
     let jobs = Arc::new(JobStore::new(&profile));
@@ -571,6 +552,198 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
             .is_err()
     );
     assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![renewed]);
+    Ok(())
+}
+
+fn cycle_spec(workspace: &Path, now: Timestamp, expiry: Timestamp) -> TestResult<Value> {
+    Ok(json!({
+        "trigger_id": TRIGGER,
+        "workspace": workspace,
+        "due_at": now.checked_sub(SignedDuration::from_secs(60))?,
+        "expires_at": expiry,
+        "token_budget": 2048,
+        "cycle": {
+            "schema_version": 1,
+            "objective": OBJECTIVE,
+            "read_targets": {"readme": "README.md"},
+            "acceptance": {"heading": {"target": "readme", "must_contain": ["## Usage"]}},
+            "limits": {
+                "max_transitions": 8,
+                "max_chain_depth": 0,
+                "max_spawn_depth": 0,
+                "max_parallel_segments": 1,
+                "max_stall_transitions": 2,
+            },
+        },
+    }))
+}
+
+// Reach the real HTTP dispatch admission, then unconditionally stop there.
+// The nested check runs only if the worker's outer check permitted dispatch.
+fn dispatch_allowed(
+    runtime: &tokio::runtime::Runtime,
+    worker: &Arc<execution::Execution>,
+) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use harw_provider_http::ExactRequestAdmission;
+
+    let reached = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&reached);
+    let request = harw_core::ModelRequest::new(
+        harw_extension_api::LoadedInstructions::default(),
+        Vec::new(),
+        harw_core::ConversationHistory::new(),
+        Vec::new(),
+    );
+    let provider = worker.model();
+    let result = runtime.block_on(worker.during(ExactRequestAdmission::with_scope(
+        move || {
+            observed.store(true, Ordering::SeqCst);
+            false
+        },
+        provider.respond(request),
+    )));
+    assert!(matches!(result, Err(ref error) if ExactRequestAdmission::is_denied(error)));
+    reached.load(Ordering::SeqCst)
+}
+
+#[test]
+fn followed_cycle_rechecks_profile_and_signer_before_dispatch_and_publication() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home, profile, remote, authhub, registry, record, ..
+    } = owner_fixture(root.path())?;
+    // One device opts in. A second member of the same owner submits the job.
+    const ALTERNATE_MODEL: &str = "cycle-alternate-same-provider";
+    fs::write(
+        profile.join("models").join(format!("{ALTERNATE_MODEL}.toml")),
+        format!("id = {ALTERNATE_MODEL:?}\nprovider = {DEFAULT_PROVIDER:?}\ncontext_window = 32768\n"),
+    )?;
+    let (_, review) = profile_model::invoke_model(&home, &["--follow-profile"])?;
+    let token = review["confirmation"].as_str().ok_or("profile review")?;
+    profile_model::invoke_model(&home, &["--follow-profile", "--confirm", token])?;
+    let state = remote.join(STORE);
+    let record = PersonalUiaCatalog::open(&state.join("catalog"))?
+        .read(&record.instance)?
+        .ok_or("followed catalog record")?;
+    let policy = record.profile_policy.as_ref().ok_or("missing policy")?;
+    assert_eq!(policy.owner_device.as_str(), ORIGIN);
+    let config_file = profile.join("config.toml");
+    let defaults = fs::read_to_string(&config_file)?;
+    let change_profile = || fs::write(
+        &config_file,
+        format!("{defaults}uia_provider = {DEFAULT_PROVIDER:?}\nuia_model = {ALTERNATE_MODEL:?}\n"),
+    );
+    let restore_profile = || fs::write(&config_file, &defaults);
+    let epoch = NonZeroU64::new(RecordStore::new(&remote.join("host")).next_epoch()?)
+        .ok_or("fixture epoch")?;
+    let sender = registry.owner_provisioning_membership(&DeviceId::try_from_str(OTHER_DEVICE)?)?;
+    let target = authhub.block_on(Target::open(&home, &sender.device, Some(INSTANCE)))?;
+    let now = Timestamp::now();
+    let expiry = now.checked_add(SignedDuration::from_secs(3600))?;
+    target.apply_fixture_grant(
+        expiry,
+        &[
+            AssistantCapability::Discover,
+            AssistantCapability::ReadConversation,
+            AssistantCapability::SendMessage,
+            AssistantCapability::ObserveActivity,
+        ],
+    )?;
+    let turn = write_completed_turn(&state, &record, instance(&record, epoch), &sender)?;
+    let document = root.path().join("turn.json");
+    fs::write(&document, turn.encode_document()?)?;
+    let workspace = root.path().join("project");
+    fs::create_dir(&workspace)?;
+    fs::write(workspace.join("README.md"), "# Fixture\n\n## Usage\n")?;
+    harw_home::trust::trust_project(&home, &workspace)?;
+    let spec = root.path().join("cycle.json");
+    fs::write(&spec, serde_json::to_vec(&cycle_spec(&workspace, now, expiry)?)?)?;
+    let submit = [
+        "submit", "--source", document.to_str().ok_or("fixture source")?,
+        "--spec", spec.to_str().ok_or("fixture spec")?,
+    ];
+    let preview = invoke(&home, OTHER_DEVICE, &submit)?;
+    assert_eq!(preview["model_route"]["model"], DEFAULT_MODEL);
+    let token = preview["confirmation"].as_str().ok_or("cycle review")?;
+    let confirm = [&submit[..], &["--confirm", token]].concat();
+    let jobs = Arc::new(JobStore::new(&profile));
+    change_profile()?;
+    // Even a selection allowed by the same provider pin cannot precede
+    // the gateway's catalog update or replace an existing work approval.
+    let config = harw_config::discover_config(&[home.clone(), profile.clone()])?;
+    let selected = crate::personal_uia_model::followed_selection(&config, policy)?;
+    assert_eq!(selected.route.model.as_str(), ALTERNATE_MODEL);
+    assert!(invoke(&home, OTHER_DEVICE, &submit).is_err());
+    assert!(invoke(&home, OTHER_DEVICE, &confirm).is_err());
+    assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+    restore_profile()?;
+    let provider = profile.join("providers").join(format!("{DEFAULT_PROVIDER}.toml"));
+    let original = fs::read(&provider)?;
+    write_provider(&provider, DEFAULT_PROVIDER, REPLACEMENT_ENDPOINT)?;
+    assert!(invoke(&home, OTHER_DEVICE, &submit).is_err());
+    fs::write(&provider, original)?;
+    let admitted = invoke(&home, OTHER_DEVICE, &confirm)?;
+    let work = WorkId::try_from_str(admitted["activity"]["work_id"].as_str().ok_or("work")?)?;
+    let prepared = execution::Prepared::read(&jobs, &work)?;
+    let ready = jobs.get(&work)?;
+    change_profile()?;
+    let mut ran = false;
+    assert!(matches!(
+        prepared.with_current(&home, &workspace, &jobs, &target, &ready, || {
+            ran = true;
+            Ok(())
+        }),
+        Err(HostError::Revoked)
+    ));
+    assert!(!ran);
+    restore_profile()?;
+    let claim = jobs.claim(
+        &work,
+        &ClaimRequest {
+            worker_id: crate::job_worker::PERSONAL_CYCLE_WORKER_ID.into(),
+            lease_ttl: SignedDuration::from_secs(300),
+            now: Timestamp::now(),
+        },
+    )?;
+    let open = || authhub.block_on(execution::Execution::open(
+        &home, &workspace, Arc::clone(&jobs), &claim,
+    ));
+    let worker = Arc::new(open()?);
+    let success = execution::SuccessGuard::default();
+    assert!(success.bind(&worker));
+    let publishes = || {
+        let mut published = false;
+        success.with_current(&claim.token, Box::new(|_| published = true));
+        published
+    };
+    assert!(dispatch_allowed(&authhub, &worker));
+    assert!(publishes());
+
+    // The old provider and model remain installed. Selection alone changes.
+    change_profile()?;
+    assert!(matches!(open(), Err(HostError::Revoked)));
+    assert!(!dispatch_allowed(&authhub, &worker));
+    assert!(authhub.block_on(worker.verify_after_run()).is_err());
+    assert!(!publishes());
+    restore_profile()?;
+    assert!(dispatch_allowed(&authhub, &worker));
+    assert!(publishes());
+
+    // Revoking only the policy signer must also stop the second device's
+    // worker while its own enrollment, grant, job and catalog remain intact.
+    let membership = remote.join("user-device-membership-v1.json");
+    let mut roster: Value = serde_json::from_slice(&fs::read(&membership)?)?;
+    roster["revision"] = json!(3);
+    let signer = roster["bindings"].as_array_mut().ok_or("roster")?
+        .iter_mut().find(|row| row["device"]["device"] == ORIGIN)
+        .ok_or("policy signer")?;
+    signer["revoked_revision"] = json!(3);
+    fs::write(&membership, serde_json::to_vec(&roster)?)?;
+    target.with_current_catalog(|_, _| target.current_send_grant().map(drop))?;
+    assert!(matches!(open(), Err(HostError::Revoked)));
+    assert!(!dispatch_allowed(&authhub, &worker));
+    assert!(!publishes());
     Ok(())
 }
 
@@ -1239,6 +1412,7 @@ pub(super) fn publish_catalog(
     let node = NodeId::try_from_str(COORDINATOR)?;
     let fingerprint = node_key_fingerprint(key).ok_or("fixture coordinator pin unavailable")?;
     let record = PersonalUiaRecord {
+        profile_policy: None,
         instance: AssistantInstanceKey {
             scope: AssistantScope {
                 issuer: node.clone(),

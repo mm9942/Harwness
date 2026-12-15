@@ -165,6 +165,7 @@ fn create_record(root: &Path) -> TestResult<PersonalUiaRecord> {
             .create(root.join(name))?;
     }
     Ok(PersonalUiaRecord {
+        profile_policy: None,
         instance: AssistantInstanceKey {
             scope: AssistantScope {
                 issuer: NodeId::try_from_str("issuer")?,

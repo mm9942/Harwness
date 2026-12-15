@@ -312,6 +312,7 @@ mod tests {
         let directory = File::open(temp.path())?;
         let node = NodeId::try_from_str("fixture-node")?;
         let record = PersonalUiaRecord {
+            profile_policy: None,
             instance: AssistantInstanceKey {
                 instance_id: AssistantInstanceId::parse("fixture-personal")?,
                 scope: AssistantScope {

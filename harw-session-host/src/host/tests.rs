@@ -2944,6 +2944,7 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
         model: ModelId::try_from_str("approved-model")?,
     };
     let mut record = PersonalUiaRecord {
+        profile_policy: None,
         instance: admitted.instance().key.clone(),
         coordinator_node: admitted.instance().coordinator.node.clone(),
         coordinator_key: admitted.instance().coordinator.key_fingerprint,

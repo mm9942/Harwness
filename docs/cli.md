@@ -211,17 +211,39 @@ same absolute expiry when confirming.
 | `provision-personal --device A --definition ID` | Create a fresh instance and canonical conversation for that membership. Keep the returned `instance_id` for subsequent commands. Skip this step for an existing instance. |
 | `configure-personal-model --device A --instance I --provider-id P --model-id M` | Record the approved route. Start or restart the gateway to mount the instance and route. |
 | `configure-personal-model --device A --instance I --from-profile` | Review a one-time copy of the gateway profile's UIA model. Confirm with the same flag, then start or restart the gateway. |
+| `configure-personal-model --device A --instance I --follow-profile [--allow-profile-provider P]` | Let this instance follow the saved UIA role within the approved provider destinations. Review and confirm on the gateway with the same arguments. |
 | `grant-personal --device A --instance I --expires-at TIME` | Grant discovery to this device until an absolute RFC 3339 timestamp within 24 hours. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
 | `revoke-personal --device A --instance I` | Revoke this device's grant on the selected instance. |
 | `capabilities --device A --instance I --purpose converse` | Read the configured conversation surface. `configured_conversation` reports stored model metadata only. |
 | `export-personal-reference --device A --instance I` | Optionally obtain an exact selector for diagnostics or an SDK client with a current grant. The selector conveys no authority. |
 
-`--from-profile` uses the saved UIA role selection from the gateway profile
+`--from-profile` and `--follow-profile` use the saved UIA role selection from the gateway profile
 (`uia_provider` and `uia_model`). Only when both fields are absent does it
 use `default_provider` and `default_model`. An incomplete or unusable selection
 stops the preview. Check the provider, model and history disclosure before
-confirming. Repeat for each intended instance. Later profile changes require
-a new preview and confirmation. Phone access stays unchanged.
+confirming. Repeat for each intended instance. Phone access stays unchanged.
+
+Use `--from-profile` for a fixed copy. With `--follow-profile`, an authorized
+change to the gateway's UIA role in the app or CLI can select another installed
+model at an approved destination. The current provider is included automatically.
+Repeat `--allow-profile-provider P` for each additional enabled provider, up to
+eight distinct IDs in total. Check each provider's settings against the preview.
+The preview shows IDs and fingerprints without printing endpoints or credentials.
+Changing an endpoint, authentication reference or routing headers requires
+fresh approval. Discovering, reading or messaging a UIA grants no model controls.
+
+Saving the selection sends no history. Later messages can share earlier parts
+of this conversation with **any approved destination**, including replies that
+quote personal facts or results from a withdrawn grant. Persona, recall and
+work budgets still need their own route-specific approvals. Following also
+requires the original device membership to remain current.
+
+To replace the approved set, preview and confirm `--follow-profile` with the
+complete desired list of extra providers. To stop following, confirm
+`--from-profile` or an explicit provider and model. Either change advances
+the instance revision even when the selected model stays the same. Reopen
+the instance before sending again and check the conversation before repeating
+any message with an uncertain delivery status.
 
 Android discovers authorized instances over the pinned Client Onion connection
 without importing a file. See the [two-device walkthrough](planning/pr180-persistent-uia/v0-walkthrough.md#provision-and-grant-access)

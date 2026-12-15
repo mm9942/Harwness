@@ -380,6 +380,7 @@ fn publish_catalog(
     let fingerprint = harw_node_transport::node_key_fingerprint(&gateway.identity.public_key)
         .ok_or("fixture coordinator pin unavailable")?;
     let record = PersonalUiaRecord {
+        profile_policy: None,
         instance: AssistantInstanceKey {
             scope: AssistantScope {
                 issuer: gateway.id.clone(),

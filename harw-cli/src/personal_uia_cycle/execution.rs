@@ -63,8 +63,7 @@ impl Binding {
         workspace_directory: (u64, u64),
     ) -> Result<Self, HostError> {
         let route = record.model_route.clone().ok_or(HostError::Revoked)?;
-        let config = load_config(home, target.profile_name())?;
-        let destination = destination(&config, &route)?;
+        let (_, destination) = approved_config(home, target, &route)?;
         let member = target.member();
         let grant = target.current_send_grant()?;
         Ok(Self {
@@ -88,6 +87,20 @@ impl Binding {
             route,
             destination,
         })
+    }
+
+    /// Reopen the exact reviewed route. Following a profile never changes
+    /// the provider, model or destination of an already approved job.
+    pub(super) fn current_config(
+        &self,
+        home: &Path,
+        target: &Target,
+    ) -> Result<harw_config::ResolvedConfig, HostError> {
+        let (config, destination) = approved_config(home, target, &self.route)?;
+        if destination != self.destination {
+            return Err(HostError::Revoked);
+        }
+        Ok(config)
     }
 
     pub(super) fn source(&self) -> Result<ContentDigest, HostError> {
@@ -271,8 +284,6 @@ impl Prepared {
             || member.node != binding.member_node
             || member.key_fingerprint != binding.member_pin
             || member.issued_revision != binding.member_revision
-            || destination(&load_config(home, target.profile_name())?, &binding.route)?
-                != binding.destination
         {
             return Err(HostError::Revoked);
         }
@@ -297,8 +308,13 @@ impl Prepared {
                 )
                 .map_err(as_host_error)?
                 .is_none()
-            || Timestamp::now() >= binding.grant_expiry
         {
+            return Err(HostError::Revoked);
+        }
+        // Shared by launch, per-request HTTP admission, response release,
+        // driver transactions and success publication. No job lock is held.
+        binding.current_config(home, target)?;
+        if Timestamp::now() >= binding.grant_expiry {
             return Err(HostError::Revoked);
         }
         Ok(())
@@ -368,10 +384,7 @@ impl Execution {
         prepared.with_current(home, cwd, &jobs, &target, &job, || {
             WorkLease::acquire(&jobs, &claim.token, binding.grant_expiry).map(drop)
         })?;
-        let config = load_config(home, target.profile_name())?;
-        if binding.destination != destination(&config, &binding.route)? {
-            return Err(HostError::Revoked);
-        }
+        let config = binding.current_config(home, &target)?;
         let secrets = crate::secret_store::open_personal_uia_secret_resolver(
             home,
             &config,
@@ -611,11 +624,41 @@ fn same_coordinator(
         && digest(record)? == binding.catalog_record)
 }
 
-fn load_config(home: &Path, profile_name: &str) -> Result<harw_config::ResolvedConfig, HostError> {
+fn approved_config(
+    home: &Path,
+    target: &Target,
+    route: &PersonalUiaModelRoute,
+) -> Result<(harw_config::ResolvedConfig, ContentDigest), HostError> {
+    let record = target.record();
+    if record.model_route.as_ref() != Some(route) {
+        return Err(HostError::Revoked);
+    }
+    let profile_name = target.profile_name();
     let profile = harw_home::profile_dir(home, profile_name).map_err(as_host_error)?;
+    if let Some(policy) = &record.profile_policy {
+        // The policy signer may differ from the sender of this job. The
+        // membership check is read-only under the existing roster guard.
+        if harw_home::active_profile_name(home) != profile_name
+            || !crate::personal_uia_model::authorizes_follow(target.remote_dir(), record)
+        {
+            return Err(HostError::Revoked);
+        }
+        // Use the gateway's exact layers. A project overlay must never select
+        // the followed model, even if the profile directory is in a project.
+        let config = harw_config::discover_config(&[home.to_path_buf(), profile])
+            .map_err(|_| HostError::Revoked)?;
+        let current = crate::personal_uia_model::followed_selection(&config, policy)
+            .map_err(|_| HostError::Revoked)?;
+        if &current.route != route {
+            return Err(HostError::Revoked);
+        }
+        return Ok((config, current.destination));
+    }
     let layers = harw_home::paths::config_layers_report_at_profile(home, profile_name, &profile)
         .map_err(as_host_error)?;
-    harw_config::discover_config(&layers.layers).map_err(as_host_error)
+    let config = harw_config::discover_config(&layers.layers).map_err(as_host_error)?;
+    let destination = destination(&config, route)?;
+    Ok((config, destination))
 }
 
 pub(crate) fn destination(
@@ -670,6 +713,7 @@ mod tests {
     fn fixture() -> TestResult<(PersonalUiaRecord, Binding, TriggerSchedule)> {
         let owner = NodeId::try_from_str("local-origin")?;
         let record = PersonalUiaRecord {
+            profile_policy: None,
             instance: AssistantInstanceKey {
                 scope: AssistantScope {
                     issuer: owner.clone(),

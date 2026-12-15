@@ -245,6 +245,7 @@ async fn prepare(
         member,
         display_name,
         record: PersonalUiaRecord {
+            profile_policy: None,
             instance,
             coordinator_node: node,
             coordinator_key: fingerprint,
@@ -579,6 +580,7 @@ mod tests {
                 issued_revision: 1,
             },
             record: PersonalUiaRecord {
+                profile_policy: None,
                 instance: AssistantInstanceKey {
                     instance_id: ids.instance,
                     scope: AssistantScope {

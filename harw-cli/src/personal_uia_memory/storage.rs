@@ -849,6 +849,7 @@ mod tests {
             issued_revision: 3,
         };
         let record = PersonalUiaRecord {
+            profile_policy: None,
             instance: AssistantInstanceKey {
                 scope: AssistantScope {
                     issuer: coordinator.clone(),

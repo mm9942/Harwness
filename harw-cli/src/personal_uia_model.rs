@@ -1,16 +1,18 @@
 //! Explicit owner selection of the model route stored by one Personal UIA.
 
-use std::{num::NonZeroU64, path::Path};
+use std::{collections::BTreeMap, num::NonZeroU64, path::Path};
 
 use harw_config::ResolvedConfig;
+use harw_provider_http::ExactRequestAdmission;
 use harw_session_host::{
     HostError,
-    uia_catalog::{PersonalUiaModelRoute, PersonalUiaRecord},
+    uia_catalog::{PersonalUiaModelRoute, PersonalUiaProfilePolicy, PersonalUiaRecord},
 };
 use harw_types::{ContentDigest, DeviceId, ModelId, ProviderId};
 use serde::Serialize;
 
 use crate::{
+    admin::membership::Registry,
     cli::GlobalArgs,
     output::Printer,
     personal_uia_grant::Target,
@@ -24,15 +26,31 @@ const HISTORY_NOTICE: &str = concat!(
     "auch nach Widerruf der Freigabe. Für /recall auf der neuen Modellroute ist eine neue ",
     "Freigabe erforderlich.",
 );
+const FOLLOW_HISTORY_NOTICE: &str = concat!(
+    "Diese Instanz folgt künftig der gespeicherten UIA-Modellwahl. Fehlt die UIA-Auswahl ",
+    "vollständig, gilt der Profilstandard. Damit erlaubst du auch spätere Modellwechsel ",
+    "bei den hier bestätigten Anbieterzielen. Das Speichern überträgt keinen Gesprächsverlauf. ",
+    "Bei späteren Nachrichten kann jedes dieser Ziele frühere Gesprächsteile erhalten, ",
+    "auch Antworten mit persönlichen Fakten oder Ergebnissen aus inzwischen widerrufenen ",
+    "Freigaben. Prüfe deshalb jedes Ziel. Für Persona, /recall und Arbeitsbudgets gelten ",
+    "weiterhin eigene, an die jeweilige Route gebundene Freigaben.",
+);
+const MAX_PROFILE_DESTINATIONS: usize = 8;
 
 #[derive(Debug, clap::Args)]
 pub struct RouteArgs {
     /// Übernimmt die UIA-Modellwahl des Gateway-Profils einmalig.
-    #[arg(long, conflicts_with_all = ["provider_id", "model_id"])]
+    #[arg(long, conflicts_with_all = ["follow_profile", "provider_id", "model_id"])]
     from_profile: bool,
-    #[arg(long, required_unless_present = "from_profile")]
+    /// Folgt der gespeicherten UIA-Modellwahl für diese Instanz an bestätigten Zielen.
+    #[arg(long, conflicts_with_all = ["provider_id", "model_id"])]
+    follow_profile: bool,
+    /// Bestätigt ein weiteres Anbieterziel für die Profilbindung, insgesamt bis zu acht.
+    #[arg(long, requires = "follow_profile", value_name = "ID")]
+    allow_profile_provider: Vec<String>,
+    #[arg(long, required_unless_present_any = ["from_profile", "follow_profile"])]
     provider_id: Option<String>,
-    #[arg(long, required_unless_present = "from_profile")]
+    #[arg(long, required_unless_present_any = ["from_profile", "follow_profile"])]
     model_id: Option<String>,
 }
 
@@ -91,7 +109,98 @@ pub(crate) fn resolve_profile_model(
     })
 }
 
-fn load_snapshot(home: &Path, target: &Target) -> Result<ProfileModelSnapshot, String> {
+/// Bind the exact provider configuration independently of the selected model.
+/// Hash references as configured, without opening a credential or a connection.
+pub(crate) fn profile_destination(
+    config: &ResolvedConfig,
+    provider_id: &str,
+) -> Result<ContentDigest, String> {
+    if provider_id.is_empty()
+        || provider_id.len() > 256
+        || provider_id.trim() != provider_id
+        || provider_id.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err("Ungültige Provider-ID für die Profilbindung.".into());
+    }
+    let provider = config
+        .providers
+        .get(provider_id)
+        .filter(|provider| {
+            provider.name == provider_id
+                && provider.enabled
+                && !provider.api.trim().is_empty()
+                && provider.api != harw_provider_http::CHATGPT_PLAN_API
+                && (provider.api != "anthropic-messages" || provider.auth.is_some())
+                && provider.validate().is_ok()
+        })
+        .ok_or("Das Anbieterziel ist für die Profilbindung nicht verfügbar.")?;
+    let endpoint = ExactRequestAdmission::effective_endpoint(provider)
+        .map_err(|_| "Das Anbieterziel ist für die Profilbindung ungeeignet.")?;
+    let headers: BTreeMap<_, _> = provider.headers.iter().collect();
+    let bytes = serde_json::to_vec(&(
+        "harw.personal-uia.profile-destination/v1",
+        provider_id,
+        &provider.api,
+        endpoint,
+        &provider.auth,
+        &provider.auth_header,
+        provider
+            .api_key
+            .as_ref()
+            .map(|key| ContentDigest::of(key.as_bytes())),
+        headers,
+        &provider.origin_allowlist,
+        provider.gateway_identity_headers,
+    ))
+    .map_err(|_| "Das Anbieterziel konnte nicht geprüft werden.")?;
+    Ok(ContentDigest::of(&bytes))
+}
+
+/// Check the live role and its specific destination. No fallback to a former route.
+pub(crate) fn followed_selection(
+    config: &ResolvedConfig,
+    policy: &PersonalUiaProfilePolicy,
+) -> Result<ProfileModelSnapshot, String> {
+    let selected = resolve_profile_model(config)?;
+    let provider = selected.route.provider.as_str();
+    if policy.destinations.len() > MAX_PROFILE_DESTINATIONS
+        || policy.destinations.get(provider) != Some(&profile_destination(config, provider)?)
+    {
+        return Err("Für dieses Anbieterziel fehlt die Bestätigung der Profilbindung.".into());
+    }
+    Ok(selected)
+}
+
+/// Additional owner check for a followed route. The caller still checks its
+/// own live admission, exact catalog record and current provider destination.
+pub(crate) fn authorizes_follow(remote_dir: &Path, record: &PersonalUiaRecord) -> bool {
+    let Some(policy) = &record.profile_policy else {
+        return true;
+    };
+    let scope = &record.instance.scope;
+    Registry::open(remote_dir.to_path_buf())
+        .and_then(|registry| registry.owner_provisioning_membership(&policy.owner_device))
+        .is_ok_and(|member| {
+            member.device == policy.owner_device
+                && member.issued_revision == policy.membership_revision
+                && member.user_id == scope.user_id
+                && member.tenant == scope.tenant
+        })
+}
+
+#[derive(Eq, PartialEq)]
+struct ProfileReview {
+    snapshot: ProfileModelSnapshot,
+    policy: Option<PersonalUiaProfilePolicy>,
+}
+
+fn load_review(
+    home: &Path,
+    target: &Target,
+    selection: &RouteArgs,
+) -> Result<ProfileReview, String> {
     if harw_home::active_profile_name(home) != target.profile_name() {
         return Err(INVALID_CONFIRMATION.into());
     }
@@ -99,7 +208,27 @@ fn load_snapshot(home: &Path, target: &Target) -> Result<ProfileModelSnapshot, S
         .map_err(|_| "Aktives Profil nicht verfügbar.")?;
     let config = harw_config::discover_config(&[home.to_path_buf(), profile])
         .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
-    resolve_profile_model(&config)
+    let snapshot = resolve_profile_model(&config)?;
+    let policy = if selection.follow_profile {
+        let mut destinations = BTreeMap::new();
+        let selected = snapshot.route.provider.as_str();
+        for id in std::iter::once(selected)
+            .chain(selection.allow_profile_provider.iter().map(String::as_str))
+        {
+            destinations.insert(id.to_owned(), profile_destination(&config, id)?);
+            if destinations.len() > MAX_PROFILE_DESTINATIONS {
+                return Err("Die Profilbindung erlaubt höchstens acht Anbieterziele.".into());
+            }
+        }
+        Some(PersonalUiaProfilePolicy {
+            owner_device: target.member().device.clone(),
+            membership_revision: target.member().issued_revision,
+            destinations,
+        })
+    } else {
+        None
+    };
+    Ok(ProfileReview { snapshot, policy })
 }
 
 /// Preview or persist the exact model metadata for the provisioned UIA.
@@ -121,14 +250,22 @@ pub(crate) fn configure(
     selection: &RouteArgs,
     confirm: Option<&str>,
 ) -> Result<(String, serde_json::Value), String> {
+    if !selection.follow_profile && !selection.allow_profile_provider.is_empty() {
+        return Err("--allow-profile-provider setzt --follow-profile voraus.".into());
+    }
     let explicit = match (
         selection.from_profile,
+        selection.follow_profile,
         selection.provider_id.as_deref(),
         selection.model_id.as_deref(),
     ) {
-        (true, None, None) => None,
-        (false, Some(provider), Some(model)) => Some(model_route(provider, model)?),
-        _ => return Err("Wähle --from-profile oder --provider-id und --model-id.".into()),
+        (true, false, None, None) | (false, true, None, None) => None,
+        (false, false, Some(provider), Some(model)) => Some(model_route(provider, model)?),
+        _ => {
+            return Err(
+                "Wähle --from-profile, --follow-profile oder --provider-id mit --model-id.".into(),
+            );
+        }
     };
     if confirm.is_some_and(|token| {
         token.len() != 64
@@ -146,23 +283,29 @@ pub(crate) fn configure(
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
     let target = runtime.block_on(Target::open(&home, &device, instance))?;
-    let snapshot = selection
-        .from_profile
-        .then(|| load_snapshot(&home, &target))
+    let review = (selection.from_profile || selection.follow_profile)
+        .then(|| load_review(&home, &target, selection))
         .transpose()?;
+    let snapshot = review.as_ref().map(|review| &review.snapshot);
+    let policy = review.as_ref().and_then(|review| review.policy.as_ref());
     let desired = explicit
-        .or_else(|| snapshot.as_ref().map(|selected| selected.route.clone()))
+        .as_ref()
+        .or_else(|| snapshot.map(|selected| &selected.route))
         .ok_or(INVALID_CONFIRMATION)?;
     let current = target.record();
-    let next = next_record(current, &desired).map_err(|error| error.to_string())?;
-    let history_notice = next.is_some().then_some(HISTORY_NOTICE);
-    let token = confirmation(&target, &desired, history_notice, snapshot.as_ref())?;
+    let next = next_record(current, desired, policy).map_err(|error| error.to_string())?;
+    let history_notice = if policy.is_some() {
+        Some(FOLLOW_HISTORY_NOTICE)
+    } else {
+        next.is_some().then_some(HISTORY_NOTICE)
+    };
+    let token = confirmation(&target, desired, history_notice, snapshot, policy)?;
     let state = match confirm {
         Some(confirmed) if confirmed == token.as_str() => {
             target
                 .with_current_catalog(|catalog, exact| {
-                    if let Some(reviewed) = &snapshot
-                        && load_snapshot(&home, &target).as_ref().ok() != Some(reviewed)
+                    if let Some(reviewed) = &review
+                        && load_review(&home, &target, selection).as_ref().ok() != Some(reviewed)
                     {
                         return Err(HostError::Busy(INVALID_CONFIRMATION.into()));
                     }
@@ -196,8 +339,10 @@ pub(crate) fn configure(
             .as_ref()
             .map_or(current.config_revision, |record| record.config_revision),
         previous_route: current.model_route.as_ref(),
-        selected_route: &desired,
-        profile_snapshot: snapshot.as_ref().map(|reviewed| reviewed.source),
+        selected_route: desired,
+        profile_snapshot: snapshot.map(|reviewed| reviewed.source),
+        previous_profile_policy: current.profile_policy.as_ref(),
+        selected_profile_policy: policy,
         runtime_verified: false,
         history_notice,
         confirmation: confirm.is_none().then_some(token.as_str()),
@@ -221,8 +366,9 @@ fn model_route(provider: &str, model: &str) -> Result<PersonalUiaModelRoute, Str
 fn next_record(
     record: &PersonalUiaRecord,
     route: &PersonalUiaModelRoute,
+    policy: Option<&PersonalUiaProfilePolicy>,
 ) -> Result<Option<PersonalUiaRecord>, HostError> {
-    if record.model_route.as_ref() == Some(route) {
+    if record.model_route.as_ref() == Some(route) && record.profile_policy.as_ref() == policy {
         return Ok(None);
     }
     let mut next = record.clone();
@@ -230,6 +376,7 @@ fn next_record(
         HostError::Busy("Personal-UIA-Konfigurationsrevision ist ausgeschöpft.".into())
     })?;
     next.model_route = Some(route.clone());
+    next.profile_policy = policy.cloned();
     Ok(Some(next))
 }
 
@@ -238,10 +385,11 @@ fn confirmation(
     route: &PersonalUiaModelRoute,
     history_notice: Option<&str>,
     snapshot: Option<&ProfileModelSnapshot>,
+    policy: Option<&PersonalUiaProfilePolicy>,
 ) -> Result<String, String> {
     let member = target.member();
     let exact = serde_json::to_vec(&(
-        "harw.personal-uia.configure-model/v2",
+        "harw.personal-uia.configure-model/v3",
         target.profile_name(),
         target.directory_identity().map_err(|_| STORAGE_ERROR)?,
         &member.device,
@@ -250,21 +398,12 @@ fn confirmation(
         member.issued_revision,
         target.record(),
         route,
+        (target.record().profile_policy.as_ref(), policy),
+        snapshot.map(|review| (review.source, review.destination)),
         history_notice,
     ))
     .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
-    let manual = ContentDigest::of(&exact);
-    let Some(snapshot) = snapshot else {
-        return Ok(manual.to_string());
-    };
-    let review = serde_json::to_vec(&(
-        "harw.personal-uia.configure-model.profile-snapshot/v1",
-        manual,
-        snapshot.source,
-        snapshot.destination,
-    ))
-    .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
-    Ok(ContentDigest::of(&review).to_string())
+    Ok(ContentDigest::of(&exact).to_string())
 }
 
 #[derive(Serialize)]
@@ -284,6 +423,10 @@ struct Report<'a> {
     selected_route: &'a PersonalUiaModelRoute,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile_snapshot: Option<ProfileSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_profile_policy: Option<&'a PersonalUiaProfilePolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_profile_policy: Option<&'a PersonalUiaProfilePolicy>,
     runtime_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     history_notice: Option<&'static str>,
@@ -292,6 +435,23 @@ struct Report<'a> {
 }
 
 impl Report<'_> {
+    fn policy_text(policy: Option<&PersonalUiaProfilePolicy>) -> String {
+        let Some(policy) = policy else {
+            return "aus".to_owned();
+        };
+        let destinations = policy
+            .destinations
+            .iter()
+            .map(|(id, digest)| format!("{} ({digest})", id.escape_default()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Gerät {}, Mitgliedschaftsrevision {}, Ziele {destinations}",
+            policy.owner_device.as_str().escape_default(),
+            policy.membership_revision,
+        )
+    }
+
     fn text(&self) -> String {
         let old = self.previous_route.map_or_else(
             || "keine".to_owned(),
@@ -303,7 +463,23 @@ impl Report<'_> {
                 )
             },
         );
+        let binding =
+            if self.previous_profile_policy.is_some() || self.selected_profile_policy.is_some() {
+                format!(
+                    "Profilbindung bisher · {}\nProfilbindung danach · {}\n",
+                    Self::policy_text(self.previous_profile_policy),
+                    Self::policy_text(self.selected_profile_policy),
+                )
+            } else {
+                String::new()
+            };
         let snapshot = match self.profile_snapshot {
+            Some(ProfileSource::UiaPin) if self.selected_profile_policy.is_some() => {
+                "Aktuell gilt die UIA-Auswahl des Profils.\n"
+            }
+            Some(ProfileSource::ProfileDefault) if self.selected_profile_policy.is_some() => {
+                "Aktuell gilt der Profilstandard.\n"
+            }
             Some(ProfileSource::UiaPin) => {
                 "Einmalige Übernahme der UIA-Auswahl. Spätere Profiländerungen gelten nicht automatisch.\n"
             }
@@ -324,7 +500,7 @@ impl Report<'_> {
             None => "Modellroute bereits gespeichert.".to_owned(),
         };
         format!(
-            "Personal UIA · Modellroute\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {}\nDefinition: {} (Revision {}, {})\nKonfigurationsrevision: {} → {}\nBisher: {old}\nAuswahl: {} / {}\n{snapshot}{notice}{action}\nVerfügbarkeit und Berechtigungen prüft der Laufzeitdienst.",
+            "Personal UIA · Modellroute\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {}\nDefinition: {} (Revision {}, {})\nKonfigurationsrevision: {} → {}\nBisher: {old}\nAuswahl: {} / {}\n{binding}{snapshot}{notice}{action}\nVerfügbarkeit und Berechtigungen prüft der Laufzeitdienst.",
             self.profile.escape_default(),
             self.coordinator.escape_default(),
             self.instance_id.escape_default(),
@@ -380,6 +556,8 @@ mod tests {
             previous_route: Some(&old),
             selected_route: &new,
             profile_snapshot: None,
+            previous_profile_policy: None,
+            selected_profile_policy: None,
             runtime_verified: false,
             history_notice: Some(HISTORY_NOTICE),
             confirmation: Some("review-token"),
@@ -422,6 +600,7 @@ mod tests {
             },
             config_revision: NonZeroU64::MIN,
             model_route: None,
+            profile_policy: None,
         };
         catalog
             .compare_and_set(None, &record)
@@ -429,7 +608,7 @@ mod tests {
 
         let route = model_route("test-provider", "test-model").map_err(ctx("fixture route"))?;
         let update = some_or(
-            next_record(&record, &route).map_err(ctx("draft route"))?,
+            next_record(&record, &route, None).map_err(ctx("draft route"))?,
             "update",
         )?;
         assert!(
@@ -454,7 +633,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            next_record(&update, &route)
+            next_record(&update, &route, None)
                 .map_err(ctx("same route"))?
                 .is_none()
         );

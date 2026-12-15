@@ -588,6 +588,7 @@ mod tests {
         };
         let node = NodeId::try_from_str("coordinator")?;
         let record = PersonalUiaRecord {
+            profile_policy: None,
             instance: AssistantInstanceKey {
                 instance_id: AssistantInstanceId::parse("named-assistant")?,
                 scope: AssistantScope {

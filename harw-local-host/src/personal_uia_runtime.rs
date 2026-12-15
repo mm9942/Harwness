@@ -221,6 +221,7 @@ mod tests {
             model: ModelId::from("fixture-model"),
         };
         let record = PersonalUiaRecord {
+            profile_policy: None,
             instance: instance.key.clone(),
             coordinator_node: instance.coordinator.node.clone(),
             coordinator_key: instance.coordinator.key_fingerprint,

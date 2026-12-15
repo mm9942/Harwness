@@ -39,6 +39,37 @@ pub struct PersonalUiaRecord {
     pub config_revision: NonZeroU64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_route: Option<PersonalUiaModelRoute>,
+    /// Optional, explicitly reviewed Owner policy. The concrete route above
+    /// stays authoritative until the coordinator commits a new revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_policy: Option<PersonalUiaProfilePolicy>,
+}
+
+/// The profile may select models at these confirmed processing destinations.
+/// This is configuration, never a grant to read, write or change a role.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalUiaProfilePolicy {
+    pub owner_device: harw_types::DeviceId,
+    pub membership_revision: u64,
+    pub destinations: std::collections::BTreeMap<String, ContentDigest>,
+}
+
+impl PersonalUiaProfilePolicy {
+    fn validates(&self, route: &PersonalUiaModelRoute) -> bool {
+        self.membership_revision != 0
+            && (1..=8).contains(&self.destinations.len())
+            && self.destinations.contains_key(route.provider.as_str())
+            && self.destinations.keys().all(|provider| {
+                ProviderId::try_from_str(provider.as_str()).is_ok_and(|id| {
+                    let candidate = PersonalUiaModelRoute {
+                        provider: id,
+                        model: route.model.clone(),
+                    };
+                    candidate.is_valid()
+                })
+            })
+    }
 }
 
 /// Exact owner-approved model route. The executing provider keeps credentials.
@@ -98,7 +129,10 @@ impl SessionOwner {
 /// A catalog record is identity metadata and never authenticates a caller.
 pub struct PersonalUiaCatalog {
     directory: File,
+    profile_route_guard: std::sync::OnceLock<Box<ProfileRouteGuard>>,
 }
+
+type ProfileRouteGuard = dyn Fn(&PersonalUiaRecord) -> bool + Send + Sync;
 
 impl PersonalUiaCatalog {
     /// Open an existing private coordinator-owned directory without symlinks.
@@ -120,7 +154,25 @@ impl PersonalUiaCatalog {
                 "personal UIA directory is not private".into(),
             ));
         }
-        Ok(Self { directory })
+        Ok(Self {
+            directory,
+            profile_route_guard: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Install the gateway's local profile check for writes following a role.
+    /// The callback runs under a catalog read lock and must not re-enter the
+    /// catalog or perform network I/O. Fixed routes do not need this check.
+    ///
+    /// # Errors
+    /// An installed policy cannot be replaced during the same owner epoch.
+    pub fn install_profile_route_guard(
+        &self,
+        guard: impl Fn(&PersonalUiaRecord) -> bool + Send + Sync + 'static,
+    ) -> Result<(), HostError> {
+        self.profile_route_guard
+            .set(Box::new(guard))
+            .map_err(|_| HostError::Revoked)
     }
 
     /// Read one exact instance in its authenticated owner scope.
@@ -218,6 +270,11 @@ impl PersonalUiaCatalog {
             || &current.canonical_session != session
             || &current.definition != definition
             || current.model_route.as_ref() != Some(model_route)
+            || (current.profile_policy.is_some()
+                && !self
+                    .profile_route_guard
+                    .get()
+                    .is_some_and(|check| check(&current)))
         {
             return Err(HostError::Revoked);
         }
@@ -342,6 +399,14 @@ impl PersonalUiaCatalog {
         if record.model_route.as_ref().is_some_and(|route| !route.is_valid()) {
             return Err(());
         }
+        if let Some(policy) = &record.profile_policy
+            && !record
+                .model_route
+                .as_ref()
+                .is_some_and(|route| policy.validates(route))
+        {
+            return Err(());
+        }
         Ok(())
     }
 
@@ -442,6 +507,7 @@ mod tests {
         let first = NonZeroU64::MIN;
         let second = first.checked_add(1).ok_or("revision overflow")?;
         let mut record = PersonalUiaRecord {
+            profile_policy: None,
             instance: AssistantInstanceKey {
                 scope: AssistantScope {
                     issuer: NodeId::try_from_str("owner")?,
@@ -463,6 +529,38 @@ mod tests {
             model_route: None,
         };
 
+        // Old records must retain their exact serialization for existing
+        // receipts and launch-authority digests.
+        assert!(
+            serde_json::to_value(&record)?
+                .get("profile_policy")
+                .is_none()
+        );
+        let mut opted_in = record.clone();
+        let policy = PersonalUiaProfilePolicy {
+            owner_device: harw_types::DeviceId::try_from_str("device")?,
+            membership_revision: 1,
+            destinations: [("approved".to_owned(), ContentDigest::of(b"target"))].into(),
+        };
+        opted_in.profile_policy = Some(policy.clone());
+        assert!(writer.compare_and_set(None, &opted_in).is_err());
+        opted_in.model_route = Some(PersonalUiaModelRoute {
+            provider: ProviderId::try_from_str("wrong")?,
+            model: ModelId::try_from_str("model")?,
+        });
+        assert!(writer.compare_and_set(None, &opted_in).is_err());
+        opted_in
+            .model_route
+            .as_mut()
+            .ok_or("missing route")?
+            .provider = ProviderId::try_from_str("approved")?;
+        assert!(PersonalUiaCatalog::validate_record(&opted_in).is_ok());
+        opted_in
+            .profile_policy
+            .as_mut()
+            .ok_or("missing policy")?
+            .membership_revision = 0;
+        assert!(writer.compare_and_set(None, &opted_in).is_err());
         writer.compare_and_set(None, &record)?;
         assert!(other_writer.read(&record.instance)? == Some(record.clone()));
         let mut foreign_scope = record.instance.clone();

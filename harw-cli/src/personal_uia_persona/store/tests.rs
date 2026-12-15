@@ -10,6 +10,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn fixture() -> Result<PersonalUiaRecord, Box<dyn std::error::Error>> {
     Ok(PersonalUiaRecord {
+        profile_policy: None,
         instance: AssistantInstanceKey {
             scope: AssistantScope {
                 issuer: NodeId::try_from_str("persona-issuer")?,

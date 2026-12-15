@@ -660,6 +660,7 @@ mod tests {
         let first = NonZeroU64::MIN;
         let session = SessionId::new();
         let binding = PersonalUiaRecord {
+            profile_policy: None,
             instance,
             coordinator_node: coordinator,
             coordinator_key: [8; 32],

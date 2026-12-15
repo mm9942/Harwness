@@ -860,6 +860,7 @@ mod tests {
 
         let node = NodeId::try_from_str("fixture-node").map_err(ctx("fixture node"))?;
         Ok(PersonalUiaRecord {
+            profile_policy: None,
             instance: AssistantInstanceKey {
                 instance_id: AssistantInstanceId::parse("fixture-personal-uia")
                     .map_err(ctx("fixture instance"))?,

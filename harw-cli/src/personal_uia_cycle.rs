@@ -277,6 +277,9 @@ fn run_json_with_launcher(
                             let expiry = execution.original_grant_expiry();
                             let revision = execution.original_grant();
                             let admit = || catalog.with_exact_records(&[record], || {
+                                if record.profile_policy.is_some() {
+                                    execution.current_config(&home, &target)?;
+                                }
                                 if Timestamp::now() >= expiry {
                                     return Err(HostError::Revoked);
                                 }
