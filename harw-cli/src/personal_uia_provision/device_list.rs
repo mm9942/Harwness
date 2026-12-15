@@ -74,7 +74,7 @@ enum Grant {
 impl Grant {
     fn label(&self) -> &'static str {
         match self {
-            Grant::Missing => "Freigabe fehlt",
+            Grant::Missing => "Auswahl nicht freigegeben",
             Grant::Revoked => "Freigabe widerrufen",
             Grant::Expired => "Freigabe abgelaufen",
             Grant::Stale => "Gerätebindung geändert",
@@ -405,6 +405,28 @@ fn device_grant_expires_and_cannot_follow_reenrollment() -> Result<(), Box<dyn s
             "observe_activity"
         ])
     );
+    let mut independent = row.clone();
+    independent.capabilities = vec![AssistantCapability::ObserveActivity];
+    assert!(matches!(inspect(&independent), Grant::Missing));
+    assert_eq!(
+        details(&independent, now)?["permissions"],
+        serde_json::json!(["observe_activity"])
+    );
+    independent.capabilities = vec![
+        AssistantCapability::ReadConversation,
+        AssistantCapability::SendMessage,
+    ];
+    assert_eq!(
+        details(&independent, now)?["permissions"],
+        serde_json::json!(["read_conversation", "send_message"])
+    );
+    independent.revoked = true;
+    assert_eq!(
+        details(&independent, now)?["permissions"],
+        serde_json::json!([])
+    );
+    independent.membership_revision += 1;
+    assert!(details(&independent, now)?.is_null());
     assert_eq!(
         details(&row, row.expires_at)?,
         serde_json::json!({"revision": 1, "expires_at": row.expires_at, "permissions": []})

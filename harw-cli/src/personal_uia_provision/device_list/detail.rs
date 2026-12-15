@@ -55,16 +55,19 @@ impl GrantDetails {
     pub(super) fn for_binding(row: Option<&PersonalUiaGrantState>, status: &Grant) -> Option<Self> {
         use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
 
-        // A re-enrolled device must not inherit details from its previous binding.
-        let row = row.filter(|_| !matches!(status, Grant::Stale))?;
+        let row = row?;
         let permissions = match status {
-            Grant::Selection | Grant::History | Grant::Messages => {
+            // A re-enrolled device must not inherit details from its previous binding.
+            Grant::Stale => return None,
+            Grant::Revoked | Grant::Expired => Vec::new(),
+            // The inventory reports missing selection access without Discover.
+            // A current row can still grant history or activity independently.
+            Grant::Missing | Grant::Selection | Grant::History | Grant::Messages => {
                 [Discover, ReadConversation, SendMessage, ObserveActivity]
                     .into_iter()
                     .filter(|permission| row.capabilities.contains(permission))
                     .collect()
             }
-            _ => Vec::new(),
         };
         Some(Self {
             revision: row.revision,
