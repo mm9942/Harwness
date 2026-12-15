@@ -403,20 +403,27 @@ fn try_persist_uia_selection(
 
     let mut writer =
         harw_config::ConfigWriter::open(&config_path).map_err(|error| error.to_string())?;
+    write_uia_selection(&mut writer, uia_provider, uia_model).map_err(|error| error.to_string())?;
+    writer.save().map_err(|error| error.to_string())
+}
+
+/// Ändert nur die beiden UIA-Schlüssel im bereits geöffneten Dokument.
+/// Der Aufrufer behält eine etwaige Sperre bis zum gemeinsamen Commit.
+pub(crate) fn write_uia_selection(
+    writer: &mut harw_config::ConfigWriter,
+    uia_provider: Option<&str>,
+    uia_model: Option<&str>,
+) -> harw_config::ConfigResult<()> {
     if let Some(provider) = uia_provider {
-        writer
-            .set_value("uia_provider", toml_edit::value(provider))
-            .map_err(|error| error.to_string())?;
+        writer.set_value("uia_provider", toml_edit::value(provider))?;
     }
     match uia_model {
-        Some(model) => writer
-            .set_value("uia_model", toml_edit::value(model))
-            .map_err(|error| error.to_string())?,
+        Some(model) => writer.set_value("uia_model", toml_edit::value(model))?,
         None => {
             writer.remove_value("uia_model");
         }
     }
-    writer.save().map_err(|error| error.to_string())
+    Ok(())
 }
 
 /// Verankert `uia_worker_model` bestes Bemühen in der Profil-`config.toml`,

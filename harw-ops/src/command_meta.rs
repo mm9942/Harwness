@@ -1697,6 +1697,63 @@ pub fn resolve_remote<'a>(
     })
 }
 
+/// Provider und Modell sind exakte Katalog-IDs. Keine Aliase, Pfadsegmente
+/// wie "..", Steuerzeichen oder uneindeutige Trennzeichen im Bestätigungstext.
+pub(crate) fn is_profile_uia_pair(provider: &str, model: &str) -> bool {
+    let segment = |part: &str| !matches!(part, "" | "." | "..");
+    let id_byte = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
+    provider.len() <= 256
+        && model.len() <= 256
+        && segment(provider)
+        && provider.bytes().all(id_byte)
+        && model.split('/').all(segment)
+        && model
+            .bytes()
+            .all(|byte| id_byte(byte) || matches!(byte, b'/' | b':'))
+}
+
+pub(crate) fn is_profile_uia_args(args: &[String]) -> bool {
+    matches!(args, [action, role, target]
+    if action == "set" && role == "uia"
+        && target.len() <= REMOTE_LINE_MAX_BYTES - "/models set uia ".len()
+        && target.split_once('/').is_some_and(|(provider, model)| {
+            is_profile_uia_pair(provider, model)
+        }))
+}
+
+/// Nur für das gesonderte Owner-Step-up. Liefert ausschließlich Argumente
+/// zum Planen, keinen Adapter für einen allgemeinen Schreibzugriff.
+///
+/// # Fehler
+/// Verweigert jede andere Form sowie alle regulären Policy-Verstöße.
+pub fn resolve_profile_uia(
+    adapters: &[CommandAdapter],
+    line: &str,
+    grant: &RemoteGrant,
+) -> Result<Vec<String>, RemoteRefusal> {
+    let RemoteLine { name, args } = parse_remote_line(line)?;
+    if name != "models"
+        || !is_profile_uia_args(&args)
+        || line.strip_prefix("/models set uia ") != args.last().map(String::as_str)
+    {
+        return Err(RemoteRefusal::VerbNotRemote);
+    }
+    let adapter = adapters
+        .iter()
+        .find(|adapter| adapter.path() == "/models")
+        .ok_or(RemoteRefusal::NotRemote)?;
+    let verb = adapter.allows_remote_invocation(
+        remote_policy("/models"),
+        grant,
+        RemoteSlice::Global,
+        &args,
+    )?;
+    if *verb != RemoteVerb::global(&["set", "*"], RemoteEffect::NextSession) {
+        return Err(RemoteRefusal::VerbNotRemote);
+    }
+    Ok(args)
+}
+
 // ---------------------------------------------------------------------------
 // Listen-Projektion
 // ---------------------------------------------------------------------------
@@ -2115,6 +2172,41 @@ mod tests {
             })
         );
         Ok(())
+    }
+
+    #[test]
+    fn profile_uia_is_an_exact_exception_to_the_session_slice() {
+        let all = adapters();
+        let line = "/models set uia p1/family/model-1:latest";
+        assert_eq!(REMOTE_ENABLED_SLICE, RemoteSlice::Session);
+        assert!(resolve_remote(&all, line, &FULL).is_err());
+        assert_eq!(
+            resolve_profile_uia(&all, line, &FULL),
+            Ok(["set", "uia", "p1/family/model-1:latest"]
+                .map(str::to_owned)
+                .to_vec())
+        );
+        assert!(resolve_profile_uia(&all, line, &OPERATOR).is_err());
+        for bad in [
+            "/models reset uia",
+            "/models set uia p1/m1 high",
+            "/models set uia-worker p1/m1",
+            "/models set uia alias",
+            "/models set uia p1/",
+            "/models set uia /m1",
+            "/models set uia p1/../m1",
+            "/models set uia p1//m1",
+            "/models set uia p1/m1?key=x",
+            "/models set uia p1/m1\n",
+            "/models set uia p1/m\u{202e}1",
+            "/settings set tui.theme dark",
+            "/provider add p1",
+            "/model switch p1/m1",
+        ] {
+            assert!(resolve_profile_uia(&all, bad, &FULL).is_err(), "{bad:?}");
+        }
+        assert!(!is_profile_uia_pair(&"p".repeat(257), "m"));
+        assert!(!is_profile_uia_pair("p", &"m".repeat(257)));
     }
 
     #[test]

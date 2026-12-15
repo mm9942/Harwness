@@ -129,6 +129,10 @@ pub mod features {
     /// `config.set`, `config.reset`, `secret.put`, `stepup.confirm`, `stepup.cancel` and the
     /// `stepup_request` frame. Minor >= 4, only together with `manage`.
     pub const STEPUP: &str = "stepup";
+    /// Explicit opt-in for `/models set uia` via `command.run` and its own
+    /// `stepup.confirm` / `stepup.cancel`. Requires `manage` at minor >= 4.
+    /// Grants no general `stepup`, config, provider or secret write access.
+    pub const UIA_MODELS_STEPUP_V1: &str = "uia.models.stepup.v1";
     /// `turn.submit` honours [`super::SubmitParams::images`]. A client sends images only when the host granted this feature (an older host rejects the unknown field).
     pub const IMAGES: &str = "images";
     /// The host serves `media.get`: the stored bytes of a prompt image of a session the caller may observe. A client calls it only when the host granted this feature.
@@ -974,6 +978,23 @@ pub struct HelloAck {
     pub features: Vec<String>,
     pub host_epoch: u64,
     pub granted: ClientCaps,
+}
+
+impl HelloAck {
+    /// Whether this hello grants the dedicated UIA model change. Clients must
+    /// opt in on this connection and obtain explicit confirmation of its challenge.
+    #[must_use]
+    pub fn supports_uia_models_stepup(&self) -> bool {
+        self.wire_minor >= MANAGE_WIRE_MINOR
+            && self.granted.observe
+            && self.granted.control
+            && self.granted.approve
+            && self.features.iter().any(|name| name == features::MANAGE)
+            && self
+                .features
+                .iter()
+                .any(|name| name == features::UIA_MODELS_STEPUP_V1)
+    }
 }
 
 /// Result of `session.list`.
@@ -2457,10 +2478,31 @@ mod tests {
         assert_eq!(MANAGE_WIRE_MINOR, 4);
         assert_eq!(features::MANAGE, "manage");
         assert_eq!(features::STEPUP, "stepup");
+        assert_eq!(features::UIA_MODELS_STEPUP_V1, "uia.models.stepup.v1");
         assert_eq!(MAX_CLIENT_MSG_ID_BYTES, 128);
         assert_eq!(MAX_COMMAND_LINE_BYTES, 512);
         assert_eq!(MAX_SECRET_VALUE_BYTES, 8194);
         assert_eq!(MAX_CONFIG_KEYS, 32);
+    }
+
+    #[test]
+    fn uia_models_stepup_requires_its_own_grant() {
+        let mut ack = HelloAck {
+            wire_minor: MANAGE_WIRE_MINOR,
+            features: vec![features::MANAGE.into(), features::STEPUP.into()],
+            host_epoch: 0,
+            granted: ClientCaps::ALL,
+        };
+        assert!(!ack.supports_uia_models_stepup());
+        ack.features = vec![features::UIA_MODELS_STEPUP_V1.into()];
+        assert!(!ack.supports_uia_models_stepup());
+        ack.features.push(features::MANAGE.into());
+        assert!(ack.supports_uia_models_stepup());
+        ack.granted.approve = false;
+        assert!(!ack.supports_uia_models_stepup());
+        ack.granted = ClientCaps::ALL;
+        ack.wire_minor = MANAGE_WIRE_MINOR - 1;
+        assert!(!ack.supports_uia_models_stepup());
     }
 
     #[test]

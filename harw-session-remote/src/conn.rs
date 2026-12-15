@@ -127,6 +127,19 @@ impl ConnectOptions {
         }
     }
 
+    /// Request the dedicated UIA model challenge without changing requested
+    /// caps or adding general `stepup`. Check [`HelloAck::supports_uia_models_stepup`]
+    /// on the same connection before presenting this operation.
+    #[must_use]
+    pub fn with_uia_models_stepup(mut self) -> Self {
+        for feature in [features::MANAGE, features::UIA_MODELS_STEPUP_V1] {
+            if !self.features.iter().any(|name| name == feature) {
+                self.features.push(feature.to_owned());
+            }
+        }
+        self
+    }
+
     /// Advertise support when the calling application renders typed background results.
     #[must_use]
     pub fn with_background_results(mut self) -> Self {
@@ -1388,6 +1401,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uia_models_opt_in_preserves_caps_and_does_not_request_global_stepup() {
+        let mut options = ConnectOptions::new("uia fixture");
+        assert!(options.features.is_empty());
+        options.requested_caps = Some(ClientCaps::OBSERVE);
+        options.features.push(features::MANAGE.into());
+        let options = options.with_uia_models_stepup().with_uia_models_stepup();
+        assert_eq!(options.requested_caps, Some(ClientCaps::OBSERVE));
+        assert_eq!(
+            options.features,
+            [features::MANAGE, features::UIA_MODELS_STEPUP_V1]
+        );
+    }
 
     #[test]
     fn late_reply_accounts_for_a_dropped_waiter_without_admitting_unknown_ids() {

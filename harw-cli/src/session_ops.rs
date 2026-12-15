@@ -1,7 +1,7 @@
 //! Gateway glue for the minor-4 `manage`/`stepup` methods: runs allow-listed
 //! operations for hosted sessions, builds redacted catalog/config views, stages
-//! step-ups and write-only secrets. Never executes a line that
-//! `harw_ops::command_meta::resolve_remote` refused.
+//! step-ups and write-only secrets. The separately negotiated UIA model
+//! change only plans an exact allow-listed pair and never dispatches a line.
 //!
 //! Contract K-W3c section 8. The host (`harw-session-host`, `HostConnection`)
 //! admits every call first (hello, feature, caps, tenant, session) and hands an
@@ -34,7 +34,8 @@ use harw_operations::operation::{
 };
 use harw_operations::registry::OperationRegistry;
 use harw_operations::{OpContext, OpError, OpOutput};
-use harw_ops::command_meta::{RemoteResolved, resolve_remote};
+use harw_ops::command_meta::{RemoteResolved, resolve_profile_uia, resolve_remote};
+use harw_ops::models::{ProfileUiaChange, apply_profile_uia_change, plan_profile_uia_change};
 use harw_ops::provider::{
     ProviderPlan, ProviderStepUpPort, RemoteManage, StagedKeyInfo, StagedKeyShape,
     StagedSecretPort, StagedStepUp,
@@ -55,7 +56,7 @@ use harw_session_host::driver::DriverFuture;
 use harw_session_host::ops::{OpsCaller, OpsPort, OpsRun, OpsSession, SessionAction};
 use harw_session_host::stepup::{StepUpRegistry, StepUpRequest, TracingStepUpAudit};
 use harw_session_host::{ClientIdentity, ConnectionId, HostError};
-use harw_types::{PermissionTier, SessionId, TurnId};
+use harw_types::{DeviceId, NodeId, PermissionTier, SessionId, TurnId};
 use jiff::Timestamp;
 
 /// Cached results per connection for `client_msg_id` (FIFO, oldest drops out).
@@ -64,8 +65,32 @@ pub(crate) const RUN_DEDUP_PER_CONNECTION: usize = 64;
 /// Text of a session action the host runs.
 const SESSION_ACCEPTED: &str = "übernommen";
 
+/// The listener owns the live enrollment and peer pin checks. At commit,
+/// hold its human policy lock while checking and performing the write.
+pub(crate) trait UiaOwnerPolicy: Send + Sync + 'static {
+    fn current(&self, identity: &ClientIdentity) -> bool;
+
+    fn with_current(
+        &self,
+        identity: &ClientIdentity,
+        commit: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError>;
+}
+
+struct UiaOwner {
+    device: DeviceId,
+    policy: Arc<dyn UiaOwnerPolicy>,
+}
+
 /// A parked global write behind a step-up.
 pub(crate) enum StagedOp {
+    /// Tenant, device and connection are bound by the registry. Also bind
+    /// the authenticated transport key and node to this exact typed plan.
+    ProfileUia {
+        node: NodeId,
+        key: [u8; 32],
+        change: Box<ProfileUiaChange>,
+    },
     /// `config.set|reset`, `/settings set|reset`, `/mode default <m>`
     /// (phase 1 of `harw_ops::settings::plan_config_change`).
     Config(ConfigChange),
@@ -90,6 +115,7 @@ pub(crate) struct HostedOps {
     root_sandbox: SandboxSpec,
     adapters: Arc<Vec<CommandAdapter>>,
     stepups: Arc<StepUpRegistry<StagedOp>>,
+    uia_owner: Option<UiaOwner>,
     secrets: Arc<StagedSecrets>,
     /// Key: `ConnectionId.0`; values: (`"<method>:<client_msg_id>"`, result).
     dedup: Mutex<HashMap<u64, VecDeque<(String, CommandRunResult)>>>,
@@ -127,9 +153,26 @@ impl HostedOps {
             root_sandbox,
             adapters: Arc::new(adapters),
             stepups: Arc::new(StepUpRegistry::new(Arc::new(TracingStepUpAudit))),
+            uia_owner: None,
             secrets: Arc::new(StagedSecrets::new()),
             dedup: Mutex::new(HashMap::new()),
         })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) fn profile_path(&self) -> &std::path::Path {
+        &self.bound.profile_dir
+    }
+
+    /// Opt in one explicitly configured Owner device on the mounted profile.
+    #[cfg(any(test, all(target_os = "linux", feature = "onion")))]
+    pub(crate) fn with_uia_owner(
+        mut self,
+        device: DeviceId,
+        policy: Arc<dyn UiaOwnerPolicy>,
+    ) -> Self {
+        self.uia_owner = Some(UiaOwner { device, policy });
+        self
     }
 
     /// Remote operation context (pattern `web_op_context`): fresh turn, the
@@ -199,7 +242,7 @@ impl HostedOps {
     }
 
     /// Resolves and runs one line (contract 8.4 b2-b5). Never writes for a
-    /// step-up verb; never runs a line `resolve_remote` refused.
+    /// step-up verb. The UIA exception has its own strict parser and typed plan.
     async fn run_line(
         &self,
         caller: &OpsCaller,
@@ -214,6 +257,16 @@ impl HostedOps {
             verb,
         } = match resolve_remote(&self.adapters, line, &grant) {
             Ok(resolved) => resolved,
+            Err(
+                refusal @ RemoteRefusal::SliceDisabled {
+                    slice: RemoteSlice::Global,
+                },
+            ) if caller.uia_stepup && session.is_none() => {
+                let Ok(args) = resolve_profile_uia(&self.adapters, line, &grant) else {
+                    return OpsRun::Done(refused(&refusal));
+                };
+                return OpsRun::Done(self.stage_profile_uia(caller, &args, now));
+            }
             Err(refusal) => return OpsRun::Done(refused(&refusal)),
         };
         let invocation = RemoteInvocation { grant, verb };
@@ -251,6 +304,81 @@ impl HostedOps {
             adapter.dispatch(&ctx, args).await,
             verb.effect,
         ))
+    }
+
+    fn stage_profile_uia(
+        &self,
+        caller: &OpsCaller,
+        args: &[String],
+        now: Timestamp,
+    ) -> CommandRunResult {
+        let identity = &caller.identity;
+        let (Some(node), Some(key)) = (
+            &identity.authenticated_node,
+            identity.authenticated_key_fingerprint,
+        ) else {
+            return stepup_disabled();
+        };
+        if !caller.uia_stepup || !self.uia_stepup_enabled(caller) {
+            return stepup_disabled();
+        }
+        let ctx = self.op_context(caller, None, None, None);
+        let Ok(change) = plan_profile_uia_change(&ctx, args) else {
+            return refused_code(refusal_codes::OP_FAILED, "UIA-Modell nicht verfügbar");
+        };
+        self.request_stepup(
+            caller,
+            "models.set".to_owned(),
+            "uia".to_owned(),
+            change.canonical().to_owned(),
+            StagedOp::ProfileUia {
+                node: node.clone(),
+                key,
+                change: Box::new(change),
+            },
+            now,
+        )
+    }
+
+    fn commit_profile_uia(
+        &self,
+        caller: &OpsCaller,
+        node: &NodeId,
+        key: [u8; 32],
+        change: &ProfileUiaChange,
+    ) -> Result<CommandRunResult, HostError> {
+        let identity = &caller.identity;
+        let owner = self.uia_owner.as_ref().ok_or(HostError::Revoked)?;
+        if !caller.uia_stepup
+            || identity.authenticated_node.as_ref() != Some(node)
+            || identity.authenticated_key_fingerprint != Some(key)
+            || !self.uia_stepup_enabled(caller)
+        {
+            return Err(HostError::Revoked);
+        }
+        let ctx = self.op_context(caller, None, None, None);
+        let mut result = None;
+        owner.policy.with_current(identity, &mut || {
+            if result.is_some() {
+                return Err(HostError::Revoked);
+            }
+            // Replan against fresh catalog and profile state under the CAS lock.
+            result = Some(match apply_profile_uia_change(&ctx, change) {
+                Ok(out)
+                    if out.data.as_ref().is_some_and(|data| {
+                        data.get("persisted").and_then(serde_json::Value::as_bool) == Some(true)
+                    }) =>
+                {
+                    applied(out, RemoteEffect::NextSession)
+                }
+                Err(OpError::Execution(text)) if text == harw_ops::settings::STALE_CHANGE => {
+                    refused_code(refusal_codes::STALE, text)
+                }
+                _ => refused_code(refusal_codes::OP_FAILED, "UIA-Modell nicht gespeichert"),
+            });
+            Ok(())
+        })?;
+        result.ok_or(HostError::Revoked)
     }
 
     /// Step-up verbs (contract 8.4 b3): plan, park, answer the challenge.
@@ -447,11 +575,19 @@ impl HostedOps {
         caller: &OpsCaller,
         params: &StepUpConfirmParams,
         now: Timestamp,
+        allow_global: bool,
     ) -> Result<CommandRunResult, HostError> {
+        if !allow_global && !caller.uia_stepup {
+            return Err(HostError::Denied(refusal_codes::STEPUP_DISABLED.to_owned()));
+        }
         let staged = self
             .stepups
             .confirm(&caller.identity, &params.stepup_id, &params.hash, now)?;
         Ok(match staged {
+            StagedOp::ProfileUia { node, key, change } => {
+                return self.commit_profile_uia(caller, &node, key, &change);
+            }
+            _ if !allow_global => stepup_disabled(),
             StagedOp::Config(change) => {
                 let ctx = self.op_context(caller, None, None, None);
                 let effect = if change.key == "mode.default" {
@@ -527,6 +663,38 @@ impl OpsPort for HostedOps {
         harw_ops::command_meta::REMOTE_ENABLED_SLICE >= RemoteSlice::Global
     }
 
+    fn uia_stepup_enabled(&self, caller: &OpsCaller) -> bool {
+        use harw_types::{ApprovalActor, AuthStrength, IngressSurface, PrincipalKind, TrustZone};
+
+        let Some(owner) = &self.uia_owner else {
+            return false;
+        };
+        let id = &caller.identity;
+        let principal = format!("device:{}", owner.device.as_str());
+        // The owner need not request gateway administration. The shared
+        // profile ceiling and both sets of caps still constrain this grant.
+        caller.tier >= PermissionTier::Maintainer
+            && id.principal.kind() == PrincipalKind::Human
+            && id.principal.tier() == PermissionTier::Owner
+            && id.principal.surface() == IngressSurface::Gateway
+            && id.principal.id() == principal
+            && matches!(&id.actor, ApprovalActor::Operator { id } if id == &principal)
+            && id.agent.is_none()
+            && id.zone == TrustZone::Remote
+            && id.strength == AuthStrength::MutualTls
+            && id.tenant.is_some()
+            && id.tenant == caller.profile_tenant
+            && id.device.as_ref() == Some(&owner.device)
+            && id.authenticated_node.is_some()
+            && id
+                .authenticated_key_fingerprint
+                .is_some_and(|key| key != [0; 32])
+            && [caller.granted, id.caps]
+                .iter()
+                .all(|caps| caps.observe && caps.approve && caps.control)
+            && owner.policy.current(id)
+    }
+
     fn commands_list(
         &self,
         caller: OpsCaller,
@@ -556,7 +724,18 @@ impl OpsPort for HostedOps {
             }
             let connection = caller.identity.connection;
             let dedup_key = format!("run:{}", params.client_msg_id);
+            let mut caller = caller;
+            caller.uia_stepup &= params.session_id.is_none() && session.is_none();
             if let Some(hit) = self.dedup_get(connection, &dedup_key) {
+                if hit.stepup.is_some()
+                    && !self.stepup_enabled()
+                    && (!caller.uia_stepup
+                        || !self.uia_stepup_enabled(&caller)
+                        || resolve_profile_uia(&self.adapters, &params.line, &grant_for(&caller))
+                            .is_err())
+                {
+                    return Ok(OpsRun::Done(stepup_disabled()));
+                }
                 return Ok(OpsRun::Done(hit));
             }
             let run = self
@@ -676,7 +855,10 @@ impl OpsPort for HostedOps {
         caller: OpsCaller,
         params: StepUpConfirmParams,
     ) -> DriverFuture<'_, CommandRunResult> {
-        Box::pin(async move { self.confirm_at(&caller, &params, Timestamp::now()).await })
+        Box::pin(async move {
+            self.confirm_at(&caller, &params, Timestamp::now(), self.stepup_enabled())
+                .await
+        })
     }
 
     fn stepup_cancel(
@@ -685,6 +867,9 @@ impl OpsPort for HostedOps {
         params: StepUpCancelParams,
     ) -> DriverFuture<'_, ()> {
         Box::pin(async move {
+            if !(self.stepup_enabled() || caller.uia_stepup && self.uia_stepup_enabled(&caller)) {
+                return Err(HostError::Denied(refusal_codes::STEPUP_DISABLED.to_owned()));
+            }
             self.stepups
                 .cancel(&caller.identity, &params.stepup_id, Timestamp::now())
                 .map_err(HostError::from)
@@ -1070,6 +1255,7 @@ mod tests {
             granted: caps,
             tier,
             profile_tenant: Some(TenantId::from_str("tenant-test")),
+            uia_stepup: false,
         }
     }
 
@@ -1377,6 +1563,221 @@ mod tests {
         Ok(())
     }
 
+    const UIA_LINE: &str = "/models set uia p1/m2";
+
+    struct TestUiaPolicy(std::sync::atomic::AtomicBool);
+
+    impl UiaOwnerPolicy for TestUiaPolicy {
+        fn current(&self, identity: &ClientIdentity) -> bool {
+            identity
+                .authenticated_node
+                .as_ref()
+                .is_some_and(|node| node.as_str() == "phone")
+        }
+
+        fn with_current(
+            &self,
+            identity: &ClientIdentity,
+            commit: &mut dyn FnMut() -> Result<(), HostError>,
+        ) -> Result<(), HostError> {
+            if !self.current(identity) || !self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(HostError::Revoked);
+            }
+            commit()
+        }
+    }
+
+    fn uia_fixture(home: &Path) -> TestResult<(HostedOps, OpsCaller, Arc<TestUiaPolicy>)> {
+        let policy = Arc::new(TestUiaPolicy(true.into()));
+        let ops = ops(home)?.with_uia_owner(DeviceId::from_str("device-test-1"), policy.clone());
+        let profile = &ops.bound.profile_dir;
+        for subdir in ["providers", "models"] {
+            std::fs::create_dir_all(profile.join(subdir)).map_err(ctx("catalog dir"))?;
+        }
+        std::fs::write(
+            profile.join("providers/p1.toml"),
+            "name='p1'\napi='openai-chat'\nbase_url='http://127.0.0.1:31123/v1'\n\
+             models=['m1','m2']\n",
+        )
+        .map_err(ctx("provider"))?;
+        for model in ["m1", "m2"] {
+            std::fs::write(
+                profile.join(format!("models/{model}.toml")),
+                format!("id='{model}'\nprovider='p1'\n"),
+            )
+            .map_err(ctx("model"))?;
+        }
+        std::fs::write(config_path(&ops), "uia_provider='p1'\nuia_model='m1'\n")
+            .map_err(ctx("profile"))?;
+        let mut owner = caller(OWNER_CAPS);
+        owner.identity.authenticated_node = Some(NodeId::from_str("phone"));
+        owner.identity.authenticated_key_fingerprint = Some([7; 32]);
+        owner.identity.strength = AuthStrength::MutualTls;
+        owner.granted = ClientCaps::ALL;
+        owner.tier = PermissionTier::Maintainer;
+        owner.uia_stepup = true;
+        Ok((ops, owner, policy))
+    }
+
+    #[tokio::test]
+    async fn profile_uia_stages_then_writes_once_for_the_same_connection() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, owner, _) = uia_fixture(dir.path())?;
+        let before = read_bytes(&config_path(&ops));
+        let staged = run_done(&ops, &owner, None, UIA_LINE, "uia").await?;
+        assert_eq!(staged.effect, CommandEffect::StepupRequired, "{staged:?}");
+        assert_eq!(run_done(&ops, &owner, None, UIA_LINE, "uia").await?, staged);
+        assert_eq!(ops.stepups.pending_len(), 1);
+        let challenge = staged.stepup.as_ref().ok_or(TestError::Missing("stepup"))?;
+        assert_eq!(challenge.action, "models.set");
+        assert_eq!(challenge.target, "uia");
+        assert_eq!(challenge.text, staged.text);
+        assert!(
+            challenge
+                .text
+                .starts_with("models.set uia: p1/m1 -> p1/m2\n")
+        );
+        let confirm = challenge_of(&staged)?;
+        let mut other = owner.clone();
+        other.identity.connection = ConnectionId(8);
+        assert!(ops.stepup_confirm(other, confirm.clone()).await.is_err());
+        assert_eq!(read_bytes(&config_path(&ops)), before);
+        let done = ops
+            .stepup_confirm(owner.clone(), confirm.clone())
+            .await
+            .map_err(ctx("confirm uia"))?;
+        assert_eq!(done.effect, CommandEffect::NextSession, "{done:?}");
+        assert!(done.ok);
+        let data = done.data.ok_or(TestError::Missing("persisted data"))?;
+        assert_eq!(data["persisted"], true);
+        assert_eq!(data["role"], "uia");
+        assert_eq!(data["action"], "set");
+        assert_eq!(data["provider"], "p1");
+        assert_eq!(data["model"], "m2");
+        let config = ops.load_config().map_err(ctx("reload"))?;
+        assert_eq!(config.harness.uia_provider.as_deref(), Some("p1"));
+        assert_eq!(config.harness.uia_model.as_deref(), Some("m2"));
+        assert!(ops.stepup_confirm(owner, confirm).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_uia_rechecks_actor_and_rejects_other_global_writes() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, owner, _) = uia_fixture(dir.path())?;
+        assert!(ops.uia_stepup_enabled(&owner));
+        assert!(!ops.stepup_enabled());
+        let before = read_bytes(&config_path(&ops));
+        for (index, line) in [
+            "/models reset uia",
+            "/models set uia p1/m2 low",
+            "/models set uia-worker p1/m2",
+            "/provider add anthropic",
+            "/settings set tui.theme light",
+            "/mode default chat",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let refused = run_done(&ops, &owner, None, line, &format!("other-{index}")).await?;
+            assert!(!refused.ok && refused.stepup.is_none(), "{line}");
+        }
+        let wrong_scope =
+            run_done(&ops, &owner, Some(hosted_session()), UIA_LINE, "session").await?;
+        assert!(!wrong_scope.ok);
+        let config = ops.stage_config(&owner, "tui.theme", Some("light"), Timestamp::now());
+        let denied = ops
+            .stepup_confirm(owner.clone(), challenge_of(&config)?)
+            .await
+            .map_err(ctx("global confirm"))?;
+        assert_eq!(code(&denied), refusal_codes::STEPUP_DISABLED);
+        let staged = run_done(&ops, &owner, None, UIA_LINE, "uia").await?;
+        let confirm = challenge_of(&staged)?;
+        for revoke in [
+            (|c: &mut OpsCaller| c.uia_stepup = false) as fn(&mut OpsCaller),
+            |c| c.granted.approve = false,
+            |c| c.granted.control = false,
+            |c| c.identity.caps.approve = false,
+            |c| c.identity.device = Some(DeviceId::from_str("another")),
+            |c| c.identity.authenticated_node = None,
+            |c| c.identity.authenticated_key_fingerprint = Some([0; 32]),
+            |c| c.profile_tenant = None,
+            |c| c.identity.principal = caller(ClientCaps::ALL).identity.principal,
+        ] {
+            let mut denied = owner.clone();
+            revoke(&mut denied);
+            let cached = run_done(&ops, &denied, None, UIA_LINE, "uia").await?;
+            assert!(!cached.ok && cached.stepup.is_none());
+        }
+        let mut changed_key = owner;
+        changed_key.identity.authenticated_key_fingerprint = Some([8; 32]);
+        assert!(ops.stepup_confirm(changed_key, confirm).await.is_err());
+        assert_eq!(read_bytes(&config_path(&ops)), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_uia_opt_in_never_grants_config_or_secret_writes() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, owner, _) = uia_fixture(dir.path())?;
+        let before = read_bytes(&config_path(&ops));
+        let default_ops =
+            HostedOps::open(dir.path().to_path_buf()).map_err(TestError::Unexpected)?;
+        assert!(!default_ops.uia_stepup_enabled(&owner));
+        assert!(
+            !run_done(&default_ops, &owner, None, UIA_LINE, "off")
+                .await?
+                .ok
+        );
+        for value in [Some("light"), None] {
+            let denied = ops
+                .config_change_at(&owner, "tui.theme", value, "config", Timestamp::now())
+                .map_err(ctx("config change"))?;
+            assert_eq!(code(&denied), refusal_codes::STEPUP_DISABLED);
+        }
+        let params = SecretPutParams {
+            name: "test-key".to_owned(),
+            for_provider: "p1".to_owned(),
+            value: WireSecret::new("FAKE".to_owned()),
+        };
+        assert!(matches!(
+            ops.secret_put(owner, params).await,
+            Err(HostError::Denied(_))
+        ));
+        assert!(ops.secrets.is_empty());
+        assert_eq!(ops.stepups.pending_len(), 0);
+        assert_eq!(read_bytes(&config_path(&ops)), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_uia_revocation_and_stale_plan_prevent_persistence() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, owner, policy) = uia_fixture(dir.path())?;
+        let before = read_bytes(&config_path(&ops));
+        let staged = run_done(&ops, &owner, None, UIA_LINE, "revoked").await?;
+        policy.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        let confirm = challenge_of(&staged)?;
+        assert!(
+            ops.stepup_confirm(owner.clone(), confirm.clone())
+                .await
+                .is_err()
+        );
+        policy.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(ops.stepup_confirm(owner.clone(), confirm).await.is_err());
+        assert_eq!(read_bytes(&config_path(&ops)), before);
+        let planned = run_done(&ops, &owner, None, UIA_LINE, "stale").await?;
+        let changed = "uia_provider='p1'\nuia_model='m2'\n";
+        std::fs::write(config_path(&ops), changed).map_err(ctx("concurrent edit"))?;
+        let stale = ops
+            .stepup_confirm(owner, challenge_of(&planned)?)
+            .await
+            .map_err(ctx("stale confirmation"))?;
+        assert_eq!(code(&stale), refusal_codes::STALE);
+        assert_eq!(read_bytes(&config_path(&ops)), changed.as_bytes());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn expired_or_reused_stepup_fails() -> TestResult {
         let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
@@ -1389,7 +1790,7 @@ mod tests {
         let old = ops.stage_config(&owner, "tui.theme", Some("light"), past);
         assert_eq!(old.effect, CommandEffect::StepupRequired, "{old:?}");
         assert!(
-            ops.confirm_at(&owner, &challenge_of(&old)?, now)
+            ops.confirm_at(&owner, &challenge_of(&old)?, now, true)
                 .await
                 .is_err()
         );
@@ -1397,11 +1798,11 @@ mod tests {
         let fresh = ops.stage_config(&owner, "tui.theme", Some("light"), now);
         let confirm = challenge_of(&fresh)?;
         let done = ops
-            .confirm_at(&owner, &confirm, now)
+            .confirm_at(&owner, &confirm, now, true)
             .await
             .map_err(ctx("confirm"))?;
         assert!(done.ok, "{done:?}");
-        assert!(ops.confirm_at(&owner, &confirm, now).await.is_err());
+        assert!(ops.confirm_at(&owner, &confirm, now, true).await.is_err());
         Ok(())
     }
 
@@ -1416,7 +1817,7 @@ mod tests {
         let confirm = challenge_of(&planned)?;
         std::fs::write(config_path(&ops), "[tui]\ntheme = 'auto'\n").map_err(ctx("edit"))?;
         let result = ops
-            .confirm_at(&owner, &confirm, now)
+            .confirm_at(&owner, &confirm, now, true)
             .await
             .map_err(ctx("confirm"))?;
         assert!(!result.ok);

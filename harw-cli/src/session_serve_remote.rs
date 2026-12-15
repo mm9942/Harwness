@@ -43,11 +43,10 @@
 //! profile sessions (another process may be writing them).
 //!
 //! # Approvals
-//! A parked approval is bound to one actor. Remote sessions bind it to
-//! [`RemoteServeConfig::approval_device`] (`device:<id>`), which must also be
-//! enrolled with the `approve` opt-in in the device registry. Without it the
-//! actor is a placeholder nobody carries and a tool needing approval parks
-//! forever (fail closed): a remote tier or key never grants approval by itself.
+//! Remote sessions bind new approval requests to the configured actor.
+//! A hosted response also records the authenticated responder. The current
+//! tenant, capability and registry opt-in determine which devices can reply.
+//! Changing the actor does not reassign existing approval records.
 //!
 //! # Wiring
 //! `harw gateway` starts this from `[session_listener]` (global-only, default
@@ -150,6 +149,8 @@ mod writer_creation;
 mod writer_readiness_lane;
 #[cfg(all(target_os = "linux", feature = "onion"))]
 pub(crate) mod personal_uia;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod uia_model_owner;
 
 #[cfg(all(unix, feature = "onion-agent-tools"))]
 pub(crate) mod agent_tools;
@@ -213,11 +214,14 @@ pub struct RemoteServeConfig {
     pub cwd: PathBuf,
     /// Tier the remote sessions' sandbox rights are cut to. Default observer.
     pub tier: PermissionTier,
-    /// The one device allowed to resolve approvals of remote sessions (it must
-    /// also carry the registry `approve` opt-in). `None`: approvals park.
+    /// Actor for newly issued requests. Authorization to respond is a
+    /// separate tenant and device policy with the registry opt-in.
     pub approval_device: Option<DeviceId>,
     /// Device permitted to link the gateway provider account.
     pub provider_link_device: Option<DeviceId>,
+    /// Separate operator opt-in for one Owner to confirm the UIA role.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    pub(crate) uia_model_owner: Option<DeviceId>,
     /// How often registry and pin policy is revalidated (live invalidation).
     /// Default 5 s; values below 10 ms are clamped to 10 ms.
     pub revocation_poll: Duration,
@@ -421,6 +425,8 @@ impl RemoteServeConfig {
             tier: PermissionTier::Observer,
             approval_device: None,
             provider_link_device: None,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            uia_model_owner: None,
             revocation_poll: Duration::from_secs(5),
             share: SharePlan::off(),
             cloud_keys: CloudServiceKeys::default(),
@@ -1328,7 +1334,10 @@ async fn start_remote_composed(
     mount_cloud_services(config, &host, assistant_model);
     // Management ops only with a shared profile (contract K-W3c WR-7).
     if manage {
-        host.install_ops(Arc::new(crate::session_ops::HostedOps::open(config.home.clone())?))
+        let ops = crate::session_ops::HostedOps::open(config.home.clone())?;
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        let ops = uia_model_owner::configure(ops, config, &pins, &host);
+        host.install_ops(Arc::new(ops))
             .map_err(|error| format!("remote ops: {error}"))?;
         // Global jobs and agents views over the profile's durable job store and
         // agent library (feature `overview`); tenants are checked by the host.

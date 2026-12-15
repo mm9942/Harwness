@@ -159,6 +159,7 @@ const HOST_FEATURES: &[&str] = &[
     features::PROJECTS,
     features::MANAGE,
     features::STEPUP,
+    features::UIA_MODELS_STEPUP_V1,
     features::IMAGES,
     features::MEDIA,
     features::SESSION_MEDIA_PREVIEW_V1,
@@ -191,9 +192,13 @@ const R18_FEATURES: &[&str] = &[features::TOOLS, features::GATEWAY];
 const PROJECT_FEATURES: &[&str] = &[features::PROJECTS];
 
 /// Features that exist only from [`MANAGE_WIRE_MINOR`] on (contract K-W3c
-/// §8.2 no. 9). `manage` needs installed ops, `stepup` additionally
-/// `manage` and [`OpsPort::stepup_enabled`].
-const MANAGE_FEATURES: &[&str] = &[features::MANAGE, features::STEPUP, features::OVERVIEW];
+/// §8.2 no. 9). Each step-up scope needs `manage` and its own backend grant.
+const MANAGE_FEATURES: &[&str] = &[
+    features::MANAGE,
+    features::STEPUP,
+    features::UIA_MODELS_STEPUP_V1,
+    features::OVERVIEW,
+];
 
 /// Answer of a session action on a profile session without a host record.
 const TEXT_SESSION_NOT_HOSTED: &str = "Session läuft nicht auf dem Gateway; erst übernehmen";
@@ -593,12 +598,12 @@ impl SessionHost {
             .with_current_epoch(expected.get(), effect)
     }
 
-    /// Reconcile one already authorized personal UIA profile route. The
+    /// Commit an authorized model choice or reconcile its catalog route. The
     /// caller holds the separate membership and policy guards and must use
-    /// a nonblocking catalog transaction. This fence grants no authority.
+    /// a nonblocking profile or catalog lock. This fence grants no authority.
     /// No network I/O, host re-entry or other owner effects are permitted.
     ///
-    /// The catalog serializes its own edits. Keep the durable epoch stable
+    /// Each store serializes its own edits. Keep the durable epoch stable
     /// alongside ordinary approval replay, excluding restart and drain.
     /// Returns None if the host or epoch is unavailable.
     pub fn with_live_catalog_epoch(
@@ -718,6 +723,7 @@ impl SessionHost {
             projects: AtomicBool::new(false),
             manage: AtomicBool::new(false),
             stepup: AtomicBool::new(false),
+            uia_stepup: AtomicBool::new(false),
             overview: AtomicBool::new(false),
             cloud_assistant: AtomicBool::new(false),
             cloud_assistant_recall: AtomicBool::new(false),
@@ -2225,6 +2231,8 @@ pub struct HostConnection {
     manage: AtomicBool,
     /// Feature `stepup` was granted at hello (minor 4).
     stepup: AtomicBool,
+    /// Only the dedicated UIA model change was negotiated by this flag.
+    uia_stepup: AtomicBool,
     /// Feature `overview` was granted at hello.
     overview: AtomicBool,
     cloud_assistant: AtomicBool,
@@ -2806,6 +2814,17 @@ impl HostConnection {
         let stepup = granted_features
             .iter()
             .any(|feature| feature.as_str() == features::STEPUP);
+        let uia_stepup = manage
+            && granted_features
+                .iter()
+                .any(|name| name == features::UIA_MODELS_STEPUP_V1)
+            && ops.is_some_and(|ops| {
+                let caller = self.ops_caller(caps, self.host.share());
+                self.uia_stepup_allowed(ops.as_ref(), &caller)
+            });
+        if !uia_stepup {
+            granted_features.retain(|name| name != features::UIA_MODELS_STEPUP_V1);
+        }
         if self.host.overview.get().is_none() {
             granted_features.retain(|feature| feature.as_str() != features::OVERVIEW);
         }
@@ -2895,6 +2914,7 @@ impl HostConnection {
         );
         self.manage.store(manage, Ordering::SeqCst);
         self.stepup.store(stepup, Ordering::SeqCst);
+        self.uia_stepup.store(uia_stepup, Ordering::SeqCst);
         self.wire_minor.store(wire_minor, Ordering::SeqCst);
         self.projects.store(
             granted_features
@@ -4954,8 +4974,10 @@ impl HostConnection {
 enum ManageFeature {
     /// `commands.list`, `command.run`, `catalog.get`, `config.get`.
     Manage,
-    /// `config.set|reset`, `secret.put`, `stepup.confirm|cancel`.
+    /// `config.set|reset`, `secret.put`: general step-up only.
     Stepup,
+    /// `stepup.confirm|cancel`: the backend validates the exact parked operation.
+    StepupDecision,
 }
 
 /// Caps of the step-up confirmed global writes (K-W3b 7.4, R8).
@@ -5026,7 +5048,13 @@ impl HostConnection {
             ManageFeature::Stepup if !self.stepup.load(Ordering::SeqCst) => {
                 return Err(HostError::Denied("feature `stepup` not negotiated".into()));
             }
-            ManageFeature::Manage | ManageFeature::Stepup => {}
+            ManageFeature::StepupDecision
+                if !self.stepup.load(Ordering::SeqCst)
+                    && !self.uia_stepup.load(Ordering::SeqCst) =>
+            {
+                return Err(HostError::Denied("feature `stepup` not negotiated".into()));
+            }
+            ManageFeature::Manage | ManageFeature::Stepup | ManageFeature::StepupDecision => {}
         }
         let ops =
             self.host.ops.get().ok_or_else(|| {
@@ -5043,7 +5071,58 @@ impl HostConnection {
         for need in needs {
             need.require(granted)?;
         }
-        Ok((ops, self.ops_caller(granted, share)))
+        let mut caller = self.ops_caller(granted, share);
+        if self.uia_stepup.load(Ordering::SeqCst)
+            && matches!(
+                method,
+                METHOD_COMMANDS_LIST
+                    | METHOD_COMMAND_RUN
+                    | METHOD_STEPUP_CONFIRM
+                    | METHOD_STEPUP_CANCEL
+            )
+        {
+            caller.uia_stepup = self.uia_stepup_allowed(ops.as_ref(), &caller);
+        }
+        if feature == ManageFeature::StepupDecision
+            && !self.stepup.load(Ordering::SeqCst)
+            && !caller.uia_stepup
+        {
+            return Err(HostError::Denied("UIA model change unavailable".into()));
+        }
+        Ok((ops, caller))
+    }
+
+    /// An owner may request only a subset of its caps. Respect both the
+    /// effective listener ceiling and the authenticated principal's actual tier.
+    fn uia_stepup_allowed(&self, ops: &dyn OpsPort, caller: &OpsCaller) -> bool {
+        use harw_types::{AuthStrength, IngressSurface, PermissionTier, PrincipalKind, TrustZone};
+
+        let id = &caller.identity;
+        let Some(device) = &id.device else {
+            return false;
+        };
+        id.zone == TrustZone::Remote
+            && id.strength == AuthStrength::MutualTls
+            && id.agent.is_none()
+            && id.principal.kind() == PrincipalKind::Human
+            && id.principal.surface() == IngressSurface::Gateway
+            && id.principal.tier() == PermissionTier::Owner
+            && id.principal.id() == format!("device:{}", device.as_str())
+            && id.authenticated_node.is_some()
+            && id
+                .authenticated_key_fingerprint
+                .is_some_and(|key| key != [0; 32])
+            && id.tenant.is_some()
+            && self
+                .host
+                .share_for(id.tenant.as_ref())
+                .is_some_and(|share| share.settings.mode == ShareMode::Continue)
+            && caller.tier >= PermissionTier::Maintainer
+            && caller.granted.observe
+            && caller.granted.control
+            && caller.granted.approve
+            && !self.host.is_draining()
+            && ops.uia_stepup_enabled(caller)
     }
 
     /// Step 7: the caller the ops backend sees. Effective tier is the
@@ -5055,6 +5134,7 @@ impl HostConnection {
             granted,
             tier: share.map_or(tier, |share| tier.min(share.settings.listener_tier)),
             profile_tenant: share.map(|share| share.settings.tenant.clone()),
+            uia_stepup: false,
         }
     }
 
@@ -5329,7 +5409,7 @@ impl HostConnection {
     ) -> Result<CommandRunResult, HostError> {
         let (ops, caller) = self.manage_admit(
             METHOD_STEPUP_CONFIRM,
-            ManageFeature::Stepup,
+            ManageFeature::StepupDecision,
             NEED_CONTROL_APPROVE,
         )?;
         ops.stepup_confirm(caller, params).await
@@ -5338,7 +5418,7 @@ impl HostConnection {
     async fn stepup_cancel_inner(&self, params: StepUpCancelParams) -> Result<(), HostError> {
         // Observe only: the registry cancels the caller's own step-ups only.
         let (ops, caller) =
-            self.manage_admit(METHOD_STEPUP_CANCEL, ManageFeature::Stepup, NEED_OBSERVE)?;
+            self.manage_admit(METHOD_STEPUP_CANCEL, ManageFeature::StepupDecision, NEED_OBSERVE)?;
         ops.stepup_cancel(caller, params).await
     }
 }

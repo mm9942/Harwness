@@ -569,6 +569,18 @@ pub async fn start_from_config(
     config.tier = plan.tier;
     config.approval_device = plan.approval_device;
     config.provider_link_device = plan.provider_link_device;
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    if plan.onion {
+        // This is a separate operator choice. Approval or provider linking
+        // alone never enables remote profile writes.
+        if let Some(raw) = std::env::var_os("HARW_UIA_MODEL_OWNER_DEVICE") {
+            config.uia_model_owner = Some(
+                raw.to_str()
+                    .and_then(|value| DeviceId::try_from_str(value).ok())
+                    .ok_or("invalid UIA model Owner device")?,
+            );
+        }
+    }
     config.share = plan.share.clone();
     config.cloud_keys = CloudServiceKeys::from_gateway_environment();
     config.direct_owner_status_instance = direct_owner_status_instance;
