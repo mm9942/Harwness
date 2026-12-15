@@ -74,6 +74,9 @@ pub enum NetworkCoverage {
     #[default]
     Unknown,
     NotRequested,
+    /// Neither direction was verified. Keep absent rules distinct from unavailable
+    /// checks and retain the observed generation for the incident review.
+    NoVerifiedRules(ScopedNetworkRules),
     PartialRules(ScopedNetworkRules),
     VerifiedRules(ScopedNetworkRules),
 }
@@ -228,7 +231,7 @@ pub fn project_containment<'a>(
                     (RuleReadback::Exact, _) | (_, RuleReadback::Exact) => {
                         NetworkCoverage::PartialRules(rules)
                     }
-                    _ => NetworkCoverage::Unknown,
+                    _ => NetworkCoverage::NoVerifiedRules(rules),
                 },
             };
             Ok::<_, CoverageError>((Some(sample.observed_at), coverage))

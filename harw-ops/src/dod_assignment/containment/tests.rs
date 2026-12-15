@@ -165,6 +165,75 @@ fn current_dimensions_and_launch_reports_keep_independent_meanings() -> TestResu
 }
 
 #[test]
+fn network_readback_preserves_directional_gaps_alongside_verified_execution() -> TestResult {
+    use NetworkCoverage::{NoVerifiedRules, PartialRules, VerifiedRules};
+    use RuleReadback::{Absent, Exact, Unavailable};
+
+    let fixture = Fixture::new()?;
+    let network_at = fixture.now - Duration::seconds(2);
+    let sample = |observation| ContainmentSample {
+        observed_at: network_at,
+        ..fixture.sample(observation)
+    };
+    let project = |network| {
+        fixture.project(ContainmentEvidence {
+            live_target: Some(fixture.sample(())),
+            execution: Some(fixture.sample(ExecutionCoverage {
+                freeze_requested: Some(true),
+                kernel_frozen: Some(true),
+            })),
+            network,
+            ..ContainmentEvidence::default()
+        })
+    };
+
+    let missing = project(None).map_err(ctx("no network sample"))?;
+    assert_eq!(missing.network, NetworkCoverage::Unknown);
+    assert_eq!(missing.network_observed_at, None);
+    let skipped = project(Some(sample(NetworkObservation::NotRequested)))
+        .map_err(ctx("filtering not requested"))?;
+    assert_eq!(skipped.network, NetworkCoverage::NotRequested);
+    assert_eq!(skipped.network_observed_at, Some(network_at));
+
+    let check = |ingress, egress, want: fn(ScopedNetworkRules) -> NetworkCoverage| -> TestResult {
+        let rules = ScopedNetworkRules {
+            generation: 7,
+            ingress,
+            egress,
+        };
+        let observed = project(Some(sample(NetworkObservation::RuleReadback(rules))))
+            .map_err(ctx("project directional readback"))?;
+        assert_eq!(observed.execution.kernel_frozen, Some(true));
+        assert_eq!(observed.network_observed_at, Some(network_at));
+        assert_eq!(observed.network, want(rules));
+        Ok(())
+    };
+    check(Absent, Absent, NoVerifiedRules)?;
+    check(Absent, Unavailable, NoVerifiedRules)?;
+    check(Unavailable, Absent, NoVerifiedRules)?;
+    check(Unavailable, Unavailable, NoVerifiedRules)?;
+    check(Exact, Absent, PartialRules)?;
+    check(Exact, Unavailable, PartialRules)?;
+    check(Absent, Exact, PartialRules)?;
+    check(Unavailable, Exact, PartialRules)?;
+    check(Exact, Exact, VerifiedRules)?;
+
+    let stale = ContainmentSample {
+        observed_at: fixture.now - Duration::seconds(11),
+        ..fixture.sample(NetworkObservation::RuleReadback(ScopedNetworkRules {
+            generation: 7,
+            ingress: Exact,
+            egress: Exact,
+        }))
+    };
+    assert!(matches!(
+        project(Some(stale)),
+        Err(CoverageError::StaleEvidence)
+    ));
+    Ok(())
+}
+
+#[test]
 fn archived_freeze_outcome_does_not_assert_current_kernel_state() -> TestResult {
     let fixture = Fixture::new()?;
     let row = DefenseAuditRow {
