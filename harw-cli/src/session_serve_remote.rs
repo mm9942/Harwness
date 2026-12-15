@@ -1681,6 +1681,8 @@ fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    mod four_reports;
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
     mod managed_status_live;
     #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -1847,8 +1849,16 @@ mod tests {
     fn stale_owner_hub_keeps_chat_without_granting_status_or_hub_access() -> TestResult {
         run_owner_hub_test(
             "stale_owner_hub_keeps_chat_without_granting_status_or_hub_access",
-            false,
-            false,
+            OwnerHubCase::Stale,
+        )
+    }
+
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    #[test]
+    fn four_owner_reports_enable_exact_status_and_leave_chat_independent() -> TestResult {
+        run_owner_hub_test(
+            "four_owner_reports_enable_exact_status_and_leave_chat_independent",
+            OwnerHubCase::FourReports,
         )
     }
 
@@ -1858,8 +1868,7 @@ mod tests {
     fn live_onion_owner_hub_returns_authorized_status() -> TestResult {
         run_owner_hub_test(
             "live_onion_owner_hub_returns_authorized_status",
-            true,
-            false,
+            OwnerHubCase::Onion,
         )
     }
 
@@ -1869,9 +1878,18 @@ mod tests {
     fn live_managed_owner_status_checks_signed_floors_without_reconnecting_chat() -> TestResult {
         run_owner_hub_test(
             "live_managed_owner_status_checks_signed_floors_without_reconnecting_chat",
-            true,
-            true,
+            OwnerHubCase::Managed,
         )
+    }
+
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    enum OwnerHubCase {
+        Stale,
+        FourReports,
+        #[cfg(feature = "owner-placement-hub-onion")]
+        Onion,
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        Managed,
     }
 
     // Keep the large live-network state machines out of the libtest
@@ -1879,19 +1897,23 @@ mod tests {
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     fn owner_hub_fixture(
         root: &Path,
-        live: bool,
-        managed: bool,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TestResult> + '_>> {
-        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
-        if managed {
-            return Box::pin(managed_status_live::exercise(root));
+        case: OwnerHubCase,
+    ) -> (
+        u64,
+        std::pin::Pin<Box<dyn std::future::Future<Output = TestResult> + '_>>,
+    ) {
+        match case {
+            OwnerHubCase::Stale => (30, Box::pin(run_stale_owner_hub_fixture(root, false))),
+            OwnerHubCase::FourReports => (45, Box::pin(four_reports::exercise(root))),
+            #[cfg(feature = "owner-placement-hub-onion")]
+            OwnerHubCase::Onion => (420, Box::pin(run_stale_owner_hub_fixture(root, true))),
+            #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+            OwnerHubCase::Managed => (900, Box::pin(managed_status_live::exercise(root))),
         }
-        let _ = managed;
-        Box::pin(run_stale_owner_hub_fixture(root, live))
     }
 
     #[cfg(all(unix, feature = "direct-owner-placement"))]
-    fn run_owner_hub_test(test_name: &str, live: bool, managed: bool) -> TestResult {
+    fn run_owner_hub_test(test_name: &str, case: OwnerHubCase) -> TestResult {
         use std::{os::unix::fs::PermissionsExt as _, process::Command};
 
         const CHILD_ROOT: &str = "HARW_TEST_STALE_OWNER_HUB_ROOT";
@@ -1903,14 +1925,7 @@ mod tests {
             let credentials = std::env::var_os("CREDENTIALS_DIRECTORY")
                 .ok_or("missing private Owner Hub fixture credentials")?;
             validate_owner_hub_fixture_root(root, Path::new(&credentials), PREFIX)?;
-            // Managed acceptance has multiple sequential cold Tor legs and
-            // a full Hub restart, unlike the one-shot static fixture.
-            let wall_seconds = match (managed, live) {
-                (true, _) => 900,
-                (false, true) => 420,
-                (false, false) => 30,
-            };
-            let fixture = owner_hub_fixture(root, live, managed);
+            let (wall_seconds, fixture) = owner_hub_fixture(root, case);
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -2006,34 +2021,20 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "direct-owner-placement"))]
-    async fn run_stale_owner_hub_fixture(root: &Path, live: bool) -> TestResult {
-        use harw_node_transport::{NodeTransportClient, UpgradeError, empty_body};
-        use harw_protocol::session_wire::{
-            AttachParams, CreateParams, SubmitParams, SubmitResult, features,
-        };
+    fn hex_key(identity: &NodeIdentity) -> String {
+        data_encoding::HEXLOWER.encode(&identity.public_key)
+    }
 
-        let mut config = RemoteServeConfig::new(root, root, root);
-        config.direct_owner_placement = true;
-        config.direct_owner_status_instance =
-            Some(DirectOwnerStatusInstance("fixture-owner".into()));
-        let gateway = wrapped_node("gateway", 1)?;
-        let phone = wrapped_node("phone", 2)?;
-        let hub = wrapped_node("hub", 3)?;
-        let process = node("proof-process", 31)?;
-        let tenant = TenantId::try_from_str("fixture-tenant")?;
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    fn enroll_hub_phone(
+        config: &mut RemoteServeConfig,
+        phone: &TestNode,
+        hub: &TestNode,
+        tenant: &TenantId,
+    ) -> TestResult<[u8; 32]> {
         let remote = config.remote_dir();
         private_dir(&remote)?;
-        enroll(&config, &phone, &tenant)?;
-        let hub_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let hub_addr = hub_listener.local_addr()?;
-        #[cfg(feature = "owner-placement-hub-onion")]
-        let onion = live.then(|| FixtureOnion::provision(root)).transpose()?;
-        config.owner_onion_ingress = live;
-        let route = format!("loopback_address = \"{hub_addr}\"\n");
-        #[cfg(feature = "owner-placement-hub-onion")]
-        let route = onion.as_ref().map_or(route, |onion| {
-            format!("onion_locator = \"{}\"\n", onion.hub_locator)
-        });
+        enroll(config, phone, tenant)?;
         let phone_key = harw_node_transport::node_key_fingerprint(&phone.identity.public_key)
             .ok_or("fixture phone key")?;
         fixture_key(&remote.join("user-device-membership-v1.lock"), b"")?;
@@ -2051,13 +2052,6 @@ mod tests {
             }))?,
         )?;
 
-        let hex_key = |identity: &NodeIdentity| -> String {
-            identity
-                .public_key
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        };
         let pins = format!(
             "{}|{}\n{}|{}\n",
             phone.id,
@@ -2070,6 +2064,37 @@ mod tests {
             pins.as_bytes(),
         )?;
         config.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
+        Ok(phone_key)
+    }
+
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    async fn run_stale_owner_hub_fixture(root: &Path, live: bool) -> TestResult {
+        use harw_node_transport::{NodeTransportClient, UpgradeError, empty_body};
+        use harw_protocol::session_wire::{
+            AttachParams, CreateParams, SubmitParams, SubmitResult, features,
+        };
+
+        let mut config = RemoteServeConfig::new(root, root, root);
+        config.direct_owner_placement = true;
+        config.direct_owner_status_instance =
+            Some(DirectOwnerStatusInstance("fixture-owner".into()));
+        let gateway = wrapped_node("gateway", 1)?;
+        let phone = wrapped_node("phone", 2)?;
+        let hub = wrapped_node("hub", 3)?;
+        let process = node("proof-process", 31)?;
+        let tenant = TenantId::try_from_str("fixture-tenant")?;
+        let remote = config.remote_dir();
+        let phone_key = enroll_hub_phone(&mut config, &phone, &hub, &tenant)?;
+        let hub_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let hub_addr = hub_listener.local_addr()?;
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let onion = live.then(|| FixtureOnion::provision(root)).transpose()?;
+        config.owner_onion_ingress = live;
+        let route = format!("loopback_address = \"{hub_addr}\"\n");
+        #[cfg(feature = "owner-placement-hub-onion")]
+        let route = onion.as_ref().map_or(route, |onion| {
+            format!("onion_locator = \"{}\"\n", onion.hub_locator)
+        });
         let pin = format!(
             "{route}node_id = \"{}\"\npublic_key_hex = \"{}\"\n\
              owner_epoch = 1\nprocess_public_key_hex = \"{}\"\n\
