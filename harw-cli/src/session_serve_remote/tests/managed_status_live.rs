@@ -22,11 +22,11 @@ use harw_cloud_gateway::{
         ManagedStatusSource,
     },
     owner_liveness::HubOwnerRoutes,
-    owner_placement::OwnerPlacementLookupError,
+    owner_placement::{OwnerPlacementLookupClient, OwnerPlacementLookupError},
     owner_placement_listener::serve_owner_placement_onion,
     owner_process_proof::{DestinationProcessKeyPin, OwnerProcessTrustSet},
     owner_proof_exchange::PinnedOwnerPlacementProofExchange,
-    route_admission::{AttachKind, CallerGrant},
+    route_admission::{AttachKind, CallerGrant, OwnerFence},
 };
 use harw_node_listener::rollover::{
     CommitReceiptAction, CommittedRoutes, RolloverAdmissionOwner, RolloverProbeOwner,
@@ -110,6 +110,7 @@ impl ManagedStatusSource for ObservedFloor {
 struct ExactGrant {
     grant: CallerGrant,
     fingerprint: [u8; 32],
+    checks: Arc<AtomicUsize>,
 }
 
 impl HubSessionGrants for ExactGrant {
@@ -132,9 +133,77 @@ impl HubSessionGrants for ExactGrant {
             (peer.node_id.as_str() == self.grant.authenticated_node
                 && key == self.fingerprint
                 && session == self.grant.session_id)
-                .then(|| self.grant.clone())
+                .then(|| {
+                    self.checks.fetch_add(1, Ordering::Release);
+                    self.grant.clone()
+                })
         })
     }
+}
+
+// Keep the real Owner report current while the phone opens two isolated
+// Onion connections. The Hub's observation expires after 30 seconds, and
+// the prepared proof and lookup transports have even shorter lifetimes.
+// Stop scheduling reports once the exact device reaches Hub admission.
+async fn read_while_reporting(
+    visit: impl std::future::Future<Output = Result<OwnerObservationStatus, RolloverError>>,
+    reporter: &OwnerPlacementLookupClient,
+    placement: &OwnerFence,
+    checks: &AtomicUsize,
+    floor: &ObservedFloor,
+    provision: bool,
+) -> TestResult<OwnerObservationStatus> {
+    // Match ConfiguredOwnerReporter::run. Setup just sent the first report.
+    const PERIOD: Duration = Duration::from_secs(10);
+    let initial = checks.load(Ordering::Acquire);
+    let (finished, mut stop) = tokio::sync::oneshot::channel();
+    let reports = async {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PERIOD, PERIOD);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut renewed = 0_usize;
+        let mut last_error = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                _ = tick.tick() => {}
+            }
+            if checks.load(Ordering::Acquire) != initial {
+                break;
+            }
+            match reporter
+                .publish_owner_report_once(placement, || std::future::ready(true))
+                .await
+            {
+                Ok(()) => renewed += 1,
+                Err(error) => last_error = Some(error),
+            }
+        }
+        (renewed, last_error)
+    };
+    // Only one status visit. Join any in-flight report before withdrawing
+    // the floor or trying the other tenant, including on a failed read.
+    let (result, (renewed, last_error)) = tokio::join!(
+        async {
+            let result = visit.await;
+            let _ = finished.send(());
+            result
+        },
+        reports,
+    );
+    let checked = checks.load(Ordering::Acquire) - initial;
+    let status = result.map_err(|error| {
+        let phase = if provision { "first start" } else { "restart" };
+        let current = floor.current_reads.load(Ordering::Acquire);
+        let rejected = floor.failed_reads.load(Ordering::Acquire);
+        format!(
+            "managed Owner status on {phase} failed ({error}, {checked} exact grant checks, \
+             {renewed} renewed reports, last report error {last_error:?}, \
+             {current} current floors, {rejected} rejected)"
+        )
+    })?;
+    assert!(checked > 0, "the Hub did not check the exact status grant");
+    Ok(status)
 }
 
 fn signature(authority: &PqdsaKeyPair, transcript: &[u8]) -> TestResult<Vec<u8>> {
@@ -500,7 +569,8 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
     let cancel = ConnectCancellation::new();
     let observed = client
         .recover_from_chain(recovery.transitions(), deadline(), &cancel)
-        .await?;
+        .await
+        .map_err(|error| format!("managed Client recovery failed ({error})"))?;
     assert_eq!(observed.active_generation, successor);
     assert!(observed.commit_confirmed);
     let chat = client
@@ -511,7 +581,8 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             deadline(),
             &cancel,
         )
-        .await?;
+        .await
+        .map_err(|error| format!("managed Chat channel failed ({error})"))?;
     let phone_port = RemotePort::from_rollover_session(Arc::clone(&chat), Arc::clone(&client));
     let session = phone_port.create(CreateParams::default()).await?.session_id;
     let (_, attachment) = phone_port
@@ -566,6 +637,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             &owner.identity.public_key,
         )
     };
+    let checks = Arc::new(AtomicUsize::new(0));
     let start_hub = |link, source: Arc<dyn ManagedStatusSource>| {
         let node = owner.id.to_string();
         let routes =
@@ -573,6 +645,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
                 (peer == node).then_some(NonZeroU64::MIN)
             });
         let grants = ExactGrant {
+            checks: Arc::clone(&checks),
             fingerprint: phone_key,
             grant: CallerGrant {
                 tenant: tenant.to_string(),
@@ -681,10 +754,16 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
                  last error {last_error:?})"
             )
         })?;
-        assert_eq!(
-            read_status().await?,
-            OwnerObservationStatus::Idle,
-        );
+        let status = Box::pin(read_while_reporting(
+            read_status(),
+            reporter.fixture_client(),
+            &placement,
+            &checks,
+            &floor,
+            provision,
+        ))
+        .await?;
+        assert_eq!(status, OwnerObservationStatus::Idle);
         assert!(
             phone_port
                 .list()
