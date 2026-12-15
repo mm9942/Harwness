@@ -310,3 +310,177 @@ fn incremental_correction_tracks_completed_turns_across_restart_and_forget() -> 
     assert_eq!(fact.ok_or("sibling fact")?.body, format!("{OLD}\n"));
     Ok(())
 }
+
+#[test]
+fn reviewed_fact_feedback_tracks_one_exact_revision_and_never_rewrites_it() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home,
+        remote,
+        authhub,
+        registry,
+        record,
+        ..
+    } = owner_fixture(root.path())?;
+    let host = remote.join("host");
+    let epoch = NonZeroU64::new(RecordStore::new(&host).next_epoch()?).ok_or("initial epoch")?;
+    let member = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
+    let now = Timestamp::now();
+    let ttl = now.checked_add(SignedDuration::from_secs(3600))?;
+    let owner = authhub.block_on(Target::open(&home, &member.device, Some(INSTANCE)))?;
+    let send_revision = owner.apply_fixture_grant(ttl, SEND)?;
+    let directory = owner.instance_dir();
+    drop(owner);
+    let expiry = now
+        .checked_add(SignedDuration::from_secs(1800))?
+        .to_string();
+    let grant = [
+        "grant",
+        "--fact",
+        FACT,
+        "--expires-at",
+        &expiry,
+        "--allow-canonical-readership",
+        "--allow-corrections",
+    ];
+    let preview = memory(&home, INSTANCE, &grant, OLD, None)?;
+    let initial = memory(&home, INSTANCE, &grant, OLD, Some(token(&preview)?))?;
+    let code = initial["correction_code"].as_str().ok_or("missing code")?;
+    let inspect = || memory(&home, INSTANCE, &["inspect", "--fact", FACT], "", None);
+    let turn = |text: &str| {
+        let current = RecordStore::new(&host).durable_epoch()?;
+        write_completed_message(
+            &directory,
+            &record,
+            instance(&record, current),
+            &member,
+            text,
+        )
+    };
+    let source = root.path().join("feedback.json");
+    let review =
+        |action: &str, row: &AssistantOwnerWorkReference, text: &str, confirm: Option<&str>| {
+            fs::write(&source, row.encode_document()?)?;
+            let command = [
+                action,
+                "--source",
+                source.to_str().ok_or("fixture source")?,
+                "--allow-canonical-readership",
+            ];
+            memory(&home, INSTANCE, &command, text, confirm)
+        };
+    let feedback = |row: &AssistantOwnerWorkReference, text: &str, confirm: Option<&str>| {
+        review("feedback", row, text, confirm)
+    };
+    let message = format!("/correct {FACT} {code} {NEW}");
+    let first = turn(&message)?;
+    let edit = review("correct", &first, &message, None)?;
+    let edited = review("correct", &first, &message, Some(token(&edit)?))?;
+    assert_eq!(edited["revision"], 2);
+    let stale = format!("/fact-feedback {FACT} {code} 1 useful");
+    assert!(feedback(&turn(&stale)?, &stale, None).is_err());
+    let yes = format!("/fact-feedback {FACT} {code} 2 useful");
+    let no = format!("/fact-feedback {FACT} {code} 2 unhelpful");
+    let earlier = turn(&yes)?;
+    let selected = turn(&yes)?;
+    let later = turn(&no)?;
+    assert!(review("correct", &selected, &yes, None).is_err());
+    assert!(feedback(&first, &message, None).is_err());
+    assert!(feedback(&selected, &no, None).is_err());
+    let peer = registry.owner_provisioning_membership(&DeviceId::try_from_str(OTHER_DEVICE)?)?;
+    let foreign =
+        write_completed_message(&directory, &record, instance(&record, epoch), &peer, &yes)?;
+    assert!(feedback(&foreign, &yes, None).is_err());
+
+    let proposed = feedback(&selected, &yes, None)?;
+    let no_consent = [
+        "feedback",
+        "--source",
+        source.to_str().ok_or("fixture source")?,
+    ];
+    assert!(memory(&home, INSTANCE, &no_consent, &yes, None).is_err());
+    assert_eq!(proposed["action"], "feedback");
+    assert_eq!(proposed["feedback"], "useful");
+    assert!(proposed["replacement_preview"].is_null());
+    assert_eq!(
+        proposed["source"]["user_message"],
+        json!(selected.user_message)
+    );
+    assert_ne!(token(&proposed)?, token(&feedback(&earlier, &yes, None)?)?);
+    assert!(feedback(&earlier, &yes, Some(token(&proposed)?)).is_err());
+    assert!(feedback(&selected, &yes, Some(token(&edit)?)).is_err());
+    let pending = feedback(&later, &no, None)?;
+    let mounted = RecallDirectory::new(directory.clone(), Arc::new(open_private(&directory)?));
+    let read = || mounted.with_current_disclosure(&member.device, FACT, |_| Ok(()));
+    let current = read()?;
+    assert!(json!(current)["correction"].get("feedback").is_none());
+    let generation = mounted.open_facts(&current)?.path_for(FACT)?;
+    let inode = fs::metadata(&generation)?.ino();
+    let original = fs::read(&generation)?;
+    fs::write(&generation, [0xff_u8])?;
+    assert!(feedback(&selected, &yes, None).is_err());
+    assert!(feedback(&selected, &yes, Some(token(&proposed)?)).is_err());
+    assert!(read()? == current);
+    assert!(inspect()?.get("feedback").is_none());
+    fs::write(&generation, &original)?;
+    let observed = feedback(&selected, &yes, Some(token(&proposed)?))?;
+    assert_eq!(observed["state"], "observed");
+    assert_eq!(observed["revision"], edited["revision"]);
+    assert_eq!(observed["fact_digest"], edited["fact_digest"]);
+    assert_eq!(observed["expires_at"], edited["expires_at"]);
+    assert_eq!(json!(read()?)["correction"]["last"], edited["source"]);
+    assert!(feedback(&earlier, &yes, None).is_err());
+    assert!(feedback(&later, &no, Some(token(&pending)?)).is_err());
+
+    let successor = NonZeroU64::new(RecordStore::new(&host).next_epoch()?).ok_or("restart")?;
+    assert!(successor > epoch);
+    let inspected = inspect()?;
+    assert_eq!(inspected["feedback"], "useful");
+    for hidden in ["source", "witness", "fact_digest", "correction_code"] {
+        assert!(inspected.get(hidden).is_none());
+    }
+    fs::write(&generation, [0xff_u8])?;
+    assert!(feedback(&selected, &yes, Some(token(&proposed)?)).is_err());
+    fs::write(&generation, &original)?;
+    let retry = feedback(&selected, &yes, Some(token(&proposed)?))?;
+    assert_eq!(retry["state"], "already_observed");
+    assert_eq!(retry["source"], observed["source"]);
+    let replacement = feedback(&later, &no, None)?;
+    let replaced = feedback(&later, &no, Some(token(&replacement)?))?;
+    assert_eq!(replaced["state"], "observed");
+    assert_eq!(inspect()?["feedback"], "unhelpful");
+    assert_eq!(fs::metadata(&generation)?.ino(), inode);
+    assert_eq!(fs::read(&generation)?, original);
+    assert!(feedback(&selected, &yes, None).is_err());
+
+    let fresh = turn(&yes)?;
+    let pending = feedback(&fresh, &yes, None)?;
+    let next = format!("/correct {FACT} {code} Wednesday");
+    let update = turn(&next)?;
+    let edit = review("correct", &update, &next, None)?;
+    let updated = review("correct", &update, &next, Some(token(&edit)?))?;
+    assert_eq!(updated["revision"], 3);
+    assert!(inspect()?.get("feedback").is_none());
+    assert!(feedback(&fresh, &yes, Some(token(&pending)?)).is_err());
+    let third = format!("/fact-feedback {FACT} {code} 3 useful");
+    let row = turn(&third)?;
+    let accepted = feedback(&row, &third, None)?;
+    feedback(&row, &third, Some(token(&accepted)?))?;
+    assert_eq!(inspect()?["feedback"], "useful");
+    let grants = PersonalUiaGrantStore::from_directory(
+        open_private(&directory.join("grants"))?,
+        instance(&record, successor),
+        registry,
+    )?;
+    grants.grant(&member, Some(send_revision), ttl, SEND)?;
+    assert!(feedback(&row, &third, None).is_err());
+    let blocked = inspect()?;
+    assert_eq!(blocked["authorization"], "blocked");
+    assert!(blocked.get("feedback").is_none());
+    let forget = ["forget", "--fact", FACT];
+    let withdrawal = memory(&home, INSTANCE, &forget, "", None)?;
+    memory(&home, INSTANCE, &forget, "", Some(token(&withdrawal)?))?;
+    assert!(json!(read()?).get("correction").is_none());
+    assert!(inspect()?.get("feedback").is_none());
+    Ok(())
+}

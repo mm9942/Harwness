@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::personal_uia_provision::{open_private, private_child};
 
-use super::correction::{CorrectionCode, Observation};
+use super::correction::{CorrectionCode, Feedback, Observation};
 
 use super::{FACT_DESCRIPTION, PERSONA_DISCLOSURE_SLOT, valid_fact_name};
 
@@ -73,6 +73,16 @@ pub(crate) struct MemoryRecord {
 struct Correction {
     code: CorrectionCode,
     last: Option<Observation>,
+    // Keep the correction evidence even when its value is subsequently rated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feedback: Option<ReviewedFeedback>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedFeedback {
+    source: Observation,
+    outcome: Feedback,
 }
 
 impl MemoryRecord {
@@ -127,8 +137,63 @@ impl MemoryRecord {
         if self.revoked || !valid_fact_name(&self.fact_name) || self.correction.is_some() {
             return Err(HostError::Revoked);
         }
-        self.correction = Some(Correction { code, last: None });
+        self.correction = Some(Correction {
+            code,
+            last: None,
+            feedback: None,
+        });
         Ok(())
+    }
+
+    fn authorized_correction(&self, code: &CorrectionCode) -> Result<&Correction, HostError> {
+        self.correction
+            .as_ref()
+            .filter(|correction| !self.revoked && &correction.code == code)
+            .ok_or(HostError::Revoked)
+    }
+
+    pub(super) fn feedback(&self) -> Option<Feedback> {
+        Some(self.correction.as_ref()?.feedback.as_ref()?.outcome)
+    }
+
+    /// One reviewed outcome for this exact revision. New feedback never
+    /// changes the fact, its expiry, its authority or its correction evidence.
+    pub(super) fn with_feedback(
+        &self,
+        code: &CorrectionCode,
+        revision: NonZeroU64,
+        observation: &Observation,
+        outcome: Feedback,
+    ) -> Result<Option<Self>, HostError> {
+        let correction = self.authorized_correction(code)?;
+        if self.revision != revision
+            || correction
+                .last
+                .as_ref()
+                .is_some_and(|last| observation.sequence <= last.sequence)
+        {
+            return Err(HostError::Revoked);
+        }
+        let reviewed = ReviewedFeedback {
+            source: observation.clone(),
+            outcome,
+        };
+        if let Some(last) = &correction.feedback {
+            if observation.sequence <= last.source.sequence {
+                return if &reviewed == last {
+                    Ok(None)
+                } else {
+                    Err(HostError::Revoked)
+                };
+            }
+        }
+        Ok(Some(Self {
+            correction: Some(Correction {
+                feedback: Some(reviewed),
+                ..correction.clone()
+            }),
+            ..self.clone()
+        }))
     }
 
     pub(super) fn corrected(
@@ -137,11 +202,7 @@ impl MemoryRecord {
         observation: &Observation,
         fact_digest: ContentDigest,
     ) -> Result<Option<Self>, HostError> {
-        let correction = self
-            .correction
-            .as_ref()
-            .filter(|correction| !self.revoked && &correction.code == code)
-            .ok_or(HostError::Revoked)?;
+        let correction = self.authorized_correction(code)?;
         if let Some(last) = &correction.last {
             if observation.sequence <= last.sequence {
                 return if observation == last && fact_digest == self.fact_digest {
@@ -150,6 +211,13 @@ impl MemoryRecord {
                     Err(HostError::Revoked)
                 };
             }
+        }
+        if correction
+            .feedback
+            .as_ref()
+            .is_some_and(|last| observation.sequence <= last.source.sequence)
+        {
+            return Err(HostError::Revoked);
         }
         let revision = if fact_digest == self.fact_digest {
             self.revision
@@ -162,6 +230,7 @@ impl MemoryRecord {
             correction: Some(Correction {
                 code: code.clone(),
                 last: Some(observation.clone()),
+                feedback: None,
             }),
             ..self.clone()
         }))
@@ -461,6 +530,62 @@ pub(super) fn publish_correction(
     publish_record(instance, instance_path, Some(expected), next, data)
 }
 
+/// Only the observation metadata may change. Recreate the transition before
+/// the row CAS, then pin and verify the original projection under its lock.
+pub(super) fn publish_feedback(
+    instance: &File,
+    instance_path: &Path,
+    expected: &MemoryRecord,
+    next: &MemoryRecord,
+) -> Result<(), HostError> {
+    let correction = next.correction.as_ref().ok_or(HostError::Revoked)?;
+    let reviewed = correction.feedback.as_ref().ok_or(HostError::Revoked)?;
+    if expected
+        .with_feedback(
+            &correction.code,
+            next.revision,
+            &reviewed.source,
+            reviewed.outcome,
+        )?
+        .as_ref()
+        != Some(next)
+    {
+        return Err(HostError::Revoked);
+    }
+    publish_record(
+        instance,
+        instance_path,
+        Some(expected),
+        next,
+        FactPublication::Retain(expected),
+    )
+}
+
+pub(super) fn verify_current_fact(
+    instance: &File,
+    instance_path: &Path,
+    expected: &MemoryRecord,
+) -> Result<(), HostError> {
+    let directory = RecallDirectory::new(instance_path.to_owned(), Arc::new(instance.try_clone()?));
+    directory.with_exact_recall_disclosure(expected, |current| {
+        verify_projection(instance_path, current)
+    })
+}
+
+fn verify_projection(instance_path: &Path, current: &MemoryRecord) -> Result<(), HostError> {
+    let store = open_fact_store(instance_path, current)?;
+    let digest = fact_projection_digest(
+        &current.binding_for_local_check(),
+        &store,
+        &current.fact_name,
+    )
+    .map_err(|_| storage_error())?;
+    if digest != current.fact_digest {
+        return Err(storage_error());
+    }
+    Ok(())
+}
+
 enum FactPublication<'a> {
     MetadataOnly,
     Replace(&'a str),
@@ -479,20 +604,7 @@ fn publish_record(
     match data {
         FactPublication::MetadataOnly => {}
         FactPublication::Replace(body) => write_fact(&directory, instance_path, next, body)?,
-        FactPublication::Retain(current) => {
-            // Advancing the observation cursor promises we retained the exact
-            // approved value. Verify the durable generation under the same CAS.
-            let store = open_fact_store(instance_path, current)?;
-            let digest = fact_projection_digest(
-                &current.binding_for_local_check(),
-                &store,
-                &current.fact_name,
-            )
-            .map_err(|_| storage_error())?;
-            if digest != current.fact_digest {
-                return Err(storage_error());
-            }
-        }
+        FactPublication::Retain(current) => verify_projection(instance_path, current)?,
     }
     if !next.revoked && Timestamp::now() >= next.expires_at {
         return Err(HostError::Revoked);
@@ -768,7 +880,14 @@ fn read_record(
         || record.expires_at > record.send_expires_at
         || !record.allow_canonical_readership
         || !record.model.is_valid()
-        || (record.correction.is_some() && (record.revoked || !valid_fact_name(&record.fact_name)))
+        || record.correction.as_ref().is_some_and(|correction| {
+            record.revoked
+                || !valid_fact_name(&record.fact_name)
+                || matches!(
+                    (&correction.last, &correction.feedback),
+                    (Some(last), Some(feedback)) if feedback.source.sequence <= last.sequence
+                )
+        })
     {
         return Err(storage_error());
     }
@@ -992,6 +1111,60 @@ mod tests {
             Err(HostError::Revoked)
         ));
         assert_eq!(writes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn feedback_requires_the_existing_opt_in_and_only_advances_metadata() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = open_private(&path).map_err(ctx("private fixture directory"))?;
+        let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
+        let body = "Original synthetic value.\n";
+        let revision = NonZeroU64::MIN;
+        let mut row = test_fact_record(&uia, &member, &send, "calendar", body, revision)?;
+        let code = CorrectionCode::generate().map_err(ctx("correction code"))?;
+        let source = Observation {
+            sequence: 4,
+            user_message: harw_types::ItemId::new(),
+            witness: ContentDigest::of(b"reviewed feedback"),
+        };
+        let submit = |current: &MemoryRecord| {
+            current.with_feedback(&code, revision, &source, Feedback::Useful)
+        };
+        assert!(submit(&row).is_err());
+        row.enable_corrections(code.clone())
+            .map_err(ctx("opt in"))?;
+        let other = CorrectionCode::generate().map_err(ctx("foreign code"))?;
+        assert!(
+            row.with_feedback(&other, revision, &source, Feedback::Useful)
+                .is_err()
+        );
+        publish(&instance, &path, None, &row, Some(body)).map_err(ctx("seed fact"))?;
+        let rated = some_or(submit(&row).map_err(ctx("feedback"))?, "new outcome")?;
+        let mut forged = rated.clone();
+        forged.fact_digest = ContentDigest::of(b"unapproved change");
+        assert!(publish_feedback(&instance, &path, &row, &forged).is_err());
+        publish_feedback(&instance, &path, &row, &rated).map_err(ctx("record outcome"))?;
+        assert!(publish_feedback(&instance, &path, &row, &rated).is_err());
+        assert!(submit(&rated).map_err(ctx("replay"))?.is_none());
+        assert!(
+            rated
+                .with_feedback(&code, revision, &source, Feedback::Unhelpful)
+                .is_err()
+        );
+        let mut later = source.clone();
+        later.sequence += 1;
+        later.user_message = harw_types::ItemId::new();
+        assert!(rated.corrected(&code, &source, rated.fact_digest).is_err());
+        let corrected = some_or(
+            rated
+                .corrected(&code, &later, rated.fact_digest)
+                .map_err(ctx("same value"))?,
+            "updated source",
+        )?;
+        assert!(corrected.feedback().is_none());
+        assert!(submit(&corrected).is_err());
         Ok(())
     }
 

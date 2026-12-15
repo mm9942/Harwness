@@ -88,14 +88,9 @@ enum MemoryAction {
         grant: GrantArgs,
     },
     /// Einen gespeicherten /correct-Beitrag prüfen. Liest den ursprünglichen Beitrag aus stdin.
-    Correct {
-        #[arg(long)]
-        source: std::path::PathBuf,
-        #[arg(long)]
-        allow_canonical_readership: bool,
-        #[arg(long)]
-        confirm: Option<String>,
-    },
+    Correct(ObservationArgs),
+    /// /fact-feedback für die angegebene Faktrevision lokal prüfen. Liest den Originalbeitrag aus stdin.
+    Feedback(ObservationArgs),
     /// Freigabe künftiger Modellaufrufe für diesen exakten Fakt widerrufen.
     Revoke {
         #[arg(long)]
@@ -110,6 +105,16 @@ enum MemoryAction {
         #[arg(long)]
         confirm: Option<String>,
     },
+}
+
+#[derive(Args, Debug)]
+struct ObservationArgs {
+    #[arg(long)]
+    source: std::path::PathBuf,
+    #[arg(long)]
+    allow_canonical_readership: bool,
+    #[arg(long)]
+    confirm: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -278,19 +283,15 @@ pub(crate) fn memory_command_fixture(
     workspace: &Path,
     input: &[u8],
 ) -> Result<serde_json::Value, String> {
-    if let MemoryAction::Correct {
-        source,
-        allow_canonical_readership,
-        confirm,
-    } = &args.action
-    {
-        return correction::run_json(
+    if matches!(
+        &args.action,
+        MemoryAction::Correct(_) | MemoryAction::Feedback(_)
+    ) {
+        return correction::review_json(
             global,
             &args.device,
             args.instance.as_deref(),
-            source,
-            *allow_canonical_readership,
-            confirm.as_deref(),
+            &args.action,
             input,
         );
     }
@@ -318,9 +319,9 @@ fn run_report(
         | MemoryAction::GrantWorkResult { grant, .. } => {
             (grant.fact.as_str(), grant.confirm.as_deref())
         }
-        MemoryAction::Correct { source, allow_canonical_readership, confirm } => {
-            return correction::run(global, &args.device, args.instance.as_deref(), source,
-                *allow_canonical_readership, confirm.as_deref()).map(|()| None);
+        MemoryAction::Correct(_) | MemoryAction::Feedback(_) => {
+            return correction::run(global, &args.device, args.instance.as_deref(), &args.action)
+                .map(|()| None);
         }
         MemoryAction::Revoke { fact, confirm } | MemoryAction::Forget { fact, confirm } => {
             (fact.as_str(), confirm.as_deref())
@@ -392,7 +393,7 @@ fn run_report(
         MemoryAction::Grant(_) | MemoryAction::Revoke { .. } => target.with_current_work_directory(
             |directory, catalog| apply(directory, catalog, stdin_grant.as_ref()),
         ),
-        MemoryAction::Correct { .. } => return Err(INVALID_CONFIRMATION.into()),
+        MemoryAction::Correct(_) | MemoryAction::Feedback(_) => return Err(INVALID_CONFIRMATION.into()),
     }.map_err(|error| error.to_string())?;
     Ok(Some(CommandReport::Change(Box::new(report))))
 }
@@ -584,6 +585,7 @@ enum ConfirmationEffect<'a> {
     GrantResult(&'a ResultSource),
     Forget,
     Correction,
+    Feedback,
 }
 
 fn confirmation_token(
@@ -621,6 +623,9 @@ fn confirmation_token(
         }
         ConfirmationEffect::Correction => {
             serde_json::to_vec(&("harw.personal-uia.memory-correct/v1", exact))
+        }
+        ConfirmationEffect::Feedback => {
+            serde_json::to_vec(&("harw.personal-uia.memory-feedback/v1", exact))
         }
     }
     .map_err(|_| HostError::Storage(STORAGE_ERROR.into()))?;

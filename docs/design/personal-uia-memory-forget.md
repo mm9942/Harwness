@@ -39,3 +39,18 @@ harw uia memory --device DEVICE --instance UIA correct --source receipt.json --a
 ```
 
 A confirmed correction updates the selected fact under its current processor and existing expiry. Correcting it to the same value records the checked message without writing a new fact revision, provided the current stored value still matches. If that local copy is missing or changed, the command leaves the correction unconsumed. Replay of a checked message has no effect. Revoke, forget and regrant retire the current code. Use the new code from a new explicitly enabled grant to author future corrections. Forget removes the stored fact copies under its documented scope. It does not erase the original conversation or previous model replies.
+
+## Review one explicit assessment
+
+A fact enabled for corrections can receive a local, owner-reviewed assessment of its usefulness. Check its current revision with `inspect`. On the originating device, send exactly `/fact-feedback FACT CODE REVISION useful` or `/fact-feedback FACT CODE REVISION unhelpful` in the Personal UIA conversation. Use the decimal revision without leading zeros or a trailing newline. This is a regular conversation turn and its readers and model can see the text. Sending the message alone never records an assessment.
+
+Export the completed turn receipt and review the exact message bytes on the coordinator.
+
+```sh
+harw uia memory --device DEVICE --instance UIA feedback --source receipt.json --allow-canonical-readership < original-message.txt
+harw uia memory --device DEVICE --instance UIA feedback --source receipt.json --allow-canonical-readership --confirm TOKEN < original-message.txt
+```
+
+Check the fact, revision, outcome and original receipt before confirming. The coordinator verifies the current authorization and the stored fact bytes. Each distinct turn needs its own review. The command keeps just the latest confirmed assessment and its receipt reference alongside the most recent correction evidence. Older unreviewed turns cannot supersede a later confirmed observation. The `observed` result leaves the fact, its revision, expiry and disclosure unchanged. Repeating the same receipt returns `already_observed` while it remains current.
+
+While the authorization matches, `inspect` shows the optional `feedback` value without the receipt or the fact text. A new approved correction, even to the same value, clears the previous assessment. Revocation, forgetting and a new grant retire it too. The review does not contact a model, change future recall, modify a persona or trigger automatic learning. An assessment records the owner's opinion of this fact alone.

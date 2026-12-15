@@ -1,4 +1,4 @@
-//! Owner-reviewed correction from one authenticated, completed user turn.
+//! Owner-reviewed correction or feedback from one authenticated, completed user turn.
 
 use std::{
     fs::File,
@@ -19,11 +19,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    ConfirmationEffect, FACT_DESCRIPTION, MAX_STDIN_BYTES, MemoryRecord, confirmation_token,
+    ConfirmationEffect, FACT_DESCRIPTION, MAX_STDIN_BYTES, MemoryAction, MemoryRecord, confirmation_token,
     current_processor, fact_text_projection_digest, read_fact_body, storage, valid_fact_name,
 };
 #[cfg(test)]
-use super::{GrantInput, SignedDuration};
+use super::{GrantInput, ObservationArgs, SignedDuration};
 use crate::{
     cli::GlobalArgs,
     output::Printer,
@@ -82,15 +82,32 @@ pub(super) struct Observation {
     pub(super) witness: ContentDigest,
 }
 
-struct CorrectionInput {
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Feedback {
+    Useful,
+    Unhelpful,
+}
+
+enum Action {
+    Correct,
+    Feedback,
+}
+
+enum Change {
+    Correction(Zeroizing<String>),
+    Feedback(NonZeroU64, Feedback),
+}
+
+struct ObservationInput {
     fact: String,
     code: CorrectionCode,
-    body: Zeroizing<String>,
+    change: Change,
     original_digest: ContentDigest,
 }
 
-impl CorrectionInput {
-    fn read(input: impl Read) -> Result<Self, String> {
+impl ObservationInput {
+    fn read(input: impl Read, action: Action) -> Result<Self, String> {
         let mut bytes = Zeroizing::new(Vec::new());
         input
             .take((MAX_COMMAND_BYTES + 1) as u64)
@@ -100,23 +117,45 @@ impl CorrectionInput {
             return Err("Gesprächsbeitrag ist zu groß.".into());
         }
         let text = std::str::from_utf8(&bytes).map_err(|_| "Gesprächsbeitrag muss UTF-8 sein.")?;
+        let (prefix, usage) = match action {
+            Action::Correct => ("/correct ", "Erwartet /correct FAKT CODE TEXT."),
+            Action::Feedback => (
+                "/fact-feedback ",
+                "Erwartet /fact-feedback FAKT CODE REVISION useful|unhelpful.",
+            ),
+        };
         let (fact, rest) = text
-            .strip_prefix("/correct ")
+            .strip_prefix(prefix)
             .and_then(|text| text.split_once(' '))
             .filter(|(fact, _)| valid_fact_name(fact))
-            .ok_or("Erwartet /correct FAKT CODE TEXT.")?;
-        let (code, body) = rest
-            .split_once(' ')
-            .ok_or("Erwartet /correct FAKT CODE TEXT.")?;
+            .ok_or(usage)?;
+        let (code, body) = rest.split_once(' ').ok_or(usage)?;
         if body.chars().any(|ch| matches!(ch,
             '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
         )) {
-            return Err("Korrektur enthält ungültige Zeichen.".into());
+            return Err("Gesprächsbeitrag enthält ungültige Zeichen.".into());
         }
+        let change = match action {
+            Action::Correct => Change::Correction(read_fact_body(body.as_bytes())?),
+            Action::Feedback => {
+                let (number, outcome) = body.split_once(' ').ok_or(usage)?;
+                let revision = number
+                    .parse::<NonZeroU64>()
+                    .ok()
+                    .filter(|n| n.to_string() == number)
+                    .ok_or(usage)?;
+                let feedback = match outcome {
+                    "useful" => Feedback::Useful,
+                    "unhelpful" => Feedback::Unhelpful,
+                    _ => return Err(usage.into()),
+                };
+                Change::Feedback(revision, feedback)
+            }
+        };
         Ok(Self {
             fact: fact.to_owned(),
             code: CorrectionCode::try_from(code.to_owned())?,
-            body: read_fact_body(body.as_bytes())?,
+            change,
             original_digest: ContentDigest::of(&bytes),
         })
     }
@@ -126,23 +165,14 @@ pub(super) fn run(
     global: &GlobalArgs,
     device: &str,
     instance: Option<&str>,
-    source: &Path,
-    allow_canonical_readership: bool,
-    confirmation: Option<&str>,
+    action: &MemoryAction,
 ) -> Result<(), String> {
-    let value = run_json(
-        global,
-        device,
-        instance,
-        source,
-        allow_canonical_readership,
-        confirmation,
-        io::stdin().lock(),
-    )?;
+    let value = review_json(global, device, instance, action, io::stdin().lock())?;
     let text = serde_json::to_string_pretty(&value).map_err(|_| STORAGE_ERROR)?;
     Printer::new(global.output()).value(&text, value)
 }
 
+#[cfg(test)]
 pub(crate) fn run_json(
     global: &GlobalArgs,
     device: &str,
@@ -152,14 +182,34 @@ pub(crate) fn run_json(
     confirmation: Option<&str>,
     input: impl Read,
 ) -> Result<Value, String> {
-    if !allow_canonical_readership {
+    let command = MemoryAction::Correct(ObservationArgs {
+        source: source.to_owned(),
+        allow_canonical_readership,
+        confirm: confirmation.map(str::to_owned),
+    });
+    review_json(global, device, instance, &command, input)
+}
+
+pub(super) fn review_json(
+    global: &GlobalArgs,
+    device: &str,
+    instance: Option<&str>,
+    command: &MemoryAction,
+    input: impl Read,
+) -> Result<Value, String> {
+    let (action, args) = match command {
+        MemoryAction::Correct(args) => (Action::Correct, args),
+        MemoryAction::Feedback(args) => (Action::Feedback, args),
+        _ => return Err(INVALID_CONFIRMATION.into()),
+    };
+    if !args.allow_canonical_readership {
         return Err(
             "Bestätige die Leserschaft des kanonischen Gesprächs mit --allow-canonical-readership."
                 .into(),
         );
     }
-    let input = CorrectionInput::read(input)?;
-    let source = crate::personal_uia_cycle::read_source(source)?;
+    let input = ObservationInput::read(input, action)?;
+    let source = crate::personal_uia_cycle::read_source(&args.source)?;
     if source.text_digest != input.original_digest {
         return Err("Die Originalbytes stimmen nicht mit dem Gesprächsbeleg überein.".into());
     }
@@ -201,7 +251,7 @@ pub(crate) fn run_json(
                 record,
                 &input,
                 observation,
-                confirmation,
+                args.confirm.as_deref(),
             )
         })
         .map_err(|error| error.to_string())
@@ -224,7 +274,7 @@ fn review(
     target: &Target,
     directory: &File,
     record: &PersonalUiaRecord,
-    input: &CorrectionInput,
+    input: &ObservationInput,
     observation: Observation,
     confirmation: Option<&str>,
 ) -> Result<Value, HostError> {
@@ -243,36 +293,60 @@ fn review(
     ) {
         return Err(HostError::Revoked);
     }
-    let digest = fact_text_projection_digest(FACT_DESCRIPTION, &input.body)
-        .map_err(|_| HostError::Protocol("Der Personal-UIA-Fakt ist zu groß.".into()))?;
-    let next = current.corrected(&input.code, &observation, digest)?;
+    let (next, effect) = match &input.change {
+        Change::Correction(body) => {
+            let digest = fact_text_projection_digest(FACT_DESCRIPTION, body)
+                .map_err(|_| HostError::Protocol("Der Personal-UIA-Fakt ist zu groß.".into()))?;
+            (
+                current.corrected(&input.code, &observation, digest)?,
+                ConfirmationEffect::Correction,
+            )
+        }
+        Change::Feedback(revision, feedback) => (
+            current.with_feedback(&input.code, *revision, &observation, *feedback)?,
+            ConfirmationEffect::Feedback,
+        ),
+    };
+    // A replay or feedback preview must still refer to readable, approved
+    // bytes. Publication verifies them under the exclusive lock below.
+    if next.is_none() || (matches!(&input.change, Change::Feedback(..)) && confirmation.is_none()) {
+        target.with_current_recall_grant(&send, || {
+            storage::verify_current_fact(directory, &target.instance_dir(), &current)
+        })?;
+    }
     if let Some(next) = &next {
         let token = confirmation_token(
             target,
             record,
             Some(&current),
             next,
-            ConfirmationEffect::Correction,
+            effect,
             false,
         )?;
-        let (state, preview, confirm) = match confirmation {
-            None => ("preview", Some(input.body.as_str()), Some(token)),
+        let (state, confirm) = match confirmation {
+            None => ("preview", Some(token)),
             Some(confirmed) if confirmed == token => {
-                target.with_current_recall_grant(&send, || {
-                    storage::publish_correction(
+                target.with_current_recall_grant(&send, || match &input.change {
+                    Change::Correction(body) => storage::publish_correction(
                         directory,
                         &target.instance_dir(),
                         &current,
                         next,
-                        &input.body,
-                    )
+                        body,
+                    ),
+                    Change::Feedback(..) => storage::publish_feedback(
+                        directory,
+                        &target.instance_dir(),
+                        &current,
+                        next,
+                    ),
                 })?;
                 let state = if next.revision == current.revision {
                     "observed"
                 } else {
                     "applied"
                 };
-                (state, None, None)
+                (state, None)
             }
             Some(_) => return Err(HostError::Denied(INVALID_CONFIRMATION.into())),
         };
@@ -282,7 +356,7 @@ fn review(
             &current,
             next,
             &observation,
-            preview,
+            &input.change,
             confirm,
         ));
     }
@@ -292,7 +366,7 @@ fn review(
         &current,
         &current,
         &observation,
-        None,
+        &input.change,
         None,
     ))
 }
@@ -303,10 +377,14 @@ fn report(
     previous: &MemoryRecord,
     selected: &MemoryRecord,
     observation: &Observation,
-    preview: Option<&str>,
+    change: &Change,
     confirmation: Option<String>,
 ) -> Value {
-    json!({
+    let preview = match change {
+        Change::Correction(body) if confirmation.is_some() => Some(body.as_str()),
+        _ => None,
+    };
+    let mut value = json!({
         "state": state, "action": "correct", "fact": selected.fact_name,
         "instance": record.instance.instance_id, "canonical_session": record.canonical_session,
         "model_route": record.model_route, "expires_at": selected.expires_at,
@@ -314,7 +392,12 @@ fn report(
         "previous_fact_digest": previous.fact_digest, "fact_digest": selected.fact_digest,
         "revision": selected.revision, "source": observation,
         "replacement_preview": preview, "confirmation": confirmation,
-    })
+    });
+    if let Change::Feedback(_, outcome) = change {
+        value["action"] = json!("feedback");
+        value["feedback"] = json!(outcome);
+    }
+    value
 }
 
 #[cfg(test)]
@@ -322,11 +405,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn feedback_needs_an_exact_revision_and_an_explicit_outcome() -> Result<(), String> {
+        let prefix = "/fact-feedback timezone 0123456789abcdef01234567";
+        let exact = format!("{prefix} 1 useful");
+        let input = ObservationInput::read(exact.as_bytes(), Action::Feedback)?;
+        assert!(matches!(
+            input.change,
+            Change::Feedback(revision, Feedback::Useful) if revision == NonZeroU64::MIN
+        ));
+        assert!(input.original_digest == ContentDigest::of(exact.as_bytes()));
+        assert!(ObservationInput::read(exact.as_bytes(), Action::Correct).is_err());
+        for suffix in [
+            "0 useful",
+            "01 useful",
+            "+1 useful",
+            "18446744073709551616 useful",
+            "1",
+            "1 Useful",
+            "1 useful\n",
+            "1 useful extra",
+            "1  useful",
+        ] {
+            let bad = format!("{prefix} {suffix}");
+            assert!(ObservationInput::read(bad.as_bytes(), Action::Feedback).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_a_bounded_exact_directive_is_correction_evidence() -> Result<(), String> {
         let exact = b"/correct timezone 0123456789abcdef01234567 UTC";
-        let input = CorrectionInput::read(exact.as_slice())?;
+        let input = ObservationInput::read(exact.as_slice(), Action::Correct)?;
         assert_eq!(input.fact, "timezone");
-        assert_eq!(input.body.as_str(), "UTC\n");
+        assert!(matches!(input.change, Change::Correction(body) if body.as_str() == "UTC\n"));
         assert!(input.original_digest == ContentDigest::of(exact));
         for bad in [
             "I meant UTC",
@@ -335,7 +446,7 @@ mod tests {
             "/correct timezone 001 UTC",
             "/correct persona/definition 0123456789abcdef01234567 UTC",
         ] {
-            assert!(CorrectionInput::read(bad.as_bytes()).is_err());
+            assert!(ObservationInput::read(bad.as_bytes(), Action::Correct).is_err());
         }
         Ok(())
     }

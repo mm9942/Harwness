@@ -8,7 +8,7 @@ use harw_session_host::{
 use jiff::Timestamp;
 use serde::Serialize;
 
-use super::{RecallDirectory, Target, current_processor, storage, valid_fact_name};
+use super::{RecallDirectory, Target, correction::Feedback, current_processor, storage, valid_fact_name};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +40,8 @@ pub(super) struct Inspection {
     expires_at: Timestamp,
     authorization: Authorization,
     corrections_opted_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feedback: Option<Feedback>,
     local_artifacts: LocalArtifacts,
 }
 
@@ -110,6 +112,10 @@ pub(super) fn project(
             fact: fact.to_owned(),
             revision: record.revision,
             expires_at: record.expires_at,
+            feedback: match authorization {
+                Authorization::Matches => record.feedback(),
+                _ => None,
+            },
             authorization,
             corrections_opted_in: record.corrections_opted_in(),
             local_artifacts,
@@ -134,13 +140,18 @@ impl Inspection {
             LocalArtifacts::NoneFound => "Keine zugehörigen lokalen Dateien gefunden.",
             LocalArtifacts::Unknown => "Lokale Dateien konnten nicht vollständig geprüft werden.",
         };
+        let feedback = match self.feedback {
+            Some(Feedback::Useful) => "\nBestätigte Rückmeldung zu dieser Revision: hilfreich.",
+            Some(Feedback::Unhelpful) => "\nBestätigte Rückmeldung zu dieser Revision: nicht hilfreich.",
+            None => "",
+        };
         let corrections = if self.corrections_opted_in {
             "ja"
         } else {
             "nein"
         };
         format!(
-            "Personal UIA · Faktfreigabe\nInstanz: {}\nGerät: {}\nFakt: {}\nRevision: {}\nAblauf: {}\nKorrekturfreigabe gespeichert: {corrections}\n{status}\n{files}\nDer Inhalt wurde nicht gelesen. Jeder Abruf wird erneut geprüft.",
+            "Personal UIA · Faktfreigabe\nInstanz: {}\nGerät: {}\nFakt: {}\nRevision: {}\nAblauf: {}\nKorrekturfreigabe gespeichert: {corrections}{feedback}\n{status}\n{files}\nDer Inhalt wurde nicht gelesen. Jeder Abruf wird erneut geprüft.",
             self.instance.escape_default(),
             self.device.escape_default(),
             self.fact,
