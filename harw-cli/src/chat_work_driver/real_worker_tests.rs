@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -198,7 +198,7 @@ fn detached_goal_worker_keeps_one_attempt_after_launcher_exit() -> TestResult {
     assert_eq!(latest.work_id, work);
     assert_eq!(latest.state, JobState::Completed);
     assert_eq!(latest.verification, Some("verification passed"));
-    assert_eq!(model.first_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(model.probe.first_requests.load(Ordering::SeqCst), 1);
     // Reopen after the detached worker's write. The original handle caches the admission snapshot.
     assert!(
         FileGoalStore::new(&goals)?
@@ -385,7 +385,19 @@ pub(crate) struct ModelBarrier {
     pub(crate) endpoint: std::net::SocketAddr,
     pub(crate) entered: mpsc::Receiver<()>,
     pub(crate) release: tokio::sync::oneshot::Sender<()>,
-    pub(crate) first_requests: Arc<AtomicUsize>,
+    pub(crate) probe: Arc<ModelProbe>,
+}
+
+pub(crate) type ReviewedReply =
+    Box<dyn Fn(Value) -> Result<&'static str, &'static str> + Send + Sync>;
+
+/// Count every request, including rejected ones. The personal fixture can
+/// switch to an exact result check once the detached worker has exited.
+#[derive(Default)]
+pub(crate) struct ModelProbe {
+    pub(crate) first_requests: AtomicUsize,
+    pub(crate) requests: AtomicUsize,
+    pub(crate) after_work: OnceLock<ReviewedReply>,
 }
 
 #[derive(Clone, Copy)]
@@ -414,14 +426,15 @@ pub(crate) fn serve_model(
     let (signal, entered) = mpsc::sync_channel(1);
     let (release, gate) = tokio::sync::oneshot::channel();
     let gate = Arc::new(tokio::sync::Mutex::new(Some(gate)));
-    let first_requests = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&first_requests);
+    let probe = Arc::new(ModelProbe::default());
+    let observed = Arc::clone(&probe);
     runtime.spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (gate, signal, count) = (Arc::clone(&gate), signal.clone(), Arc::clone(&count));
+            let (gate, signal) = (Arc::clone(&gate), signal.clone());
+            let observed = Arc::clone(&observed);
             tokio::spawn(async move {
                 let service = service_fn(|request| {
-                    model_response(request, &gate, &signal, &count, script)
+                    model_response(request, &gate, &signal, script, &observed)
                 });
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
@@ -433,7 +446,7 @@ pub(crate) fn serve_model(
         endpoint,
         entered,
         release,
-        first_requests,
+        probe,
     })
 }
 
@@ -441,9 +454,10 @@ async fn model_response(
     request: Request<Incoming>,
     gate: &tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     entered: &mpsc::SyncSender<()>,
-    first_requests: &AtomicUsize,
     script: Script,
+    probe: &ModelProbe,
 ) -> TestResult<Response<Full<Bytes>>> {
+    probe.requests.fetch_add(1, Ordering::SeqCst);
     if request.method() != Method::POST
         || request.uri().path() != "/v1/chat/completions"
         || request.headers().contains_key(http::header::AUTHORIZATION)
@@ -458,6 +472,7 @@ async fn model_response(
         .to_bytes();
     let body: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(body["model"], script.model);
+    let stream = body["stream"] == true;
 
     let has_tool_result = body["messages"]
         .as_array()
@@ -467,7 +482,16 @@ async fn model_response(
             message["role"] == "user" && message["content"].to_string().contains(script.foreground)
         })
     });
-    let (delta, finish) = if foreground {
+    // The earlier foreground question is still in the chat history. It must
+    // never select the old reply on a later result discussion.
+    let (delta, finish) = if let Some(review) = probe.after_work.get() {
+        let Ok(reply) = review(body) else {
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::default())?);
+        };
+        (json!({"role": "assistant", "content": reply}), "stop")
+    } else if foreground {
         (
             json!({"role": "assistant", "content": script.reply}),
             "stop",
@@ -488,7 +512,7 @@ async fn model_response(
                 })
             })
             .ok_or("missing worker report tool")?;
-        first_requests.fetch_add(1, Ordering::SeqCst);
+        probe.first_requests.fetch_add(1, Ordering::SeqCst);
         let release = gate.lock().await.take().ok_or("unexpected second worker")?;
         entered.try_send(())?;
         tokio::time::timeout(script.barrier_timeout, release).await??;
@@ -504,7 +528,7 @@ async fn model_response(
             "tool_calls",
         )
     };
-    let (content_type, payload) = if body["stream"] == true {
+    let (content_type, payload) = if stream {
         let chunk = json!({
             "id": "workdriver-fixture", "object": "chat.completion.chunk", "created": 1,
             "model": script.model, "choices": [{"index": 0, "delta": delta, "finish_reason": null}]

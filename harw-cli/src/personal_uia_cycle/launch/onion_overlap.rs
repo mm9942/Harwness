@@ -14,8 +14,9 @@ use harw_onion::{OnionClient, OnionClientConfig, OnionServer, OnionServerConfig}
 use harw_protocol::{
     PortError,
     uia::{
-        AssistantHistoryRole, AssistantInstanceRef, AssistantJobState, AssistantJobStatusReply,
-        AssistantJobStatusRequest, AssistantSubmitOutcome, AssistantSubmitStatus,
+        AssistantHistoryMessage, AssistantHistoryRole, AssistantInstanceRef, AssistantJobState,
+        AssistantJobStatusReply, AssistantJobStatusRequest, AssistantSubmitOutcome,
+        AssistantSubmitStatus,
     },
 };
 use harw_registry_defaults::ConfigAgents;
@@ -41,6 +42,9 @@ pub(super) const REPLY: &str = "The usual sun canary is here.";
 pub(super) const ORIGIN_REPLY: &str = "I can review that file.";
 pub(super) const RESULT_QUESTION: &str = "/recall cycle-result What still needs my decision?";
 pub(super) const RESULT_REPLY: &str = "The check passed. Your acceptance is pending.";
+pub(super) const GOAL_QUESTION: &str = "/recall goal-result What does the receipt establish?";
+pub(super) const GOAL_REPLY: &str =
+    "The job completed. Verification and acceptance require separate evidence.";
 
 pub(super) fn latest_user_contains(request: &Value, text: &str) -> bool {
     request["messages"]
@@ -52,11 +56,11 @@ pub(super) fn latest_user_contains(request: &Value, text: &str) -> bool {
 // OpenAI Chat appends the guarded recall block as a separate user message
 // after the conversation. Neither an older question nor text in that block
 // identifies the current turn.
-fn check_result_turn(request: &Value, report: &str) -> Result<(), &'static str> {
+fn check_result_turn(request: &Value, expected: &str, report: &str) -> Result<(), &'static str> {
     let Some([.., question, recall]) = request["messages"].as_array().map(Vec::as_slice) else {
         return Err("missing question and recall pair");
     };
-    if question["role"] != "user" || question["content"] != RESULT_QUESTION {
+    if question["role"] != "user" || question["content"] != expected {
         return Err("wrong current result question");
     }
     let data = recall["content"].as_str().ok_or("missing recall text")?;
@@ -92,17 +96,31 @@ fn result_turn_requires_the_current_question_and_its_separate_reviewed_data() {
     let preview = ForegroundBarrier::default();
     assert!(preview.receive_result(request.clone()).is_err());
     let confirmed = ForegroundBarrier::default();
-    assert!(confirmed.approved_report.set(report.to_owned()).is_ok());
+    assert!(
+        confirmed
+            .approved_report
+            .set((RESULT_QUESTION, report.to_owned()))
+            .is_ok()
+    );
     assert!(confirmed.receive_result(request.clone()).is_ok());
     assert!(confirmed.receive_result(request.clone()).is_err());
-    assert!(check_result_turn(&request, "Different receipt.\n").is_err());
+    assert!(check_result_turn(&request, RESULT_QUESTION, "Different receipt.\n").is_err());
+    assert!(check_result_turn(&request, GOAL_QUESTION, report).is_err());
+    let goal = json!({"messages": [
+        user(MESSAGE), {"role": "assistant", "content": REPLY},
+        user(GOAL_QUESTION), user(block),
+    ]});
+    assert!(check_result_turn(&goal, GOAL_QUESTION, report).is_ok());
+    assert!(check_result_turn(&goal, RESULT_QUESTION, report).is_err());
     for messages in [
         json!([user(RESULT_QUESTION)]),
         json!([user(RESULT_QUESTION), user(MESSAGE), user(block)]),
         json!([user(RESULT_QUESTION), {"role": "system", "content": block}]),
         json!([user(RESULT_QUESTION), user(report)]),
     ] {
-        assert!(check_result_turn(&json!({"messages": messages}), report).is_err());
+        assert!(
+            check_result_turn(&json!({"messages": messages}), RESULT_QUESTION, report).is_err()
+        );
     }
 }
 
@@ -153,7 +171,7 @@ pub(super) struct ForegroundBarrier {
     pub(super) release: tokio::sync::Notify,
     pub(super) calls: AtomicUsize,
     pub(super) provider_requests: AtomicUsize,
-    pub(super) approved_report: OnceLock<String>,
+    pub(super) approved_report: OnceLock<(&'static str, String)>,
     pub(super) result_request: OnceLock<Result<Value, &'static str>>,
 }
 
@@ -163,11 +181,36 @@ impl ForegroundBarrier {
             .approved_report
             .get()
             .ok_or("result request before owner confirmation")
-            .and_then(|report| check_result_turn(&request, report));
+            .and_then(|(question, report)| check_result_turn(&request, question, report));
         self.result_request
             .set(checked.map(|()| request))
             .map_err(|_| "duplicate result request")?;
         checked
+    }
+
+    pub(super) fn verified_request(
+        &self,
+        discussion: TestResult,
+        before: usize,
+        count: usize,
+    ) -> TestResult<&Value> {
+        if let Err(error) = discussion {
+            let stage = match self.result_request.get() {
+                None if count == before => "no result request reached the provider",
+                None => "provider received HTTP but did not reach the result check",
+                Some(Err(reason)) => *reason,
+                Some(Ok(_)) => "provider accepted the question and receipt",
+            };
+            return Err(format!("{error} (provider requests {before} -> {count}, {stage})").into());
+        }
+        assert_eq!(count, before + 1);
+        let request = self
+            .result_request
+            .get()
+            .ok_or("missing result model request")?
+            .as_ref()
+            .map_err(|reason| *reason)?;
+        Ok(request)
     }
 }
 
@@ -352,7 +395,7 @@ impl LiveHost {
     }
 
     // Keep both slots on A for the conversation and independent history.
-    // The same device opens the WorkDriver status visit after those close.
+    // Drop the reader after the first pair to free one slot for status.
     pub(super) async fn prepare_goal(&self) -> TestResult<GoalVisits> {
         let cancel = ConnectCancellation::new();
         let (chat, history) = tokio::try_join!(
@@ -460,26 +503,15 @@ impl LiveHost {
             .connector
             .connect_assistant_conversation(&self.profile, &cancel)
             .await?;
-        let limit = NonZeroU16::new(6).ok_or("preview history size")?;
-        let before = chat.history(fresh, revision, None, limit, &cancel).await?;
-        assert!(before.can_submit && before.history.messages.len() == 4);
-        let probe = chat.prepare_submit(
+        reject_preview(
+            &mut chat,
+            &cancel,
             fresh,
             revision,
+            4,
             "/recall cycle-result Is the preview available?",
-        )?;
-        let receipt = probe.receipt_handle();
-        assert!(matches!(
-            chat.submit_prepared(probe, &cancel).await?,
-            AssistantSubmitOutcome::RefreshRequired
-        ));
-        assert!(!chat.can_submit() && receipt.is_recoverable());
-        // A dropped transport can also yield RefreshRequired, but retires
-        // this visit. A correlated refusal must leave its history readable.
-        let after = chat.history(fresh, revision, None, limit, &cancel).await?;
-        assert!(after.can_submit && after.history.messages == before.history.messages);
-        assert!(receipt.export_owner_work_reference().is_err());
-        Ok(receipt)
+        )
+        .await
     }
 
     pub(super) async fn complete(
@@ -695,13 +727,51 @@ pub(super) struct GoalVisits {
     cancel: ConnectCancellation,
 }
 
+// Keep the original conversation connection and its committed pair while
+// the second slot is used for WorkDriver status and receipt lookup.
+pub(super) struct GoalChat {
+    chat: AssistantConversationConnection,
+    cancel: ConnectCancellation,
+    original: Vec<AssistantHistoryMessage>,
+}
+
+async fn reject_preview(
+    chat: &mut AssistantConversationConnection,
+    cancel: &ConnectCancellation,
+    instance: &AssistantInstanceRef,
+    revision: NonZeroU64,
+    expected_messages: usize,
+    text: &str,
+) -> TestResult<AssistantSubmitReceiptHandle> {
+    let limit = NonZeroU16::new(6).ok_or("preview history size")?;
+    let before = chat
+        .history(instance, revision, None, limit, cancel)
+        .await?;
+    assert!(before.can_submit && before.history.messages.len() == expected_messages);
+    let probe = chat.prepare_submit(instance, revision, text)?;
+    let receipt = probe.receipt_handle();
+    assert!(matches!(
+        chat.submit_prepared(probe, cancel).await?,
+        AssistantSubmitOutcome::RefreshRequired
+    ));
+    assert!(!chat.can_submit() && receipt.is_recoverable());
+    // A dropped transport can also yield RefreshRequired, but retires
+    // this visit. A correlated refusal must leave its history readable.
+    let after = chat
+        .history(instance, revision, None, limit, cancel)
+        .await?;
+    assert!(after.can_submit && after.history.messages == before.history.messages);
+    assert!(receipt.export_owner_work_reference().is_err());
+    Ok(receipt)
+}
+
 impl GoalVisits {
     pub(super) async fn complete_foreground(
         mut self,
         instance: &AssistantInstanceRef,
         revision: NonZeroU64,
-    ) -> TestResult {
-        tokio::time::timeout(FOREGROUND, async {
+    ) -> TestResult<GoalChat> {
+        tokio::time::timeout(FOREGROUND, async move {
             let page = self
                 .chat
                 .history(instance, revision, None, NonZeroU16::MIN, &self.cancel)
@@ -732,11 +802,92 @@ impl GoalVisits {
             assert_eq!(assistant.role, AssistantHistoryRole::Assistant);
             assert_eq!(assistant.text, REPLY);
             assert!(!user.truncated && !assistant.truncated);
-            Ok(())
+            assert!(page.next.is_none());
+            Ok(GoalChat {
+                chat: self.chat,
+                cancel: self.cancel,
+                original: page.messages,
+            })
         })
         .await?
     }
+}
 
+impl GoalChat {
+    pub(super) async fn probe_preview(
+        &mut self,
+        selector: &AssistantWorkDriverStatusRequest,
+    ) -> TestResult<AssistantSubmitReceiptHandle> {
+        reject_preview(
+            &mut self.chat,
+            &self.cancel,
+            &selector.instance,
+            selector.config_revision,
+            self.original.len(),
+            "/recall goal-result Is the preview available?",
+        )
+        .await
+    }
+
+    pub(super) async fn discuss(
+        mut self,
+        host: &LiveHost,
+        selector: &AssistantWorkDriverStatusRequest,
+        ungranted: &AssistantSubmitReceiptHandle,
+    ) -> TestResult {
+        let instance = &selector.instance;
+        let revision = selector.config_revision;
+        let receipts = host
+            .connector
+            .connect_assistant_submit_status(&host.profile, &self.cancel)
+            .await?;
+        assert!(matches!(
+            receipts
+                .lookup_receipt(instance, revision, ungranted, &self.cancel)
+                .await?,
+            AssistantSubmitStatus::Unknown
+        ));
+        ungranted.purge();
+        drop(receipts);
+
+        let limit = NonZeroU16::new(4).ok_or("Goal discussion history size")?;
+        let before = self
+            .chat
+            .history(instance, revision, None, limit, &self.cancel)
+            .await?;
+        assert!(before.can_submit && before.history.messages == self.original);
+        let AssistantSubmitOutcome::Completed {
+            user_message,
+            assistant_message,
+        } = self
+            .chat
+            .submit(instance, revision, GOAL_QUESTION, &self.cancel)
+            .await?
+        else {
+            return Err("approved Goal discussion returned RefreshRequired".into());
+        };
+        let after = self
+            .chat
+            .history(instance, revision, None, limit, &self.cancel)
+            .await?;
+        assert!(after.can_submit && after.history.next.is_none());
+        let [question, answer] = after
+            .history
+            .messages
+            .strip_prefix(self.original.as_slice())
+            .ok_or("original Goal conversation changed")?
+        else {
+            return Err("expected exactly one new Goal discussion turn".into());
+        };
+        assert_eq!(question.id, user_message);
+        assert_eq!(question.role, AssistantHistoryRole::User);
+        assert_eq!(question.text, GOAL_QUESTION);
+        assert_eq!(answer.id, assistant_message);
+        assert_eq!(answer.role, AssistantHistoryRole::Assistant);
+        assert_eq!(answer.text, GOAL_REPLY);
+        assert!(!question.truncated && !answer.truncated);
+        Ok(())
+    }
 }
 
 impl LiveVisits {

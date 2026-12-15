@@ -375,7 +375,9 @@ fn run_overlap_fixture(
             assert_eq!(selector.config_revision, record.config_revision);
             assert_eq!(selector.work_id, admission.work);
             let visits = authhub.block_on(live.prepare_goal())?;
-            let revision = run_goal_overlap(
+            let probe = Arc::clone(&model.probe);
+            let goal_dir = admission.goals.clone();
+            let (revision, mut chat) = run_goal_overlap(
                 binary,
                 &home,
                 &workspace,
@@ -384,7 +386,65 @@ fn run_overlap_fixture(
                 model,
                 || authhub.block_on(visits.complete_foreground(&instance, record.config_revision)),
             )?;
-            authhub.block_on(live.check_goal_completion(selector, revision))
+            let jobs = JobStore::new(&profile);
+            let finished = jobs.get(&selector.work_id)?;
+            assert_eq!(finished.revision, revision);
+            let goal = FileGoalStore::new(&goal_dir)?.current()?;
+            assert_eq!(goal.status, harw_plan::GoalStatus::Active);
+            let before = probe.requests.load(Ordering::SeqCst);
+            let discussion = Arc::clone(&foreground);
+            probe
+                .after_work
+                .set(Box::new(move |request| {
+                    discussion.receive_result(request)?;
+                    Ok(onion_overlap::GOAL_REPLY)
+                }))
+                .map_err(|_| "duplicate Goal discussion handler")?;
+            authhub.block_on(live.check_goal_completion(selector.clone(), revision))?;
+            let (report, ungranted) = disclose_completed_goal(
+                binary,
+                &home,
+                &workspace,
+                &selector,
+                expiry,
+                revision,
+                || {
+                    let receipt = authhub.block_on(chat.probe_preview(&selector))?;
+                    assert_eq!(probe.requests.load(Ordering::SeqCst), before);
+                    assert!(foreground.result_request.get().is_none());
+                    assert_eq!(jobs.get(&selector.work_id)?, finished);
+                    Ok(receipt)
+                },
+            )?;
+            // Neither successful work, status, preview nor publication sends
+            // the receipt. Only a fresh, explicit question can use it.
+            assert_eq!(probe.requests.load(Ordering::SeqCst), before);
+            foreground
+                .approved_report
+                .set((onion_overlap::GOAL_QUESTION, report))
+                .map_err(|_| "duplicate owner confirmation")?;
+            let result = authhub.block_on(chat.discuss(&live, &selector, &ungranted));
+            let request = foreground.verified_request(
+                result,
+                before,
+                probe.requests.load(Ordering::SeqCst),
+            )?;
+            let messages = request["messages"].to_string();
+            for private in [
+                selector.work_id.as_str(),
+                workspace.to_str().ok_or("fixture workspace")?,
+                "fixture-goal",
+                "proof.txt",
+                "verified fixture artifact",
+                "The artifact can be checked directly.",
+            ] {
+                assert!(!messages.contains(private));
+            }
+            assert_eq!(jobs.get(&selector.work_id)?, finished);
+            assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
+            let current = FileGoalStore::new(&goal_dir)?.current()?;
+            assert!(serde_json::to_value(&current)? == serde_json::to_value(&goal)?);
+            Ok(())
         })();
         authhub.block_on(live.shutdown());
         return result;
@@ -719,37 +779,22 @@ fn run_overlap_fixture(
         )?;
         foreground
             .approved_report
-            .set(report)
+            .set((onion_overlap::RESULT_QUESTION, report))
             .map_err(|_| "duplicate owner confirmation")?;
-        if let Err(error) = authhub.block_on(live.complete(
+        let discussion = authhub.block_on(live.complete(
             &fresh,
             record.config_revision,
             &work,
             completed.revision,
             completed.lease_epoch,
             &ungranted,
-        )) {
-            let count = foreground.provider_requests.load(Ordering::Acquire);
-            let stage = match foreground.result_request.get() {
-                None if count == before_review => "no result request reached the provider",
-                None => "provider received HTTP but did not reach the result check",
-                Some(Err(reason)) => *reason,
-                Some(Ok(_)) => "provider accepted the question and receipt",
-            };
-            let detail = format!("{error} (provider requests {before_review} -> {count}, {stage})");
-            return Err(detail.into());
-        }
-        assert_eq!(
+        ));
+        let reply_request = foreground.verified_request(
+            discussion,
+            before_review,
             foreground.provider_requests.load(Ordering::Acquire),
-            before_review + 1
-        );
+        )?;
         assert_eq!(foreground.calls.load(Ordering::Acquire), 1);
-        let reply_request = foreground
-            .result_request
-            .get()
-            .ok_or("missing result model request")?
-            .as_ref()
-            .map_err(|reason| *reason)?;
         let messages = reply_request["messages"].to_string();
         assert!(!messages.contains("fixture-file-excerpt-4711"));
         assert!(!messages.contains(workspace.to_str().ok_or("fixture workspace")?));
@@ -772,6 +817,100 @@ fn run_overlap_fixture(
     assert!(!seen[0].to_string().contains("fixture-file-excerpt-4711"));
     assert!(seen[1].to_string().contains("fixture-file-excerpt-4711"));
     Ok(())
+}
+
+fn disclose_completed_goal(
+    binary: &Path,
+    home: &Path,
+    workspace: &Path,
+    selector: &AssistantWorkDriverStatusRequest,
+    expiry: Timestamp,
+    revision: u64,
+    before_confirmation: impl FnOnce() -> TestResult<AssistantSubmitReceiptHandle>,
+) -> TestResult<(String, AssistantSubmitReceiptHandle)> {
+    const FACT: &str = "goal-result";
+    let deadline = expiry.to_string();
+    let instance = selector.instance.key.instance_id.as_str();
+    let epoch = selector.instance.coordinator.epoch;
+    let review = |device: &str, fact: &str, confirmation: Option<&str>| {
+        let mut command = isolated_process(binary, home);
+        command.current_dir(workspace).args([
+            "--json",
+            "uia",
+            "memory",
+            "--device",
+            device,
+            "--instance",
+            instance,
+            "grant-work-result",
+            "--work",
+            selector.work_id.as_str(),
+            "--fact",
+            fact,
+            "--expires-at",
+            &deadline,
+            "--allow-canonical-readership",
+        ]);
+        if let Some(token) = confirmation {
+            command.args(["--confirm", token]);
+        }
+        command.output()
+    };
+    assert!(!review(OTHER_DEVICE, FACT, None)?.status.success());
+    let preview = review(ORIGIN, FACT, None)?;
+    assert!(preview.status.success(), "Goal receipt review failed");
+    let preview: Value = serde_json::from_slice(&preview.stdout)?;
+    assert_eq!(preview["state"], "preview");
+    assert_eq!(preview["action"], "grant-work-result");
+    assert_eq!(preview["instance"], instance);
+    assert_eq!(preview["device"], ORIGIN);
+    assert_eq!(preview["fact"], FACT);
+    assert_eq!(
+        preview["result_source"],
+        json!({"work": selector.work_id, "coordinator_epoch": epoch})
+    );
+    assert_eq!(preview["expires_at"], json!(expiry));
+    assert_eq!(preview["allow_canonical_readership"], true);
+    assert_eq!(preview["model_route"]["provider"], PERSONAL_PROVIDER);
+    assert_eq!(preview["model_route"]["model"], PERSONAL_MODEL);
+    let report = preview["result_preview"]
+        .as_str()
+        .ok_or("missing Goal receipt")?;
+    // Review the entire bounded projection before allowing the fixture to
+    // confirm anything. No proof file, model summary or Goal name belongs here.
+    let reference = report
+        .strip_prefix("WorkDriver receipt ")
+        .and_then(|text| text.split_once(".\n"))
+        .ok_or("malformed Goal receipt")?
+        .0
+        .parse::<ContentDigest>()?;
+    let expected = format!(
+        "WorkDriver receipt {reference}.\nCoordinator epoch at review {epoch}, attempt 1, \
+         job revision {revision}. The job completed successfully. This receipt does not establish \
+         verification, owner acceptance or publication.\n"
+    );
+    if report != expected {
+        return Err("unreviewed content or stale Goal receipt".into());
+    }
+    let token = preview["confirmation"]
+        .as_str()
+        .ok_or("missing Goal confirmation")?;
+    assert!(
+        !review(ORIGIN, "another-fact", Some(token))?
+            .status
+            .success()
+    );
+    let ungranted = before_confirmation()?;
+    let applied = review(ORIGIN, FACT, Some(token))?;
+    assert!(applied.status.success(), "Goal receipt confirmation failed");
+    let applied: Value = serde_json::from_slice(&applied.stdout)?;
+    assert_eq!(applied["state"], "applied");
+    assert_eq!(applied["revision"], 1);
+    assert_eq!(applied["fact_digest"], preview["fact_digest"]);
+    assert_eq!(applied["result_source"], preview["result_source"]);
+    assert!(applied.get("confirmation").is_none());
+    assert!(applied.get("result_preview").is_none());
+    Ok((report.to_owned(), ungranted))
 }
 
 fn disclose_completed_cycle(
@@ -1123,8 +1262,8 @@ fn run_goal_overlap(
     profile: &Path,
     admission: goal_fixture::Admission,
     model: goal_worker::ModelBarrier,
-    foreground_turn: impl FnOnce() -> TestResult,
-) -> TestResult<u64> {
+    foreground_turn: impl FnOnce() -> TestResult<onion_overlap::GoalChat>,
+) -> TestResult<(u64, onion_overlap::GoalChat)> {
     let goal_fixture::Admission {
         work,
         goals,
@@ -1147,7 +1286,7 @@ fn run_goal_overlap(
     detach_command(&mut command);
     let child = command.spawn()?;
 
-    let foreground = (|| -> TestResult {
+    let foreground = (|| -> TestResult<onion_overlap::GoalChat> {
         model.entered.recv_timeout(PROCESS_TIMEOUT)?;
         let before = jobs.get(&work)?;
         let running = observe(&jobs)?.ok_or("Goal activity is missing")?;
@@ -1156,7 +1295,7 @@ fn run_goal_overlap(
         assert_eq!(before.lease_epoch, 1);
         let nonce = before.lease.ok_or("missing Goal attempt")?.nonce;
 
-        foreground_turn()?;
+        let chat = foreground_turn()?;
 
         let after = jobs.get(&work)?;
         let running = observe(&jobs)?.ok_or("Goal activity disappeared during the conversation")?;
@@ -1164,11 +1303,11 @@ fn run_goal_overlap(
         assert_eq!(running.state, JobState::Running);
         assert_eq!(after.lease_epoch, before.lease_epoch);
         assert_eq!(after.lease.ok_or("Goal attempt disappeared")?.nonce, nonce);
-        Ok(())
+        Ok(chat)
     })();
     let released = model.release.send(());
     let exited = goal_worker::wait_child(child).map_err(|error| error.to_string());
-    foreground?;
+    let chat = foreground?;
     released.map_err(|()| "Goal model gate closed before release")?;
     assert!(exited?.success());
 
@@ -1194,8 +1333,8 @@ fn run_goal_overlap(
             .iter()
             .any(|evidence| evidence.locator == "proof.txt")
     );
-    assert_eq!(model.first_requests.load(Ordering::SeqCst), 1);
-    Ok(finished.revision)
+    assert_eq!(model.probe.first_requests.load(Ordering::SeqCst), 1);
+    Ok((finished.revision, chat))
 }
 
 fn isolated_process(binary: &Path, home: &Path) -> Command {
