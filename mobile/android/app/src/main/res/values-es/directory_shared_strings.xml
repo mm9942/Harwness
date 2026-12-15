@@ -109,6 +109,9 @@
     <string name="personal_uia_activity_updated">Actualizado %1$s</string>
     <string name="personal_uia_activity_reauthorize">Volver a autorizar el trabajo guardado</string>
     <string name="personal_uia_activity_verified_criteria">Criterios verificados: %1$d</string>
+    <string name="personal_uia_activity_review_notice">Las comprobaciones han terminado. Si marcas este aviso como leído, la decisión del propietario seguirá pendiente.</string>
+    <string name="personal_uia_activity_mark_read">Marcar como leído en este dispositivo</string>
+    <string name="personal_uia_activity_read_marker_unavailable">El estado de lectura no está disponible en este dispositivo.</string>
     <string name="personal_uia_activity_owner_acceptance">En espera de la aprobación del propietario</string>
     <string name="personal_uia_work_export">Exportar referencia del trabajo</string>
     <string name="personal_uia_work_export_done">Referencia del trabajo guardada.</string>

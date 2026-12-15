@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -147,7 +148,46 @@ internal fun PersonalUiaActivityPanel(
         Text(stringResource(R.string.personal_uia_activity_checking))
     }
     if (available && failed?.matches(anchor) == true) Text(stringResource(R.string.personal_uia_activity_failed_read))
-    observation?.visible(available, anchor)?.let { ActivityStatusText(it) }
+    observation?.let { result ->
+        val status = result.visible(available, anchor) ?: return@let
+        ActivityStatusText(status)
+        if (source != null && status.completionNotice() != null) {
+            key(connection, source, entry.slot, result) {
+                CompletionNotice(connection, source, entry, result)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompletionNotice(
+    connection: HarwConnection,
+    source: PersonalUiaSource,
+    entry: PersonalUiaEntry,
+    result: PersonalUiaActivityObservation<MobilePersonalUiaActivityReference>,
+) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var acknowledge by remember { mutableStateOf(false) }
+    var unread by remember { mutableStateOf(false) }
+    var unavailable by remember { mutableStateOf(false) }
+    fun current() = lifecycle.currentState == Lifecycle.State.RESUMED &&
+        connection.personalUiaActivityReferenceCurrent(source, entry)
+
+    LaunchedEffect(acknowledge) {
+        if (!current()) return@LaunchedEffect
+        val seen = connection.personalUiaCompletionSeen(source, entry, result, acknowledge)
+        if (!current()) return@LaunchedEffect
+        unread = seen == false
+        unavailable = seen == null
+    }
+    if (unread) {
+        StatusMessage(stringResource(R.string.personal_uia_activity_review_notice))
+        OutlinedButton(enabled = !acknowledge, onClick = {
+            if (current()) acknowledge = true
+        }) { Text(stringResource(R.string.personal_uia_activity_mark_read)) }
+    } else if (unavailable) {
+        Text(stringResource(R.string.personal_uia_activity_read_marker_unavailable))
+    }
 }
 
 private suspend fun readActivity(

@@ -2613,6 +2613,39 @@ internal class HarwConnection(private val context: Context, private val localBac
         return PersonalUiaActivityObservation(entry.activityAnchor(expected, refreshed.reference), refreshed.status)
     }
 
+    /** Local read marker only. No job operation, acceptance, network request or grant change. */
+    suspend fun personalUiaCompletionSeen(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        observation: PersonalUiaActivityObservation<MobilePersonalUiaActivityReference>,
+        acknowledge: Boolean,
+    ): Boolean? {
+        fun current() = personalUiaActivityReferenceCurrent(expected, entry)
+        if (entry.activity == null) return null
+        val event = observation.visible(current(), entry.activityAnchor(expected))?.completionNotice() ?: return null
+        val profile = state.value.profileCatalog.active?.takeIf { it.id == expected.profileVisit.id } ?: return null
+        return try {
+            withContext(Dispatchers.IO) {
+                storageLock.withLock {
+                    if (!current() || store.hasPendingReset() || store.readSessionProfiles().active != profile) {
+                        return@withLock null
+                    }
+                    val seen = store.readPersonalUiaNotices()
+                    if (seen.contains(profile.id, event)) return@withLock true
+                    if (!acknowledge) return@withLock false
+                    currentCoroutineContext().ensureActive()
+                    if (!current()) return@withLock null
+                    store.writePersonalUiaNotices(seen.acknowledge(profile.id, event))
+                    true
+                }
+            }.takeIf { current() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun completePersonalUiaReceipt(expected: PersonalUiaSource, entry: PersonalUiaReceiptEntry) {
         val selected = personalUiaSelections.value
         val owner = selected.selected ?: return

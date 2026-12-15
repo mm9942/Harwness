@@ -108,13 +108,8 @@ impl ScopedActivity {
                     .job_status(request.clone(), cancel)
                     .await
                     .map_err(MobileError::from)?;
-                reply.validate_for(request).map_err(|_| unavailable())?;
-                let mut status =
-                    project(Kind::IntentCycle, reply.state, reply.updated_at.to_string());
-                if let Some(result) = &reply.result {
-                    status.verified_criteria = Some(result.verified_criteria.get());
-                    status.requires_owner_acceptance = result.requires_owner_acceptance;
-                }
+                let device = super::recovery::device_digest(&reader.local);
+                let status = project_cycle(request, &reply, device)?;
                 remember(last, reply, activity_status_progresses)?;
                 Ok(status)
             }
@@ -168,6 +163,38 @@ fn remember<R>(
     Ok(())
 }
 
+fn project_cycle(
+    request: &AssistantJobStatusRequest,
+    reply: &AssistantJobStatusReply,
+    device: ContentDigest,
+) -> Result<Status, MobileError> {
+    reply.validate_for(request).map_err(|_| unavailable())?;
+    let mut status = project(Kind::IntentCycle, reply.state, reply.updated_at.to_string());
+    if let Some(result) = &reply.result {
+        // The authorized checkpoint survives coordinator restarts and later
+        // ledger revisions. Never derive an event from Completed alone.
+        let mut bytes = b"harw.android.personal-uia.cycle-notice/v1\0".to_vec();
+        serde_json::to_writer(
+            &mut bytes,
+            &(
+                device,
+                &reply.instance.key,
+                &reply.instance.coordinator.node,
+                reply.instance.coordinator.key_fingerprint,
+                reply.config_revision,
+                &reply.trigger_id,
+                &reply.work_id,
+                result,
+            ),
+        )
+        .map_err(|_| unavailable())?;
+        status.completion_notice_id = Some(ContentDigest::of(&bytes).to_string());
+        status.verified_criteria = Some(result.verified_criteria.get());
+        status.requires_owner_acceptance = result.requires_owner_acceptance;
+    }
+    Ok(status)
+}
+
 fn project_work_driver(reply: &AssistantWorkDriverStatusReply) -> Status {
     // This display code is stable across reauthorization and separate viewers.
     // It is not the raw job ID or the admission proof and is never read back.
@@ -204,6 +231,7 @@ fn project(kind: Kind, state: AssistantJobState, updated_at: String) -> Status {
         updated_at,
         verified_criteria: None,
         requires_owner_acceptance: false,
+        completion_notice_id: None,
         work_driver: None,
     }
 }
@@ -212,6 +240,74 @@ fn project(kind: Kind, state: AssistantJobState, updated_at: String) -> Status {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_verified_cycle_checkpoint_has_a_device_scoped_notice()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wire = json!({
+            "instance": {
+                "key": { "scope": {
+                    "issuer": "issuer", "issuer_key_fingerprint": vec![1; 32],
+                    "tenant": "tenant", "user_id": "owner"
+                }, "instance_id": "named" },
+                "coordinator": { "node": "coordinator", "key_fingerprint": vec![2; 32], "epoch": 1 }
+            },
+            "config_revision": 1, "trigger_id": "approved-trigger", "work_id": "real-work",
+            "job_revision": 3, "state": "completed", "updated_at": "2026-04-04T00:00:00Z",
+            "result": { "attempt_epoch": 1, "sequence": 1, "verified_criteria": 2, "requires_owner_acceptance": true }
+        });
+        let mut reply: AssistantJobStatusReply = serde_json::from_value(wire)?;
+        let selector = |reply: &AssistantJobStatusReply| AssistantJobStatusRequest {
+            instance: reply.instance.clone(),
+            config_revision: reply.config_revision,
+            trigger_id: reply.trigger_id.clone(),
+            work_id: reply.work_id.clone(),
+        };
+        let device = ContentDigest::of(b"phone");
+        let request = selector(&reply);
+        let id = project_cycle(&request, &reply, device)?
+            .completion_notice_id
+            .ok_or("missing notice")?;
+        assert_eq!(id.len(), 64);
+        let other_device = project_cycle(&request, &reply, ContentDigest::of(b"second phone"))?
+            .completion_notice_id
+            .ok_or("missing notice on other device")?;
+        assert_ne!(other_device, id);
+        reply.instance.coordinator.epoch = NonZeroU64::new(2).ok_or("epoch")?;
+        reply.job_revision += 1;
+        assert!(project_cycle(&request, &reply, device).is_err());
+        let next = selector(&reply);
+        assert_eq!(
+            project_cycle(&next, &reply, device)?.completion_notice_id,
+            Some(id.clone())
+        );
+        reply.instance.key.instance_id = serde_json::from_value(json!("other"))?;
+        assert!(project_cycle(&next, &reply, device).is_err());
+        let other = selector(&reply);
+        let other_instance = project_cycle(&other, &reply, device)?
+            .completion_notice_id
+            .ok_or("missing notice on other instance")?;
+        assert_ne!(other_instance, id);
+        reply
+            .result
+            .as_mut()
+            .ok_or("checkpoint")?
+            .requires_owner_acceptance = false;
+        assert!(project_cycle(&other, &reply, device).is_err());
+        reply.result = None;
+        assert!(
+            project_cycle(&other, &reply, device)?
+                .completion_notice_id
+                .is_none()
+        );
+        reply.state = AssistantJobState::OutcomeUnknown;
+        assert!(
+            project_cycle(&other, &reply, device)?
+                .completion_notice_id
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn work_driver_display_correlation_is_redacted_and_stable_across_epochs()
@@ -234,6 +330,7 @@ mod tests {
             state: AssistantJobState::Ready,
             updated_at: serde_json::from_value(json!("2026-04-04T00:00:00Z"))?,
         };
+        assert!(project_work_driver(&reply).completion_notice_id.is_none());
         let ready = project_work_driver(&reply)
             .work_driver
             .ok_or("missing WorkDriver details")?;

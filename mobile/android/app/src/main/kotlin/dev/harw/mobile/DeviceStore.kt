@@ -28,6 +28,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
     private val profileFile = AtomicFile(File(context.noBackupFilesDir, "server-profile.json"))
     private val fleetOriginFile = AtomicFile(File(context.noBackupFilesDir, "fleet-origin-v1.json"))
     private val personalUiaRecoveryFile = AtomicFile(File(context.noBackupFilesDir, "personal-uia-recovery-v1.aes"))
+    private val personalUiaNoticesFile = AtomicFile(File(context.noBackupFilesDir, "personal-uia-notices-v1.aes"))
     private val dodAnswerFile = AtomicFile(File(context.noBackupFilesDir, "dod-answer-v1.aes"))
     private val dodCheckpointFile = AtomicFile(File(context.noBackupFilesDir, "dod-reconnect-v1.aes"))
     private val resetMarker = AtomicFile(File(context.noBackupFilesDir, "setup-reset.pending"))
@@ -81,6 +82,15 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
 
     fun saveSessionProfiles(expected: SessionProfileCatalog, next: SessionProfileCatalog) {
         check(readSessionProfiles() == expected) { "The selected session profile changed. Review it again." }
+        if (expected.rows.any { it !in next.rows }) {
+            // Erase before committing removal. A disposable notice cache must
+            // never keep a forgotten profile alive if the key becomes unusable.
+            try {
+                writePersonalUiaNotices(readPersonalUiaNotices().retaining(next))
+            } catch (_: Exception) {
+                personalUiaNoticesFile.deleteChecked()
+            }
+        }
         profileFile.writeAtomically(next.encode(), durableDirectory = true)
     }
 
@@ -102,6 +112,20 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         writeProtectedState(personalUiaRecoveryFile, plain, MaxPersonalUiaRecoveryBytes, PersonalUiaRecoveryAssociatedData)
 
     override fun clearPersonalUiaRecovery() = personalUiaRecoveryFile.deleteChecked()
+
+    fun readPersonalUiaNotices(): PersonalUiaCompletionNotices {
+        val bytes = readProtectedState(personalUiaNoticesFile, MaxPersonalUiaNoticeBytes, PersonalUiaNoticesData)
+        return try { PersonalUiaCompletionNotices.decode(bytes) } finally { bytes?.fill(0) }
+    }
+
+    fun writePersonalUiaNotices(notices: PersonalUiaCompletionNotices) {
+        val bytes = notices.encode() ?: return personalUiaNoticesFile.deleteChecked()
+        try {
+            writeProtectedState(personalUiaNoticesFile, bytes, MaxPersonalUiaNoticeBytes, PersonalUiaNoticesData)
+        } finally {
+            bytes.fill(0)
+        }
+    }
 
     fun readDodAnswer(): ByteArray? = readProtectedState(dodAnswerFile, MaxDodAnswerBytes, DodAssociatedData)
 
@@ -260,6 +284,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
             runCatching { VpnSettingsStore(context).clearPolicy() }.exceptionOrNull(),
             runCatching { clearDodAnswer() }.exceptionOrNull(),
             runCatching { clearPersonalUiaRecovery() }.exceptionOrNull(),
+            runCatching { personalUiaNoticesFile.deleteChecked() }.exceptionOrNull(),
             runCatching { synchronized(DodCheckpointStorageLock) { dodCheckpointFile.deleteChecked() } }.exceptionOrNull(),
             runCatching { siwcHostFile.deleteChecked() }.exceptionOrNull(),
             runCatching { siwcRegistrationFile.deleteChecked() }.exceptionOrNull(),
@@ -376,6 +401,7 @@ internal class DeviceStore(private val context: Context) : PersonalUiaRecoveryDi
         const val TagBytes = 16
         val AssociatedData = KeyAlias.toByteArray(Charsets.UTF_8)
         val PersonalUiaRecoveryAssociatedData = "$KeyAlias:personal-uia-recovery-v1".encodeToByteArray()
+        val PersonalUiaNoticesData = "$KeyAlias:personal-uia-notices-v1".encodeToByteArray()
         val DodAssociatedData = "$KeyAlias:exact-dod-answer-v1".encodeToByteArray()
         val DodCheckpointAssociatedData = "$KeyAlias:dod-reconnect-v1".encodeToByteArray()
     }

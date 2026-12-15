@@ -207,6 +207,9 @@ pub struct MobilePersonalUiaActivityStatus {
     pub updated_at: String,
     pub verified_criteria: Option<u32>,
     pub requires_owner_acceptance: bool,
+    /// Opaque local deduplication key for one independently verified cycle result.
+    /// This is neither an approval nor an activity selector.
+    pub completion_notice_id: Option<String>,
     pub work_driver: Option<MobilePersonalUiaWorkDriverObservation>,
 }
 

@@ -109,6 +109,9 @@
     <string name="personal_uia_activity_updated">Aktualisiert %1$s</string>
     <string name="personal_uia_activity_reauthorize">Gespeicherten Job erneut autorisieren</string>
     <string name="personal_uia_activity_verified_criteria">Verifizierte Kriterien: %1$d</string>
+    <string name="personal_uia_activity_review_notice">Die Prüfung ist abgeschlossen. Wenn du den Hinweis als gelesen markierst, bleibt die Entscheidung des Eigentümers offen.</string>
+    <string name="personal_uia_activity_mark_read">Auf diesem Gerät als gelesen markieren</string>
+    <string name="personal_uia_activity_read_marker_unavailable">Der Lesestatus ist auf diesem Gerät nicht verfügbar.</string>
     <string name="personal_uia_activity_owner_acceptance">Wartet auf Bestätigung durch den Eigentümer</string>
     <string name="personal_uia_work_export">Arbeitsreferenz exportieren</string>
     <string name="personal_uia_work_export_done">Arbeitsreferenz gespeichert.</string>

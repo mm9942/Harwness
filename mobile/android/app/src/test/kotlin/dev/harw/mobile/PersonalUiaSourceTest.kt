@@ -95,6 +95,7 @@ class PersonalUiaSourceTest {
             updatedAt = "2026-12-13T00:00:00Z",
             verifiedCriteria = null,
             requiresOwnerAcceptance = false,
+            completionNoticeId = null,
             workDriver = MobilePersonalUiaWorkDriverObservation("a5b9c3d7e1f2", 4uL, 1uL),
         )
         assertNull(PersonalUiaActivityObservation(old, state).visible(true, renewed))
@@ -110,6 +111,39 @@ class PersonalUiaSourceTest {
         assertNull(observed.visible(true, PersonalUiaActivityAnchor(
             source.copy(generation = 8L), slot, renewedReference,
         )))
+    }
+
+    @Test
+    fun onlyACompleteVerifiedCycleOnTheCurrentSelectionCanExposeANotice() {
+        val event = "42".repeat(32)
+        val completed = MobilePersonalUiaActivityStatus(
+            kind = MobilePersonalUiaActivityKind.INTENT_CYCLE,
+            state = MobilePersonalUiaActivityState.COMPLETED,
+            updatedAt = "2026-12-13T00:00:00Z",
+            verifiedCriteria = 2u,
+            requiresOwnerAcceptance = true,
+            completionNoticeId = event,
+            workDriver = null,
+        )
+        assertEquals(event, completed.completionNotice())
+        assertNull(completed.copy(completionNoticeId = null).completionNotice())
+        assertNull(completed.copy(completionNoticeId = "work-id").completionNotice())
+        assertNull(completed.copy(verifiedCriteria = null).completionNotice())
+        assertNull(completed.copy(verifiedCriteria = 0u).completionNotice())
+        assertNull(completed.copy(verifiedCriteria = 33u).completionNotice())
+        assertNull(completed.copy(requiresOwnerAcceptance = false).completionNotice())
+        assertNull(completed.copy(state = MobilePersonalUiaActivityState.OUTCOME_UNKNOWN).completionNotice())
+        assertNull(completed.copy(kind = MobilePersonalUiaActivityKind.WORK_DRIVER).completionNotice())
+        val source = PersonalUiaSource(profile, SessionProfileVisit("source", 0), 7L, "phone")
+        val slot = Any()
+        val job = ActivityReference("job")
+        val anchor = PersonalUiaActivityAnchor(source, slot, job)
+        val result = PersonalUiaActivityObservation(anchor, completed)
+        assertEquals(event, result.visible(true, anchor)?.completionNotice())
+        assertNull(result.visible(false, anchor))
+        assertNull(result.visible(true, PersonalUiaActivityAnchor(source.copy(deviceNodeId = "new"), slot, job)))
+        assertNull(result.visible(true, PersonalUiaActivityAnchor(source, Any(), job)))
+        assertNull(result.visible(true, PersonalUiaActivityAnchor(source, slot, job.copy())))
     }
 
     @Test
