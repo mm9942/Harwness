@@ -107,9 +107,11 @@ async fn read_recovery(frames: &mut dyn harw_protocol::FrameSource) -> TestResul
                 item: TurnItem::UserMessage(message),
                 ..
             }) => {
-                earlier |= message.content.iter().any(|part| matches!(
-                    part, ContentPart::Text { text } if text == EARLIER
-                ));
+                earlier |= message.content.iter().any(|part| {
+                    matches!(
+                        part, ContentPart::Text { text } if text == EARLIER
+                    )
+                });
             }
             SessionFrame::Session(SessionEvent::SessionError {
                 message, retryable, ..
@@ -264,7 +266,9 @@ async fn old_unbound_row_survives_owner_resume_question_and_new_tool_request() -
             match frame.frame {
                 SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => return TestResult::Ok(()),
                 SessionFrame::Turn(TurnEvent::TurnFailed { reason, .. })
-                | SessionFrame::Session(SessionEvent::SessionError { message: reason, .. }) => {
+                | SessionFrame::Session(SessionEvent::SessionError {
+                    message: reason, ..
+                }) => {
                     return Err(reason.into());
                 }
                 SessionFrame::ApprovalRequested(_) => return Err("unexpected new request".into()),
