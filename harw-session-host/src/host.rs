@@ -1739,6 +1739,19 @@ struct SlotSink {
 
 impl EventSink for SlotSink {
     fn emit(&self, event: DriverEvent) {
+        // A shared session's live job channel is for child agents only.
+        // Durable jobs need the overview's origin check. This non-blocking
+        // sink cannot read the store, even for an apparently ordinary job.
+        if let DriverEvent::Job { work_id, kind, .. } = &event
+            && (kind != "agent"
+                || work_id.starts_with("trigger-")
+                || work_id.starts_with("work-driver-"))
+            && self.host.upgrade().is_none_or(|host| {
+                host.share().is_some() || host.overview.get().is_some()
+            })
+        {
+            return;
+        }
         let Ok(mut state) = self.slot.lock() else {
             return;
         };
@@ -6318,6 +6331,89 @@ mod share_tests {
             profile: StreamProfile::Full,
             tail_items: 200,
         }
+    }
+
+    #[tokio::test]
+    async fn profile_observe_excludes_personal_jobs_and_keeps_child_events() -> TestResult {
+        use harw_job_core::JobKind;
+        use harw_protocol::session_wire::{JobTargetParams, JobsListParams, SESSION_WIRE_MINOR};
+        use harw_session_store::JobStore;
+        use harw_types::ContentDigest;
+
+        use crate::driver::DriverEvent;
+        use crate::overview::{Overview, tests::fixture_job};
+
+        for mode in [ShareMode::Read, ShareMode::Continue] {
+            let fx = share_fixture(mode, 20)?;
+            let session = fx.add_row(ThreadOrigin::Cli, None, "profile session")?;
+            let store = Arc::new(JobStore::new(fx.profile.path()));
+            let cycle = JobKind::Custom("intent_cycle".into());
+            store.admit(&fixture_job(
+                &fx.tenant,
+                "trigger-ordinary",
+                cycle.clone(),
+                serde_json::json!({}),
+            )?)?;
+            let source = ContentDigest::of(b"private source");
+            let private = format!("trigger-{source}");
+            store.admit(&fixture_job(
+                &fx.tenant,
+                &private,
+                cycle,
+                serde_json::json!({"personal_execution": source, "title": "private task"}),
+            )?)?;
+            fx.host.install_overview(Arc::new(Overview::new(Some(store), None)))?;
+            let caller = fx.host.connect(scoped(22, PermissionTier::Observer, &fx.tenant))?;
+            let ack = caller.hello(HelloParams {
+                client_label: "profile observer".into(),
+                wire_minor: SESSION_WIRE_MINOR,
+                features: vec![features::OVERVIEW.into(), features::JOB_FRAMES.into()],
+                requested_caps: None,
+            }).await?;
+            assert!(ack.features.iter().any(|name| name == features::OVERVIEW));
+            let list = caller.jobs_list(JobsListParams::default()).await?;
+            let [ordinary] = list.jobs.as_slice() else {
+                return Err("expected exactly one profile job".into());
+            };
+            assert_eq!(ordinary.work_id, "trigger-ordinary");
+            let target = |work_id: &str| JobTargetParams {
+                work_id: work_id.to_owned(),
+                client_msg_id: String::new(),
+            };
+            assert!(matches!(caller.jobs_get(target(&private)).await, Err(PortError::NotFound)));
+            assert_eq!(&caller.jobs_get(target("trigger-ordinary")).await?.job, ordinary);
+
+            let (_, mut frames) = caller.attach(attach(&session)).await?;
+            let sink = super::SlotSink {
+                host: Arc::downgrade(&fx.host.inner),
+                slot: fx.host.inner.loaded_slot(&session).ok_or("missing profile slot")?,
+                rewrite_receipt: None,
+            };
+            for (work_id, kind) in [
+                (private.as_str(), "intent_cycle"),
+                (private.as_str(), "agent"),
+                ("work-driver-private", "agent"),
+                ("unclassified", "work_driver"),
+                ("child", "agent"),
+            ] {
+                sink.emit(DriverEvent::Job {
+                    work_id: work_id.into(),
+                    kind: kind.into(),
+                    state: "running".into(),
+                    summary: None,
+                });
+            }
+            let jobs: Vec<_> = drain(&mut frames)
+                .await?
+                .into_iter()
+                .filter_map(|frame| match frame {
+                    SessionFrame::Job { work_id, .. } => Some(work_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(jobs, ["child"]);
+        }
+        Ok(())
     }
 
     #[tokio::test]

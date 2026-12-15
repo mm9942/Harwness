@@ -6,6 +6,8 @@
 //! (`JobStore::list|get|cancel|retry`, the same ones `/ps`, `/cancel` and
 //! `/retry` use) and applies the tenant rule of `job_tenant`: a caller with a
 //! tenant sees only its own jobs, a foreign job answers like an unknown one.
+//! Personal and ambiguous launches remain outside the profile overview even
+//! for unrestricted callers. The personal activity path owns disclosure.
 //! The host admits every call first (hello, feature, caps, tenant); nothing
 //! here reads rights or tenants from request params.
 
@@ -111,7 +113,7 @@ impl Overview {
             })?;
             scanned += page.jobs.len();
             for record in &page.jobs {
-                if !visible(tenant, record) {
+                if !visible(store, tenant, record) {
                     continue;
                 }
                 let row = row_of(record, Timestamp::now());
@@ -228,15 +230,19 @@ impl Overview {
         }
         let store = self.store()?;
         match store.get(&WorkId::from_str(work_id)) {
-            Ok(record) if visible(tenant, &record) => Ok(record),
-            Ok(_) | Err(SessionStoreError::JobNotFound { .. }) => Err(HostError::NotFound),
+            Ok(record) if visible(store, tenant, &record) => Ok(record),
+            Ok(_)
+            | Err(SessionStoreError::JobNotFound { .. } | SessionStoreError::CorruptJob { .. }) => {
+                Err(HostError::NotFound)
+            }
             Err(error) => Err(error.into()),
         }
     }
 }
 
-fn visible(caller: Option<&TenantId>, record: &StoredJob) -> bool {
+fn visible(store: &JobStore, caller: Option<&TenantId>, record: &StoredJob) -> bool {
     crate::identity::tenant_admits(caller, Some(record.scope.tenant()))
+        && matches!(store.is_ordinary_profile_job(record), Ok(true))
 }
 
 fn applied(text: String) -> CommandRunResult {
@@ -480,14 +486,163 @@ fn output_tail(record: &StoredJob) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use harw_job_core::{Budget, Job, JobScope, RetryPolicy};
     use harw_session_store::ClaimRequest;
     use harw_types::WorkspaceId;
     use jiff::SignedDuration;
 
-    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    pub(crate) fn fixture_job(
+        tenant: &TenantId,
+        id: &str,
+        kind: JobKind,
+        input: serde_json::Value,
+    ) -> TestResult<StoredJob> {
+        let now = Timestamp::UNIX_EPOCH;
+        let ttl = SignedDuration::from_secs(2);
+        let mut job = Job::new(
+            WorkId::from_str(id),
+            kind,
+            Budget::unbounded(),
+            RetryPolicy::try_new(1, ttl, 2.0, ttl)?,
+            now,
+        );
+        job.mark_ready(now)?;
+        Ok(StoredJob {
+            job,
+            scope: JobScope::new(
+                tenant.clone(),
+                WorkspaceId::from_str("fixture"),
+                ApprovalActor::Operator {
+                    id: "fixture".into(),
+                },
+            ),
+            input,
+            submitted_at: now,
+            not_before: now,
+            lease: None,
+            lease_epoch: 0,
+            completion: None,
+            cancellation: None,
+            revision: 0,
+            trace: None,
+        })
+    }
+
+    #[test]
+    fn private_and_inconsistent_jobs_are_absent_before_projection_or_control() -> TestResult {
+        use harw_session_store::CompleteRequest;
+        use harw_session_store::job_store::WORK_DRIVER_LAUNCHES;
+        use harw_types::ContentDigest;
+        use serde_json::json;
+
+        let root = tempfile::tempdir()?;
+        let store = Arc::new(JobStore::new(root.path()));
+        let tenant = TenantId::from_str("fixture");
+        let actor = ApprovalActor::Operator { id: "owner".into() };
+        let overview = Overview::new(Some(Arc::clone(&store)), None);
+        let bindings = store.root().join(WORK_DRIVER_LAUNCHES);
+        std::fs::create_dir_all(bindings.join("unreadable.json"))?;
+        let profile = [9_u8; 32];
+        let private = [7_u8; 64];
+        std::fs::write(bindings.join("profile.json"), profile)?;
+        std::fs::write(bindings.join("private.json"), private)?;
+        let pinned = |bytes: &[u8]| json!({"admitted_launch_digest": ContentDigest::of(bytes)});
+        for (id, kind, input) in [
+            ("profile", "work_driver", pinned(&profile)),
+            ("direct", "work_driver", json!({})),
+            ("trigger-ordinary", "intent_cycle", json!({})),
+            ("private", "work_driver", pinned(&private)),
+            ("unreadable", "work_driver", json!({})),
+            (
+                "malformed",
+                "work_driver",
+                json!({"admitted_launch_digest": null}),
+            ),
+            ("missing", "work_driver", pinned(&profile)),
+            ("invalid", "intent_cycle", json!(null)),
+            (
+                "trigger-null",
+                "intent_cycle",
+                json!({"personal_execution": null}),
+            ),
+        ] {
+            store.admit(&fixture_job(
+                &tenant,
+                id,
+                JobKind::Custom(kind.into()),
+                input,
+            )?)?;
+        }
+        let id = WorkId::from_str("private");
+        let now = Timestamp::now();
+        let claim = store.claim(
+            &id,
+            &ClaimRequest {
+                worker_id: "private-holder".into(),
+                lease_ttl: SignedDuration::from_secs(60),
+                now,
+            },
+        )?;
+        store.complete(
+            &id,
+            &CompleteRequest {
+                token: claim.token,
+                completed_at: now,
+                outcome: JobOutcome::Succeeded {
+                    result: json!("private result"),
+                },
+            },
+        )?;
+
+        for caller in [Some(&tenant), None] {
+            let params = JobsListParams {
+                limit: Some(3),
+                ..Default::default()
+            };
+            let list = overview.jobs_list(caller, &params)?;
+            assert!(!list.truncated);
+            assert_eq!(
+                list.jobs
+                    .iter()
+                    .map(|row| row.work_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["direct", "profile", "trigger-ordinary"]
+            );
+            assert_eq!(
+                overview.jobs_get(caller, "profile")?.job.kind,
+                "work_driver"
+            );
+            for hidden in [
+                "private",
+                "unreadable",
+                "malformed",
+                "missing",
+                "invalid",
+                "trigger-null",
+            ] {
+                let id = WorkId::from_str(hidden);
+                let before = store.get(&id)?;
+                assert!(matches!(
+                    overview.jobs_get(caller, hidden),
+                    Err(HostError::NotFound)
+                ));
+                assert!(matches!(
+                    overview.jobs_cancel(caller, &actor, hidden),
+                    Err(HostError::NotFound)
+                ));
+                assert!(matches!(
+                    overview.jobs_retry(caller, &actor, hidden),
+                    Err(HostError::NotFound)
+                ));
+                assert!(store.get(&id)? == before);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn expired_claim_is_history_without_a_live_holder_or_running_duration() -> TestResult {
@@ -497,33 +652,12 @@ mod tests {
         let tenant = TenantId::from_str("fixture");
         let now = Timestamp::UNIX_EPOCH;
         let ttl = SignedDuration::from_secs(2);
-        let mut job = Job::new(
-            id.clone(),
+        store.admit(&fixture_job(
+            &tenant,
+            id.as_str(),
             JobKind::Worker,
-            Budget::unbounded(),
-            RetryPolicy::try_new(1, ttl, 2.0, ttl)?,
-            now,
-        );
-        job.mark_ready(now)?;
-        store.admit(&StoredJob {
-            job,
-            scope: JobScope::new(
-                tenant.clone(),
-                WorkspaceId::from_str("fixture"),
-                ApprovalActor::Operator {
-                    id: "fixture".into(),
-                },
-            ),
-            input: serde_json::json!({}),
-            submitted_at: now,
-            not_before: now,
-            lease: None,
-            lease_epoch: 0,
-            completion: None,
-            cancellation: None,
-            revision: 0,
-            trace: None,
-        })?;
+            serde_json::json!({}),
+        )?)?;
         let claim = store.claim(
             &id,
             &ClaimRequest {

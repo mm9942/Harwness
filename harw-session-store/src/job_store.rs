@@ -383,6 +383,65 @@ impl JobStore {
                 .is_some())
     }
 
+    /// Exclude personal or ambiguous launches before projecting a stored job
+    /// into a generic profile overview. Does not authorize a caller or return
+    /// route data. The caller still enforces tenant and capability checks.
+    ///
+    /// # Errors
+    /// Unsafe IDs, unavailable stores or unreadable launch metadata.
+    pub fn is_ordinary_profile_job(&self, record: &StoredJob) -> SessionStoreResult<bool> {
+        let kind = match &record.job.kind {
+            harw_job_core::JobKind::Custom(name) => name.as_str(),
+            _ => return Ok(true),
+        };
+        if !matches!(kind, "intent_cycle" | "work_driver") {
+            return Ok(true);
+        }
+        let Some(input) = record.input.as_object() else {
+            return Ok(false);
+        };
+        // Same presence rule as the Intent Cycle launcher, including null.
+        if input.contains_key("personal_execution") {
+            return Ok(false);
+        }
+        let id = validate_id(record.job.id.as_str())?;
+        let store = self
+            .existing_store()?
+            .ok_or_else(|| SessionStoreError::JobNotFound {
+                work_id: record.job.id.clone(),
+            })?;
+        if kind == "intent_cycle" {
+            // Preparation precedes admission. A missing input marker alone
+            // cannot make a partially prepared personal cycle public.
+            return Ok(store.read_sidecar("personal-intent-cycles", id)?.is_none()
+                && store.read_sidecar("personal-cycle-launches", id)?.is_none());
+        }
+        if store
+            .read_sidecar(WORK_DRIVER_PERSONAL_ROUTES, id)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let Ok(admitted) = input
+            .get("admitted_launch_digest")
+            .map(|value| serde_json::from_value::<ContentDigest>(value.clone()))
+            .transpose()
+        else {
+            return Ok(false);
+        };
+        let Some(binding) = store.read_sidecar(WORK_DRIVER_LAUNCHES, id)? else {
+            // A legacy proposal with both sidecars lost is ambiguous. Direct
+            // jobs with worker-generated IDs need no launch sidecar.
+            let proposal = id
+                .strip_prefix("work-driver-")
+                .is_some_and(|suffix| suffix.parse::<ContentDigest>().is_ok());
+            return Ok(admitted.is_none() && !proposal);
+        };
+        // Ordinary launches bind one workspace digest. Personal ones append
+        // a second digest for the route, even if its sidecar was later lost.
+        Ok(binding.len() == 32 && admitted.is_none_or(|pin| pin == ContentDigest::of(&binding)))
+    }
+
     /// Commit to the launcher's immutable workspace binding, which also
     /// covers the exact Personal UIA origin when present. The host must still
     /// verify both sidecars and its current authority. A fresh direct enqueue
@@ -1560,6 +1619,58 @@ mod tests {
             revision: 0,
             trace: None,
         })
+    }
+
+    #[test]
+    fn ordinary_profile_job_rejects_partial_or_ambiguous_launches() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let jobs = JobStore::new(temp.path());
+        let mut direct = record("direct")?;
+        direct.job.kind = JobKind::Custom("work_driver".into());
+        jobs.admit(&direct)?;
+        let metadata = jobs.store()?;
+        let ordinary = [11_u8; 32];
+        let pin = ContentDigest::of(&ordinary);
+        let mut pinned = direct.clone();
+        pinned.input["admitted_launch_digest"] = serde_json::json!(pin);
+        assert!(jobs.is_ordinary_profile_job(&direct)?);
+        assert!(!jobs.is_ordinary_profile_job(&pinned)?);
+        let mut proposal = direct.clone();
+        proposal.job.id = WorkId::from_str(format!("work-driver-{pin}"));
+        assert!(!jobs.is_ordinary_profile_job(&proposal)?);
+
+        let write = |kind, bytes: &[u8]| {
+            metadata
+                .write_sidecar(kind, direct.job.id.as_str(), bytes)
+                .map_err(ctx("fixture sidecar"))
+        };
+        write(WORK_DRIVER_LAUNCHES, &ordinary)?;
+        assert!(jobs.is_ordinary_profile_job(&direct)?);
+        assert!(jobs.is_ordinary_profile_job(&pinned)?);
+        write(WORK_DRIVER_LAUNCHES, &[12; 32])?;
+        assert!(!jobs.is_ordinary_profile_job(&pinned)?);
+        for bytes in [&[1_u8; 31][..], &[2_u8; 64][..]] {
+            write(WORK_DRIVER_LAUNCHES, bytes)?;
+            assert!(!jobs.is_ordinary_profile_job(&direct)?);
+            let mut matching = direct.clone();
+            matching.input["admitted_launch_digest"] = serde_json::json!(ContentDigest::of(bytes));
+            assert!(!jobs.is_ordinary_profile_job(&matching)?);
+        }
+        write(WORK_DRIVER_LAUNCHES, &ordinary)?;
+        write(WORK_DRIVER_PERSONAL_ROUTES, b"private origin")?;
+        assert!(!jobs.is_ordinary_profile_job(&pinned)?);
+
+        for kind in ["personal-intent-cycles", "personal-cycle-launches"] {
+            let mut cycle = record(kind)?;
+            cycle.job.kind = JobKind::Custom("intent_cycle".into());
+            jobs.admit(&cycle)?;
+            assert!(jobs.is_ordinary_profile_job(&cycle)?);
+            metadata
+                .write_sidecar(kind, cycle.job.id.as_str(), b"partial")
+                .map_err(ctx("cycle sidecar"))?;
+            assert!(!jobs.is_ordinary_profile_job(&cycle)?);
+        }
+        Ok(())
     }
 
     #[test]
