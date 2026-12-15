@@ -3642,7 +3642,10 @@ fn model_switch_accept_emits_the_command_line_for_each_target() -> TestResult {
 
     let cases = [
         (PickerTarget::Orchestrator, "/model switch claude-sonnet"),
-        (PickerTarget::Uia, "/uia-model switch claude-sonnet"),
+        (
+            PickerTarget::Uia,
+            "/uia-model switch claude-sonnet anthropic",
+        ),
         (
             PickerTarget::UiaWorker {
                 fixed_provider: "anthropic".to_owned(),

@@ -95,7 +95,7 @@ pub struct ModelArgs {
     #[serde(default)]
     pub target: Option<String>,
 
-    /// Reserviertes drittes Token-Feld (für zukünftige Verwendung).
+    /// Bei `/uia-model switch <id> <provider>` der im Picker gewählte Provider.
     #[serde(default)]
     pub value: Option<String>,
 }
@@ -297,6 +297,31 @@ pub(crate) fn configured_model<'a>(
     config.models.values().find(|model| {
         model.id == requested_id || model.aliases.iter().any(|alias| alias == requested_id)
     })
+}
+
+/// A picker sends an exact ID and provider. For typed commands without
+/// a provider prefer exact IDs, then allow only an unambiguous alias.
+pub(crate) fn configured_uia_model<'a>(
+    config: &'a harw_config::ResolvedConfig,
+    target: &str,
+    provider: Option<&str>,
+) -> Option<&'a harw_config::ModelToml> {
+    let exact = provider.is_some() || config.models.values().any(|model| model.id == target);
+    let mut candidates = config.models.values().filter(|model| {
+        let matches = if exact {
+            model.id == target
+        } else {
+            model.aliases.iter().any(|alias| alias == target)
+        };
+        matches
+            && provider.is_none_or(|name| {
+                crate::models::canonical_provider_name(config, &model.provider) == name
+            })
+    });
+    let selected = candidates.next()?;
+    candidates
+        .all(|other| other.provider == selected.provider && other.id == selected.id)
+        .then_some(selected)
 }
 
 /// Liefert den effektiven UIA-Zustand aus Live-Auswahl und UIA-Config.
@@ -543,7 +568,11 @@ fn handle_switch_core(
 /// # Spec
 /// harwness Plan v2 — UIA-spezifische gepinnte Provider-/Modell-Auswahl;
 /// Welle 2 (2d) — atomarer UIA-Provider+Modell-Wechsel via Delegation.
-fn handle_uia_model_switch(ctx: &OpContext, target: String) -> Result<OpOutput, OpError> {
+fn handle_uia_model_switch(
+    ctx: &OpContext,
+    target: &str,
+    provider: Option<&str>,
+) -> Result<OpOutput, OpError> {
     let config = crate::provider::resolved_config(ctx)?;
     if config.models.is_empty() {
         return Err(OpError::Execution(
@@ -551,10 +580,9 @@ fn handle_uia_model_switch(ctx: &OpContext, target: String) -> Result<OpOutput, 
         ));
     }
 
-    // Resolve the target model against the configured catalog (id or alias)
-    // to find its configured provider.
-    let configured = configured_model(&config, &target)
-        .ok_or_else(|| OpError::InvalidArguments(format!("unknown model: {target}")))?;
+    let configured = configured_uia_model(&config, target, provider).ok_or_else(|| {
+        OpError::InvalidArguments("UIA-Modell fehlt oder die Auswahl ist mehrdeutig.".into())
+    })?;
 
     // Delegate fully to the UIA provider switch core: validates the resolved
     // provider and mutates provider+model together, atomically. `persist` is
@@ -568,7 +596,7 @@ fn handle_uia_model_switch(ctx: &OpContext, target: String) -> Result<OpOutput, 
     let persistence = crate::config_util::selection_persistence(ctx);
     crate::provider::handle_uia_switch_core(
         ctx,
-        configured.provider.clone(),
+        provider.unwrap_or(&configured.provider).to_owned(),
         Some(configured.id.clone()),
         move |provider, model| persistence.persist_uia_selection(provider, model),
     )
@@ -594,7 +622,7 @@ fn handle_uia_model_switch(ctx: &OpContext, target: String) -> Result<OpOutput, 
 fn format_uia_show(selection: &UiaSelection, config: &harw_config::ResolvedConfig) -> String {
     let model_line = match selection.model() {
         Some(id) => {
-            let display = configured_model(config, id)
+            let display = configured_uia_model(config, id, selection.provider())
                 .and_then(|model| model.name.as_deref())
                 .map(str::to_owned)
                 .unwrap_or_else(|| id.to_owned());
@@ -655,7 +683,7 @@ fn format_uia_list(selection: &UiaSelection, config: &harw_config::ResolvedConfi
 /// |---|---|
 /// | `show` (Standard) | Meldet die effektive UIA-Auswahl |
 /// | `list` | Listet den Katalog mit UIA-Kompatibilität |
-/// | `switch <id>` | Wechselt nur das UIA-Modell |
+/// | `switch <id> [provider]` | Wechselt die UIA-Auswahl, mit Provider nur auf das exakte Paar |
 /// | *(sonstiges)* | [`OpError::InvalidArguments`] |
 ///
 /// # Sicherheitsregel — kein ModelTool
@@ -698,22 +726,22 @@ async fn uia_model(ctx: &OpContext, args: ModelArgs) -> Result<OpOutput, OpError
         other => {
             return Err(OpError::InvalidArguments(format!(
                 "Unknown /uia-model subcommand: '{other}'. \
-                 Valid subcommands: show, list, switch <model-id>."
+                 Valid subcommands: show, list, switch <model-id> [provider]."
             )));
         }
     }
 
     if action == "switch" {
         let target = match args.target.as_deref().map(str::trim) {
-            Some(t) if !t.is_empty() => t.to_owned(),
+            Some(t) if !t.is_empty() => t,
             _ => {
                 return Err(OpError::InvalidArguments(
-                    "switch requires a model id: /uia-model switch <id>".into(),
+                    "switch requires a model id: /uia-model switch <id> [provider]".into(),
                 ));
             }
         };
 
-        return handle_uia_model_switch(ctx, target);
+        return handle_uia_model_switch(ctx, target, args.value.as_deref());
     }
 
     let controller = ctx.service::<harw_operations::SharedSessionController>();
@@ -1597,6 +1625,62 @@ mod tests {
     }
 
     // ── Gebundener Root-Space und Sitzungs-Config ─────────────────────────────
+
+    #[tokio::test]
+    async fn uia_picker_requires_the_selected_pair_before_live_or_profile_changes() -> TestResult {
+        let ctrl = seeded_controller()?;
+        let root = tempfile::tempdir().map_err(ctx("create root space"))?;
+        let path = seed_profile_config(root.path())?;
+        let home = crate::config_util::test_home_context(root.path())?;
+        let mut config = two_provider_config();
+        config
+            .models
+            .get_mut("model-a")
+            .ok_or(TestError::Missing("model-a"))?
+            .aliases = vec!["shared".into()];
+        config
+            .models
+            .get_mut("model-b")
+            .ok_or(TestError::Missing("model-b"))?
+            .aliases = vec!["shared".into(), "model-a".into()];
+        let shared: SharedSessionController = Arc::clone(&ctrl) as SharedSessionController;
+        let (op, _tmp) = make_test_ctx_in(Some(shared), Some(Arc::new(config)), Some(home))?;
+        let before = ctrl.snapshot();
+        for tokens in [
+            &["switch", "shared"][..],
+            &["switch", "model-a", "provider-b"],
+            &["switch", "model-b", "provider-a"],
+        ] {
+            let args = ModelArgs::from_raw_args(&toks(tokens)).map_err(ctx("parse switch"))?;
+            assert!(matches!(
+                super::uia_model(&op, args).await,
+                Err(OpError::InvalidArguments(_))
+            ));
+            assert_eq!(ctrl.snapshot(), before);
+            assert_eq!(
+                std::fs::read_to_string(&path).map_err(ctx("unchanged profile"))?,
+                SEEDED_PROFILE
+            );
+        }
+        // Both the picker and a typed exact model ID beat another model's alias.
+        for tokens in [
+            &["switch", "model-a", "provider-a"][..],
+            &["switch", "model-a"],
+        ] {
+            let args = ModelArgs::from_raw_args(&toks(tokens)).map_err(ctx("parse switch"))?;
+            super::uia_model(&op, args)
+                .await
+                .map_err(ctx_err("exact UIA choice"))?;
+            let active = ctrl.uia_selection();
+            assert_eq!(active.provider(), Some("provider-a"));
+            assert_eq!(active.model(), Some("model-a"));
+            let text = std::fs::read_to_string(&path).map_err(ctx("read profile"))?;
+            let stored: harw_config::HarnessConfig = toml::from_str(&text).map_err(ctx("pins"))?;
+            assert_eq!(stored.uia_provider.as_deref(), Some("provider-a"));
+            assert_eq!(stored.uia_model.as_deref(), Some("model-a"));
+        }
+        Ok(())
+    }
 
     /// `/model switch` verankert die neue Auswahl in der Profil-`config.toml`
     /// des an die Sitzung gebundenen Root-Space — nie in `HARW_HOME`.

@@ -95,18 +95,17 @@ impl PickerTarget {
     ///
     /// # Beschreibung
     /// - [`Self::Orchestrator`] → `/model switch <modell>`
-    /// - [`Self::Uia`] → `/uia-model switch <modell>`
+    /// - [`Self::Uia`] → `/uia-model switch <modell> <provider>`
     /// - [`Self::UiaWorker`] → `/uia-worker-model switch <modell>`
     /// - [`Self::Role`] → `/models set <rolle> <provider>/<modell>`
     ///
-    /// Bei den ersten drei wechselt der Ziel-Op Provider und Modell atomar
-    /// anhand der Modell-ID (`provider` bleibt implizit, wie bisher in
-    /// `app.rs`).
+    /// Für die UIA prüft die Operation das exakte Paar vor der Übernahme.
+    /// Auch IDs mit Schrägstrichen bleiben dadurch ein einzelnes Modellargument.
     #[must_use]
     pub(crate) fn command_line(&self, provider: &str, model: &str) -> String {
         match self {
             Self::Orchestrator => format!("/model switch {model}"),
-            Self::Uia => format!("/uia-model switch {model}"),
+            Self::Uia => format!("/uia-model switch {model} {provider}"),
             Self::UiaWorker { .. } => format!("/uia-worker-model switch {model}"),
             Self::Role { role } => format!("/models set {} {provider}/{model}", role.key()),
             Self::UiaWorkerRole { role } => format!("/models worker {role} {provider}/{model}"),
@@ -496,6 +495,15 @@ impl ModelSwitchPicker {
                     return PickerAction::Cancel;
                 };
 
+                if matches!(self.target, PickerTarget::Uia)
+                    && [provider_id.as_str(), model_entry.id.as_str()]
+                        .iter()
+                        .any(|id| {
+                            id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control())
+                        })
+                {
+                    return PickerAction::Cancel;
+                }
                 PickerAction::Accept {
                     provider: provider_id,
                     model: model_entry.id.to_owned(),
@@ -946,8 +954,31 @@ mod tests {
         Ok(())
     }
 
-    /// `command_line` reproduziert die bisherigen `app.rs`-Befehle und
-    /// liefert für Rollen `/models set <rolle> <provider>/<modell>`.
+    #[test]
+    fn uia_picker_never_splits_a_model_id_into_provider_arguments() -> TestResult {
+        let mut picker = ModelSwitchPicker::new(
+            PickerTarget::Uia,
+            providers_fixture(),
+            vec![(
+                "anthropic".to_owned(),
+                vec![ModelEntry {
+                    id: "model other-provider".into(),
+                    label: "Fixture".into(),
+                }],
+            )],
+            None,
+            None,
+        )
+        .ok_or(TestError::Missing("UIA picker"))?;
+        picker.on_key(make_key(KeyCode::Enter));
+        assert_eq!(
+            picker.on_key(make_key(KeyCode::Enter)),
+            PickerAction::Cancel
+        );
+        Ok(())
+    }
+
+    /// Die UIA-Auswahl behält sowohl die Modell-ID als auch den Provider.
     #[test]
     fn test_command_line_per_target() {
         assert_eq!(
@@ -956,7 +987,11 @@ mod tests {
         );
         assert_eq!(
             PickerTarget::Uia.command_line("anthropic", "claude-opus"),
-            "/uia-model switch claude-opus"
+            "/uia-model switch claude-opus anthropic"
+        );
+        assert_eq!(
+            PickerTarget::Uia.command_line("openrouter", "vendor/model"),
+            "/uia-model switch vendor/model openrouter"
         );
         assert_eq!(
             PickerTarget::UiaWorker {

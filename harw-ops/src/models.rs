@@ -380,6 +380,40 @@ pub(crate) fn resolve_target(
     )))
 }
 
+/// A complete UIA pair must select the same provider as the confirmed mobile
+/// operation, even when another provider uses the whole pair as an ID or alias.
+/// Keep bare catalog IDs such as `vendor/model` when `vendor` is not a provider.
+fn resolve_role_target(
+    config: &ResolvedConfig,
+    role: ModelRole,
+    target: &str,
+) -> Result<(String, String), OpError> {
+    if role == ModelRole::Uia
+        && let Some((prefix, rest)) = target.split_once('/')
+        && let Some(provider) = config.providers.get(prefix.trim())
+    {
+        if !provider.enabled || rest.trim().is_empty() {
+            return Err(unavailable_uia());
+        }
+        let id = canonical_model_id(config, &provider.name, rest.trim())?;
+        if config
+            .models
+            .values()
+            .any(|entry| entry.id == id && model_belongs_to(config, entry, &provider.name))
+        {
+            return Ok((provider.name.clone(), id));
+        }
+        // Free provider IDs are supported locally. Never reinterpret a
+        // competing whole-string catalog match as a new, unlisted route.
+        let resolved = resolve_target(config, target)?;
+        if resolved.0 != provider.name || resolved.1 != id {
+            return Err(unavailable_uia());
+        }
+        return Ok(resolved);
+    }
+    resolve_target(config, target)
+}
+
 /// Liefert den effektiven UIA-Provider: Live-/Config-UIA-Auswahl, sonst
 /// `default_provider` (die UIA erbt ihn ohne eigenen Pin).
 pub(crate) fn effective_uia_provider(
@@ -567,7 +601,7 @@ fn handle_set(
     target: &str,
     effort_level: Option<harw_types::ReasoningEffort>,
 ) -> Result<OpOutput, OpError> {
-    let (provider, model) = resolve_target(config, target)?;
+    let (provider, model) = resolve_role_target(config, role, target)?;
     if role == ModelRole::ImageUnderstanding {
         validate_image_target(config, &provider, &model)?;
     }
@@ -1413,7 +1447,7 @@ fn check_set_target(
     role: ModelRole,
     target: &str,
 ) -> Result<(String, String), OpError> {
-    let (provider, model) = resolve_target(config, target)?;
+    let (provider, model) = resolve_role_target(config, role, target)?;
     if role == ModelRole::ImageUnderstanding {
         validate_image_target(config, &provider, &model)?;
     }
@@ -2755,6 +2789,51 @@ mod tests {
             fixture.recorder.calls().len(),
             2,
             "auch die Worker-Wahl wird gespeichert"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uia_pair_wins_over_another_providers_id_or_alias_in_plan_and_write() -> TestResult {
+        let mut config = test_config();
+        config.models.insert(
+            "provider-a/model-a-2026".to_owned(),
+            model(
+                "provider-a/model-a-2026",
+                "openrouter",
+                &["provider-a/a-latest", "provider-a/missing", "off/model-a"],
+            ),
+        );
+        let bare = super::resolve_role_target(&config, ModelRole::Uia, "vendor/router-model")
+            .map_err(ctx("unqualified catalog ID"))?;
+        assert_eq!(
+            bare,
+            ("openrouter".to_owned(), "vendor/router-model".to_owned())
+        );
+        let fx = fixture(config, None)?;
+        for target in ["provider-a/missing", "off/model-a"] {
+            let args = ["set", "uia", target];
+            assert!(super::plan_models_change(&fx.ctx, &toks(&args)).is_err());
+            assert!(run(&fx, &args).await.is_err());
+        }
+        assert!(fx.recorder.calls().is_empty());
+        for target in ["provider-a/model-a-2026", "provider-a/a-latest"] {
+            let args = ["set", "uia", target];
+            let plan = super::plan_models_change(&fx.ctx, &toks(&args)).map_err(ctx("plan"))?;
+            assert!(plan.canonical.ends_with(" -> provider-a/model-a-2026"));
+            let output = run(&fx, &args).await.map_err(ctx("apply UIA pair"))?;
+            assert_eq!(data(&output)?["provider"], "provider-a");
+            assert_eq!(data(&output)?["model"], "model-a-2026");
+        }
+        assert_eq!(
+            fx.recorder.calls(),
+            vec![
+                RecordedSelectionPersistCall::UiaSelection {
+                    provider: Some("provider-a".to_owned()),
+                    model: Some("model-a-2026".to_owned()),
+                };
+                2
+            ]
         );
         Ok(())
     }
