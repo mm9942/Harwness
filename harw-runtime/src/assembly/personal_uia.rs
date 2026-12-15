@@ -132,6 +132,7 @@ pub struct PersonalUiaComposer {
     provider: Arc<dyn ModelProvider>,
     provider_id: ProviderId,
     model_id: ModelId,
+    direct_xai: bool,
     binding: PersonalUiaBinding,
     recall_route_id: Option<String>,
     persona: Option<Arc<DeclaredPersona>>,
@@ -197,6 +198,10 @@ impl RuntimeAssembly {
         );
         let provider_id = selection.provider.clone();
         let model_id = selection.model.clone();
+        let direct_xai = selection.exact_http_backend
+            && self.config.providers.get(provider).is_some_and(|route| {
+                harw_provider_http::is_direct_xai(&route.api, &route.base_url)
+            });
         let recall_route_id = if selection.exact_http_backend {
             Some(recall::processor_route_for_config(
                 &self.config,
@@ -246,6 +251,7 @@ impl RuntimeAssembly {
             provider: Arc::clone(self.model()),
             provider_id,
             model_id,
+            direct_xai,
             binding,
             recall_route_id,
             persona,
@@ -469,6 +475,7 @@ impl PersonalUiaComposer {
             lease: lease.as_ref(),
             provider: &self.provider_id,
             model: &self.model_id,
+            direct_xai: self.direct_xai,
             recall_provider_check,
             persona_provider_check,
         };
@@ -557,8 +564,24 @@ struct AdmittedModel<'a> {
     lease: &'a dyn PersonalTurnLease,
     provider: &'a ProviderId,
     model: &'a ModelId,
+    direct_xai: bool,
     recall_provider_check: Option<PersonalRecallSendCheck>,
     persona_provider_check: Option<PersonalPersonaSendCheck>,
+}
+
+fn prepare_personal_request(request: &mut ModelRequest, direct_xai: bool) {
+    // The session keeps its context reserve. Only the foreground root reply
+    // delegates its length to xAI. Compaction requests have no turn identity.
+    if direct_xai
+        && request
+            .identity
+            .as_ref()
+            .is_some_and(|id| id.agent == id.session)
+    {
+        request.max_output_tokens = None;
+    }
+    request.stream = None;
+    request.identity = None;
 }
 
 impl ModelProvider for AdmittedModel<'_> {
@@ -567,8 +590,7 @@ impl ModelProvider for AdmittedModel<'_> {
             self.lease.revalidate().await.map_err(|_| model_revoked())?;
             request.provider_id = Some(self.provider.clone());
             request.model_id = Some(self.model.clone());
-            request.stream = None;
-            request.identity = None;
+            prepare_personal_request(&mut request, self.direct_xai);
             let check = self.lease.provider_pre_send().ok_or_else(model_revoked)?;
             let disclosures = [self.recall_provider_check.clone(), self.persona_provider_check.clone()];
             let send_disclosures = disclosures.clone();
@@ -626,4 +648,43 @@ fn model_revoked() -> ModelError {
     ModelError::Auth {
         message: "personal UIA turn admission unavailable".to_owned(),
     }
+}
+
+#[test]
+fn only_direct_xai_foreground_replies_omit_the_output_limit() {
+    let request = ModelRequest::new(
+        harw_extension_api::types::LoadedInstructions::default(),
+        Vec::new(),
+        ConversationHistory::new(),
+        Vec::new(),
+    )
+    .with_max_output_tokens(Some(8192));
+    let prepare = |api: &str, endpoint: &str, agent: Option<&str>| {
+        let mut outgoing = request.clone();
+        outgoing.identity = agent.map(|id| harw_core::RequestIdentity {
+            session: "root".to_owned(),
+            agent: id.to_owned(),
+            role: "user-interface".to_owned(),
+        });
+        prepare_personal_request(
+            &mut outgoing,
+            harw_provider_http::is_direct_xai(api, endpoint),
+        );
+        assert!(outgoing.identity.is_none());
+        outgoing.max_output_tokens
+    };
+    let direct = "https://api.x.ai/v1";
+    for api in ["openai-chat", "openai-responses"] {
+        assert_eq!(prepare(api, direct, Some("root")), None);
+        assert_eq!(prepare(api, direct, None), Some(8192));
+        assert_eq!(prepare(api, direct, Some("child")), Some(8192));
+        for other in [
+            "https://demo.services.ai.azure.com/openai/v1",
+            "https://api.x.ai.invalid/v1",
+            "http://127.0.0.1:8080/v1",
+        ] {
+            assert_eq!(prepare(api, other, Some("root")), Some(8192));
+        }
+    }
+    assert_eq!(prepare("anthropic", direct, Some("root")), Some(8192));
 }

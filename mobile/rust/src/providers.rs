@@ -1245,22 +1245,8 @@ pub(crate) struct ChatRoute {
 
 #[cfg(feature = "local-host")]
 fn provider_sized_replies(id: &str, api: &str, base_url: &str) -> bool {
-    if !matches!(api, API_OPENAI_CHAT | API_OPENAI_RESPONSES) {
-        return false;
-    }
-    // Use the same URL normalization as the HTTP adapter. A user-named
-    // route can reach the official endpoint through a dot segment or :0443.
-    id.eq_ignore_ascii_case("xai")
-        || reqwest::Url::parse(base_url).is_ok_and(|url| {
-            url.scheme() == "https"
-                && url.username().is_empty()
-                && url.password().is_none()
-                && matches!(url.host_str(), Some("api.x.ai" | "api.x.ai."))
-                && url.port_or_known_default() == Some(443)
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && url.path().trim_end_matches('/').eq_ignore_ascii_case("/v1")
-        })
+    (matches!(api, API_OPENAI_CHAT | API_OPENAI_RESPONSES) && id.eq_ignore_ascii_case("xai"))
+        || harw_provider_http::is_direct_xai(api, base_url)
 }
 
 /// Build against an in-memory route selection, never by rewriting config.toml.

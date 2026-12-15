@@ -1173,6 +1173,23 @@ fn endpoint_is_official_host(endpoint: &str, official_host: &str) -> bool {
     })
 }
 
+/// Matches xAI's direct Chat or Responses API independently of local route names.
+/// Use the HTTP client's URL normalization for dot segments and explicit ports.
+#[must_use]
+pub fn is_direct_xai(api: &str, base_url: &str) -> bool {
+    matches!(api, "openai-chat" | "openai-responses")
+        && reqwest::Url::parse(base_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && matches!(url.host_str(), Some("api.x.ai" | "api.x.ai."))
+                && url.port_or_known_default() == Some(443)
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.path().trim_end_matches('/').eq_ignore_ascii_case("/v1")
+        })
+}
+
 /// `true`, wenn beide URLs gültige [`EgressUrl`]s mit gleichem Schema, Host
 /// und Port sind.
 fn same_origin(left: &str, right: &str) -> bool {
