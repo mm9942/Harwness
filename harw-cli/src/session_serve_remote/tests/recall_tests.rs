@@ -3,6 +3,7 @@
 mod device_setup;
 mod follow;
 mod local;
+mod owner_role;
 
 use std::{
     fs,
