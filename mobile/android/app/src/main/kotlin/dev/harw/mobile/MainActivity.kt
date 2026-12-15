@@ -1434,6 +1434,12 @@ internal open class MainActivity : HarwLocaleActivity() {
                         (application as HarwApplication).localAutostart.suppress()
                         cloud.disconnect(); onDevice.disconnect()
                     },
+                    onStopFailedCloud = { expected ->
+                        if (cloud.stopFailedCloud(expected)) {
+                            writeManualDisconnect(this@MainActivity, true)
+                            connectingFromSetup = false
+                        }
+                    },
                     onSelectRoute = cloud::selectRoute,
                     onForgetSetup = cloud::forgetSetup,
                     onRetryCleanup = cloud::retryCleanup,

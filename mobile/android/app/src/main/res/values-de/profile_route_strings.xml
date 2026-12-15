@@ -7,6 +7,8 @@
     <string name="harw_route_direct_address">Direkte IP: %1$s</string>
     <string name="harw_route_onion_address">Gespeicherte Tor-Chat-Adresse</string>
     <string name="harw_route_status_hub_address">Gespeicherte Tor-Status-Hub-Adresse</string>
+    <string name="harw_route_stop_failed">Server trennen</string>
+    <string name="harw_route_status_hub_saved">Status-Hub hinterlegt</string>
     <string name="harw_route_status_hub_unconfigured">Tor-Status-Hub ist nicht eingerichtet</string>
     <string name="harw_link_hub_requires_onion">Trenne die Serververbindung und wähle „Nur Onion“, um einen Status-Hub hinzuzufügen.</string>
     <string name="harw_link_hub_file">Status-Hub aus Datei hinzufügen</string>

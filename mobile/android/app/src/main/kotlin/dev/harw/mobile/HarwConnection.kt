@@ -220,6 +220,17 @@ internal data class WorkspaceState(
             ConnectionPhase.CONNECTING, ConnectionPhase.CONNECTED, ConnectionPhase.RECONNECTING,
         )
 
+    fun canStopFailedCloud() =
+        !local && phase == ConnectionPhase.FAILED && profileReady && canSetUp && !forgetting &&
+            !stopping && generation == null && pendingActions.isEmpty()
+
+    fun failedCloudStopped(nativePhase: ConnectionPhase): WorkspaceState {
+        if (!stopping || phase != ConnectionPhase.FAILED || nativePhase != ConnectionPhase.DISCONNECTED) return this
+        return connectionStatus(ConnectionPhase.DISCONNECTED, null, false, null)
+            .routeStatus(null, null)
+            .copy(creating = false, attempt = 0u, nextRetryAtMs = null, dodLinkGeneration = null)
+    }
+
     fun clearSessions() = copy(
         canCreate = false,
         stopping = false,
@@ -1373,6 +1384,30 @@ internal class HarwConnection(private val context: Context, private val localBac
                 result("Projekt „$slug“ konnte nicht angelegt werden: ${error.displayMessage()}. $ServerCreatesNoProjectsText")
             }
         }
+    }
+
+    fun stopFailedCloud(expected: WorkspaceState): Boolean {
+        if (localBackend || state.value !== expected || !expected.canStopFailedCloud() || gate.generation != null) {
+            return false
+        }
+        // A network restart can still be in IO after FAILED. Cancel its publication
+        // before the first suspension and drain it between the two native closes.
+        networkJob?.cancel()
+        change { it.copy(stopping = true) }
+        setup(context.getString(R.string.harw_route_stop_failed)) {
+            try {
+                stopRetainedCloudDial()
+                commands.coroutineContext[Job]?.children?.toList()?.joinAll()
+                val phase = withContext(Dispatchers.IO) { core?.status()?.phase ?: ConnectionPhase.DISCONNECTED }
+                if (phase == ConnectionPhase.REVOKED) invalidate()
+                else change { it.failedCloudStopped(phase) }
+            } catch (_: MobileException.Revoked) {
+                invalidate()
+            } finally {
+                change { it.copy(stopping = false) }
+            }
+        }
+        return true
     }
 
     fun disconnect() {

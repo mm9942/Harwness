@@ -7,6 +7,8 @@
     <string name="harw_route_direct_address">IP directa: %1$s</string>
     <string name="harw_route_onion_address">Dirección Onion guardada del chat</string>
     <string name="harw_route_status_hub_address">Dirección Onion guardada del hub de estado</string>
+    <string name="harw_route_stop_failed">Desconectar servidor</string>
+    <string name="harw_route_status_hub_saved">Hub de estado guardado</string>
     <string name="harw_route_status_hub_unconfigured">El hub de estado Onion no está configurado</string>
     <string name="harw_link_hub_requires_onion">Desconecta el servidor y selecciona Solo Onion para añadir un hub de estado.</string>
     <string name="harw_link_hub_file">Añadir hub de estado desde un archivo</string>

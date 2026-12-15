@@ -82,6 +82,7 @@ internal fun ConnectionScreen(
     onConnect: () -> Unit,
     onConnectLocal: () -> Unit,
     onDisconnect: () -> Unit,
+    onStopFailedCloud: (WorkspaceState) -> Unit,
     onSelectRoute: (ServerProfile, RoutePreference) -> Unit,
     onForgetSetup: () -> Unit,
     onRetryCleanup: () -> Unit,
@@ -332,6 +333,11 @@ internal fun ConnectionScreen(
                             if (state.hasConnection || state.stopping) {
                                 Button(onClick = onDisconnect, enabled = !state.stopping) { Text("Trennen") }
                             } else {
+                                if (state.canStopFailedCloud()) {
+                                    OutlinedButton(onClick = { onStopFailedCloud(state) }) {
+                                        Text(stringResource(R.string.harw_route_stop_failed))
+                                    }
+                                }
                                 Button(
                                     onClick = onConnect,
                                     enabled = state.canSetUp && state.profileReady && routeChoiceEnabled(state.routePreference, saved),

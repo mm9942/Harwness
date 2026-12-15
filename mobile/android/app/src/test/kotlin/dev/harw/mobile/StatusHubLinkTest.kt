@@ -115,6 +115,54 @@ class StatusHubLinkTest {
     }
 
     @Test
+    fun failedOnionCanBeStoppedWithoutChangingTheVisitOrItsHistory() {
+        val history = source.copy(windows = mapOf("kept" to WindowState()), sessionsLoaded = true)
+        // An interrupted fork can leave creating set after its gate generation closes.
+        val failed = history.copy(
+            phase = ConnectionPhase.FAILED, detail = "timeout", attempt = 2u, nextRetryAtMs = 5uL, creating = true,
+        )
+        assertTrue(failed.canStopFailedCloud())
+        assertFalse(failed.canLinkStatusHub())
+        val stopping = failed.copy(stopping = true)
+        assertEquals(NetworkSignal.None, networkSignal(stopping.phase, stopping.stopping, false, true))
+        for (phase in ConnectionPhase.entries) {
+            if (phase != ConnectionPhase.DISCONNECTED) assertEquals(stopping, stopping.failedCloudStopped(phase))
+        }
+        val drained = stopping.failedCloudStopped(ConnectionPhase.DISCONNECTED)
+        assertFalse(drained.canLinkStatusHub())
+        val ready = drained.copy(stopping = false)
+        assertEquals(history, ready)
+        assertTrue(ready.canLinkStatusHub())
+        assertFalse(failed.invalidatesPersonalUiaRecovery(ready))
+        for (changed in listOf(
+            source, stopping, failed.copy(local = true), failed.copy(setupPending = true),
+            failed.copy(generation = 1L), failed.copy(phase = ConnectionPhase.CONNECTING),
+            failed.copy(phase = ConnectionPhase.REVOKED),
+        )) assertFalse(changed.canStopFailedCloud())
+        val revoked = stopping.invalidated()
+        assertEquals(revoked, revoked.failedCloudStopped(ConnectionPhase.DISCONNECTED))
+    }
+
+    @Test
+    fun equalOwnerProfilesShowOnlyTheirOwnSavedHubInTheListAndReview() {
+        fun label(profile: ServerProfile?, worker: Boolean = false) = savedProfileHubLabel(profile, worker) {
+            when (it) {
+                R.string.harw_route_status_hub_saved -> "saved"
+                R.string.harw_route_status_hub_unconfigured -> "absent"
+                else -> error("A saved profile cannot claim live verification")
+            }
+        }
+        val linked = review().profile
+        assertEquals("absent", label(owner))
+        assertEquals("saved · hub", label(linked))
+        assertEquals("saved · other", label(linked.copy(ownerStatusHub = pin.copy(nodeId = "other"))))
+        assertEquals("absent", label(owner))
+        assertNull(label(linked, worker = true))
+        assertNull(label(owner.copy(onion = null)))
+        assertNull(label(null))
+    }
+
+    @Test
     fun aReviewDoesNotSurviveAReconnectResetOrNewReceipt() {
         val link = review()
         assertTrue(link.current(source, 5L, false))

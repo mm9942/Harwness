@@ -7,6 +7,8 @@
     <string name="harw_route_direct_address">Direct IP: %1$s</string>
     <string name="harw_route_onion_address">Saved chat Onion address</string>
     <string name="harw_route_status_hub_address">Saved Status Hub Onion address</string>
+    <string name="harw_route_stop_failed">Disconnect server</string>
+    <string name="harw_route_status_hub_saved">Status Hub saved</string>
     <string name="harw_route_status_hub_unconfigured">Onion status hub is not configured</string>
     <string name="harw_link_hub_requires_onion">Disconnect the server and select Onion only to add a Status Hub.</string>
     <string name="harw_link_hub_file">Add Status Hub from file</string>

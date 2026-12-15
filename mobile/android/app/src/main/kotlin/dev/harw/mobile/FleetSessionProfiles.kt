@@ -26,6 +26,13 @@ import uniffi.harw_mobile_ffi.validateFleetWorkerSessionProfile
 private data class WorkerImport(val catalog: SessionProfileCatalog, val worker: MobileFleetHubWorker)
 private data class SavedReviewRequest(val catalog: SessionProfileCatalog, val row: SavedSessionProfile)
 
+// Describe only the pin saved on this row. Verification belongs to a live connection.
+internal fun savedProfileHubLabel(profile: ServerProfile?, worker: Boolean, label: (Int) -> String): String? {
+    if (worker || profile?.onion == null) return null
+    val hub = profile.ownerStatusHub ?: return label(R.string.harw_route_status_hub_unconfigured)
+    return label(R.string.harw_route_status_hub_saved) + " · " + hub.nodeId
+}
+
 @Composable
 internal fun FleetSessionProfiles(
     connection: HarwConnection,
@@ -33,6 +40,8 @@ internal fun FleetSessionProfiles(
     onSelected: (SessionProfileVisit) -> Unit,
 ) {
     val context = LocalContext.current
+    fun hubLabel(row: SavedSessionProfile, profile: ServerProfile?) =
+        savedProfileHubLabel(profile, row.worker != null) { context.getString(it) }
     val state by connection.state.collectAsState()
     val catalog = state.profileCatalog
     var pendingImport by remember { mutableStateOf<WorkerImport?>(null) }
@@ -122,6 +131,9 @@ internal fun FleetSessionProfiles(
             val selected = row.id == catalog.activeId
             Text(if (selected) "$label · selected" else label)
             (row.worker?.node ?: profile?.serverNodeId)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            hubLabel(row, profile)?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall)
+            }
             TextButton(enabled = !busy && profile != null, onClick = {
                 error = null
                 savedRequest = SavedReviewRequest(catalog, row)
@@ -139,8 +151,10 @@ internal fun FleetSessionProfiles(
             onDismissRequest = { forget = null },
             title = { Text("Forget this session profile?") },
             text = {
-                Text(if (selected) "The app will disconnect this session source and clear its selection."
-                else "The app will remove the saved profile from this phone.")
+                val hub = hubLabel(request.row, profiles[request.row])
+                val message = if (selected) "The app will disconnect this session source and clear its selection."
+                else "The app will remove the saved profile from this phone."
+                Text(listOfNotNull(message, hub).joinToString("\n"))
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -157,6 +171,7 @@ internal fun FleetSessionProfiles(
         val route = listOfNotNull(
             serverProfileLabel(profile.label), "Session node", profile.serverNodeId,
             profile.onion?.let { "Session Onion $it" },
+            hubLabel(candidate.row, profile),
             profile.endpoint.takeIf { it.isNotBlank() }?.let {
                 if (proof != null) "Direct endpoint (unused by Fleet) $it" else "Direct endpoint $it"
             },
