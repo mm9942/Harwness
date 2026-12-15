@@ -4109,10 +4109,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 val prior = previous.snapshot
                 val keepStale = !snapshot.online && prior?.sessionId == snapshot.sessionId &&
                     (previous.preserveAnswerWhileReloading ||
-                        (!prior?.liveText.isNullOrBlank() && snapshot.detail in setOf(
-                            "Attaching to session", "Reconnecting to the session stream",
-                            "Catching up with the server", "Synchronizing the session transcript",
-                        )))
+                        (!prior?.liveText.isNullOrBlank() && snapshot.detail?.let(::isAnswerReplayPending) == true))
                 val shown = if (keepStale) {
                     previous.snapshot?.copy(
                         online = false, canSubmit = false, canInterrupt = false, canApprove = false,

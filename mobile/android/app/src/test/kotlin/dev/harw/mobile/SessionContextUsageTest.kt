@@ -63,6 +63,28 @@ class SessionContextUsageTest {
     }
 
     @Test
+    fun approvalControlsUseExactLocalizedNoticesAndOnlyTheRefreshPreservesLiveText() {
+        assertEquals(R.string.chat_approval_unbound, chatApprovalNotice(UnboundApprovalNotice)?.message)
+        assertEquals(R.string.chat_approval_replay_incomplete, chatApprovalNotice(ApprovalReplayIncompleteNotice)?.message)
+        assertEquals(R.string.chat_approval_reloading, chatApprovalNotice(ApprovalReplayReloadingNotice)?.message)
+        assertNull(chatApprovalNotice(null))
+        assertNull(chatApprovalNotice("Failure: $UnboundApprovalNotice"))
+        assertNull(chatApprovalNotice("$ApprovalReplayIncompleteNotice More details"))
+        assertTrue(isAnswerReplayPending(ApprovalReplayReloadingNotice))
+        assertFalse(isAnswerReplayPending(ApprovalReplayIncompleteNotice))
+        assertFalse(isAnswerReplayPending(UnboundApprovalNotice))
+    }
+
+    @Test
+    fun onlyAnIncompleteActiveReviewDirectsTheUserBackToReloadInChat() {
+        assertNull(approvalReviewStatus(null, active = true))
+        assertNull(approvalReviewStatus(ChatApprovalNotice.Unbound, active = true))
+        assertEquals(R.string.chat_approval_reload_in_chat, approvalReviewStatus(ChatApprovalNotice.Incomplete, true))
+        assertEquals(R.string.chat_approval_action_checking, approvalReviewStatus(ChatApprovalNotice.Incomplete, false))
+        assertEquals(R.string.chat_approval_reloading, approvalReviewStatus(ChatApprovalNotice.Reloading, false))
+    }
+
+    @Test
     fun approvalRosterRetryRequiresTheCurrentIdleAttachment() {
         val incomplete = withWindow(window.copy(snapshot = snapshot.copy(detail = ApprovalReplayIncompleteNotice)))
         assertTrue(incomplete.canRetryApprovalReplay("session-a", 5L))
@@ -87,6 +109,15 @@ class SessionContextUsageTest {
         assertNull(source.currentApproval("session-a", 4L, request.id))
         val incomplete = withWindow(window.copy(snapshot = ready.copy(detail = ApprovalReplayIncompleteNotice)))
         assertNull(incomplete.currentApproval("session-a", 5L, request.id))
+
+        val legacy = withWindow(window.copy(snapshot = ready.copy(detail = UnboundApprovalNotice)))
+        assertEquals(request, legacy.currentApproval("session-a", 5L, request.id))
+        assertFalse(legacy.canRetryApprovalReplay("session-a", 5L))
+        val denied = withWindow(window.copy(snapshot = ready.copy(detail = UnboundApprovalNotice, canApprove = false)))
+        assertNull(denied.currentApproval("session-a", 5L, request.id))
+        val refreshing = withWindow(window.copy(snapshot = ready.copy(detail = ApprovalReplayReloadingNotice, online = false)))
+        assertNull(refreshing.currentApproval("session-a", 5L, request.id))
+        assertFalse(refreshing.canRetryApprovalReplay("session-a", 5L))
     }
 
     @Test

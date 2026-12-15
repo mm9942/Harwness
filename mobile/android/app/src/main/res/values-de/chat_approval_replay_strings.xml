@@ -16,7 +16,13 @@
     <string name="chat_approval_action_view">Nur ansehen</string>
     <string name="chat_approval_action_review">Prüfen</string>
     <string name="chat_approval_action_skip_only">Nur überspringen</string>
-    <string name="chat_approval_replay_incomplete">Einige Fragen oder Freigaben konnten nicht geladen werden.</string>
+    <string name="chat_approval_replay_incomplete">Einige Rückfragen oder Freigabeanfragen fehlen. Die übrigen kannst du nur ansehen.</string>
+    <string name="chat_approval_unbound">Eine frühere Freigabeanfrage lässt sich hier nicht beantworten, weil die Details fehlen.</string>
+    <string name="chat_approval_reloading">Offene Anfragen werden neu geladen …</string>
+    <string name="chat_approval_reload">Neu laden</string>
+    <string name="chat_approval_reload_in_chat">Die Liste ist unvollständig. Kehre zum Chat zurück und tippe auf „Neu laden“.</string>
+    <string name="chat_approval_read_only">Dieses Gerät kann diese Freigabeanfrage in der aktuellen Verbindung nicht beantworten.</string>
+    <string name="chat_approval_dismiss_notice">Hinweis schließen</string>
     <string name="chat_local_uia_handoff_open">Arbeitschat öffnen</string>
     <string name="chat_local_uia_legacy_handoff">Unter Android 9 und 10 bestätigst du Anfragen außerhalb des geschützten Assistenten. Beim Öffnen dieses Arbeitschats wird der Assistent gesperrt. Prüfe die Anfrage im Chat und gib deine Antwort dort erneut ein.</string>
     <string name="chat_local_uia_handoff_unavailable">Der Arbeitschat konnte aus der aktuellen lokalen Sitzungsliste nicht geöffnet werden.</string>

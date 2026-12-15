@@ -245,14 +245,23 @@ internal fun SessionConversation(
     val replyRunning = conversationReplyRunning(turnId, session?.state, localReplyFailed)
     val preservingReply = view?.preserveAnswerWhileReloading == true
     val attachDetail = snapshot?.detail
-    val approvalReplayIncomplete = attachDetail == ApprovalReplayIncompleteNotice
+    val approvalNotice = chatApprovalNotice(attachDetail)
+    val approvalReplayIncomplete = approvalNotice == ChatApprovalNotice.Incomplete
+    val reviewStatus = approvalReviewStatus(approvalNotice, active)
+    // A replay control is never a reply failure, even while retaining an older answer.
+    val ordinaryDetail = attachDetail?.takeIf { approvalNotice == null }
     val replayPending = isAnswerReplayPending(attachDetail)
     val reloading = view?.answerReloadPending == true || preservingReply && replayPending
-    val replyStatus = if (state.local && (!active || reloading)) null else chatReplyStatus(
-        attached = active, running = replyRunning, hasReplyText = !snapshot?.liveText.isNullOrBlank(),
-        reloading = reloading, approval = approvalReplayIncomplete || approvals.isNotEmpty() ||
-            session?.state == MobileSessionState.WAITING_FOR_APPROVAL,
-    )
+    val replyStatus = when {
+        state.local && (!active || reloading) -> null
+        // An incomplete list alone does not mean the agent is waiting for a decision.
+        approvalReplayIncomplete || approvalNotice == ChatApprovalNotice.Reloading -> null
+        else -> chatReplyStatus(
+            attached = active, running = replyRunning, hasReplyText = !snapshot?.liveText.isNullOrBlank(),
+            reloading = reloading, approval = approvals.isNotEmpty() ||
+                session?.state == MobileSessionState.WAITING_FOR_APPROVAL,
+        )
+    }
     val approvalPending = SessionAction(sessionId, SessionActionKind.Decide) in state.pendingActions
     val interruptPending = SessionAction(sessionId, SessionActionKind.Interrupt) in state.pendingActions
     val sendPending = SessionAction(sessionId, SessionActionKind.Send) in state.pendingActions
@@ -384,7 +393,7 @@ internal fun SessionConversation(
                 approvalVisit = approvalVisit,
                 draft = remember(sessionId, approval, approvalVisit) { QuestionDraft() },
                 allowed = canRespond && onRespond != null,
-                waitingForReplay = approvalReplayIncomplete || !active,
+                reviewStatus = reviewStatus,
                 busy = authorizingApproval || approvalPending,
                 failure = view?.error,
                 onClose = { approvalId = null },
@@ -396,6 +405,7 @@ internal fun SessionConversation(
                 approval = approval,
                 approvalVisit = approvalVisit,
                 allowed = canRespond && (onRespond == null || approvalVisit != null),
+                reviewStatus = reviewStatus,
                 busy = authorizingApproval || approvalPending,
                 failure = view?.error,
                 allowRejectionReason = onRespond != null,
@@ -425,7 +435,7 @@ internal fun SessionConversation(
     val historicalTimeline = restoredTimeline?.takeIf { active && archiveAttachment == it.attachment }
     val reloadProject = window.projectKey
     val canReloadAnswer = active && !state.stopping && !reloading && !replyRunning &&
-        historicalTimeline == null && approvals.isEmpty() &&
+        historicalTimeline == null && approvals.isEmpty() && !approvalReplayIncomplete &&
         state.pendingActions.none { it.sessionId == sessionId } && !window.draft(fileSlot).sending
 
     // Reload reattaches the reader. Reserve exact Stop, Send and approval
@@ -447,6 +457,7 @@ internal fun SessionConversation(
             ?.takeIf { latest.sessionSummariesGeneration == expectedGeneration }
         if (latestWindow.generation != expectedGeneration || !latestSnapshot.online ||
             latestSnapshot.runningTurnId != null || latestSnapshot.approvals.isNotEmpty() ||
+            latestSnapshot.detail == ApprovalReplayIncompleteNotice ||
             conversationReplyRunning(
                 latestSnapshot.runningTurnId, latestSummary?.state,
                 latest.local && (latestReplyError(latestSnapshot.transcript) != null || latestSnapshot.lastFailure != null),
@@ -704,35 +715,41 @@ internal fun SessionConversation(
             } else null
             val failure = view?.error ?: detailedFailure ?: localNotice?.let { stringResource(it) }
                 ?: snapshot?.lastFailure
-                ?: attachDetail?.takeIf { preservingReply && !reloading }
+                ?: ordinaryDetail?.takeIf { preservingReply && !reloading }
                 ?: currentFailure?.text
-            if (approvalReplayIncomplete) {
-                StatusMessage(
-                    stringResource(R.string.chat_approval_replay_incomplete),
-                    Modifier.padding(horizontal = 15.dp, vertical = 4.dp),
-                )
-                if (generation != null) {
-                    TextButton(
-                        onClick = {
-                            val latest = connection.state.value
-                            if (window.sessionId == sessionId && !authorizingApproval &&
-                                !window.draft(fileSlot).sending && latest.local == state.local &&
-                                latest.profile == state.profile && latest.deviceNodeId == state.deviceNodeId &&
-                                latest.sessionResetEpoch == state.sessionResetEpoch &&
-                                latest.canRetryApprovalReplay(sessionId, generation)
-                            ) {
-                                connection.reloadAnswer(sessionId)
-                            }
-                        },
-                        enabled = !authorizingApproval && !window.draft(fileSlot).sending &&
-                            state.canRetryApprovalReplay(sessionId, generation),
-                        modifier = Modifier.align(Alignment.End).padding(horizontal = 10.dp),
-                    ) { Text(stringResource(R.string.directory_retry)) }
+            var dismissed by remember(sessionId, generation, snapshot?.approvalVisit, approvalNotice) {
+                mutableStateOf(false)
+            }
+            if (approvalNotice != null && !dismissed) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StatusMessage(stringResource(approvalNotice.message), Modifier.weight(1f))
+                    if (approvalNotice == ChatApprovalNotice.Unbound) {
+                        IconButton(onClick = { dismissed = true }) {
+                            Icon(Icons.Outlined.Close, stringResource(R.string.chat_approval_dismiss_notice))
+                        }
+                    } else if (approvalReplayIncomplete && generation != null) {
+                        TextButton(
+                            onClick = {
+                                val latest = connection.state.value
+                                if (window.sessionId == sessionId && !authorizingApproval &&
+                                    !window.draft(fileSlot).sending && latest.local == state.local &&
+                                    latest.profile == state.profile && latest.deviceNodeId == state.deviceNodeId &&
+                                    latest.sessionResetEpoch == state.sessionResetEpoch &&
+                                    latest.canRetryApprovalReplay(sessionId, generation)
+                                ) {
+                                    connection.reloadAnswer(sessionId)
+                                }
+                            },
+                            enabled = !authorizingApproval && !window.draft(fileSlot).sending &&
+                                state.canRetryApprovalReplay(sessionId, generation),
+                        ) { Text(stringResource(R.string.chat_approval_reload)) }
+                    }
                 }
             }
-            snapshot?.detail?.takeUnless {
-                it == failure || approvalReplayIncomplete || reloading || replayPending
-            }?.let {
+            ordinaryDetail?.takeUnless { it == failure || reloading || replayPending }?.let {
                 StatusMessage(it, Modifier.padding(horizontal = 15.dp, vertical = 4.dp))
             }
         if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT && snapshot != null) {
@@ -1528,9 +1545,9 @@ internal fun localFailureLabel(notice: String?, liveDiagnostic: String?): Int? =
 internal fun conversationReplyRunning(turnId: String?, summary: MobileSessionState?, failedLocally: Boolean): Boolean =
     turnId != null || !failedLocally && summary?.let(ReplyRunningSessionStates::contains) == true
 
-private fun isAnswerReplayPending(detail: String?): Boolean = detail == null || detail in setOf(
+internal fun isAnswerReplayPending(detail: String?): Boolean = detail == null || detail in setOf(
     "Attaching to session", "Reconnecting to the session stream", "Catching up with the server",
-    "Synchronizing the session transcript",
+    "Synchronizing the session transcript", ApprovalReplayReloadingNotice,
 )
 
 /** Only report observable turn/transport status; never infer or copy reasoning text. */
@@ -2228,9 +2245,32 @@ internal fun PromptComposer(
     }
 }
 
-// SessionSnapshot.detail carries the existing protocol notice without changing the FFI schema.
+// Exact SessionSnapshot.detail values from the native projection. Never match translated UI text.
 internal const val ApprovalReplayIncompleteNotice =
     "Some questions or approval requests could not be loaded. Reopen this chat to try again."
+internal const val UnboundApprovalNotice =
+    "An earlier approval record has no request details. It remains unchanged and cannot be answered here."
+internal const val ApprovalReplayReloadingNotice = "Reloading pending approvals"
+
+internal enum class ChatApprovalNotice(val message: Int) {
+    Incomplete(R.string.chat_approval_replay_incomplete),
+    Unbound(R.string.chat_approval_unbound),
+    Reloading(R.string.chat_approval_reloading),
+}
+
+internal fun chatApprovalNotice(detail: String?): ChatApprovalNotice? = when (detail) {
+    ApprovalReplayIncompleteNotice -> ChatApprovalNotice.Incomplete
+    UnboundApprovalNotice -> ChatApprovalNotice.Unbound
+    ApprovalReplayReloadingNotice -> ChatApprovalNotice.Reloading
+    else -> null
+}
+
+internal fun approvalReviewStatus(notice: ChatApprovalNotice?, active: Boolean): Int? = when {
+    notice == ChatApprovalNotice.Reloading -> R.string.chat_approval_reloading
+    !active -> R.string.chat_approval_action_checking
+    notice == ChatApprovalNotice.Incomplete -> R.string.chat_approval_reload_in_chat
+    else -> null
+}
 
 internal fun WorkspaceState.canRetryApprovalReplay(sessionId: String, generation: Long): Boolean {
     val view = windows[sessionId] ?: return false
@@ -2384,7 +2424,7 @@ private fun QuestionScreen(
     approvalVisit: String?,
     draft: QuestionDraft,
     allowed: Boolean,
-    waitingForReplay: Boolean,
+    reviewStatus: Int?,
     busy: Boolean,
     failure: String?,
     onClose: () -> Unit,
@@ -2417,8 +2457,8 @@ private fun QuestionScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     if (expired) item { StatusMessage(stringResource(R.string.chat_question_expired)) }
-                    if (waitingForReplay) {
-                        item { StatusMessage(stringResource(R.string.chat_approval_action_checking)) }
+                    if (reviewStatus != null) {
+                        item { StatusMessage(stringResource(reviewStatus)) }
                     } else if (!allowed || (questions.isNotEmpty() && replyDecision == null && !canSkip)) {
                         item { StatusMessage(stringResource(R.string.chat_question_read_only)) }
                     }
@@ -2543,6 +2583,7 @@ private fun ApprovalScreen(
     approval: MobileApproval,
     approvalVisit: String?,
     allowed: Boolean,
+    reviewStatus: Int?,
     busy: Boolean,
     failure: String?,
     allowRejectionReason: Boolean,
@@ -2565,7 +2606,7 @@ private fun ApprovalScreen(
     ) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
-                HarwHeader("Freigabe", onBack = onClose) {}
+                HarwHeader(stringResource(R.string.chat_approval_title), onBack = onClose) {}
                 val now by rememberTicker(true)
                 val remainingMs = approvalRemainingMs(approval.timeoutAt, now)
                 val expired = remainingMs != null && remainingMs <= 0L
@@ -2597,8 +2638,10 @@ private fun ApprovalScreen(
                             }
                         }
                     }
-                    if (!allowed || approval.decisions.isEmpty()) {
-                        item { StatusMessage("Dieses Gerät kann diese Freigabe in der aktuellen Verbindung nicht entscheiden.") }
+                    if (reviewStatus != null) {
+                        item { StatusMessage(stringResource(reviewStatus)) }
+                    } else if (!allowed || approval.decisions.isEmpty()) {
+                        item { StatusMessage(stringResource(R.string.chat_approval_read_only)) }
                     }
                     failure?.let { failureText -> item { StatusMessage(failureText, error = true) } }
                     item {
