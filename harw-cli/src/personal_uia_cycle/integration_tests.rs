@@ -947,14 +947,179 @@ fn commit_outbox_before_job(
     Ok(())
 }
 
+const RESULT_FACT: &str = "completed-work";
+
+fn review_result(
+    home: &Path,
+    cwd: &Path,
+    device: &str,
+    work: &WorkId,
+    trigger: Option<&str>,
+    until: Timestamp,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    let deadline = until.to_string();
+    let mut args = vec![
+        "harw",
+        "--home",
+        home.to_str().ok_or("fixture home is not UTF-8")?,
+        "uia",
+        "memory",
+        "--device",
+        device,
+        "--instance",
+        INSTANCE,
+    ];
+    if let Some(trigger) = trigger {
+        args.extend(["grant-result", "--trigger", trigger]);
+    } else {
+        args.push("grant-work-result");
+    }
+    args.extend([
+        "--work",
+        work.as_str(),
+        "--fact",
+        RESULT_FACT,
+        "--expires-at",
+        deadline.as_str(),
+        "--allow-canonical-readership",
+    ]);
+    if let Some(token) = token {
+        args.extend(["--confirm", token]);
+    }
+    let cli = Cli::try_parse_from(args).map_err(|error| error.to_string())?;
+    let Some(Command::Uia {
+        action: UiaAction::Memory(args),
+    }) = cli.command
+    else {
+        return Err("expected Personal UIA memory command".into());
+    };
+    crate::personal_uia_memory::memory_command_fixture(&cli.global, args, cwd, &[])
+}
+
+fn enable_profile_follow(home: &Path) -> TestResult {
+    let (_, review) = profile_model::invoke_model(home, &["--follow-profile"])?;
+    let token = review["confirmation"].as_str().ok_or("profile review")?;
+    profile_model::invoke_model(home, &["--follow-profile", "--confirm", token])?;
+    Ok(())
+}
+
+#[test]
+fn followed_work_result_rechecks_destination_and_signer_before_disclosure() -> TestResult {
+    use crate::personal_uia_capabilities::activity::complete_fixture;
+    use crate::personal_uia_memory::RecallDirectory;
+
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home,
+        profile,
+        remote,
+        authhub,
+        ..
+    } = owner_fixture(root.path())?;
+    enable_profile_follow(&home)?;
+    RecordStore::new(&remote.join("host")).next_epoch()?;
+    // The device reviewing the result is distinct from the profile signer.
+    let sender = DeviceId::try_from_str(OTHER_DEVICE)?;
+    let owner = authhub.block_on(Target::open(&home, &sender, Some(INSTANCE)))?;
+    let expiry = Timestamp::now().checked_add(SignedDuration::from_secs(1800))?;
+    owner.apply_fixture_grant(
+        expiry,
+        &[
+            AssistantCapability::Discover,
+            AssistantCapability::ReadConversation,
+            AssistantCapability::SendMessage,
+        ],
+    )?;
+    let workspace = root.path().join("project");
+    fs::create_dir(&workspace)?;
+    harw_home::trust::trust_project(&home, &workspace)?;
+    let work = complete_fixture(&home, &workspace, &owner)?;
+    let completed = JobStore::new(&profile).get(&work)?;
+    let directory = owner.instance_dir();
+    let disclosures = RecallDirectory::new(directory.clone(), Arc::new(open_private(&directory)?));
+    let invoke = |token: Option<&str>| {
+        review_result(&home, &workspace, OTHER_DEVICE, &work, None, expiry, token)
+    };
+    let preview = invoke(None)?;
+    let token = preview["confirmation"].as_str().ok_or("result review")?;
+    let provider = profile
+        .join("providers")
+        .join(format!("{DEFAULT_PROVIDER}.toml"));
+    let original = fs::read(&provider)?;
+    write_provider(&provider, DEFAULT_PROVIDER, REPLACEMENT_ENDPOINT)?;
+    assert!(invoke(None).is_err());
+    assert!(invoke(Some(token)).is_err());
+    fs::write(&provider, original)?;
+    assert!(invoke(None)?["confirmation"] == token);
+    revoke_profile_signer(&remote)?;
+    owner.with_current_catalog(|_, _| owner.current_send_grant().map(drop))?;
+    assert!(invoke(None).is_err());
+    assert!(invoke(Some(token)).is_err());
+    assert!(matches!(
+        disclosures.with_current_disclosure(&sender, RESULT_FACT, |_| Ok(())),
+        Err(HostError::NotFound)
+    ));
+    assert_eq!(JobStore::new(&profile).get(&work)?, completed);
+    Ok(())
+}
+
+// The offline detached fixture supplies the real completed checkpoint and
+// the post-restart owner epoch. Only the return to chat follows the profile.
+pub(super) fn check_followed_cycle_result(
+    home: &Path,
+    profile: &Path,
+    workspace: &Path,
+    trigger: &str,
+    work: &WorkId,
+    expiry: Timestamp,
+) -> TestResult {
+    const OTHER_MODEL: &str = "result-other-model";
+    let profile_file = profile.join("config.toml");
+    let defaults =
+        format!("default_provider = {PERSONAL_PROVIDER:?}\ndefault_model = {PERSONAL_MODEL:?}\n");
+    fs::write(&profile_file, &defaults)?;
+    fs::write(
+        profile.join("models").join(format!("{OTHER_MODEL}.toml")),
+        format!("id = {OTHER_MODEL:?}\nprovider = {PERSONAL_PROVIDER:?}\ncontext_window = 32768\n"),
+    )?;
+    enable_profile_follow(home)?;
+    let invoke = |token: Option<&str>| {
+        review_result(home, workspace, ORIGIN, work, Some(trigger), expiry, token)
+    };
+    let preview = invoke(None)?;
+    assert_eq!(
+        preview["result_source"],
+        json!({"trigger": trigger, "work": work})
+    );
+    let token = preview["confirmation"].as_str().ok_or("cycle review")?;
+    // Both models are installed at the same approved destination. The
+    // gateway has not yet reconciled the changed UIA pin into the catalog.
+    fs::write(
+        &profile_file,
+        format!("{defaults}uia_provider = {PERSONAL_PROVIDER:?}\nuia_model = {OTHER_MODEL:?}\n"),
+    )?;
+    assert!(invoke(None).is_err());
+    assert!(invoke(Some(token)).is_err());
+    fs::write(&profile_file, defaults)?;
+    let reviewed = invoke(None)?;
+    assert_eq!(reviewed["revision"], 1);
+    let confirmed = reviewed["confirmation"].as_str().ok_or("fresh review")?;
+    let applied = invoke(Some(confirmed))?;
+    assert_eq!(applied["state"], "applied");
+    assert_eq!(applied["fact_digest"], preview["fact_digest"]);
+    assert!(applied.get("result_preview").is_none());
+    Ok(())
+}
+
 #[test]
 fn grant_work_result_requires_fresh_owner_review_after_coordinator_restart() -> TestResult {
     use crate::personal_uia_capabilities::activity::complete_fixture;
-    use crate::personal_uia_memory::{RecallDirectory, memory_command_fixture};
+    use crate::personal_uia_memory::RecallDirectory;
     use crate::personal_uia_recall::ProcessorRoutePolicy;
     use harw_runtime::personal_recall::processor_route_for_config;
 
-    const FACT: &str = "completed-work";
+    const FACT: &str = RESULT_FACT;
     let root = tempfile::tempdir()?;
     let OwnerFixture {
         home,
@@ -998,37 +1163,7 @@ fn grant_work_result_requires_fresh_owner_review_after_coordinator_restart() -> 
         )
     };
     let invoke = |cwd: &Path, device: &str, until: Timestamp, token: Option<&str>| {
-        let deadline = until.to_string();
-        let mut args = vec![
-            "harw",
-            "--home",
-            home.to_str().ok_or("fixture home is not UTF-8")?,
-            "uia",
-            "memory",
-            "--device",
-            device,
-            "--instance",
-            INSTANCE,
-            "grant-work-result",
-            "--work",
-            work.as_str(),
-            "--fact",
-            FACT,
-            "--expires-at",
-            &deadline,
-            "--allow-canonical-readership",
-        ];
-        if let Some(token) = token {
-            args.extend(["--confirm", token]);
-        }
-        let cli = Cli::try_parse_from(args).map_err(|error| error.to_string())?;
-        let Some(Command::Uia {
-            action: UiaAction::Memory(args),
-        }) = cli.command
-        else {
-            return Err("expected Personal UIA memory command".into());
-        };
-        memory_command_fixture(&cli.global, args, cwd, &[])
+        review_result(&home, cwd, device, &work, None, until, token)
     };
 
     let first = invoke(&workspace, ORIGIN, expiry, None)?;

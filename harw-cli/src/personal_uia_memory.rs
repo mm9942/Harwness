@@ -409,6 +409,8 @@ fn review(
     let allow_corrections = grant.is_some_and(|request| request.allow_corrections);
     let member = target.member();
     let current = storage::load_at(directory, &member.device, fact_name)?;
+    let result_source = grant.and_then(|request| request.result_source.as_ref());
+    let followed_result = result_source.is_some() && catalog.profile_policy.is_some();
     let revision = match &current {
         Some(previous) => previous
             .revision
@@ -419,7 +421,9 @@ fn review(
     let (mut next, send_grant) = if let Some(grant) = grant {
         let send = target.current_send_grant()?;
         check_expiry(Timestamp::now(), grant.expires_at, send.expires_at)?;
-        let processor_route = if let Some(processor) = &grant.processor_route {
+        let processor_route = if followed_result {
+            followed_result_processor(home, target, catalog)?
+        } else if let Some(processor) = &grant.processor_route {
             processor.clone()
         } else {
             current_processor(home, target, catalog)?
@@ -445,7 +449,6 @@ fn review(
             .revoke(revision);
         (next, None)
     };
-    let result_source = grant.and_then(|request| request.result_source.as_ref());
     let effect = result_source.map_or(ConfirmationEffect::Disclosure, ConfirmationEffect::GrantResult);
     let token = confirmation_token(target, catalog, current.as_ref(), &next, effect, allow_corrections)?;
     let mut correction_code = None;
@@ -467,7 +470,24 @@ fn review(
                 )
             };
             if let Some(send) = &send_grant {
-                target.with_current_recall_grant(send, publish)?;
+                target.with_current_recall_grant(send, || {
+                    // Profile files can change while the grant lock is acquired.
+                    // Check the exact processor that the owner just reviewed.
+                    if followed_result {
+                        let processor = followed_result_processor(home, target, catalog)?;
+                        if !next.permits(
+                            catalog,
+                            member,
+                            send.revision,
+                            send.expires_at,
+                            &processor,
+                            Timestamp::now(),
+                        ) {
+                            return Err(HostError::Revoked);
+                        }
+                    }
+                    publish()
+                })?;
             } else {
                 publish()?;
             }
@@ -611,6 +631,35 @@ fn confirmation_token(
         return Ok(ContentDigest::of(&bytes).to_string());
     }
     Ok(digest.to_string())
+}
+
+// Both result kinds use the current authorized conversation destination.
+// A successful job and a still-installed old model do not imply that the
+// profile signer, gateway selection or runtime configuration are current.
+fn followed_result_processor(
+    home: &Path,
+    target: &Target,
+    catalog: &PersonalUiaRecord,
+) -> Result<String, HostError> {
+    let policy = catalog.profile_policy.as_ref().ok_or(HostError::Revoked)?;
+    let route = catalog.model_route.as_ref().ok_or(HostError::Revoked)?;
+    let (_, destination) =
+        crate::personal_uia_cycle::execution::approved_config(home, target, route)?;
+    let profile =
+        harw_home::profile_dir(home, target.profile_name()).map_err(|_| HostError::Revoked)?;
+    let runtime = ProcessorRoutePolicy::new(home, &profile)?.load()?;
+    let selected = crate::personal_uia_model::followed_selection(&runtime, policy)
+        .map_err(|_| HostError::Revoked)?;
+    if &selected.route != route || selected.destination != destination {
+        return Err(HostError::Revoked);
+    }
+    processor_route_for_config(
+        &runtime,
+        &route.provider,
+        &route.model,
+        catalog.config_revision,
+    )
+    .map_err(|_| HostError::Revoked)
 }
 
 fn current_processor(home: &std::path::Path, target: &Target, catalog: &PersonalUiaRecord) -> Result<String, HostError> {

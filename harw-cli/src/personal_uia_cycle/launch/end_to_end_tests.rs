@@ -748,6 +748,12 @@ fn run_overlap_fixture(
         assert_eq!(jobs.list(&JobListQuery::default())?.jobs.len(), 1);
     }
 
+    if binary.is_none() && live.is_none() {
+        crate::personal_uia_cycle::integration_tests::check_followed_cycle_result(
+            &home, &profile, &workspace, TRIGGER, &work, expiry,
+        )?;
+        assert_eq!(jobs.get(&work)?, completed);
+    }
     seen.extend(requests.try_iter().map(|request| request.body));
     assert_eq!(seen.len(), 3);
     assert!(

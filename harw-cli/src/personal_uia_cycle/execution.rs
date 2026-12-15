@@ -624,7 +624,9 @@ fn same_coordinator(
         && digest(record)? == binding.catalog_record)
 }
 
-fn approved_config(
+/// Also used when reviewing the return of a job receipt to a followed
+/// conversation. Call under the current Target membership and catalog guards.
+pub(crate) fn approved_config(
     home: &Path,
     target: &Target,
     route: &PersonalUiaModelRoute,
