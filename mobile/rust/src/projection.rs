@@ -27,6 +27,20 @@ use crate::{
 
 const MAX_LIVE_TEXT_BYTES: usize = 1024 * 1024;
 
+// Legacy host control, sent as a non-retryable SessionError before Presence.
+const UNBOUND_APPROVAL_NOTICE: &str = concat!(
+    "An earlier approval record has no request details. ",
+    "It remains unchanged and cannot be answered here."
+);
+
+#[derive(Default, PartialEq, Eq)]
+enum ApprovalReplayRetry {
+    #[default]
+    Disabled,
+    OnLiveRequest,
+    Used,
+}
+
 #[derive(Default)]
 pub(crate) struct SessionState {
     view: SessionView,
@@ -36,6 +50,8 @@ pub(crate) struct SessionState {
     approvals: PendingApprovalsV1,
     attached_session: Option<SessionId>,
     approval_replay_incomplete: bool,
+    approval_replay_retry: ApprovalReplayRetry,
+    unbound_approval_notice: bool,
     approval_visit: Arc<CancellationToken>,
     approval_visit_id: Option<ActionId>,
     partial: Option<PartialText>,
@@ -315,6 +331,7 @@ impl SessionState {
     }
 
     pub fn begin_worker(&mut self) {
+        self.approval_replay_retry = ApprovalReplayRetry::Disabled;
         self.context = TurnContext::default();
         self.retain_context_on_refresh = false;
         self.begin_attach("Attaching to session");
@@ -353,6 +370,17 @@ impl SessionState {
         self.granted = ack.granted;
         self.attached_session = Some(ack.session.session_id.clone());
         self.approval_replay_incomplete = false;
+        self.unbound_approval_notice = false;
+        // A running driver may not have published its request yet. Keep a
+        // spent retry across reattachments until a complete roster arrives.
+        if self.approval_replay_retry != ApprovalReplayRetry::Used {
+            self.approval_replay_retry =
+                if ack.granted.approve && ack.session.state == HostedState::Running {
+                    ApprovalReplayRetry::OnLiveRequest
+                } else {
+                    ApprovalReplayRetry::Disabled
+                };
+        }
         self.replay_target = Some(ack.head);
         self.invalidate_approval_visit();
         self.approval_visit = Arc::new(CancellationToken::new());
@@ -416,6 +444,8 @@ impl SessionState {
         self.attached_session = None;
         self.invalidate_approval_visit();
         self.approval_replay_incomplete = false;
+        self.approval_replay_retry = ApprovalReplayRetry::Disabled;
+        self.unbound_approval_notice = false;
         self.approvals = PendingApprovalsV1::default();
         self.partial = None;
         self.running_turn = None;
@@ -471,6 +501,21 @@ impl SessionState {
                     // consume a transcript or live-event cursor.
                     if self.approvals.observe(request.clone(), now) {
                         self.mission.root_waiting(true);
+                        if self.ready
+                            && self.approval_replay_incomplete
+                            && self.approval_replay_retry == ApprovalReplayRetry::OnLiveRequest
+                            && self.approval_visit_id.is_some()
+                            && self
+                                .running_turn
+                                .as_ref()
+                                .is_none_or(|id| id == request.kind.turn_id())
+                        {
+                            // A live request is only a signal to reload. The
+                            // host replays all pending approvals at any cursor.
+                            self.approval_replay_retry = ApprovalReplayRetry::Used;
+                            self.begin_attach("Reloading pending approvals");
+                            return FrameAction::Reattach(self.head);
+                        }
                     }
                     self.last_sync_millis = Some(now.as_millisecond());
                 }
@@ -482,15 +527,23 @@ impl SessionState {
                 }
                 return FrameAction::Continue;
             }
-            SessionFrame::Session(SessionEvent::SessionError { session_id, message, retryable: true })
-                if message == APPROVAL_REPLAY_INCOMPLETE_NOTICE =>
+            SessionFrame::Session(SessionEvent::SessionError {
+                session_id,
+                message,
+                retryable,
+            }) if (*retryable && message == APPROVAL_REPLAY_INCOMPLETE_NOTICE)
+                || (!*retryable && message == UNBOUND_APPROVAL_NOTICE) =>
             {
                 if !self.closed
                     && session_id == &envelope.session_id
                     && self.attached_session.as_ref() == Some(session_id)
                     && self.replay_target.is_some_and(|target| target.generation == cursor.generation)
                 {
-                    self.approval_replay_incomplete = true;
+                    if *retryable {
+                        self.approval_replay_incomplete = true;
+                    } else {
+                        self.unbound_approval_notice = true;
+                    }
                 }
                 // A control notice does not advance the replay cursor.
                 return FrameAction::Continue;
@@ -519,6 +572,9 @@ impl SessionState {
             {
                 self.ready = true;
                 self.replay = None;
+                if !self.approval_replay_incomplete {
+                    self.approval_replay_retry = ApprovalReplayRetry::Disabled;
+                }
                 self.detail = match (self.closed, self.readonly) {
                     (true, _) => Some("Session closed".into()),
                     (_, true) => Some("Host interrupted this session".into()),
@@ -1119,6 +1175,10 @@ impl SessionState {
                 .then(|| APPROVAL_REPLAY_INCOMPLETE_NOTICE.to_owned())
                 .or_else(|| self.detail.clone())
                 .or_else(|| {
+                    (self.ready && self.unbound_approval_notice)
+                        .then(|| UNBOUND_APPROVAL_NOTICE.to_owned())
+                })
+                .or_else(|| {
                     self.restart_hint.then(|| {
                         "Unterbrochen durch Neustart – die letzte Antwort fehlt, du kannst weiterschreiben"
                             .to_owned()
@@ -1711,16 +1771,12 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_replayed_question_requires_the_new_visit_even_at_the_same_head() -> TestResult {
+    fn question_request() -> harw_protocol::ApprovalRequest {
         use harw_protocol::{ApprovalKind, ApprovalRequest};
         use harw_types::{ApprovalId, ReviewDecision, RiskLevel, WorkId};
 
-        let mut state = SessionState::default();
-        let mut attachment = ack(HostedState::WaitingForApproval, at(0));
-        attachment.granted.approve = true;
         let requested_at = jiff::Timestamp::now();
-        let request = ApprovalRequest {
+        ApprovalRequest {
             id: ApprovalId::from_str("same-question"),
             work_id: WorkId::new(),
             kind: ApprovalKind::DynamicTool {
@@ -1736,7 +1792,17 @@ mod tests {
             requested_at,
             timeout_at: ApprovalRequest::default_timeout_at(requested_at),
             decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
-        };
+        }
+    }
+
+    #[test]
+    fn a_replayed_question_requires_the_new_visit_even_at_the_same_head() -> TestResult {
+        use harw_types::ReviewDecision;
+
+        let mut state = SessionState::default();
+        let mut attachment = ack(HostedState::WaitingForApproval, at(0));
+        attachment.granted.approve = true;
+        let request = question_request();
         state.attached(&attachment, true);
         feed(&mut state, 9, SessionFrame::ApprovalRequested(request.clone()));
         assert!(state.head.is_none());
@@ -1800,6 +1866,190 @@ mod tests {
         feed(&mut state, 0, presence());
         assert!(snapshot(&state).approvals.is_empty());
         Ok(())
+    }
+
+    fn incomplete_notice() -> SessionFrame {
+        SessionFrame::Session(SessionEvent::SessionError {
+            session_id: SessionId::from_str("s1"),
+            message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.into(),
+            retryable: true,
+        })
+    }
+
+    #[test]
+    fn live_question_after_incomplete_running_replay_requires_a_new_host_roster() -> TestResult {
+        use harw_types::ReviewDecision;
+
+        use super::FrameAction;
+
+        let mut state = SessionState::default();
+        let mut attachment = ack(HostedState::Running, at(1));
+        attachment.granted.approve = true;
+        attachment.granted.steer = true;
+        state.attached(&attachment, true);
+        feed(&mut state, 0, started());
+        feed(&mut state, 1, incomplete_notice());
+        feed(&mut state, 1, presence());
+        let old = snapshot(&state);
+        assert!(old.online && !old.can_approve && !old.can_interrupt);
+        let old_id = old.approval_visit.ok_or("missing first visit")?;
+        let old_visit = state.approval_visit().clone();
+        let request = question_request();
+        let live = FrameEnvelope {
+            session_id: attachment.session.session_id.clone(),
+            cursor: at(9),
+            frame: SessionFrame::ApprovalRequested(request.clone()),
+        };
+        assert!(matches!(
+            state.observe(&live),
+            FrameAction::Reattach(Some(cursor)) if cursor == at(1)
+        ));
+        assert!(old_visit.is_cancelled());
+        let reloading = snapshot(&state);
+        assert!(!reloading.online && !reloading.can_approve && !reloading.can_interrupt);
+        assert!(reloading.approval_visit.is_none());
+        assert!(
+            state
+                .begin_decision(&request.id, ReviewDecision::Approved, true)
+                .is_err()
+        );
+
+        attachment.session.state = HostedState::WaitingForApproval;
+        attachment.head = at(9);
+        state.attached(&attachment, false);
+        assert!(snapshot(&state).approvals.is_empty());
+        assert!(matches!(state.observe(&live), FrameAction::Continue));
+        feed(
+            &mut state,
+            9,
+            SessionFrame::Session(SessionEvent::SessionError {
+                session_id: attachment.session.session_id.clone(),
+                message: super::UNBOUND_APPROVAL_NOTICE.into(),
+                retryable: false,
+            }),
+        );
+        assert_eq!(state.head, Some(at(1)));
+        assert!(
+            state
+                .begin_decision(&request.id, ReviewDecision::Approved, true)
+                .is_err()
+        );
+        feed(&mut state, 9, presence());
+        let current = snapshot(&state);
+        assert!(current.online && current.can_approve && !current.can_interrupt);
+        assert!(current.last_failure.is_none());
+        assert_eq!(
+            current.detail.as_deref(),
+            Some(super::UNBOUND_APPROVAL_NOTICE)
+        );
+        assert_eq!(current.approvals.len(), 1);
+        let id = current.approval_visit.ok_or("missing new visit")?;
+        assert_ne!(id, old_id);
+        assert!(
+            state
+                .pin_approval_visit(&request.id, ReviewDecision::Approved, true, &old_id)
+                .is_err()
+        );
+        state.pin_approval_visit(&request.id, ReviewDecision::Approved, true, &id)?;
+        state.begin_decision(&request.id, ReviewDecision::Approved, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_retry_is_bounded_even_if_the_host_still_reports_a_running_turn() {
+        use super::FrameAction;
+
+        let mut state = SessionState::default();
+        let mut attachment = ack(HostedState::Running, at(0));
+        attachment.granted.approve = true;
+        let mut request = question_request();
+        let incoming = |request| FrameEnvelope {
+            session_id: SessionId::from_str("s1"),
+            cursor: at(0),
+            frame: SessionFrame::ApprovalRequested(request),
+        };
+        state.attached(&attachment, true);
+        feed(&mut state, 0, incomplete_notice());
+        assert!(matches!(
+            state.observe(&incoming(request.clone())),
+            FrameAction::Continue
+        ));
+        feed(&mut state, 0, presence());
+        // Duplicates, expired requests and stale sources cannot spend the one retry.
+        assert!(matches!(
+            state.observe(&incoming(request.clone())),
+            FrameAction::Continue
+        ));
+        request.id = harw_types::ApprovalId::new();
+        let mut expired = request.clone();
+        expired.timeout_at = jiff::Timestamp::UNIX_EPOCH;
+        assert!(matches!(
+            state.observe(&incoming(expired)),
+            FrameAction::Continue
+        ));
+        let mut stale = incoming(request.clone());
+        stale.cursor = Cursor::start(GENERATION + 1);
+        assert!(matches!(state.observe(&stale), FrameAction::Continue));
+        assert!(matches!(
+            state.observe(&incoming(request.clone())),
+            FrameAction::Reattach(Some(_))
+        ));
+
+        state.attached(&attachment, false);
+        feed(&mut state, 0, incomplete_notice());
+        feed(&mut state, 0, presence());
+        for _ in 0..3 {
+            request.id = harw_types::ApprovalId::new();
+            assert!(matches!(
+                state.observe(&incoming(request.clone())),
+                FrameAction::Continue
+            ));
+            assert!(!state.can_approve());
+        }
+        let still_blocked = snapshot(&state);
+        assert!(still_blocked.online && !still_blocked.can_interrupt);
+        assert_eq!(
+            still_blocked.detail.as_deref(),
+            Some(APPROVAL_REPLAY_INCOMPLETE_NOTICE)
+        );
+    }
+
+    #[test]
+    fn no_approval_retry_without_a_grant_or_after_an_identity_conflict() {
+        for granted in [false, true] {
+            let mut state = SessionState::default();
+            let mut attachment = ack(HostedState::Running, at(0));
+            attachment.granted.approve = granted;
+            state.attached(&attachment, true);
+            let mut request = question_request();
+            if granted {
+                feed(
+                    &mut state,
+                    0,
+                    SessionFrame::ApprovalRequested(request.clone()),
+                );
+                request.summary = "Different question with the same ID".into();
+                feed(
+                    &mut state,
+                    0,
+                    SessionFrame::ApprovalRequested(request.clone()),
+                );
+            }
+            feed(&mut state, 0, incomplete_notice());
+            feed(&mut state, 0, presence());
+            request.id = harw_types::ApprovalId::new();
+            let frame = FrameEnvelope {
+                session_id: attachment.session.session_id.clone(),
+                cursor: at(1),
+                frame: SessionFrame::ApprovalRequested(request),
+            };
+            assert!(matches!(
+                state.observe(&frame),
+                super::FrameAction::Continue
+            ));
+            assert!(snapshot(&state).online);
+            assert!(!state.can_approve());
+        }
     }
 
     #[test]
