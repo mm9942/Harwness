@@ -174,6 +174,13 @@ struct Fixture {
 }
 
 fn fixture_with(sandbox_available: bool) -> TestResult<Fixture> {
+    fixture_with_tools(sandbox_available, Ok)
+}
+
+fn fixture_with_tools(
+    sandbox_available: bool,
+    configure: impl FnOnce(ToolHost) -> Result<ToolHost, HostError>,
+) -> TestResult<Fixture> {
     let dir = tempfile::tempdir()?;
     std::fs::create_dir_all(dir.path().join("state"))?;
     std::fs::create_dir_all(dir.path().join("ws"))?;
@@ -228,7 +235,7 @@ fn fixture_with(sandbox_available: bool) -> TestResult<Fixture> {
         Arc::new(IdleDriver),
         Arc::new(MemoryTranscripts::new()),
         approvals as Arc<dyn ApprovalBackend>,
-        tools,
+        configure(tools)?,
     )?;
     host.agents().enroll_uia(
         AgentCredential::new("cred-uia")?,
@@ -469,6 +476,81 @@ async fn tg02_uia_call_runs_in_the_gateway_and_streams_events() -> TestResult {
         return Err("expected completion".into());
     };
     assert_eq!(placement, Some(gateway));
+    assert_eq!(fx.host.tool_host().in_flight(), 0);
+    Ok(())
+}
+
+#[cfg(feature = "read-only-workspace-tools")]
+#[tokio::test]
+async fn workspace_policy_withdrawal_after_listing_blocks_the_next_read() -> TestResult {
+    use std::sync::atomic::AtomicBool;
+
+    let allowed = Arc::new(AtomicBool::new(true));
+    let current = Arc::clone(&allowed);
+    let fx = fixture_with_tools(true, |tools| {
+        tools.with_workspace_policy(move || current.load(Ordering::Acquire))
+    })?;
+    let uia = agent(&fx.host, "cred-uia").await?;
+    let session = uia.create(CreateParams::default()).await?.session_id;
+    let list = || ToolListParams {
+        session_id: session.clone(),
+    };
+    let listed = uia.list_tools(list()).await?;
+    assert!(listed.tools.iter().any(|tool| tool.name == "fs.read"));
+    allowed.store(false, Ordering::Release);
+    assert!(matches!(
+        uia.call_tool(call(&session, "withdrawn", "fs.read")?).await,
+        Err(PortError::Revoked)
+    ));
+    assert!(matches!(
+        uia.list_tools(list()).await,
+        Err(PortError::Revoked)
+    ));
+    assert_eq!(fx.fast.count(), 0);
+    assert_eq!(fx.host.tool_host().in_flight(), 0);
+    Ok(())
+}
+
+#[cfg(feature = "read-only-workspace-tools")]
+#[tokio::test]
+async fn workspace_policy_withdrawal_during_execution_suppresses_reply_and_event() -> TestResult {
+    use std::sync::atomic::AtomicBool;
+
+    let allowed = Arc::new(AtomicBool::new(true));
+    let current = Arc::clone(&allowed);
+    let fx = fixture_with_tools(true, |tools| {
+        tools.with_workspace_policy(move || current.load(Ordering::Acquire))
+    })?;
+    let uia = Arc::new(agent(&fx.host, "cred-uia").await?);
+    let session = uia.create(CreateParams::default()).await?.session_id;
+    let observer = connect(&fx.host, human_identity(3, PermissionTier::Observer, None)).await?;
+    let mut frames = attach(&observer, &session).await?;
+    let running = spawn_call(&uia, call(&session, "in-flight", "slow.op")?);
+    fx.slow.wait_entered().await?;
+    allowed.store(false, Ordering::Release);
+    fx.slow.release();
+    let reply = tokio::time::timeout(WAIT, running).await???;
+    assert_eq!(reply.trust, ResultTrust::Runtime);
+    assert_eq!(
+        reply.result,
+        ToolCallResult::error("workspace tool policy revoked")
+    );
+    let completed = wait_for(&mut frames, |frame| {
+        matches!(
+            frame,
+            SessionFrame::Turn(TurnEvent::ToolCallCompleted { .. })
+        )
+    })
+    .await?;
+    let SessionFrame::Turn(TurnEvent::ToolCallCompleted {
+        call_id, result, ..
+    }) = completed
+    else {
+        return Err("expected completion".into());
+    };
+    assert_eq!(call_id, reply.call_id);
+    assert_eq!(result, reply.result);
+    assert_eq!(fx.slow.count(), 1);
     assert_eq!(fx.host.tool_host().in_flight(), 0);
     Ok(())
 }

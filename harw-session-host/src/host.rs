@@ -4634,6 +4634,22 @@ impl HostConnection {
             &admission.principal.id,
             self.identity.connection,
         )?;
+        // Keep the reservation cancellable during the file check. Re-read
+        // the grant and session afterwards because the check can suspend.
+        #[cfg(feature = "read-only-workspace-tools")]
+        if let Some(policy) = &self.host.tools.workspace_policy {
+            policy.check().await?;
+            let request = call.params();
+            let live = self.tool_admission(&request.session_id, Some(&request.tool_name))?;
+            if !Arc::ptr_eq(&live.slot, &admission.slot)
+                || live.principal != admission.principal
+                || live.tenant != admission.tenant
+                || live.workspace != admission.workspace
+                || self.host.is_draining()
+            {
+                return Err(HostError::Revoked);
+            }
+        }
         // A revocation between step 6 and the reservation found nothing to
         // cancel; re-check now that the call is visible to revocation.
         if !self.identity_is_current() {
@@ -5873,6 +5889,13 @@ impl SessionPort for HostConnection {
 
 impl ToolPort for HostConnection {
     fn list_tools(&self, params: ToolListParams) -> PortFuture<'_, ToolListResult> {
+        #[cfg(feature = "read-only-workspace-tools")]
+        if let Some(policy) = &self.host.tools.workspace_policy {
+            return Box::pin(async move {
+                policy.check().await?;
+                self.list_tools_sync(&params).map_err(PortError::from)
+            });
+        }
         port(self.list_tools_sync(&params))
     }
 

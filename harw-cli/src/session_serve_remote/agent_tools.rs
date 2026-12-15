@@ -47,10 +47,40 @@ struct AgentToolPolicy {
     tools: Vec<String>,
 }
 
+/// One publication shares a revocation decision across its timer and all
+/// connections. Restoring the file cannot reactivate a retired publication.
+#[derive(Debug)]
+struct PublishedPolicy {
+    remote: PathBuf,
+    digest: blake3::Hash,
+    retired: AtomicBool,
+}
+
+impl PublishedPolicy {
+    fn new(remote: &Path, text: &str) -> Self {
+        Self {
+            remote: remote.to_path_buf(),
+            digest: blake3::hash(text.as_bytes()),
+            retired: AtomicBool::new(false),
+        }
+    }
+
+    fn current(&self) -> bool {
+        if self.retired.load(Ordering::Acquire) {
+            return false;
+        }
+        if !read_private_policy(&self.remote)
+            .is_ok_and(|text| blake3::hash(text.as_bytes()) == self.digest)
+        {
+            self.retired.store(true, Ordering::Release);
+        }
+        !self.retired.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ConfiguredAgentTools {
-    remote: PathBuf,
-    policy_digest: blake3::Hash,
+    policy: Arc<PublishedPolicy>,
     human_onion: Option<PathBuf>,
     scope: ReadOnlyWorkspaceToolScope,
     workspace_root: PathBuf,
@@ -115,8 +145,7 @@ impl ConfiguredAgentTools {
             public_key: agent_public_key,
         };
         Ok(Self {
-            remote: remote.to_path_buf(),
-            policy_digest: blake3::hash(text.as_bytes()),
+            policy: Arc::new(PublishedPolicy::new(remote, &text)),
             human_onion,
             scope: ReadOnlyWorkspaceToolScope {
                 agent_id: policy.agent_id,
@@ -149,7 +178,9 @@ impl ConfiguredAgentTools {
             workspace: self.scope.workspace.clone(),
             root: self.workspace_root.clone(),
         }]).map_err(|_| "configured agent workspace is outside the gateway workspace or unavailable")?;
+        let policy = Arc::clone(&self.policy);
         let tool_host = ToolHost::read_only_workspace(self.scope.clone(), registry)
+            .and_then(|host| host.with_workspace_policy(move || policy.current()))
             .map_err(|error| error.to_string())?;
         if !tool_host.sandbox_available() {
             return Err("the configured workspace tool sandbox is unavailable".into());
@@ -166,7 +197,9 @@ impl ConfiguredAgentTools {
     ) -> Result<AgentToolsPublication, String> {
         let agent_nodes = [&self.scope.node, self.local.node_id()];
         let agent_keys = [self.scope.key_fingerprint, self.local_fingerprint];
-        if !self.policy_current() || !human_pins.current() || !devices.rejected.is_empty()
+        if !self.policy.current()
+            || !human_pins.current()
+            || !devices.rejected.is_empty()
             || agent_nodes.contains(&human.node_id())
             || node_key_fingerprint(&human.identity.public_key).is_none_or(|key| agent_keys.contains(&key))
             || human_pins.fingerprints.iter().any(|(node, key)|
@@ -191,7 +224,7 @@ impl ConfiguredAgentTools {
             self.local.clone(), self.agent.clone(), credential, host, WsLimits::default(),
         ).map_err(|error| error.to_string())?);
 
-        let dir = self.remote.join(PUBLICATION);
+        let dir = self.policy.remote.join(PUBLICATION);
         private_dir(&dir)?;
         private_directory(&dir)?;
         let dir = dir.canonicalize().map_err(|_| "agent Onion directory is unavailable")?;
@@ -232,19 +265,19 @@ impl ConfiguredAgentTools {
             .await.map_err(|error| format!("agent Onion publication: {error}"))?;
         write_locator(&dir.join("locator"), server.locator())?;
         crate::onion_identity::backup_now(&dir)?;
-        if !self.policy_current() {
+        if !self.policy.current() {
             return Err("workspace agent policy changed during publication".into());
         }
         ready.store(true, Ordering::Release);
         let supervisor = OnionSupervisor::start_verified(server, config, |_| {}, handler);
-        let policy = self.clone();
+        let policy = Arc::clone(&self.policy);
         let active = Arc::clone(&intake);
         let task = tokio::spawn(async move {
             let _supervisor = supervisor;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
                 tick.tick().await;
-                if !policy.policy_current() {
+                if !policy.current() {
                     active.retire();
                     tracing::warn!("workspace agent publication retired after owner policy changed");
                     return;
@@ -252,11 +285,6 @@ impl ConfiguredAgentTools {
             }
         });
         Ok(AgentToolsPublication { intake, task })
-    }
-
-    fn policy_current(&self) -> bool {
-        read_private_policy(&self.remote).is_ok_and(|text|
-            blake3::hash(text.as_bytes()) == self.policy_digest)
     }
 }
 
@@ -303,4 +331,38 @@ fn read_private_policy(remote: &Path) -> Result<String, String> {
         return Err(unavailable());
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn workspace_policy_withdrawal_survives_restore_before_tick() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let path = dir.path().join(POLICY);
+        let published = r#"tools = ["fs.read", "fs.list"]"#;
+        for change in ["narrow", "remove", "expose"] {
+            fs::write(&path, published)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            let monitor = Arc::new(PublishedPolicy::new(dir.path(), published));
+            let connection = Arc::clone(&monitor);
+            assert!(connection.current());
+            match change {
+                "narrow" => fs::write(&path, r#"tools = ["fs.list"]"#)?,
+                "remove" => fs::remove_file(&path)?,
+                _ => fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?,
+            }
+            assert!(!connection.current());
+            fs::write(&path, published)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            assert!(!monitor.current());
+            assert!(!connection.current());
+        }
+        Ok(())
+    }
 }

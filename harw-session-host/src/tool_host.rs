@@ -432,6 +432,8 @@ impl ToolHostBuilder {
             waiters: Mutex::new(HashMap::new()),
             #[cfg(feature = "read-only-workspace-tools")]
             read_only_scope: None,
+            #[cfg(feature = "read-only-workspace-tools")]
+            workspace_policy: None,
         })
     }
 }
@@ -474,6 +476,24 @@ pub struct ToolHost {
     waiters: Mutex<HashMap<ApprovalId, oneshot::Sender<ReviewDecision>>>,
     #[cfg(feature = "read-only-workspace-tools")]
     read_only_scope: Option<ReadOnlyWorkspaceToolScope>,
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub(crate) workspace_policy: Option<WorkspacePolicy>,
+}
+
+/// The owner's policy may require bounded file I/O. Keep it off the async
+/// transport worker and treat a failed check task as a refusal.
+#[cfg(feature = "read-only-workspace-tools")]
+pub(crate) struct WorkspacePolicy(Arc<dyn Fn() -> bool + Send + Sync>);
+
+#[cfg(feature = "read-only-workspace-tools")]
+impl WorkspacePolicy {
+    pub(crate) async fn check(&self) -> Result<(), HostError> {
+        let current = Arc::clone(&self.0);
+        match tokio::task::spawn_blocking(move || current()).await {
+            Ok(true) => Ok(()),
+            _ => Err(HostError::Revoked),
+        }
+    }
 }
 
 impl fmt::Debug for ToolHost {
@@ -495,6 +515,13 @@ pub(crate) struct AdmittedCall<'a> {
     cancel: CancelToken,
     why: Arc<OnceLock<String>>,
     started: Instant,
+}
+
+#[cfg(feature = "read-only-workspace-tools")]
+impl AdmittedCall<'_> {
+    pub(crate) fn params(&self) -> &ToolCallParams {
+        &self.params
+    }
 }
 
 impl Drop for AdmittedCall<'_> {
@@ -548,6 +575,22 @@ impl ToolHost {
         }
         host.read_only_scope = Some(scope);
         Ok(host)
+    }
+
+    /// Add a live owner check for workspace discovery, execution and result
+    /// disclosure. The check can only restrict the existing grant.
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub fn with_workspace_policy(
+        mut self,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, HostError> {
+        if self.workspace_policy.is_some() {
+            return Err(HostError::Denied(
+                "workspace policy already installed".into(),
+            ));
+        }
+        self.workspace_policy = Some(WorkspacePolicy(Arc::new(current)));
+        Ok(self)
     }
 
     /// Scope configured by trusted workspace-tool composition, if installed.
@@ -621,6 +664,8 @@ impl ToolHost {
             waiters: Mutex::new(HashMap::new()),
             #[cfg(feature = "read-only-workspace-tools")]
             read_only_scope: None,
+            #[cfg(feature = "read-only-workspace-tools")]
+            workspace_policy: None,
         }
     }
 
@@ -857,6 +902,20 @@ impl ToolHost {
             });
         }
         let (result, trust) = self.execute(&call, events, authority).await;
+        // A withdrawal while the executor was running must suppress the
+        // payload in both the session completion event and the direct reply.
+        #[cfg(feature = "read-only-workspace-tools")]
+        let (result, trust) = if let Some(policy) = &self.workspace_policy {
+            if policy.check().await.is_err() {
+                runtime_error("workspace tool policy revoked")
+            } else if call.cancel.is_cancelled() {
+                runtime_error(cancelled(&call.why))
+            } else {
+                (result, trust)
+            }
+        } else {
+            (result, trust)
+        };
         let duration_ms = u64::try_from(call.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let placement = self.placement();
         let call_id = call.params.call_id.clone();
