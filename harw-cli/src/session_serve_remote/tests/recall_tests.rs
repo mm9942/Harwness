@@ -53,6 +53,7 @@ use crate::{
 
 mod correction;
 mod persona;
+mod stale_coordinator;
 
 const OWNER: &str = "u_10000000000000000000000000000000";
 const OTHER_OWNER: &str = "u_20000000000000000000000000000000";
@@ -453,20 +454,21 @@ async fn exercise_ingress(
             root.join("client-state"),
             root.join("client-cache"),
         ))?);
-        let public_key_hex = gateway
-            .identity
-            .public_key
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let profile = ConnectionProfile::from_json(
-            &json!({
-                "version": 1, "label": "Personal recall fixture",
-                "server_node_id": gateway.id, "server_public_key_hex": public_key_hex,
-                "onion": onion.locator().to_string(),
-            })
-            .to_string(),
-        )?;
+        let profile_for_key = |key: &[u8]| {
+            let public_key_hex = key
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            ConnectionProfile::from_json(
+                &json!({
+                    "version": 1, "label": "Personal recall fixture",
+                    "server_node_id": gateway.id, "server_public_key_hex": public_key_hex,
+                    "onion": onion.locator().to_string(),
+                })
+                .to_string(),
+            )
+        };
+        let profile = profile_for_key(&gateway.identity.public_key)?;
         let connector = |device: &TestNode| -> TestResult<OnionConnector> {
             let verifier = Arc::new(TranscriptWrappedVerifier::new(pinned(&gateway.identity)?));
             Ok(
@@ -723,6 +725,15 @@ async fn exercise_ingress(
             Err(mpsc::error::TryRecvError::Empty)
         ));
         let head = harw_session_store::head(transcripts, &record.canonical_session)?;
+        let pending = Box::pin(stale_coordinator::prepare(
+            &mut authorized,
+            instance,
+            record,
+            transcripts,
+            head,
+            &cancel,
+        ))
+        .await?;
         drop((authorized, origin_history, peer_history, outsider_history));
         receipt.purge();
         *intake.lock().map_err(|_| "fixture routing lock poisoned")? = None;
@@ -879,9 +890,25 @@ async fn exercise_ingress(
         assert!(visible.description.is_none());
         assert!(visible.definition == original_selection.definition);
         assert_eq!(visible.config_revision, revision);
+        // Change just the reviewed server key at the same Client locator.
+        let changed_pin = profile_for_key(&second_phone.identity.public_key)?;
+        assert!(matches!(
+            Box::pin(origin.connect_assistant_conversation(&changed_pin, &cancel)).await,
+            Err(error) if error.stage() == harw_session_remote::ConnectStage::Trust
+                && error.kind() == harw_session_remote::ConnectFailureKind::PinMismatch
+        ));
         let mut a_conversation = origin
             .connect_assistant_conversation(&profile, &cancel)
             .await?;
+        Box::pin(pending.check_after_reselection(
+            &mut a_conversation,
+            &current,
+            &owner_home,
+            &phone.id,
+            &mut requests,
+            &cancel,
+        ))
+        .await?;
         assert!(matches!(
             submit(
                 &mut a_conversation,
