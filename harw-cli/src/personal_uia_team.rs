@@ -68,6 +68,18 @@ enum TeamCommand {
         #[arg(long)]
         spec: PathBuf,
     },
+    /// Cancel one unstarted contribution and return its durable receipt.
+    ///
+    /// An admitted contribution keeps its status and budget. Use `receipt`
+    /// with the same request to check an uncertain outcome.
+    Cancel {
+        /// Exact current PeerReadGrant JSON for the selected pair.
+        #[arg(long)]
+        grant: PathBuf,
+        /// Exact ContributionRequest JSON, including any narrower byte limit.
+        #[arg(long)]
+        spec: PathBuf,
+    },
     /// Read the receipt without starting or repeating a contribution.
     Receipt {
         #[arg(long)]
@@ -115,6 +127,7 @@ enum TeamOperation {
     Grant(PeerReadGrant, Option<NonZeroU64>),
     Publish(PeerReadGrant, PathBuf),
     Contribute(ContributionRequest),
+    Cancel(Box<PeerReadGrant>, ContributionRequest),
     Receipt(ContributionRequest),
 }
 
@@ -124,6 +137,9 @@ impl TeamOperation {
             TeamCommand::Grant { spec, expected } => Self::Grant(read_spec(&spec)?, expected),
             TeamCommand::Publish { spec, from } => Self::Publish(read_spec(&spec)?, from),
             TeamCommand::Contribute { spec } => Self::Contribute(read_spec(&spec)?),
+            TeamCommand::Cancel { grant, spec } => {
+                Self::Cancel(Box::new(read_spec(&grant)?), read_spec(&spec)?)
+            }
             TeamCommand::Receipt { spec } => Self::Receipt(read_spec(&spec)?),
         })
     }
@@ -131,7 +147,9 @@ impl TeamOperation {
     fn selection(&self) -> TeamSelection {
         match self {
             Self::Grant(grant, _) | Self::Publish(grant, _) => grant.into(),
-            Self::Contribute(request) | Self::Receipt(request) => request.into(),
+            Self::Contribute(request) | Self::Cancel(_, request) | Self::Receipt(request) => {
+                request.into()
+            }
         }
     }
 }
@@ -422,6 +440,9 @@ fn run(
         TeamOperation::Contribute(request) => store
             .execute(authority, &reader, &request)
             .and_then(|receipt| serde_json::to_value(receipt).map_err(TeamError::from)),
+        TeamOperation::Cancel(grant, request) => store
+            .cancel_before_dispatch(authority, &grant, &request)
+            .and_then(|receipt| serde_json::to_value(receipt).map_err(TeamError::from)),
         TeamOperation::Receipt(request) => store
             .receipt(authority, &request)
             .and_then(|receipt| serde_json::to_value(receipt).map_err(TeamError::from)),
@@ -516,6 +537,46 @@ mod tests {
     use harw_fsutil::open_dir_nofollow;
 
     use super::*;
+
+    #[test]
+    fn team_cancel_json_probe_requires_both_owner_grant_and_exact_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::cli::{Cli, Command, UiaAction};
+        use clap::Parser as _;
+
+        let base = [
+            "harw",
+            "--json",
+            "uia",
+            "team",
+            "--device",
+            "owner-device",
+            "cancel",
+        ];
+        for incomplete in [["--grant", "grant.json"], ["--spec", "request.json"]] {
+            assert!(Cli::try_parse_from(base.into_iter().chain(incomplete)).is_err());
+        }
+        let cli = Cli::try_parse_from(base.into_iter().chain([
+            "--grant",
+            "grant.json",
+            "--spec",
+            "request.json",
+        ]))?;
+        assert!(cli.global.json);
+        let Some(Command::Uia {
+            action: UiaAction::Team(args),
+        }) = cli.command
+        else {
+            return Err("wrong command".into());
+        };
+        assert_eq!(args.device, "owner-device");
+        let TeamCommand::Cancel { grant, spec } = args.command else {
+            return Err("wrong team action".into());
+        };
+        assert_eq!(grant, Path::new("grant.json"));
+        assert_eq!(spec, Path::new("request.json"));
+        Ok(())
+    }
 
     #[test]
     fn only_observation_accepts_the_original_epoch_after_a_local_restart()

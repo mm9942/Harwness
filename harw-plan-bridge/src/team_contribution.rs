@@ -35,6 +35,8 @@ pub enum TeamError {
     Denied,
     #[msg("team approval or contribution conflicts with its recorded input")]
     Conflict,
+    #[msg("contribution already admitted, check the exact receipt")]
+    AlreadyStarted,
     #[msg("team reservation exceeds the remaining budget")]
     Budget,
     #[msg("team ledger is invalid")]
@@ -128,6 +130,8 @@ pub trait TeamAuthority {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContributionStatus {
+    /// The owner stopped this exact request before any read was reserved.
+    CancelledBeforeDispatch,
     /// A crash or interrupted caller may leave this operation unresolved.
     Pending,
     Verified {
@@ -136,14 +140,16 @@ pub enum ContributionStatus {
     Failed,
 }
 
-/// Receipt for the exact admitted contribution. Pending remains charged and
-/// can be observed but never dispatches another verification on a retry.
+/// Receipt for the exact contribution. Pending remains charged. Replaying a
+/// receipt never dispatches a verification, including after cancellation.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContributionReceipt {
     pub request: ContributionRequest,
     pub intent: ContentDigest,
-    pub reserved_bytes: NonZeroU32,
+    /// Zero only for a request cancelled before admission. Existing admitted
+    /// requests retain their original positive reservation on disk.
+    pub reserved_bytes: u32,
     pub status: ContributionStatus,
 }
 
@@ -259,6 +265,58 @@ impl TeamContributionStore {
         })
     }
 
+    /// Cancel one exact, unstarted contribution under the original owner's
+    /// current authority. The cancellation competes for the same lock as
+    /// reservation and never replaces an existing attempt or releases its budget.
+    pub fn cancel_before_dispatch(
+        &self,
+        authority: &impl TeamAuthority,
+        grant: &PeerReadGrant,
+        request: &ContributionRequest,
+    ) -> TeamResult<ContributionReceipt> {
+        check_grant(grant)?;
+        check_request(request)?;
+        if !matches_approval(grant, request) {
+            return Err(TeamError::Denied);
+        }
+        let selector = ledger_selector(&grant.issuer.instance.key.scope, &grant.team_id)?;
+        authority.with_current_owner(grant, |clock| {
+            let _lock = self.store.lock(&selector)?;
+            let mut ledger = self.read_ledger(&selector)?.ok_or(TeamError::Denied)?;
+            let still_current = || {
+                if grant.revoked || grant.expires_at <= clock.now() {
+                    return Err(TeamError::Denied);
+                }
+                Ok(())
+            };
+            still_current()?;
+            if !ledger.grants.contains(grant) {
+                return Err(TeamError::Denied);
+            }
+            if let Some(row) = matching_receipt(&ledger, request)? {
+                return match row.status {
+                    ContributionStatus::CancelledBeforeDispatch => Ok(row.clone()),
+                    ContributionStatus::Pending
+                    | ContributionStatus::Verified { .. }
+                    | ContributionStatus::Failed => Err(TeamError::AlreadyStarted),
+                };
+            }
+            if ledger.entries.len() >= MAX_ENTRIES {
+                return Err(TeamError::Budget);
+            }
+            let receipt = ContributionReceipt {
+                request: request.clone(),
+                intent: intent_commitment(request)?,
+                reserved_bytes: 0,
+                status: ContributionStatus::CancelledBeforeDispatch,
+            };
+            ledger.entries.push(receipt.clone());
+            // Recheck the deadline after syncing the temporary file, before rename.
+            self.write_ledger_checked(&selector, &ledger, still_current)?;
+            Ok(receipt)
+        })
+    }
+
     /// Reserve, execute one bounded read through the authenticated peer and
     /// persist its receipt before exposing it. An already observed input
     /// returns its original status without invoking the reader again.
@@ -276,9 +334,9 @@ impl TeamContributionStore {
                 if let Some(receipt) = matching_receipt(&ledger, request)? {
                     return Ok(receipt.clone());
                 }
-                let reserved_bytes = request.artifact.max_bytes;
+                let reserved_bytes = request.artifact.max_bytes.get();
                 let next_total = reserved(&ledger.entries)?
-                    .checked_add(u64::from(reserved_bytes.get()))
+                    .checked_add(u64::from(reserved_bytes))
                     .ok_or(TeamError::Budget)?;
                 if ledger.entries.len() >= MAX_ENTRIES || next_total > ledger.team_bytes.get() {
                     return Err(TeamError::Budget);
@@ -337,23 +395,9 @@ impl TeamContributionStore {
             let grant = ledger
                 .grants
                 .iter()
-                .find(|grant| {
-                    grant.step == request.step
-                        && grant.contribution_revision == request.contribution_revision
-                        && grant.occurrence == request.occurrence
-                })
+                .find(|grant| matches_approval(grant, request))
                 .ok_or(TeamError::Denied)?;
-            if grant.revoked
-                || grant.expires_at <= clock.now()
-                || grant.project != request.project
-                || grant.plan_id != request.plan_id
-                || grant.plan_revision != request.plan_revision
-                || grant.issuer != request.issuer
-                || grant.recipient != request.recipient
-                || grant.revision != request.grant_revision
-                || grant.artifact.digest != request.artifact.digest
-                || request.artifact.max_bytes > grant.artifact.max_bytes
-            {
+            if grant.revoked || grant.expires_at <= clock.now() {
                 return Err(TeamError::Denied);
             }
             let expires_at = grant.expires_at;
@@ -412,12 +456,21 @@ impl TeamContributionStore {
     }
 
     fn write_ledger(&self, selector: &str, ledger: &Ledger) -> TeamResult<()> {
+        self.write_ledger_checked(selector, ledger, || Ok(()))
+    }
+
+    fn write_ledger_checked(
+        &self,
+        selector: &str,
+        ledger: &Ledger,
+        commit_ok: impl FnOnce() -> TeamResult<()>,
+    ) -> TeamResult<()> {
         let bytes = serde_json::to_vec(ledger)?;
         if bytes.len() > MAX_LEDGER_BYTES {
             return Err(TeamError::Budget);
         }
         self.store
-            .write_sidecar_checked(LEDGERS, selector, &bytes, || Ok(()))
+            .write_sidecar_checked(LEDGERS, selector, &bytes, commit_ok)
     }
 }
 
@@ -462,6 +515,21 @@ fn check_pair(issuer: &TeamPeer, recipient: &TeamPeer) -> TeamResult<()> {
         return Err(TeamError::Denied);
     }
     Ok(())
+}
+
+fn matches_approval(grant: &PeerReadGrant, request: &ContributionRequest) -> bool {
+    grant.team_id == request.team_id
+        && grant.step == request.step
+        && grant.contribution_revision == request.contribution_revision
+        && grant.occurrence == request.occurrence
+        && grant.project == request.project
+        && grant.plan_id == request.plan_id
+        && grant.plan_revision == request.plan_revision
+        && grant.issuer == request.issuer
+        && grant.recipient == request.recipient
+        && grant.revision == request.grant_revision
+        && grant.artifact.digest == request.artifact.digest
+        && request.artifact.max_bytes <= grant.artifact.max_bytes
 }
 
 fn same_slot(a: &PeerReadGrant, b: &PeerReadGrant) -> bool {
@@ -517,20 +585,25 @@ fn entry_matches(a: &ContributionRequest, b: &ContributionRequest) -> bool {
 
 fn reserved(entries: &[ContributionReceipt]) -> TeamResult<u64> {
     entries.iter().try_fold(0_u64, |total, row| {
-        if row.reserved_bytes != row.request.artifact.max_bytes {
+        let expected = match row.status {
+            ContributionStatus::CancelledBeforeDispatch => 0,
+            _ => row.request.artifact.max_bytes.get(),
+        };
+        if row.reserved_bytes != expected {
             return Err(TeamError::InvalidLedger);
         }
         let charge = match row.status {
+            ContributionStatus::CancelledBeforeDispatch => 0,
             ContributionStatus::Verified { evidence }
                 if evidence.digest == row.request.artifact.digest
-                    && evidence.bytes <= row.reserved_bytes.get() =>
+                    && evidence.bytes <= row.reserved_bytes =>
             {
                 evidence.bytes
             }
             ContributionStatus::Verified { .. } => return Err(TeamError::InvalidLedger),
             // Until an exact read is verified, any part of the allowance may
             // already have been consumed. Keep it charged across restart.
-            ContributionStatus::Pending | ContributionStatus::Failed => row.reserved_bytes.get(),
+            ContributionStatus::Pending | ContributionStatus::Failed => row.reserved_bytes,
         };
         total
             .checked_add(u64::from(charge))

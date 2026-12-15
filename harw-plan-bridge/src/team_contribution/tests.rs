@@ -1,4 +1,7 @@
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use harw_protocol::uia::{AssistantInstanceId, AssistantInstanceKey, CoordinatorRef};
 use harw_types::{NodeId, TenantId};
@@ -13,10 +16,16 @@ struct Authority {
     owner: bool,
     peer: bool,
     now: Timestamp,
+    expire_after_first_check: Option<(Timestamp, AtomicBool)>,
 }
 
 impl Clock for Authority {
     fn now(&self) -> Timestamp {
+        if let Some((expiry, checked)) = &self.expire_after_first_check
+            && checked.swap(true, Ordering::SeqCst)
+        {
+            return *expiry;
+        }
         self.now
     }
 }
@@ -107,6 +116,7 @@ fn fixture() -> TestResult<(Authority, PeerReadGrant, ContributionRequest)> {
         owner: true,
         peer: true,
         now: Timestamp::UNIX_EPOCH,
+        expire_after_first_check: None,
     };
     let request = ContributionRequest {
         team_id: scope.team_id.clone(),
@@ -237,7 +247,7 @@ fn an_uncertain_durable_read_never_reinvokes_the_reader() -> TestResult {
     let pending = ContributionReceipt {
         request: request.clone(),
         intent: intent_commitment(&request)?,
-        reserved_bytes: request.artifact.max_bytes,
+        reserved_bytes: request.artifact.max_bytes.get(),
         status: ContributionStatus::Pending,
     };
     {
@@ -253,6 +263,10 @@ fn an_uncertain_durable_read_never_reinvokes_the_reader() -> TestResult {
         .receipt(&authority, &request)?
         .ok_or("missing pending receipt")?;
     assert!(matches!(observed.status, ContributionStatus::Pending));
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &request),
+        Err(TeamError::AlreadyStarted)
+    ));
     assert!(matches!(
         store.execute(&authority, &evidence, &request)?.status,
         ContributionStatus::Pending
@@ -273,7 +287,7 @@ fn receipt_observes_pending_through_writer_lock_without_renewal_or_dispatch() ->
     ledger.entries.push(ContributionReceipt {
         request: request.clone(),
         intent: intent_commitment(&request)?,
-        reserved_bytes: request.artifact.max_bytes,
+        reserved_bytes: request.artifact.max_bytes.get(),
         status: ContributionStatus::Pending,
     });
     store.write_ledger(&selector, &ledger)?;
@@ -289,6 +303,176 @@ fn receipt_observes_pending_through_writer_lock_without_renewal_or_dispatch() ->
     ));
     assert!(TeamContributionStore::open_existing(&directory.path().join("absent")).is_err());
     assert!(!directory.path().join("absent").exists());
+    Ok(())
+}
+
+#[test]
+fn owner_cancellation_survives_restart_without_a_read_or_sibling_budget_charge() -> TestResult {
+    let (authority, mut grant, mut request) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let store = TeamContributionStore::open(directory.path())?;
+    store.replace_grant(&authority, None, &grant)?;
+    request.artifact.max_bytes = NonZeroU32::new(7).ok_or("narrower limit")?;
+    let cancelled = store.cancel_before_dispatch(&authority, &grant, &request)?;
+    let output = serde_json::to_value(&cancelled)?;
+    assert_eq!(output["status"]["state"], "cancelled_before_dispatch");
+    assert_eq!(output["reserved_bytes"], 0);
+    assert_eq!(output["request"], serde_json::to_value(&request)?);
+    assert_eq!(cancelled.intent, intent_commitment(&request)?);
+    drop(store);
+
+    let store = TeamContributionStore::open_existing(directory.path())?;
+    let evidence = Evidence::default();
+    for replay in [
+        store.cancel_before_dispatch(&authority, &grant, &request)?,
+        store
+            .receipt(&authority, &request)?
+            .ok_or("missing cancellation")?,
+        store.execute(&authority, &evidence, &request)?,
+    ] {
+        assert_eq!(serde_json::to_value(replay)?, output);
+    }
+    let mut widened = request.clone();
+    widened.artifact = grant.artifact;
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &widened),
+        Err(TeamError::Conflict)
+    ));
+    assert!(matches!(
+        store.execute(&authority, &evidence, &widened),
+        Err(TeamError::Conflict)
+    ));
+    assert_eq!(evidence.0.get(), 0);
+
+    // The sibling reserves 8 of 10 bytes. Charging even the narrower
+    // cancelled request would prevent this separately approved occurrence.
+    grant.occurrence = NonZeroU64::new(2).ok_or("sibling occurrence")?;
+    store.replace_grant(&authority, None, &grant)?;
+    let mut sibling = widened;
+    sibling.occurrence = grant.occurrence;
+    let verified = store.execute(&authority, &evidence, &sibling)?;
+    assert!(matches!(
+        verified.status,
+        ContributionStatus::Verified { .. }
+    ));
+    assert_eq!(evidence.0.get(), 1);
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &sibling),
+        Err(TeamError::AlreadyStarted)
+    ));
+    assert_eq!(
+        serde_json::to_value(store.receipt(&authority, &sibling)?)?,
+        serde_json::to_value(verified)?
+    );
+    assert_eq!(
+        serde_json::to_value(store.receipt(&authority, &request)?)?,
+        output
+    );
+    Ok(())
+}
+
+#[test]
+fn cancellation_needs_current_owner_exact_grant_and_an_unexpired_commit() -> TestResult {
+    let (mut authority, grant, request) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let store = TeamContributionStore::open(directory.path())?;
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &request),
+        Err(TeamError::Denied)
+    ));
+    store.replace_grant(&authority, None, &grant)?;
+    authority.owner = false;
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &request),
+        Err(TeamError::Denied)
+    ));
+    authority.owner = true;
+    let mut other = request.clone();
+    other.recipient.config_revision = NonZeroU64::new(2).ok_or("other revision")?;
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &other),
+        Err(TeamError::Denied)
+    ));
+    let mut edited = grant.clone();
+    edited.expires_at = Timestamp::from_second(200)?;
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &edited, &request),
+        Err(TeamError::Denied)
+    ));
+    authority.expire_after_first_check = Some((grant.expires_at, AtomicBool::new(false)));
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &request),
+        Err(TeamError::Denied)
+    ));
+    authority.expire_after_first_check = None;
+    assert!(store.receipt(&authority, &request)?.is_none());
+    edited.revoked = true;
+    edited.revision = NonZeroU64::new(2).ok_or("revocation revision")?;
+    store.replace_grant(&authority, Some(grant.revision), &edited)?;
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &request),
+        Err(TeamError::Denied)
+    ));
+    other = request;
+    other.grant_revision = edited.revision;
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &edited, &other),
+        Err(TeamError::Denied)
+    ));
+    Ok(())
+}
+
+#[test]
+fn cancellation_never_replaces_a_failed_read_or_releases_its_allowance() -> TestResult {
+    struct Unavailable;
+    impl ApprovedArtifactReader for Unavailable {
+        fn verify(&self, _: &ApprovedArtifact) -> TeamResult<ArtifactRead> {
+            Err(TeamError::Evidence)
+        }
+    }
+    let (authority, mut grant, mut request) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let store = TeamContributionStore::open(directory.path())?;
+    store.replace_grant(&authority, None, &grant)?;
+    let failed = store.execute(&authority, &Unavailable, &request)?;
+    assert!(matches!(failed.status, ContributionStatus::Failed));
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &request),
+        Err(TeamError::AlreadyStarted)
+    ));
+    grant.occurrence = NonZeroU64::new(2).ok_or("sibling occurrence")?;
+    request.occurrence = grant.occurrence;
+    store.replace_grant(&authority, None, &grant)?;
+    assert!(matches!(
+        store.execute(&authority, &Unavailable, &request),
+        Err(TeamError::Budget)
+    ));
+    Ok(())
+}
+
+#[test]
+fn cancellation_and_reservation_are_serialized_and_zero_is_only_for_cancellation() -> TestResult {
+    let (authority, grant, request) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let store = TeamContributionStore::open(directory.path())?;
+    store.replace_grant(&authority, None, &grant)?;
+    let selector = ledger_selector(&grant.issuer.instance.key.scope, &grant.team_id)?;
+    let writer = store.store.lock(&selector)?;
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &request),
+        Err(TeamError::Storage(StoreError::Contended { .. }))
+    ));
+    drop(writer);
+    assert!(store.receipt(&authority, &request)?.is_none());
+    let mut row = store.cancel_before_dispatch(&authority, &grant, &request)?;
+    row.reserved_bytes = request.artifact.max_bytes.get();
+    assert!(matches!(
+        reserved(&[row.clone()]),
+        Err(TeamError::InvalidLedger)
+    ));
+    row.status = ContributionStatus::Pending;
+    row.reserved_bytes = 0;
+    assert!(matches!(reserved(&[row]), Err(TeamError::InvalidLedger)));
     Ok(())
 }
 
