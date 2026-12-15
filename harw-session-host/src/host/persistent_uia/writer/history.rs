@@ -166,6 +166,7 @@ impl HostConnection {
                 admission,
                 binding,
                 horizon: projection.horizon,
+                restriction: None,
             },
         };
         self.revalidate_persistent_uia_history(&page).await?;

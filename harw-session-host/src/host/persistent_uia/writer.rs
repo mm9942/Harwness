@@ -109,6 +109,8 @@ impl WriterMount {
     }
 }
 
+type TurnRestriction = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Exclusive writer for one admitted turn. Call blocking operations on the
 /// composition's blocking executor. Never hold an authority gate around
 /// model calls. Losing this handle releases the writer, including on error.
@@ -118,6 +120,7 @@ pub struct AssistantTurnWriter {
     target: AssistantTurnTarget,
     mount: Arc<WriterMount>,
     head: Mutex<Option<u64>>,
+    restriction: Option<TurnRestriction>,
     _session_lock: SessionLease,
     _claim: Arc<()>,
 }
@@ -277,6 +280,7 @@ impl HostConnection {
             target,
             mount,
             head,
+            restriction: None,
             _session_lock: session_lock,
             _claim: claim,
         })
@@ -427,13 +431,30 @@ impl WriterMount {
 }
 
 impl AssistantTurnWriter {
+    fn check_restriction(&self) -> Result<(), HostError> {
+        if self.restriction.as_ref().is_some_and(|check| !check()) {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    }
+
+    fn with_current_send<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.connection
+            .with_personal_send(&self.admission, &self.target, &self.mount, || {
+                self.check_restriction()?;
+                action()
+            })
+    }
+
     /// Recheck live authority and the current durable head without writing.
     pub fn revalidate(&self) -> Result<(), HostError> {
         let session = &self.target.canonical_session;
         let head = self.head.lock().map_err(|_| unavailable())?;
         let expected = head.ok_or(HostError::Revoked)?;
-        self.connection
-            .with_personal_send(&self.admission, &self.target, &self.mount, || {
+        self.with_current_send(|| {
                 self.mount.horizon(session, expected, u64::MAX).map(|_| ())
             })
     }
@@ -445,12 +466,9 @@ impl AssistantTurnWriter {
         let session = &self.target.canonical_session;
         let head = self.head.lock().map_err(|_| unavailable())?;
         let expected = head.ok_or(HostError::Revoked)?;
-        let snapshot = self.connection.with_personal_send(
-            &self.admission,
-            &self.target,
-            &self.mount,
-            || self.mount.horizon(session, expected, max_bytes.get()),
-        )?;
+        let snapshot = self.with_current_send(|| {
+            self.mount.horizon(session, expected, max_bytes.get())
+        })?;
         let mut history = Vec::new();
         let mut next = 0;
         if let Some(snapshot) = snapshot {
@@ -485,8 +503,7 @@ impl AssistantTurnWriter {
         if next != expected {
             return Err(HostError::Storage("incomplete personal UIA history".into()));
         }
-        self.connection
-            .with_personal_send(&self.admission, &self.target, &self.mount, || {
+        self.with_current_send(|| {
                 self.mount
                     .horizon(session, expected, max_bytes.get())
                     .map(|_| ())
@@ -543,12 +560,12 @@ impl AssistantTurnWriter {
         let next = sequence
             .checked_add(1)
             .ok_or_else(|| HostError::Storage("personal UIA transcript exhausted".into()))?;
-        self.connection
-            .with_personal_send(&self.admission, &self.target, &self.mount, || {
+        self.with_current_send(|| {
                 let snapshot = self.mount.horizon(session, sequence, u64::MAX)?;
                 let mut payload = Some(payload);
                 let mut committed = false;
                 gate(&mut || {
+                    self.check_restriction()?;
                     let payload = payload.take().ok_or(HostError::Revoked)?;
                     self.mount.transcripts.append_after_snapshot_with_deadline(
                         &TranscriptRecord {

@@ -7,6 +7,7 @@ use harw_protocol::uia::AssistantAvailability;
 use super::*;
 
 const SECOND: &str = "fixture-follow-second";
+const ROLLBACK_TEXT: &str = "Hold this reply across a provider rollback.";
 const FIRST_TEXT: &str = "Keep this synthetic message across model changes.";
 const SECOND_TEXT: &str = "Reply using the new profile model.";
 
@@ -317,6 +318,97 @@ impl Binding<'_> {
         result
     }
 
+    fn replace_provider(&self, from: SocketAddr, to: SocketAddr) -> TestResult<fs::File> {
+        let path = self
+            .profile
+            .join("providers")
+            .join(format!("{PROVIDER}.toml"));
+        let previous = fs::File::open(&path)?;
+        let original = std::io::read_to_string(&previous)?;
+        let changed = original.replace(&from.to_string(), &to.to_string());
+        assert_ne!(original, changed);
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, changed)?;
+        fs::rename(temp, path)?;
+        Ok(previous)
+    }
+
+    async fn reject_reply_after_provider_rollback(
+        &self,
+        selection: &AssistantPresentationConnection,
+        conversation: &mut AssistantConversationConnection,
+        model: &mut LoopbackModel,
+        cancel: &ConnectCancellation,
+    ) -> TestResult {
+        let mut other = LoopbackModel::start().await?;
+        let revision = self.first.config_revision;
+        let limit = NonZeroU16::new(2).ok_or("invalid history page size")?;
+        let initial = conversation
+            .history(self.instance, revision, None, limit, cancel)
+            .await?;
+        assert!(initial.can_submit && initial.history.messages.is_empty());
+        let intent = conversation.prepare_submit(self.instance, revision, ROLLBACK_TEXT)?;
+        let (release, pause) = oneshot::channel();
+        let previous = model
+            .reply_gate
+            .lock()
+            .map_err(|_| "fixture reply gate poisoned")?
+            .replace(pause);
+        assert!(previous.is_none());
+
+        // The real HTTP request has passed admission. Keep the answer blocked
+        // until a new slot serves the original destination at the same revision.
+        let rollback = async {
+            let request = tokio::time::timeout(TOR_STEP, model.requests.recv())
+                .await?
+                .ok_or("missing request before provider rollback")?;
+            assert_eq!(request["model"], MODEL);
+            assert!(request["messages"].to_string().contains(ROLLBACK_TEXT));
+            // Pin A's inode until both renames finish. Restoring identical
+            // bytes must leave the original guard stale even on coarse clocks.
+            let original = self.replace_provider(model.address, other.address)?;
+            let offline = selection.presentation(self.instance, cancel).await?;
+            assert_eq!(offline.config_revision, revision);
+            assert_eq!(offline.availability, AssistantAvailability::Offline);
+            self.replace_provider(other.address, model.address)?;
+            drop(original);
+            tokio::time::timeout(TOR_STEP, async {
+                loop {
+                    let current = selection.presentation(self.instance, cancel).await?;
+                    assert_eq!(current.config_revision, revision);
+                    if current.availability == AssistantAvailability::Available {
+                        return Ok::<(), PortError>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await??;
+            assert!(self.catalog.read_for_coordinator(self.instance)?.as_ref() == Some(self.first));
+            release.send(()).map_err(|_| "model response gate closed")?;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (outcome, rolled_back) =
+            tokio::join!(conversation.submit_prepared(intent, cancel), rollback);
+        rolled_back?;
+        assert!(matches!(outcome?, AssistantSubmitOutcome::RefreshRequired));
+        let page = conversation
+            .history(self.instance, revision, None, limit, cancel)
+            .await?;
+        assert!(page.can_submit);
+        let [last] = page.history.messages.as_slice() else {
+            return Err("missing user message after provider rollback".into());
+        };
+        assert_eq!(last.role, AssistantHistoryRole::User);
+        assert_eq!(last.text, ROLLBACK_TEXT);
+        for endpoint in [model, &mut other] {
+            assert!(matches!(
+                endpoint.requests.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        Ok(())
+    }
+
     async fn exercise_conversation(
         &self,
         connector: &OnionConnector,
@@ -329,10 +421,13 @@ impl Binding<'_> {
             .await?;
         let a = discover_and_open(&selection, self.instance, self.first, &cancel).await?;
         assert!(a.availability == AssistantAvailability::Available);
-        drop(selection);
         let mut old = connector
             .connect_assistant_conversation(profile, &cancel)
             .await?;
+        Box::pin(self.reject_reply_after_provider_rollback(&selection, &mut old, model, &cancel))
+            .await?;
+        drop(selection);
+        // A new turn on the replacement slot must still complete normally.
         let AssistantSubmitOutcome::Completed {
             user_message,
             assistant_message,
@@ -350,14 +445,15 @@ impl Binding<'_> {
         let request = next_request(&mut model.requests).await?;
         assert_eq!(request["model"], MODEL);
         assert!(request["messages"].to_string().contains(FIRST_TEXT));
-        let limit = NonZeroU16::new(4).ok_or("invalid history page size")?;
+        let limit = NonZeroU16::new(5).ok_or("invalid history page size")?;
         let before = old
             .history(&a.instance, a.config_revision, None, limit, &cancel)
             .await?;
         assert!(before.can_submit);
-        let [user, reply] = before.history.messages.as_slice() else {
+        let [prior, user, reply] = before.history.messages.as_slice() else {
             return Err("missing initial turn".into());
         };
+        assert_eq!(prior.text, ROLLBACK_TEXT);
         assert_eq!(user.id, user_message);
         assert_eq!(reply.id, assistant_message);
         let stale = old.prepare_submit(&a.instance, a.config_revision, "Stale A request")?;
@@ -407,20 +503,11 @@ impl Binding<'_> {
             .history(&b.instance, b.config_revision, None, limit, &cancel)
             .await?;
         assert!(page.can_submit);
-        assert_eq!(page.history.messages.len(), 4);
+        assert_eq!(page.history.messages.len(), 5);
         let held =
             current.prepare_submit(&b.instance, b.config_revision, "Unreviewed destination")?;
         let mut other = LoopbackModel::start().await?;
-        let path = self
-            .profile
-            .join("providers")
-            .join(format!("{PROVIDER}.toml"));
-        let original = fs::read_to_string(&path)?;
-        let changed = original.replace(&model.address.to_string(), &other.address.to_string());
-        assert_ne!(original, changed);
-        let temp = path.with_extension("tmp");
-        fs::write(&temp, changed)?;
-        fs::rename(temp, path)?;
+        self.replace_provider(model.address, other.address)?;
         assert!(matches!(
             current.submit_prepared(held, &cancel).await?,
             AssistantSubmitOutcome::RefreshRequired,

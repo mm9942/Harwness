@@ -82,6 +82,18 @@ impl Submission {
         let composer = build_personal_uia_composer(
             instance, record, processor.spec().clone(), ModelSource::Configured, resolver,
         ).map_err(|error| error.to_string())?;
+        if follow.is_some() {
+            let approved = harw_runtime::personal_recall::processor_route_for_config(
+                config,
+                &route.provider,
+                &route.model,
+                record.config_revision,
+            )
+            .map_err(|_| "Personal UIA profile destination is unavailable")?;
+            if composer.recall_processor_route() != Some(approved.as_str()) {
+                return Err("Personal UIA profile destination changed during setup".into());
+            }
+        }
         Ok(Some(Self {
             composer: Mutex::new(composer),
             catalog,
@@ -107,6 +119,11 @@ impl PersonalUiaSubmitPort for Submission {
             if self.follow.is_some() && !self.ready(request.config_revision) {
                 return Ok(AssistantSubmitOutcome::RefreshRequired);
             }
+            let horizon = if let Some(guard) = self.follow.clone() {
+                horizon.restrict(move || guard.inputs_current())
+            } else {
+                horizon
+            };
             let expected_head = connection
                 .resolve_persistent_uia_submit_horizon(&horizon)
                 .await?;
@@ -193,6 +210,9 @@ impl PersonalUiaSubmitPort for Submission {
                 return Err(PortError::Revoked);
             }
             connection.revalidate_persistent_uia(&admission).await?;
+            if !self.ready(request.config_revision) {
+                return Ok(AssistantSubmitOutcome::RefreshRequired);
+            }
             Ok(match result {
                 Ok(Some(receipt)) => AssistantSubmitOutcome::Completed {
                     user_message: receipt.user_message,

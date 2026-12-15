@@ -19,9 +19,23 @@ pub struct AssistantSubmitHorizon {
     pub(super) admission: AssistantAdmission,
     pub(super) binding: PersonalUiaRecord,
     pub(super) horizon: HistoryHorizon,
+    pub(super) restriction: Option<super::TurnRestriction>,
 }
 
 impl AssistantSubmitHorizon {
+    /// Add a host-local constraint to this send. A fresh route with identical
+    /// catalog bytes cannot revive a turn whose original inputs changed.
+    /// The callback runs under the ordered writer gates. It must not block,
+    /// call back into the host, or take an authority lock.
+    #[must_use]
+    pub fn restrict(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        let previous = self.restriction.take();
+        self.restriction = Some(Arc::new(move || {
+            previous.as_ref().is_none_or(|current| current()) && check()
+        }));
+        self
+    }
+
     /// Exact authenticated instance whose private history was checked.
     #[must_use]
     pub fn instance(&self) -> &harw_protocol::uia::AssistantInstanceRef {
@@ -49,6 +63,9 @@ impl AssistantSubmitHorizon {
     }
 
     fn check(&self, mount: &WriterMount) -> Result<Option<TranscriptReader>, HostError> {
+        if self.restriction.as_ref().is_some_and(|check| !check()) {
+            return Err(HostError::Revoked);
+        }
         mount.confirm_directory()?;
         let current = mount.catalog.read_for_coordinator(&self.admission.instance)?;
         if current.as_ref() != Some(&self.binding) {
@@ -98,6 +115,13 @@ impl HostConnection {
             .writer_for(admission.instance()).cloned().ok_or_else(unavailable)?;
         let _permit = reader_permit()?;
         let snapshot = horizon.check(&mount)?;
-        self.acquire_personal_writer(admission, target, WriterHorizon::VerifiedSnapshot(snapshot))
+        let mut writer = self.acquire_personal_writer(
+            admission,
+            target,
+            WriterHorizon::VerifiedSnapshot(snapshot),
+        )?;
+        writer.restriction.clone_from(&horizon.restriction);
+        writer.check_restriction()?;
+        Ok(writer)
     }
 }

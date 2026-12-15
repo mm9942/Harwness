@@ -3079,6 +3079,43 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     let empty = client.read_persistent_uia_history(history()).await?.submit_horizon();
     let expected = client.resolve_persistent_uia_submit_horizon(&empty).await?;
     assert_eq!(expected, Cursor::default());
+    let original = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let live = Arc::clone(&original);
+    let restricted = empty
+        .clone()
+        .restrict(move || live.load(Ordering::Acquire))
+        .restrict(|| true);
+    let retired = client.acquire_persistent_uia_writer_with_horizon(
+        client.admit_persistent_uia(instance.clone(), send).await?,
+        target(expected),
+        &restricted,
+    )?;
+    retired.revalidate()?;
+    original.store(false, Ordering::Release);
+    assert!(matches!(retired.revalidate(), Err(HostError::Revoked)));
+    assert!(matches!(
+        retired.read_history(NonZeroU64::MIN),
+        Err(HostError::Revoked)
+    ));
+    let late = TurnItem::UserMessage(UserMessageItem {
+        id: ItemId::new(),
+        content: vec![ContentPart::Text {
+            text: "retired route".into(),
+        }],
+        files: Vec::new(),
+        file_context: String::new(),
+    });
+    assert!(matches!(
+        retired.append_turn(&late),
+        Err(HostError::Revoked)
+    ));
+    drop(retired);
+    assert!(matches!(
+        client
+            .resolve_persistent_uia_submit_horizon(&restricted)
+            .await,
+        Err(HostError::Revoked)
+    ));
     let writer = client.acquire_persistent_uia_writer_with_horizon(
         client.admit_persistent_uia(instance.clone(), send).await?,
         target(expected),

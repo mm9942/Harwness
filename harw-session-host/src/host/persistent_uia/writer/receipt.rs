@@ -160,8 +160,7 @@ impl AssistantTurnWriter {
         let sequence = head.take().ok_or(HostError::Revoked)?;
         let next = sequence.checked_add(1).ok_or_else(invalid_receipt)?;
         let mut snapshot = self
-            .connection
-            .with_personal_send(&self.admission, &self.target, &self.mount, || {
+            .with_current_send(|| {
                 self.mount.horizon(session, sequence, MAX_TRANSCRIPT_BYTES)
             })?
             .ok_or_else(invalid_receipt)?;
@@ -191,8 +190,7 @@ impl AssistantTurnWriter {
             text_digest,
         };
         let payload = serde_json::to_value(marker).map_err(|_| invalid_receipt())?;
-        self.connection
-            .with_personal_send(&self.admission, &self.target, &self.mount, || {
+        self.with_current_send(|| {
                 self.mount.transcripts.append_after_snapshot(
                     &TranscriptRecord {
                         session_id: session.clone(),

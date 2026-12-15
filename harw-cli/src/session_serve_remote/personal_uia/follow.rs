@@ -39,8 +39,14 @@ pub(super) struct RouteGuard {
 }
 
 impl RouteGuard {
+    /// The writer checks this original snapshot under its existing policy
+    /// locks. The mounted catalog gate separately verifies membership.
+    pub(super) fn inputs_current(&self) -> bool {
+        self.inputs.current(&self.home)
+    }
+
     pub(super) fn current(&self, record: &PersonalUiaRecord) -> bool {
-        self.inputs.current(&self.home) && authorizes_follow(&self.remote, record)
+        self.inputs_current() && authorizes_follow(&self.remote, record)
     }
 
     pub(super) fn matches(
