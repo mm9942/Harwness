@@ -56,7 +56,7 @@ use harw_session_host::driver::DriverFuture;
 use harw_session_host::ops::{OpsCaller, OpsPort, OpsRun, OpsSession, SessionAction};
 use harw_session_host::stepup::{StepUpRegistry, StepUpRequest, TracingStepUpAudit};
 use harw_session_host::{ClientIdentity, ConnectionId, HostError};
-use harw_types::{DeviceId, NodeId, PermissionTier, SessionId, TurnId};
+use harw_types::{ContentDigest, DeviceId, NodeId, PermissionTier, SessionId, TurnId};
 use jiff::Timestamp;
 
 /// Cached results per connection for `client_msg_id` (FIFO, oldest drops out).
@@ -80,6 +80,15 @@ pub(crate) trait UiaOwnerPolicy: Send + Sync + 'static {
 struct UiaOwner {
     device: DeviceId,
     policy: Arc<dyn UiaOwnerPolicy>,
+    /// Serialize lookup, challenge creation and insertion for this one owner.
+    staging: tokio::sync::Mutex<()>,
+}
+
+struct CachedRun {
+    key: String,
+    /// Bind UIA retries to the exact line without retaining command text.
+    uia_line: Option<ContentDigest>,
+    result: CommandRunResult,
 }
 
 /// A parked global write behind a step-up.
@@ -117,8 +126,8 @@ pub(crate) struct HostedOps {
     stepups: Arc<StepUpRegistry<StagedOp>>,
     uia_owner: Option<UiaOwner>,
     secrets: Arc<StagedSecrets>,
-    /// Key: `ConnectionId.0`; values: (`"<method>:<client_msg_id>"`, result).
-    dedup: Mutex<HashMap<u64, VecDeque<(String, CommandRunResult)>>>,
+    /// Per-connection FIFO indexed by method and client message id.
+    dedup: Mutex<HashMap<u64, VecDeque<CachedRun>>>,
 }
 
 impl HostedOps {
@@ -171,7 +180,11 @@ impl HostedOps {
         device: DeviceId,
         policy: Arc<dyn UiaOwnerPolicy>,
     ) -> Self {
-        self.uia_owner = Some(UiaOwner { device, policy });
+        self.uia_owner = Some(UiaOwner {
+            device,
+            policy,
+            staging: tokio::sync::Mutex::new(()),
+        });
         self
     }
 
@@ -222,15 +235,33 @@ impl HostedOps {
         }
     }
 
-    fn dedup_get(&self, connection: ConnectionId, key: &str) -> Option<CommandRunResult> {
+    fn dedup_get(
+        &self,
+        connection: ConnectionId,
+        key: &str,
+        uia_line: Option<ContentDigest>,
+    ) -> Option<CommandRunResult> {
         let map = self.dedup.lock().ok()?;
-        map.get(&connection.0)?
+        let hit = map
+            .get(&connection.0)?
             .iter()
-            .find(|(cached, _)| cached == key)
-            .map(|(_, result)| result.clone())
+            .find(|entry| entry.key == key)?;
+        if hit.uia_line != uia_line {
+            return Some(refused_code(
+                refusal_codes::OP_FAILED,
+                "Diese Nachrichten-ID gehört zu einem anderen Befehl.",
+            ));
+        }
+        Some(hit.result.clone())
     }
 
-    fn dedup_put(&self, connection: ConnectionId, key: String, result: CommandRunResult) {
+    fn dedup_put(
+        &self,
+        connection: ConnectionId,
+        key: String,
+        uia_line: Option<ContentDigest>,
+        result: CommandRunResult,
+    ) {
         let Ok(mut map) = self.dedup.lock() else {
             return;
         };
@@ -238,7 +269,11 @@ impl HostedOps {
         while queue.len() >= RUN_DEDUP_PER_CONNECTION {
             queue.pop_front();
         }
-        queue.push_back((key, result));
+        queue.push_back(CachedRun {
+            key,
+            uia_line,
+            result,
+        });
     }
 
     /// Resolves and runs one line (contract 8.4 b2-b5). Never writes for a
@@ -527,11 +562,11 @@ impl HostedOps {
         let method = if value.is_some() { "set" } else { "reset" };
         let dedup_key = format!("{method}:{client_msg_id}");
         let connection = caller.identity.connection;
-        if let Some(hit) = self.dedup_get(connection, &dedup_key) {
+        if let Some(hit) = self.dedup_get(connection, &dedup_key, None) {
             return Ok(hit);
         }
         let result = self.stage_config(caller, key, value, now);
-        self.dedup_put(connection, dedup_key, result.clone());
+        self.dedup_put(connection, dedup_key, None, result.clone());
         Ok(result)
     }
 
@@ -726,13 +761,17 @@ impl OpsPort for HostedOps {
             let dedup_key = format!("run:{}", params.client_msg_id);
             let mut caller = caller;
             caller.uia_stepup &= params.session_id.is_none() && session.is_none();
-            if let Some(hit) = self.dedup_get(connection, &dedup_key) {
+            let uia_line = (caller.uia_stepup
+                && resolve_profile_uia(&self.adapters, &params.line, &grant_for(&caller)).is_ok())
+            .then(|| ContentDigest::of(params.line.as_bytes()));
+            let _staging = match (&self.uia_owner, uia_line) {
+                (Some(owner), Some(_)) => Some(owner.staging.lock().await),
+                _ => None,
+            };
+            if let Some(hit) = self.dedup_get(connection, &dedup_key, uia_line) {
                 if hit.stepup.is_some()
                     && !self.stepup_enabled()
-                    && (!caller.uia_stepup
-                        || !self.uia_stepup_enabled(&caller)
-                        || resolve_profile_uia(&self.adapters, &params.line, &grant_for(&caller))
-                            .is_err())
+                    && (uia_line.is_none() || !self.uia_stepup_enabled(&caller))
                 {
                     return Ok(OpsRun::Done(stepup_disabled()));
                 }
@@ -743,7 +782,7 @@ impl OpsPort for HostedOps {
                 .await;
             // Session actions are not cached: the host may still fail them.
             if let OpsRun::Done(result) = &run {
-                self.dedup_put(connection, dedup_key, result.clone());
+                self.dedup_put(connection, dedup_key, uia_line, result.clone());
             }
             Ok(run)
         })
@@ -1658,6 +1697,31 @@ mod tests {
         assert_eq!(config.harness.uia_provider.as_deref(), Some("p1"));
         assert_eq!(config.harness.uia_model.as_deref(), Some("m2"));
         assert!(ops.stepup_confirm(owner, confirm).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn profile_uia_retries_are_bound_to_the_original_target() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let (ops, owner, _) = uia_fixture(dir.path())?;
+        let before = read_bytes(&config_path(&ops));
+        let (first, retry) = tokio::join!(
+            run_done(&ops, &owner, None, UIA_LINE, "repeat"),
+            run_done(&ops, &owner, None, UIA_LINE, "repeat"),
+        );
+        let staged = first?;
+        assert_eq!(staged.effect, CommandEffect::StepupRequired);
+        assert_eq!(retry?, staged);
+        for other in ["/models set uia p1/m1", "/status"] {
+            let refused = run_done(&ops, &owner, None, other, "repeat").await?;
+            assert_eq!(code(&refused), refusal_codes::OP_FAILED);
+            assert!(!refused.ok && refused.stepup.is_none() && refused.data.is_none());
+            assert!(!refused.text.contains("p1/m2"));
+        }
+        let same = run_done(&ops, &owner, None, UIA_LINE, "repeat").await?;
+        assert_eq!(same, staged);
+        assert_eq!(ops.stepups.pending_len(), 1);
+        assert_eq!(read_bytes(&config_path(&ops)), before);
         Ok(())
     }
 
