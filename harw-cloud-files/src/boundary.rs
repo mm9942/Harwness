@@ -226,6 +226,21 @@ fn harw_root_for_store(state: &Path) -> Option<PathBuf> {
     }
     Some(parents.next()?.to_owned())
 }
+// Each Cloud credential is a single absolute path, even if its name contains a colon.
+// Preserve the configured location as well as the file identity pinned by open_scope.
+fn cloud_credential_paths(
+    lookup: impl FnMut(&'static str) -> Option<std::ffi::OsString>,
+) -> impl Iterator<Item = PathBuf> {
+    [
+        "HARW_CLOUD_ASSISTANT_KEY_FILE",
+        "HARW_CLOUD_LIBRARY_KEY_FILE",
+    ]
+    .into_iter()
+    .filter_map(lookup)
+    .map(PathBuf::from)
+    .filter(|path| path.is_absolute())
+}
+
 pub(crate) fn unprivileged_uid() -> io::Result<nix::unistd::Uid> {
     let ids = nix::unistd::getresuid()?;
     let uid = ids.real;
@@ -286,6 +301,7 @@ impl Account {
         if let Some(host) = harw_root_for_store(state) {
             private.push(host);
         }
+        private.extend(cloud_credential_paths(std::env::var_os));
         for key in [
             "HARW_HOME",
             "XDG_CONFIG_HOME",
@@ -524,6 +540,54 @@ mod scope_tests {
     fn hidden_directories_remain_private_even_with_document_names() {
         assert!(!permitted(Path::new("Documents/.draft/work")));
     }
+    #[test]
+    fn cloud_credentials_stay_private_across_overlapping_exports_and_renames() -> io::Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path();
+        let home = root.join("home");
+        std::fs::create_dir(&home)?;
+        let assistant = home.join("opaque:data");
+        let library = root.join("catalog");
+        File::create(&assistant)?;
+        File::create(&library)?;
+        File::create(home.join("ordinary"))?;
+        let private = cloud_credential_paths(|name| match name {
+            "HARW_CLOUD_ASSISTANT_KEY_FILE" => Some(assistant.clone().into_os_string()),
+            "HARW_CLOUD_LIBRARY_KEY_FILE" => Some(library.clone().into_os_string()),
+            _ => None,
+        });
+        let uid = rustix::process::geteuid().as_raw();
+        let account = Account::at(home.clone(), private.collect(), uid)?;
+        // The separate filesystem export inherits the account's private paths.
+        let filesystem = Account::at(root.into(), account.private.clone(), uid)?;
+        assert!(!account.allowed(Path::new("opaque:data")));
+        assert!(!filesystem.allowed(Path::new("home/opaque:data")));
+        assert!(!filesystem.allowed(Path::new("catalog")));
+        assert!(filesystem.allowed(Path::new("home/ordinary")));
+
+        std::fs::rename(&assistant, home.join("moved"))?;
+        std::fs::rename(&library, root.join("archived"))?;
+        let home_root = account.open_root(Path::new(""))?;
+        let full_root = filesystem.open_root(Path::new(""))?;
+        assert!(account.child(&home_root, OsStr::new("moved")).is_err());
+        assert!(
+            filesystem
+                .child(&full_root, OsStr::new("archived"))
+                .is_err()
+        );
+        assert!(
+            filesystem
+                .open_entry(&full_root, Path::new("home/moved"))
+                .is_err()
+        );
+        assert!(
+            filesystem
+                .open_entry(&full_root, Path::new("home/ordinary"))
+                .is_ok()
+        );
+        Ok(())
+    }
+
     #[test]
     fn configured_private_tree_denied_through_an_overlapping_selector() -> io::Result<()> {
         let t = tempfile::tempdir()?;
