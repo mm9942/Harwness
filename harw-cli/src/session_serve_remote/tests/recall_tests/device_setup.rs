@@ -139,6 +139,8 @@ description = "Private fixture text"
         "missing"
     );
     assert!(list(&home, &c).await.is_err());
+    assert!(report.get("missing_catalog_instances").is_none());
+    check_partial_catalog(&home, &state, &a, &c, [&first, &second], &report).await?;
     assert_eq!(grants.administrative_state(&a)?, original);
     assert!(grants.administrative_state(&b)?.is_none());
     assert!(fs::read_dir(slot.join("grants"))?.next().is_none());
@@ -152,5 +154,81 @@ description = "Private fixture text"
         serde_json::to_value(revoked)?["instances"][0]["device_grant"],
         "revoked"
     );
+    Ok(())
+}
+
+async fn check_partial_catalog(
+    home: &Path,
+    state: &Path,
+    device: &DeviceId,
+    outsider: &DeviceId,
+    [first, second]: [&PersonalUiaRecord; 2],
+    complete: &Value,
+) -> TestResult {
+    let path = |record: &PersonalUiaRecord| -> TestResult<std::path::PathBuf> {
+        let name = ContentDigest::of(&serde_json::to_vec(&record.instance)?);
+        Ok(state.join("catalog").join(format!("{name}.json")))
+    };
+    let primary = path(first)?;
+    let sibling = path(second)?;
+    let original = fs::read(&primary)?;
+    let additional = fs::read(&sibling)?;
+
+    // The primary still has a real grant. A roster ID alone cannot report it.
+    fs::remove_file(&primary)?;
+    let partial = inspect(home, device).await?;
+    let text = partial.text();
+    assert!(
+        text.contains("Katalogeintrag fehlt") && text.contains(first.instance.instance_id.as_str())
+    );
+    assert!(!text.contains("Freigabe für Auswahl"));
+    let partial = serde_json::to_value(partial)?;
+    assert_eq!(
+        partial["missing_catalog_instances"],
+        json!([first.instance.instance_id])
+    );
+    assert_eq!(partial["instances"], json!([complete["instances"][1]]));
+    assert_eq!(partial["definitions"][0]["provisioned"], true);
+    assert_eq!(
+        partial["profile_has_capacity"],
+        complete["profile_has_capacity"]
+    );
+    assert_eq!(partial["runtime_verified"], false);
+    assert!(!primary.exists());
+    assert!(list(home, outsider).await.is_err());
+
+    fs::remove_file(&sibling)?;
+    let missing = inspect(home, device).await?;
+    let text = missing.text();
+    assert!(!text.contains("provision-personal") && !text.contains("Keine Instanz eingerichtet"));
+    let missing = serde_json::to_value(missing)?;
+    assert_eq!(missing["instances"], json!([]));
+    assert_eq!(
+        missing["definitions"][0].get("provisioned"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        missing["missing_catalog_instances"],
+        json!([first.instance.instance_id, second.instance.instance_id])
+    );
+    assert!(!primary.exists() && !sibling.exists());
+
+    fixture_key(&primary, &original)?;
+    let one = list(home, device).await?;
+    assert_eq!(one["instances"], json!([complete["instances"][0]]));
+    assert_eq!(
+        one["missing_catalog_instances"],
+        json!([second.instance.instance_id])
+    );
+
+    // A malformed or misbound row still invalidates the entire report.
+    fixture_key(&sibling, b"{")?;
+    assert!(list(home, device).await.is_err());
+    let mut wrong: Value = serde_json::from_slice(&additional)?;
+    wrong["record"]["coordinator_key"] = serde_json::to_value([9_u8; 32])?;
+    fs::write(&sibling, serde_json::to_vec(&wrong)?)?;
+    assert!(list(home, device).await.is_err());
+    fs::write(&sibling, additional)?;
+    assert_eq!(&list(home, device).await?, complete);
     Ok(())
 }

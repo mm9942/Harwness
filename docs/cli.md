@@ -191,6 +191,12 @@ a definition. The name belongs to the installed definition. The phone may
 show an edited Persona name. Check `definition_current` before changing grants.
 If false, verify the installed definition against the approved snapshot.
 
+If a configured instance has no catalog entry, `missing_catalog_instances`
+lists its ID separately. The slot stays reserved. Its grant and model are
+unknown. For definitions without a confirmed match, `provisioned` is then
+`null`. Check the catalog before provisioning another instance. Corrupt
+entries and owner mismatches still stop the entire check.
+
 `device_grant` reports `selection`, `history` or `messages` for the stored access.
 For `missing`, `expired`, `revoked` or `stale`, review the membership and decide
 whether to grant access again. Sending also needs `model_configured` and

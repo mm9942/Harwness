@@ -33,6 +33,8 @@ pub(crate) struct DeviceSetup {
     profile_has_capacity: bool,
     definitions: Vec<Definition>,
     instances: Vec<Instance>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing_catalog_instances: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -40,7 +42,7 @@ struct Definition {
     definition_id: String,
     display_name: String,
     selected_for_profile: bool,
-    provisioned: bool,
+    provisioned: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -157,7 +159,11 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
         .map_err(
             |_| "Einrichtung nicht eindeutig. Profil, Mitgliedschaft und Gateway-Schlüssel prüfen.",
         )?;
-    let (profile_has_capacity, slots) = snapshot.ok_or(STORAGE_ERROR)?;
+    let Inventory {
+        profile_has_capacity,
+        slots,
+        missing_catalog_instances,
+    } = snapshot.ok_or(STORAGE_ERROR)?;
     if harw_home::active_profile_name(home) != name {
         return Err("Aktives Profil hat sich geändert. Erneut prüfen.".into());
     }
@@ -180,9 +186,11 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
         .into_iter()
         .map(|(definition, display_name)| Definition {
             selected_for_profile: selected == Some(definition.id.as_str()),
-            provisioned: instances
-                .iter()
-                .any(|row| row.definition_id == definition.id),
+            provisioned: if instances.iter().any(|row| row.definition_id == definition.id) {
+                Some(true)
+            } else {
+                missing_catalog_instances.is_empty().then_some(false)
+            },
             definition_id: definition.id,
             display_name,
         })
@@ -195,21 +203,31 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
         profile_has_capacity,
         definitions,
         instances,
+        missing_catalog_instances,
     })
 }
 
-type Slot = (PersonalUiaRecord, Option<PersonalUiaGrantState>);
+#[derive(PartialEq)]
+struct Inventory {
+    profile_has_capacity: bool,
+    slots: Vec<(PersonalUiaRecord, Option<PersonalUiaGrantState>)>,
+    missing_catalog_instances: Vec<String>,
+}
 
 fn read_slots(
     remote: &File,
     registry: &Arc<Registry>,
     owner: &AssistantScope,
     device: &DeviceId,
-) -> Result<(bool, Vec<Slot>), HostError> {
+) -> Result<Inventory, HostError> {
     let profile = load_profile(remote)?;
-    let mut slots = Vec::new();
+    let mut inventory = Inventory {
+        profile_has_capacity: profile.has_capacity(),
+        slots: Vec::new(),
+        missing_catalog_instances: Vec::new(),
+    };
     if profile.entries().next().is_none() {
-        return Ok((profile.has_capacity(), slots));
+        return Ok(inventory);
     }
     if profile.entries().any(|(key, _)| &key.scope != owner) {
         return Err(HostError::Revoked);
@@ -219,7 +237,14 @@ fn read_slots(
     let catalog =
         PersonalUiaCatalog::from_directory(open_dir_at(state.as_fd(), Path::new("catalog"))?)?;
     for (key, slot) in profile.entries() {
-        let record = catalog.read(key)?.ok_or(HostError::Revoked)?;
+        // Only a genuinely absent row is diagnostic. The owner-scoped roster
+        // still reserves the slot. Never infer a grant or a definition from it.
+        let Some(record) = catalog.read(key)? else {
+            inventory
+                .missing_catalog_instances
+                .push(key.instance_id.as_str().to_owned());
+            continue;
+        };
         if record.coordinator_node != owner.issuer
             || record.coordinator_key != owner.issuer_key_fingerprint
         {
@@ -233,9 +258,9 @@ fn read_slots(
             owner.issuer_key_fingerprint,
             registry.clone(),
         )?;
-        slots.push((record, store.administrative_state(device)?));
+        inventory.slots.push((record, store.administrative_state(device)?));
     }
-    Ok((profile.has_capacity(), slots))
+    Ok(inventory)
 }
 
 impl DeviceSetup {
@@ -254,12 +279,11 @@ impl DeviceSetup {
             } else {
                 ""
             };
-            let state = if entry.provisioned {
-                "Instanz vorhanden"
-            } else if self.profile_has_capacity {
-                "Keine Instanz. Bei Bedarf provision-personal"
-            } else {
-                "Keine Instanz. Profil voll"
+            let state = match entry.provisioned {
+                Some(true) => "Instanz vorhanden",
+                Some(false) if self.profile_has_capacity => "Keine Instanz. Bei Bedarf provision-personal",
+                Some(false) => "Keine Instanz. Profil voll",
+                None => "Zuordnung wegen unvollständigem Katalog ungeklärt",
             };
             lines.push(format!("{id}\t{}{active}\t{state}", entry.display_name));
         }
@@ -267,10 +291,16 @@ impl DeviceSetup {
             lines.push("Keine geeignete UIA-Definition installiert.".into());
         }
         lines.push("Persönliche Instanzen".into());
-        if self.instances.is_empty() {
-            lines.push("Keine Instanz eingerichtet.".into());
-        } else {
+        if !self.missing_catalog_instances.is_empty() {
+            lines.push("Katalog unvollständig. Vor Änderungen die Einrichtung prüfen.".into());
+            for id in &self.missing_catalog_instances {
+                lines.push(format!("{}\tKatalogeintrag fehlt. Freigabe ungeprüft.", id.escape_default()));
+            }
+        }
+        if !self.instances.is_empty() {
             lines.push("Für Nachrichten sind Modellroute und Nachrichtenfreigabe nötig.".into());
+        } else if self.missing_catalog_instances.is_empty() {
+            lines.push("Keine Instanz eingerichtet.".into());
         }
         for row in &self.instances {
             let grant = match row.device_grant {
