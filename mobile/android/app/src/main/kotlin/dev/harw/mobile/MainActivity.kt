@@ -171,6 +171,10 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
     }
 
+    private val statusHubFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        window.statusHubFile.finish(cloud.state.value, uri?.takeIf { it.scheme == "content" })
+    }
+
     private fun pickPrivateLibraryPhoto(
         owner: LocalUiaDevSession, vault: VaultPinScope, revision: ULong,
     ) {
@@ -608,6 +612,14 @@ internal open class MainActivity : HarwLocaleActivity() {
         val settingsRoute = settingsRouteName?.let { runCatching { SettingsRoute.valueOf(it) }.getOrNull() }
         fun openSettings(route: SettingsRoute?) {
             settingsRouteName = route?.name
+        }
+        // A file result may arrive behind the startup PIN. Return to the same
+        // profile after unlocking. Opening a document never confirms its pin.
+        LaunchedEffect(window.statusHubFile.item) {
+            if (window.statusHubFile.item != null) {
+                if (window.statusHubFile.source === cloud.state.value) openSettings(SettingsRoute.Connection)
+                else window.statusHubFile.clear()
+            }
         }
         var devProfile by remember { mutableStateOf<LocalUiaProfile?>(null) }
         val app = application as HarwApplication
@@ -1085,6 +1097,12 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
         when {
             settingsRoute == SettingsRoute.PersonalUia -> {
+                val phone = localState.localPersonalUiaSource()
+                var review by remember(phone) { mutableStateOf<LocalUiaDraftReview?>(null) }
+                fun currentPicker() = !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
+                    settingsRouteName == SettingsRoute.PersonalUia.name && (startupPin == null || startupAuthenticated) &&
+                    phone != null && phone == onDevice.state.value.localPersonalUiaSource()
+
                 PersonalUiaScreen(
                     connection = cloud,
                     localConnection = onDevice,
@@ -1094,14 +1112,29 @@ internal open class MainActivity : HarwLocaleActivity() {
                     privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
                     onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,
                     onOpenLocalUia = selected@{ uiaId ->
-                        if (isFinishing || lifecycle.currentState != Lifecycle.State.RESUMED ||
-                            settingsRouteName != SettingsRoute.PersonalUia.name ||
-                            (startupPin != null && !startupAuthenticated)
-                        ) return@selected
-                        if (window.openLocalUiaDraft(uiaId)) openSettings(null)
+                        if (!currentPicker() || review != null) return@selected
+                        review = window.localUiaDraftReview(uiaId)
+                        if (review == null && window.openLocalUiaDraft(uiaId)) openSettings(null)
                     },
                     onBack = { openSettings(null) },
                 )
+                review?.let { request ->
+                    AlertDialog(
+                        onDismissRequest = { review = null },
+                        title = { Text(stringResource(R.string.personal_uia_draft_title)) },
+                        text = { Text(stringResource(R.string.personal_uia_draft_detail)) },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                if (review !== request || !currentPicker()) return@TextButton
+                                review = null
+                                if (window.openLocalUiaDraft(request.uiaId, request)) openSettings(null)
+                            }) { Text(stringResource(R.string.personal_uia_draft_review)) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { review = null }) { Text(stringResource(R.string.directory_cancel)) }
+                        },
+                    )
+                }
             }
             settingsRoute == SettingsRoute.Hub -> {
                 SettingsHub(
@@ -1309,19 +1342,6 @@ internal open class MainActivity : HarwLocaleActivity() {
                                     window.finishNewChat(id, assigned)
                                 },
                                 notice = { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() },
-                                onConfigurationFailed = failed@{ id, assigned ->
-                                    if (window.newChat != draft || window.chatFiles[fileSlot] != files) return@failed
-                                    // startChat reports the configuration error. Keep this explicit
-                                    // choice and its attachments out of the unconfigured session.
-                                    if (draft.uiaId != null) return@failed
-                                    val sessionSlot = ChatFileSlot(fileSlot.owner, id)
-                                    window.chatFiles.move(fileSlot, sessionSlot)
-                                    viewChosen = true
-                                    viewLocal = draft.local
-                                    window.edit(sessionSlot, message)
-                                    images.forEach { window.attachImage(sessionSlot, it) }
-                                    window.finishNewChat(id, assigned)
-                                },
                             )
                         }
                     },
@@ -1356,6 +1376,11 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onBack = { openSettings(SettingsRoute.Hub) },
                     onImport = {
                         profilePicker.launch(serverProfileImportMimeTypes())
+                    },
+                    statusHubActions = {
+                        StatusHubLinkAction(cloud, cloudState, window.statusHubFile) {
+                            statusHubFilePicker.launch(serverProfileImportMimeTypes())
+                        }
                     },
                     onRolloverImport = {
                         rolloverPicker.launch(serverProfileImportMimeTypes())
@@ -1779,6 +1804,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val chatNotices = ChatNoticeLedger()
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)
+    val statusHubFile = StatusHubFilePick<Uri>()
     var dodRoute by mutableStateOf<DodRoute?>(null)
     var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
         private set
@@ -1937,10 +1963,20 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         newChat = draft.copy(projectKey = projectKey)
     }
 
-    // A definition can belong to many chats. Leave the home tab and its project
-    // intact until the owner sends, and never replace a newer draft or session.
-    fun openLocalUiaDraft(uiaId: String): Boolean {
+    fun localUiaDraftReview(uiaId: String): LocalUiaDraftReview? {
+        val parked = parkedNewChats[true] ?: return null
+        if (parked.uiaId == uiaId) return null
+        if (parked.text.isEmpty() && parked.images.isEmpty() && parked.model == null &&
+            !chatFiles.hasNew(parked.draftId)
+        ) return null
+        return LocalUiaDraftReview(uiaId, parked)
+    }
+
+    // A directory choice identifies a UIA, not permission to move another draft to it.
+    fun openLocalUiaDraft(uiaId: String, review: LocalUiaDraftReview? = null): Boolean {
         if (uiaId.isBlank() || newChat != null || sessionId != null) return false
+        val required = localUiaDraftReview(uiaId)
+        if (review?.uiaId != required?.uiaId || review?.draft !== required?.draft) return false
         openNewChat(local = true, projectKey = null)
         newChatUia(uiaId)
         return true
@@ -2132,7 +2168,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     private data class RewriteScope(
-        val connection: HarwConnection, val profile: ServerProfile?, val deviceNodeId: String?, val sessionId: String,
+        val connection: HarwConnection, val owner: ChatFileOwner, val sessionId: String,
     )
     private data class PendingRewrite(val attempt: DraftAttempt, val variant: RewriteVersionCandidate)
 
@@ -2141,7 +2177,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
 
     private fun rewriteScope(connection: HarwConnection, id: String): RewriteScope {
         val current = connection.state.value
-        return RewriteScope(connection, current.profile, current.deviceNodeId, id)
+        return RewriteScope(connection, ChatFileOwner.of(current), id)
     }
 
     fun uncertainRewriteRequestId(connection: HarwConnection, id: String): String? =
@@ -2199,7 +2235,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         pending: PendingRewrite,
         onResult: (DraftResult, RewriteVersionCandidate) -> Unit,
     ): Boolean {
-        val (connection, _, _, id) = key
+        val (connection, _, id) = key
         val resolving = unresolvedRewrites[key] === pending
         if (key in rewriting || !connection.exactRewindAvailable(id, generation, requireReceipt = resolving)) {
             return false

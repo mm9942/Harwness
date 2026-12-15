@@ -8,6 +8,17 @@
     <string name="harw_route_onion_address">Gespeicherte Tor-Chat-Adresse</string>
     <string name="harw_route_status_hub_address">Gespeicherte Tor-Status-Hub-Adresse</string>
     <string name="harw_route_status_hub_unconfigured">Tor-Status-Hub ist nicht eingerichtet</string>
+    <string name="harw_link_hub_requires_onion">Trenne die Serververbindung und wähle „Nur Onion“, um einen Status-Hub hinzuzufügen.</string>
+    <string name="harw_link_hub_file">Status-Hub aus Datei hinzufügen</string>
+    <string name="harw_link_hub_scan">Status-Hub-QR-Code scannen</string>
+    <string name="harw_link_hub_review">Status-Hub prüfen</string>
+    <string name="harw_link_hub_compare">Vergleiche Adresse, Knoten-ID und Fingerabdruck über einen separaten vertrauenswürdigen Kanal mit dem Betreiber. Speichere nur, wenn alle drei Angaben stimmen. Die Chat-Adresse bleibt gleich.</string>
+    <string name="harw_link_hub_address">Onion-Adresse des Status-Hubs</string>
+    <string name="harw_link_hub_node">Hub-Knoten-ID</string>
+    <string name="harw_link_hub_fingerprint">Fingerabdruck des Hub-Schlüssels (SHA-256)</string>
+    <string name="harw_link_hub_confirm">Angaben stimmen, speichern</string>
+    <string name="harw_link_hub_invalid">Der Status-Hub konnte nicht hinzugefügt werden. Prüfe das gewählte Profil und fordere bei Bedarf neue Hub-Daten an.</string>
+    <string name="harw_link_hub_checkpoint">Eine gespeicherte persönliche UIA oder ein offener Empfangsnachweis ist an dieses Profil gebunden. Öffne die UIA zuerst wieder. Entferne gespeicherte Auswahlen erst nach Prüfung aller Nachweise.</string>
     <string name="harw_route_status_hub_unverified">Eingerichtet · noch nicht separat geprüft</string>
     <string name="harw_route_status_hub_verified">Letzte Prüfung auf dieser Verbindung erfolgreich</string>
     <string name="harw_route_status_hub_check_chat">Öffne in einem berechtigten Chat die Chat-Einstellungen und wähle Host-Status verifizieren.</string>

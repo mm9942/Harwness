@@ -8,6 +8,17 @@
     <string name="harw_route_onion_address">Dirección Onion guardada del chat</string>
     <string name="harw_route_status_hub_address">Dirección Onion guardada del hub de estado</string>
     <string name="harw_route_status_hub_unconfigured">El hub de estado Onion no está configurado</string>
+    <string name="harw_link_hub_requires_onion">Desconecta el servidor y selecciona Solo Onion para añadir un hub de estado.</string>
+    <string name="harw_link_hub_file">Añadir hub de estado desde un archivo</string>
+    <string name="harw_link_hub_scan">Escanear código QR del hub de estado</string>
+    <string name="harw_link_hub_review">Verificar el hub de estado</string>
+    <string name="harw_link_hub_compare">Comprueba la dirección, el ID del nodo y la huella de la clave con el operador por otro canal de confianza. Guarda solo si coinciden los tres datos. La dirección del chat se conserva.</string>
+    <string name="harw_link_hub_address">Dirección Onion del hub de estado</string>
+    <string name="harw_link_hub_node">ID del nodo del hub</string>
+    <string name="harw_link_hub_fingerprint">Huella de la clave del hub (SHA-256)</string>
+    <string name="harw_link_hub_confirm">Los datos coinciden, guardar</string>
+    <string name="harw_link_hub_invalid">No se pudo añadir el hub de estado. Comprueba el perfil seleccionado y solicita nuevos datos si es necesario.</string>
+    <string name="harw_link_hub_checkpoint">Una UIA personal guardada o un recibo pendiente está vinculado a este perfil. Abre primero la UIA y comprueba todos los recibos antes de quitar las selecciones guardadas.</string>
     <string name="harw_route_status_hub_unverified">Configurado · sin verificación independiente</string>
     <string name="harw_route_status_hub_verified">La última comprobación en esta conexión fue correcta</string>
     <string name="harw_route_status_hub_check_chat">En un chat autorizado, abre sus ajustes y selecciona Verificar el estado del servidor responsable.</string>

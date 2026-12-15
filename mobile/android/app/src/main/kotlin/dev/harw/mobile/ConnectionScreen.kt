@@ -92,6 +92,7 @@ internal fun ConnectionScreen(
     onDismissPlanNotice: () -> Unit,
     onManageChatgpt: () -> Unit,
     onOpenPersonalUia: (() -> Unit)? = null,
+    statusHubActions: @Composable () -> Unit = {},
 ) {
     var routeConsent by remember(state.profile) { mutableStateOf<RoutePreference?>(null) }
     val routeProfile = state.profile
@@ -253,6 +254,7 @@ internal fun ConnectionScreen(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
+                                        if (!state.workerProfile) statusHubActions()
                                     } else {
                                         val hubStatus = if (state.ownerStatusHubVerification?.currentFor(state) == true) {
                                             R.string.harw_route_status_hub_verified

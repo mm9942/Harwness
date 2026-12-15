@@ -376,6 +376,8 @@ internal data class NewChatDraft(
         uiaId == null || (local && profiles?.any { it.id == uiaId } == true)
 }
 
+internal class LocalUiaDraftReview(val uiaId: String, val draft: NewChatDraft)
+
 internal data class DraftUiaOption(val id: String, val name: String, val ordinal: Int?, val effective: Boolean)
 
 /** Match the directory's numbering while keeping the explicit ID ahead of project and profile defaults. */
@@ -508,12 +510,13 @@ internal fun NewChatScreen(
                 if (missingUia) StatusMessage(stringResource(R.string.chat_local_uia_missing), error = true)
             } else {
                 val block = modelChipBlock(manage.support, true)
+                val catalog = manage.modelCatalogFor(null)
                 AssistChip(
                     onClick = { modelsOpen = true },
                     enabled = block == null && !busy,
                     label = {
                         Text(
-                            draft.model ?: modelChipLabel(null, manage.catalog?.liveModel, manage.catalog?.liveProvider),
+                            draft.model ?: modelChipLabel(null, catalog?.liveModel, catalog?.liveProvider),
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
                     },

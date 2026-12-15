@@ -587,6 +587,72 @@ internal class HarwConnection(private val context: Context, private val localBac
         }.use(::readProfileDocument)
     }
 
+    // Called with storageLock held. The sealed recovery record authenticates
+    // the whole old profile, including absence of a Hub. Never discard it here.
+    private fun requireNoHubCheckpoint(ticket: Long) {
+        if (ticket != personalUiaRecovery.current() || personalUiaSelections.value.entries.isNotEmpty() ||
+            personalUiaReceipts.value.isNotEmpty() || store.hasPersonalUiaRecovery()
+        ) throw StatusHubCheckpointPresent()
+    }
+
+    suspend fun reviewStatusHub(source: WorkspaceState, document: () -> String): StatusHubLink {
+        check(!localBackend && state.value === source && source.canLinkStatusHub() && gate.generation == null)
+        val ticket = personalUiaRecovery.current()
+        val review = withContext(Dispatchers.IO) {
+            storageLock.withLock {
+                requireNoHubCheckpoint(ticket)
+                check(store.hasSavedIdentity() && !store.hasPendingReset() && store.readSessionProfiles() == source.profileCatalog)
+            }
+            StatusHubLink.review(source, ticket, document(), ::parseServerProfile)
+        }
+        check(review.current(state.value, personalUiaRecovery.current(), personalUiaReceipts.value.isNotEmpty()))
+        return review
+    }
+
+    fun confirmStatusHub(review: StatusHubLink) {
+        val failed = context.getString(R.string.harw_link_hub_invalid)
+        if (localBackend || gate.generation != null ||
+            !review.current(state.value, personalUiaRecovery.current(), personalUiaReceipts.value.isNotEmpty())
+        ) {
+            change { it.copy(setupError = failed) }
+            return
+        }
+        setup(context.getString(R.string.harw_link_hub_review)) {
+            try {
+                val native = loadCore(requireSavedIdentity = true)
+                val device = withContext(Dispatchers.IO) { native.enrollment() }
+                val before = review.source
+                val writing = state.value
+                check(before.deviceNodeId == null || before.deviceNodeId == device.nodeId)
+                check(review.distinctFrom(device.nodeId, device.publicKeyHex))
+                check(writing == before.copy(
+                    setupPending = true, setupError = null, setupNotice = null, deviceNodeId = device.nodeId,
+                ))
+                val saved = persistProfileCatalog(before.profileCatalog, review.next) {
+                    requireNoHubCheckpoint(review.recoveryTicket)
+                    if (state.value !== writing || !store.hasSavedIdentity()) throw StatusHubLinkChanged()
+                }
+                check(saved.catalog == review.next && saved.profile == review.profile)
+                // No session source change. Retain the active row, visit, drafts,
+                // attachment owners and existing transport policy.
+                change { current ->
+                    check(current.profileCatalog == before.profileCatalog && current.profile == before.profile)
+                    current.copy(
+                        profileCatalog = saved.catalog, profile = saved.profile, ownerStatusHubVerification = null,
+                        setupNotice = if (saved.error == null) context.getString(R.string.harw_route_status_hub_unverified) else null,
+                    )
+                }
+                check(saved.error == null)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: StatusHubCheckpointPresent) {
+                error(context.getString(R.string.harw_link_hub_checkpoint))
+            } catch (_: Exception) {
+                error(failed)
+            }
+        }
+    }
+
     private fun onionRolloverVisit(): OnionRolloverProfileVisit? {
         val selected = state.value
         val profile = selected.profile?.takeIf { it.onion != null } ?: return null
@@ -802,12 +868,17 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     private data class ProfileWrite(val catalog: SessionProfileCatalog, val profile: ServerProfile?, val error: Exception?)
 
-    private suspend fun persistProfileCatalog(expected: SessionProfileCatalog, next: SessionProfileCatalog): ProfileWrite {
+    private suspend fun persistProfileCatalog(
+        expected: SessionProfileCatalog,
+        next: SessionProfileCatalog,
+        beforeWrite: () -> Unit = {},
+    ): ProfileWrite {
         return try {
             withContext(Dispatchers.IO) {
                 storageLock.withLock {
                     check(!store.hasPendingReset()) { "Phone setup removal is pending." }
                     check(store.readSessionProfiles() == expected) { "The selected session profile changed. Review it again." }
+                    beforeWrite()
                     val failure = try {
                         if (expected != next) store.saveSessionProfiles(expected, next)
                         null
@@ -825,7 +896,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             }
         } catch (error: Exception) {
-            if (error is CancellationException) throw error
+            if (error is CancellationException || error is StatusHubCheckpointPresent || error is StatusHubLinkChanged) throw error
             change { it.copy(cleanupError = "Android could not verify the saved session source. Reload setup before connecting.") }
             throw error
         }.also { saved ->
@@ -1207,7 +1278,6 @@ internal class HarwConnection(private val context: Context, private val localBac
         opened: (String, String?) -> Unit,
         notice: (String) -> Unit,
         uiaId: String? = null,
-        onConfigurationFailed: ((String, String?) -> Unit)? = null,
     ) {
         val generation = gate.generation ?: return
         val native = core ?: return
@@ -1253,8 +1323,9 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
                 if (generation == gate.generation) {
                     change { it.copy(sessions = listOf(session) + it.sessions.filterNot { s -> s.sessionId == session.sessionId }) }
+                    // On failure keep the original unsent draft and its route. The new
+                    // session may still inherit a different model or project UIA.
                     if (configured) opened(session.sessionId, assigned)
-                    else onConfigurationFailed?.invoke(session.sessionId, assigned)
                     note?.let(notice)
                     refreshSessions()
                     refreshProjectsQuietly()
@@ -3254,8 +3325,9 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     suspend fun saveChatFile(slot: ChatFileSlot, generation: Long, row: ChatFileDownload, destination: java.io.File) {
         val native = core ?: error("Nicht verbunden.")
-        check(!slot.newChat && gate.generation == generation && ChatFileOwner.of(state.value) == slot.owner)
-        val pinned = native.chatFileScope(slot.owner.profile, slot.id)
+        val current = state.value
+        check(!slot.newChat && gate.generation == generation && ChatFileOwner.of(current) == slot.owner)
+        val pinned = native.chatFileScope(current.profile.takeUnless { localBackend }, slot.id)
         try {
             withContext(Dispatchers.IO) {
                 native.saveChatFile(pinned, row.itemId, row.index, row.file, destination.absolutePath)
@@ -3278,9 +3350,10 @@ internal class HarwConnection(private val context: Context, private val localBac
         }) { native ->
             val receipt = if (files.isNotEmpty()) {
                 val slot = requireNotNull(fileSlot)
+                val current = state.value
                 check(!slot.newChat && slot.id == sessionId && gate.generation == generation &&
-                    ChatFileOwner.of(state.value) == slot.owner && files.readyFor(generation) && attempt.rewindBefore == null)
-                val pinned = native.chatFileScope(slot.owner.profile, sessionId)
+                    ChatFileOwner.of(current) == slot.owner && files.readyFor(generation) && attempt.rewindBefore == null)
+                val pinned = native.chatFileScope(current.profile.takeUnless { localBackend }, sessionId)
                 val staged = mutableListOf<MobileStagedChatFile>()
                 try {
                     for (file in files) {

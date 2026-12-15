@@ -30,7 +30,10 @@ internal data class ChatFileOwner(
 ) {
     companion object {
         fun of(state: WorkspaceState) = ChatFileOwner(
-            state.local, state.profile.takeUnless { state.local }, state.deviceNodeId, state.profileVisit(),
+            // The optional status-only pin does not own chat drafts. Native
+            // file operations still receive the complete current profile.
+            state.local, state.profile.takeUnless { state.local }?.copy(ownerStatusHub = null),
+            state.deviceNodeId, state.profileVisit(),
         )
     }
 }
@@ -240,6 +243,7 @@ internal class ChatFileDrafts(private val scope: CoroutineScope) {
     }
 
     fun clear(slot: ChatFileSlot) = get(slot).forEach { remove(slot, it.id) }
+    fun hasNew(id: String) = rows.keys.any { it.newChat && it.id == id }
     fun clearNew(id: String) = rows.keys.filter { it.newChat && it.id == id }.forEach(::clear)
     fun clearCloud() = rows.keys.filterNot { it.owner.local }.forEach(::clear)
     fun clearAll() = rows.keys.toList().forEach(::clear)

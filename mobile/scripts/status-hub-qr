@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Render an operator-verified private Hub file as one offline QR.
+
+Usage: status-hub-qr private-hub.json new-private-code.svg
+Requires python3-segno. Keep both files private. Compare the selected Owner
+and Hub against independent records before confirming on the phone.
+"""
+import hashlib
+import io
+import json
+import os
+import re
+import stat
+import sys
+
+from public_profile import open_profile, unique_fields, valid_onion
+
+
+PREFIX = "HARW:STATUS-HUB:1:"
+ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+
+
+def hub_text(contents):
+    if len(contents) > 16 * 1024:
+        raise ValueError
+    doc = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(doc, dict) or doc.keys() != {
+        "version", "owner_node_id", "owner_key_sha256", "owner_onion", "owner_status_hub",
+    }:
+        raise ValueError
+    hub = doc["owner_status_hub"]
+    if not isinstance(hub, dict) or hub.keys() != {"node_id", "public_key_hex", "onion"}:
+        raise ValueError
+    if type(doc["version"]) is not int or doc["version"] != 1:
+        raise ValueError
+    owner, node = doc["owner_node_id"], hub["node_id"]
+    chat, address = doc["owner_onion"], hub["onion"]
+    digest, key = doc["owner_key_sha256"], hub["public_key_hex"]
+    if (
+        not all(isinstance(s, str) for s in (owner, node, chat, address, digest, key))
+        or not all(re.fullmatch(r"[A-Za-z0-9._-]{1,128}", s) for s in (owner, node))
+        or owner == node
+        or not valid_onion(chat) or not valid_onion(address)
+        or chat.partition(":")[0] == address.partition(":")[0]
+        or not re.fullmatch(r"[0-9a-f]{64}", digest) or not digest.strip("0")
+        or not re.fullmatch(r"[0-9a-f]{3904}", key) or not key.strip("0")
+        or hashlib.sha256(bytes.fromhex(key)).hexdigest() == digest
+    ):
+        raise ValueError
+
+    # Four u8 lengths, ASCII fields in the same order, 32 digest bytes and
+    # one 1952-byte public key. Base45 keeps the QR in alphanumeric mode.
+    fields = (owner, chat, node, address)
+    raw = bytes(map(len, fields)) + "".join(fields).encode("ascii") + bytes.fromhex(digest + key)
+    chars = [PREFIX]
+    for index in range(0, len(raw), 2):
+        group = raw[index:index + 2]
+        value = int.from_bytes(group, "big")
+        for _ in range(len(group) + 1):
+            value, digit = divmod(value, 45)
+            chars.append(ALPHABET[digit])
+    return "".join(chars)
+
+
+def render(source, destination):
+    import segno
+
+    with os.fdopen(open_profile(source), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077 or info.st_nlink != 1
+        ):
+            raise ValueError
+        text = hub_text(stream.read(16 * 1024 + 1))
+    try:
+        qr = segno.make_qr(text, error="M", mode="alphanumeric")
+    except segno.DataOverflowError:
+        qr = segno.make_qr(text, error="L", mode="alphanumeric")
+    svg = io.BytesIO()
+    qr.save(svg, kind="svg", scale=8, border=4, light="white")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(destination, flags, 0o600), "wb") as target:
+        target.write(svg.getvalue())
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        sys.exit("Usage: status-hub-qr private-hub.json new-private-code.svg")
+    try:
+        render(sys.argv[1], sys.argv[2])
+    except ImportError:
+        sys.exit("Install python3-segno to render a private Status Hub code offline.")
+    except Exception:
+        sys.exit("Cannot render Status Hub QR. Use a valid private Hub file and a new output file.")

@@ -80,6 +80,9 @@
     <string name="personal_uia_directory_server_failed">Impossible de charger la liste du serveur. Vérifiez la connexion et la prise en charge de la recherche d’UIA par la passerelle.</string>
     <string name="personal_uia_directory_available">Disponible</string>
     <string name="personal_uia_directory_loading">Chargement des UIA…</string>
+    <string name="personal_uia_draft_title">Utiliser le brouillon local avec cette UIA ?</string>
+    <string name="personal_uia_draft_detail">La sélection d’UIA du brouillon est différente. Vérifiez le texte, les pièces jointes et le modèle avant tout envoi avec cette UIA. Si vous annulez, le brouillon restera inchangé.</string>
+    <string name="personal_uia_draft_review">Vérifier le brouillon</string>
     <string name="personal_uia_directory_switch">Changer d’UIA</string>
     <string name="personal_uia_directory_saved">Gérer les sélections enregistrées</string>
     <string name="personal_uia_directory_work">État des tâches et références de travail</string>

@@ -236,6 +236,47 @@ class HomeNavigationTest {
     }
 
     @Test
+    fun pickerCannotMoveAnotherLocalDraftOrReuseAnOldConfirmation() {
+        val window = HarwWindowModel(SavedStateHandle())
+        assertTrue(window.openLocalUiaDraft("one"))
+        window.newChatEdit("For one only")
+        window.newChatModel("local-gguf/private")
+        window.closeNewChat()
+        val review = checkNotNull(window.localUiaDraftReview("two"))
+        assertFalse(window.openLocalUiaDraft("two"))
+        assertFalse(window.openLocalUiaDraft("three", review))
+        assertNull(window.newChat)
+        assertTrue(window.openLocalUiaDraft("one"))
+        assertEquals("For one only", window.newChat?.text)
+        assertEquals("local-gguf/private", window.newChat?.model)
+        window.newChatEdit("Revised")
+        window.closeNewChat()
+        assertFalse(window.openLocalUiaDraft("two", review))
+        val current = checkNotNull(window.localUiaDraftReview("two"))
+        assertTrue(window.openLocalUiaDraft("two", current))
+        assertEquals("Revised", window.newChat?.text)
+        assertEquals("two", window.newChat?.uiaId)
+        assertEquals("local-gguf/private", window.newChat?.model)
+        assertNull(window.sessionId)
+    }
+
+    @Test
+    fun parkedModelOrAttachmentWithoutTextAlsoRequiresReview() {
+        for (modelOnly in listOf(false, true)) {
+            val window = HarwWindowModel(SavedStateHandle())
+            window.openNewChat(local = true, projectKey = null)
+            if (modelOnly) window.newChatModel("provider/vendor/model")
+            else window.newChatAttach(DraftImage("img", PromptImage("image/jpeg", "YQ=="), 1))
+            val local = checkNotNull(window.newChat)
+            window.newChatBackend(local = false)
+            window.closeNewChat()
+            assertFalse(window.openLocalUiaDraft("another"))
+            window.openNewChat(local = true, projectKey = null)
+            assertEquals(local, window.newChat)
+        }
+    }
+
+    @Test
     fun switchingTheDraftToCloudDropsTheLocalDefinition() {
         val window = HarwWindowModel(SavedStateHandle())
         assertTrue(window.openLocalUiaDraft("local-definition"))

@@ -165,6 +165,20 @@ class SessionConversationTest {
     )
 
     @Test
+    fun newChatNeverInheritsTheLiveModelOfAnotherSession() {
+        val catalog = uniffi.harw_mobile_ffi.CloudCatalog(
+            emptyList(), emptyList(), emptyList(), "personal", "vendor/model", "",
+        )
+        val previous = ManageState(catalog = catalog, catalogSessionId = "other-chat")
+        assertNull(previous.modelCatalogFor(null))
+        assertNull(previous.modelCatalogFor("current-chat"))
+        assertEquals(catalog, previous.modelCatalogFor("other-chat"))
+        val defaults = previous.copy(catalogSessionId = null)
+        assertEquals(catalog, defaults.modelCatalogFor(null))
+        assertNull(defaults.modelCatalogFor("other-chat"))
+    }
+
+    @Test
     fun modelChipLabelPrefersLive() {
         assertEquals("l", modelChipLabel("s", "l"))
         assertEquals("s", modelChipLabel("s", null))
