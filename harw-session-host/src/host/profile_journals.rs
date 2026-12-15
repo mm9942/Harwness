@@ -204,3 +204,6 @@ fn single_file_if_present(path: &Path) -> Result<(), HostError> {
         Ok(_) => Err(HostError::Revoked),
     }
 }
+
+#[cfg(test)]
+mod tests;
