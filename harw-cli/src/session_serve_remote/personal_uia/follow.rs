@@ -69,6 +69,26 @@ pub(in crate::session_serve_remote) struct ProfileWatch {
     instances: Vec<MountedInstance>,
     catalog: Arc<PersonalUiaCatalog>,
     routes: Arc<FleetSubmissions>,
+    // The synchronous mount refresh runs before the listener is activated.
+    ingress: Option<WatchIngress>,
+}
+
+struct WatchIngress {
+    shutdown: watch::Receiver<bool>,
+    listener: AbortHandle,
+    stop: watch::Receiver<bool>,
+    #[cfg(test)]
+    pause: PublishPause,
+}
+
+impl WatchIngress {
+    fn stopped(&self) -> bool {
+        self.listener.is_finished()
+            || self.shutdown.has_changed().is_err()
+            || *self.shutdown.borrow()
+            || self.stop.has_changed().is_err()
+            || *self.stop.borrow()
+    }
 }
 
 impl ProfileWatch {
@@ -99,25 +119,37 @@ impl ProfileWatch {
             instances,
             catalog,
             routes,
+            ingress: None,
         };
         watch.refresh(host);
         Some(watch)
     }
 
     pub(in crate::session_serve_remote) fn start(
-        self,
+        mut self,
         host: Arc<SessionHost>,
-        mut stop: watch::Receiver<bool>,
+        mut shutdown: watch::Receiver<bool>,
         listener: AbortHandle,
-    ) -> Box<dyn std::any::Any + Send + Sync> {
+    ) -> RunningWatch {
+        let (stop, mut stopped) = watch::channel(false);
+        #[cfg(test)]
+        let pause = PublishPause::default();
+        self.ingress = Some(WatchIngress {
+            shutdown: shutdown.clone(),
+            listener,
+            stop: stopped.clone(),
+            #[cfg(test)]
+            pause: Arc::clone(&pause),
+        });
         let task = tokio::spawn(async move {
             let inputs = Arc::new(self);
             loop {
                 tokio::select! {
-                    _ = stop.changed() => break,
+                    _ = shutdown.changed() => break,
+                    _ = stopped.changed() => break,
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {},
                 }
-                if *stop.borrow() || listener.is_finished() || host.is_draining() {
+                if inputs.stopped() || host.is_draining() {
                     break;
                 }
                 let controller = Arc::clone(&inputs);
@@ -131,12 +163,21 @@ impl ProfileWatch {
                 }
             }
         });
-        Box::new(RunningWatch(task))
+        RunningWatch {
+            stop,
+            task,
+            #[cfg(test)]
+            pause,
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.ingress.as_ref().is_some_and(WatchIngress::stopped)
     }
 
     fn refresh(&self, host: &SessionHost) {
         for entry in &self.instances {
-            if host.is_draining() {
+            if self.stopped() || host.is_draining() {
                 return;
             }
             if self
@@ -146,7 +187,7 @@ impl ProfileWatch {
             {
                 continue;
             }
-            if self.refresh_one(host, entry).is_err() {
+            if self.refresh_one(host, entry).is_err() && !self.stopped() {
                 // A failed selection only closes the sender for this instance.
                 // History, receipts and the rest of the fleet remain available.
                 let _ = self.routes.replace(&entry.instance, None);
@@ -203,7 +244,18 @@ impl ProfileWatch {
             return Err(HostError::Revoked);
         }
 
+        #[cfg(test)]
+        if let Some(ingress) = &self.ingress {
+            let pause = ingress.pause.lock().map_err(|_| HostError::Revoked)?.take();
+            if let Some((entered, resume)) = pause {
+                let _ = entered.send(());
+                let _ = resume.blocking_recv();
+            }
+        }
         self.publish(host, mounted, &current, &next, &guard)?;
+        if self.stopped() {
+            return Err(HostError::Revoked);
+        }
         self.routes.replace(&mounted.instance, Some(submission))
     }
 
@@ -231,7 +283,7 @@ impl ProfileWatch {
         }
         registry.with_current_member(&member, &mut || {
             host.with_live_catalog_epoch(mounted.instance.coordinator.epoch, || {
-                if !guard.inputs.current(&self.home) {
+                if !guard.inputs.current(&self.home) || self.stopped() {
                     return Err(HostError::Revoked);
                 }
                 if current == next {
@@ -264,10 +316,74 @@ impl ProfileWatch {
     }
 }
 
-struct RunningWatch(JoinHandle<()>);
+pub(in crate::session_serve_remote) struct RunningWatch {
+    // Dropping the sole sender also invalidates a detached blocking refresh.
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+    #[cfg(test)]
+    pause: PublishPause,
+}
 
-impl Drop for RunningWatch {
-    fn drop(&mut self) {
-        self.0.abort();
+impl RunningWatch {
+    pub(in crate::session_serve_remote) async fn stop_and_join(self) {
+        self.stop.send_replace(true);
+        // Aborting this task would detach an already running spawn_blocking.
+        if let Err(error) = self.task.await {
+            tracing::warn!(%error, "Personal UIA profile watch failed");
+        }
     }
+
+    #[cfg(test)]
+    pub(in crate::session_serve_remote) fn pause_next_publish(
+        &self,
+    ) -> Result<PublishSignals, HostError> {
+        let (entered, waiting) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.pause.lock().map_err(|_| HostError::Revoked)? = Some((entered, resume));
+        Ok((waiting, release, self.stop.subscribe()))
+    }
+}
+
+#[cfg(test)]
+use tokio::sync::oneshot;
+
+#[cfg(test)]
+type PublishPause = Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
+#[cfg(test)]
+type PublishSignals = (
+    oneshot::Receiver<()>,
+    oneshot::Sender<()>,
+    watch::Receiver<bool>,
+);
+
+#[cfg(test)]
+#[tokio::test]
+async fn profile_watch_requires_live_listener_and_open_stop_channels() {
+    let (close, closed) = oneshot::channel();
+    let listener = tokio::spawn(async move {
+        let _ = closed.await;
+    });
+    let (shutdown, ingress_stop) = watch::channel(false);
+    let (stop, watch_stop) = watch::channel(false);
+    let mut ingress = WatchIngress {
+        shutdown: ingress_stop,
+        listener: listener.abort_handle(),
+        stop: watch_stop,
+        pause: PublishPause::default(),
+    };
+    assert!(!ingress.stopped());
+    drop(stop);
+    assert!(ingress.stopped());
+    let (_stop, watch_stop) = watch::channel(false);
+    ingress.stop = watch_stop;
+    assert!(!ingress.stopped());
+    drop(shutdown);
+    assert!(ingress.stopped());
+    let (_shutdown, ingress_stop) = watch::channel(false);
+    ingress.shutdown = ingress_stop;
+    assert!(!ingress.stopped());
+    let _ = close.send(());
+    assert!(listener.await.is_ok());
+    assert!(ingress.stopped());
 }

@@ -741,6 +741,8 @@ pub struct RemoteIngress {
     onion: Vec<harw_onion::OnionSupervisor>,
     #[cfg(all(target_os = "linux", feature = "onion"))]
     rollover: Option<crate::onion_rollover::RunningRollover>,
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    profile_watch: Option<personal_uia::RunningWatch>,
     #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
     fleet: Option<crate::fleet_cmd::MountedFleetWorker>,
     #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -865,7 +867,8 @@ impl RemoteIngress {
         }
     }
 
-    /// Stops accepting, closes live connections and waits for the listener.
+    /// Stops accepting, closes live connections and waits for the listener
+    /// and any in-flight profile reconciliation.
     pub async fn shutdown(self) {
         let Self {
             shutdown,
@@ -877,6 +880,8 @@ impl RemoteIngress {
             onion,
             #[cfg(all(target_os = "linux", feature = "onion"))]
             rollover,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            profile_watch,
             #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
             fleet,
             #[cfg(all(unix, feature = "direct-owner-placement"))]
@@ -884,6 +889,10 @@ impl RemoteIngress {
             ..
         } = self;
         let _ = shutdown.send(true);
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let Some(watch) = profile_watch {
+            watch.stop_and_join().await;
+        }
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         if let Some(worker) = fleet {
             worker.shutdown().await;
@@ -1520,9 +1529,9 @@ async fn start_remote_composed(
     });
     let mut guards: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
     #[cfg(all(target_os = "linux", feature = "onion"))]
-    if let Some(follow) = personal_uia_follow {
-        guards.push(follow.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle()));
-    }
+    let profile_watch = personal_uia_follow.map(|follow| {
+        follow.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle())
+    });
     #[cfg(all(unix, feature = "onion-agent-tools"))]
     if let Some(publication) = agent_publication {
         guards.push(Box::new(publication));
@@ -1545,6 +1554,8 @@ async fn start_remote_composed(
         onion: Vec::new(),
         #[cfg(all(target_os = "linux", feature = "onion"))]
         rollover: None,
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        profile_watch,
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
         fleet: None,
         #[cfg(all(unix, feature = "direct-owner-placement"))]

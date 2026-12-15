@@ -6,6 +6,7 @@ mod profile;
 mod submission;
 mod follow;
 
+pub(super) use follow::RunningWatch;
 pub(crate) use profile::{FLEET_FILE, StoreSlot, load_profile};
 
 use std::{

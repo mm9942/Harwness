@@ -224,8 +224,46 @@ async fn run(carrier: FixtureCarrier) -> TestResult {
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     }
     .await;
+    if result.is_ok() && matches!(carrier, FixtureCarrier::Loopback) {
+        let second = catalog.read(&first.instance)?.ok_or("missing route B")?;
+        return shutdown_during_refresh(ingress, &profile, &catalog, &second).await;
+    }
     ingress.shutdown().await;
     result
+}
+
+async fn shutdown_during_refresh(
+    ingress: RemoteIngress,
+    profile: &Path,
+    catalog: &PersonalUiaCatalog,
+    second: &PersonalUiaRecord,
+) -> TestResult {
+    let host = ingress.host.clone();
+    let (waiting, release, mut stop) = ingress
+        .profile_watch
+        .as_ref()
+        .ok_or("profile watch was not started")?
+        .pause_next_publish()?;
+    // Prepare a valid B -> A change and hold the blocking worker before it
+    // enters the publication locks. No timer is used to infer readiness.
+    pin(profile, MODEL)?;
+    waiting.await?;
+    let mut shutdown = Box::pin(ingress.shutdown());
+    tokio::select! {
+        biased;
+        () = &mut shutdown => return Err("shutdown left a profile refresh running".into()),
+        signalled = stop.changed() => signalled?,
+    }
+    assert!(*stop.borrow());
+    assert!(stop.has_changed().is_ok());
+    release
+        .send(())
+        .map_err(|_| "profile refresh was detached")?;
+    shutdown.await;
+    assert!(stop.has_changed().is_err());
+    assert!(!host.is_draining());
+    assert!(catalog.read(&second.instance)?.as_ref() == Some(second));
+    Ok(())
 }
 
 struct Binding<'a> {
