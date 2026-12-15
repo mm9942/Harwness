@@ -275,12 +275,7 @@ fn configure_profile(profile: &Path, endpoint: std::net::SocketAddr) -> TestResu
     Ok(())
 }
 
-pub(crate) fn admit(
-    jobs: &JobStore,
-    goal_store: &FileGoalStore,
-    workspace: &harw_authority::WorkspaceBinding,
-    owner: &harw_types::Principal,
-) -> TestResult<WorkId> {
+pub(crate) fn set_goal(goal_store: &FileGoalStore) -> TestResult {
     let now = Timestamp::now();
     goal_store.apply(
         GoalAction::Set {
@@ -309,6 +304,17 @@ pub(crate) fn admit(
         },
         "human:workdriver-fixture",
     )?;
+    Ok(())
+}
+
+fn admit(
+    jobs: &JobStore,
+    goal_store: &FileGoalStore,
+    workspace: &harw_authority::WorkspaceBinding,
+    owner: &harw_types::Principal,
+) -> TestResult<WorkId> {
+    set_goal(goal_store)?;
+    let now = Timestamp::now();
     let id = WorkId::from_str(format!(
         "work-driver-{}",
         ContentDigest::of(GOAL.as_bytes())

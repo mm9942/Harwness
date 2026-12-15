@@ -33,6 +33,8 @@ use crate::{
 
 mod origin;
 pub(crate) mod activity;
+#[cfg(test)]
+pub(crate) mod goal_fixture;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]

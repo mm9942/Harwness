@@ -52,12 +52,13 @@ pub(super) fn latest_user_contains(request: &Value, text: &str) -> bool {
 pub(super) fn install_definition(
     home: &Path,
     profile: &Path,
+    profile_name: &str,
     state: &Path,
     record: &mut PersonalUiaRecord,
 ) -> TestResult {
     // The real host resolves the profile from its dedicated fixture home.
-    fs::write(home.join("active_profile"), PROCESS_PROFILE)?;
-    if harw_home::active_profile_name(home) != PROCESS_PROFILE {
+    fs::write(home.join("active_profile"), profile_name)?;
+    if harw_home::active_profile_name(home) != profile_name {
         return Err("run the live fixture without an in-process profile override".into());
     }
     let source = profile.join("agents/fixture-uia");
@@ -278,9 +279,8 @@ impl LiveHost {
         }))
     }
 
-    // The listener has two Assistant slots per device. A Goal needs an
-    // independent reader and a chat on A, no activity visit. Only the Cycle
-    // has a second, read-only device and an exact activity selector.
+    // Keep both slots on A for the conversation and independent history.
+    // The same device opens the WorkDriver status visit after those close.
     pub(super) async fn prepare_goal(&self) -> TestResult<GoalVisits> {
         let cancel = ConnectCancellation::new();
         let (chat, history) = tokio::try_join!(
@@ -294,6 +294,32 @@ impl LiveHost {
             history,
             cancel,
         })
+    }
+
+    pub(super) async fn check_goal_completion(
+        &self,
+        selector: AssistantWorkDriverStatusRequest,
+        revision: u64,
+    ) -> TestResult {
+        let cancel = ConnectCancellation::new();
+        let activity = self
+            .connector
+            .connect_assistant_work_driver(&self.profile, &cancel)
+            .await?;
+        let completed = activity
+            .work_driver_status(selector.clone(), &cancel)
+            .await?;
+        assert!(completed.request == selector);
+        assert_eq!(completed.state, AssistantJobState::Completed);
+        assert_eq!(completed.attempt_epoch, 1);
+        assert_eq!(completed.job_revision, revision);
+        let mut changed = selector;
+        changed.admission = ContentDigest::of(b"different prepared Goal");
+        assert!(matches!(
+            activity.work_driver_status(changed, &cancel).await,
+            Err(PortError::NotFound)
+        ));
+        Ok(())
     }
 
     pub(super) async fn prepare_cycle(

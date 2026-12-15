@@ -24,7 +24,7 @@ use harw_job_runtime::{
 };
 use harw_ops::work_driver::latest_owned_activity_matching;
 use harw_plan::{FileGoalStore, GoalStore};
-use harw_protocol::uia::AssistantCapability;
+use harw_protocol::uia::{AssistantCapability, AssistantWorkDriverStatusRequest};
 use harw_runtime::EntryKind;
 use harw_session_host::{
     HostError, record::RecordStore as HostRecords, uia_grants::PersonalUiaGrantStore,
@@ -48,7 +48,7 @@ use super::{
     ticket_digest,
 };
 use crate::{
-    chat_work_driver::{ordinary_activity_matches, real_worker_tests as goal_worker},
+    chat_work_driver::real_worker_tests as goal_worker,
     cli::{Cli, Command as CliCommand, UiaAction},
     personal_uia_cycle::{
         instance,
@@ -59,6 +59,7 @@ use crate::{
         },
         run_json_with_launcher,
     },
+    personal_uia_capabilities::goal_fixture,
     personal_uia_grant::Target,
     personal_uia_provision::{STORE, open_private},
     session_serve::STATE_DIR_NAME,
@@ -109,6 +110,11 @@ fn real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_r
     let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
         .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
     run_fixture(Some(&PathBuf::from(binary).canonicalize()?), true)
+}
+
+#[test]
+fn personal_goal_admission_pins_the_reviewed_launch_before_any_worker() -> TestResult {
+    run_overlap_fixture(None, Some(LiveWork::Goal), WorkerEnding::Complete)
 }
 
 #[test]
@@ -260,8 +266,31 @@ fn run_overlap_fixture(
     let mut record = publish_catalog(&remote, &tenant, &public_key)?;
     let records = HostRecords::new(&host_root);
     if live.is_some() {
-        onion_overlap::install_definition(&home, &profile, &state, &mut record)?;
+        onion_overlap::install_definition(&home, &profile, &profile_name, &state, &mut record)?;
     }
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace)?;
+    let workspace = workspace.canonicalize()?;
+    let readme = workspace.join("README.md");
+    fs::write(&readme, README)?;
+    let mut permissions = fs::metadata(&readme)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&readme, permissions)?;
+    if goal_overlap {
+        fs::write(workspace.join("Cargo.toml"), "[workspace]\n")?;
+        fs::write(workspace.join("proof.txt"), "verified fixture artifact\n")?;
+    }
+    harw_home::trust::trust_project(&home, &workspace)?;
+    let goal = if goal_overlap {
+        let admitted = goal_fixture::admit(&authhub, &home, &workspace, &origin.device, &record)?;
+        // The offline test stops before starting Tor, granting observation or spawning a CLI.
+        if binary.is_none() {
+            return Ok(());
+        }
+        Some(admitted)
+    } else {
+        None
+    };
     let cutover_host = if cycle_cutover {
         Some(authhub.block_on(onion_overlap::FixtureHost::open(&home, &profile, &remote))?)
     } else {
@@ -317,27 +346,45 @@ fn run_overlap_fixture(
         )?;
     }
 
-    let workspace = root.path().join("workspace");
-    fs::create_dir(&workspace)?;
-    let workspace = workspace.canonicalize()?;
-    let readme = workspace.join("README.md");
-    fs::write(&readme, README)?;
-    let mut permissions = fs::metadata(&readme)?.permissions();
-    permissions.set_readonly(true);
-    fs::set_permissions(&readme, permissions)?;
-    harw_home::trust::trust_project(&home, &workspace)?;
     if let Some(model) = goal_model {
         let live = overlap.take().ok_or("missing Goal fixture host")?;
         let result = (|| {
+            let binary = binary.ok_or("missing detached Goal binary")?;
+            let admission = goal.ok_or("missing personal Goal admission")?;
+            let export = |device: &str| {
+                isolated_process(binary, &home)
+                    .current_dir(&workspace)
+                    .args([
+                        "--json",
+                        "uia",
+                        "work",
+                        "--device",
+                        device,
+                        "--instance",
+                        record.instance.instance_id.as_str(),
+                        "--export-activity",
+                        admission.work.as_str(),
+                    ])
+                    .output()
+            };
+            assert!(!export(OTHER_DEVICE)?.status.success());
+            let owner = export(ORIGIN)?;
+            assert!(owner.status.success());
+            let selector = AssistantWorkDriverStatusRequest::decode_document(&owner.stdout)?;
+            assert!(selector.instance == instance);
+            assert_eq!(selector.config_revision, record.config_revision);
+            assert_eq!(selector.work_id, admission.work);
             let visits = authhub.block_on(live.prepare_goal())?;
-            run_goal_overlap(
-                binary.ok_or("missing detached Goal binary")?,
+            let revision = run_goal_overlap(
+                binary,
                 &home,
                 &workspace,
                 &profile,
+                admission,
                 model,
                 || authhub.block_on(visits.complete_foreground(&instance, record.config_revision)),
-            )
+            )?;
+            authhub.block_on(live.check_goal_completion(selector, revision))
         })();
         authhub.block_on(live.shutdown());
         return result;
@@ -1059,25 +1106,22 @@ fn run_goal_overlap(
     home: &Path,
     workspace: &Path,
     profile: &Path,
+    admission: goal_fixture::Admission,
     model: goal_worker::ModelBarrier,
     foreground_turn: impl FnOnce() -> TestResult,
-) -> TestResult {
-    fs::write(workspace.join("Cargo.toml"), "[workspace]\n")?;
-    fs::write(workspace.join("proof.txt"), "verified fixture artifact\n")?;
-    let project = harw_home::project::discover_project(workspace, &[])?;
-    let goals = harw_home::project::ProjectHome::at(&project)
-        .goals_dir()
-        .join(crate::DEFAULT_GOAL_SPACE);
-    let goal_store = FileGoalStore::new(&goals)?;
+) -> TestResult<u64> {
+    let goal_fixture::Admission {
+        work,
+        goals,
+        filter,
+    } = admission;
     let jobs = JobStore::new(profile);
+    let initial = jobs.get(&work)?;
+    assert_eq!(initial.job.state, JobState::Ready);
     let sandbox = harw_runtime::root_sandbox(EntryKind::Tui, workspace)?;
     let owner = crate::runtime_entry::local_principal(IngressSurface::Tui);
-    let work = goal_worker::admit(&jobs, &goal_store, sandbox.workspace(), &owner)
-        .map_err(|error| error.to_string())?;
     let observe = |jobs: &JobStore| {
-        latest_owned_activity_matching(jobs, &owner, sandbox.workspace(), |id| {
-            ordinary_activity_matches(jobs, workspace, id)
-        })
+        latest_owned_activity_matching(jobs, &owner, sandbox.workspace(), |id| filter(jobs, id))
     };
     let mut command = isolated_process(binary, home);
     command
@@ -1115,6 +1159,9 @@ fn run_goal_overlap(
 
     let reopened = JobStore::new(profile);
     let finished = reopened.get(&work)?;
+    assert_eq!(finished.input, initial.input);
+    assert_eq!(finished.scope, initial.scope);
+    assert_eq!(reopened.list(&JobListQuery::default())?.jobs.len(), 1);
     assert_eq!(finished.lease_epoch, 1);
     assert!(matches!(
         finished.completion.ok_or("missing Goal outcome")?.outcome,
@@ -1124,7 +1171,7 @@ fn run_goal_overlap(
     assert_eq!(activity.work_id, work);
     assert_eq!(activity.state, JobState::Completed);
     assert_eq!(activity.verification, Some("verification passed"));
-    // Reopen after the detached worker's write. The original handle caches the admission snapshot.
+    // Reopen the Goal store to read evidence written by the detached worker.
     assert!(
         FileGoalStore::new(&goals)?
             .current()?
@@ -1133,7 +1180,7 @@ fn run_goal_overlap(
             .any(|evidence| evidence.locator == "proof.txt")
     );
     assert_eq!(model.first_requests.load(Ordering::SeqCst), 1);
-    Ok(())
+    Ok(finished.revision)
 }
 
 fn isolated_process(binary: &Path, home: &Path) -> Command {
