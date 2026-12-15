@@ -179,8 +179,9 @@ pub struct GatewayCoreFactory {
     /// Tier of the connection the sessions are hosted for; it cuts the
     /// session's sandbox rights (`permissions_for_tier`), never widens them.
     tier: PermissionTier,
-    /// Approval actor override (remote ingress: the one device allowed to
-    /// resolve approvals). `None` = the local owner's `uid:<euid>`.
+    /// Actor for new approval records. Without an override the creator's
+    /// authenticated actor takes precedence over the local owner fallback.
+    /// The host authorizes the responding connection separately.
     actor: Option<ApprovalActor>,
     /// Per-session working directory (shared-profile mode); `None` or a
     /// `None` answer falls back to `cwd`.

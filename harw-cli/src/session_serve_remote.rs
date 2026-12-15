@@ -1690,6 +1690,7 @@ fn mount_mobile_dod(config: &RemoteServeConfig, host: &SessionHost) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    mod approval_route;
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     mod four_reports;
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]

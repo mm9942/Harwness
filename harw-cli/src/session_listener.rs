@@ -337,7 +337,7 @@ pub struct ListenerPlan {
     pub node: NodeId,
     /// Sandbox tier of remote sessions.
     pub tier: PermissionTier,
-    /// The approving device, if any.
+    /// Device actor to bind to newly issued requests, if configured.
     pub approval_device: Option<DeviceId>,
     /// Device permitted to link the gateway provider account.
     pub provider_link_device: Option<DeviceId>,
@@ -347,6 +347,15 @@ pub struct ListenerPlan {
     pub onion_dir: Option<PathBuf>,
     /// Sharing of TUI sessions (default off).
     pub share: SharePlan,
+}
+
+impl ListenerPlan {
+    /// Apply the static listener policy once, before building the session factory.
+    pub(crate) fn apply_device_policy(&self, config: &mut RemoteServeConfig) {
+        config.tier = self.tier;
+        config.approval_device = self.approval_device.clone();
+        config.provider_link_device = self.provider_link_device.clone();
+    }
 }
 
 /// Validates `[session_listener]`.
@@ -566,9 +575,7 @@ pub async fn start_from_config(
     {
         config.operator_command_config = operator_command_config.map(PathBuf::from);
     }
-    config.tier = plan.tier;
-    config.approval_device = plan.approval_device;
-    config.provider_link_device = plan.provider_link_device;
+    plan.apply_device_policy(&mut config);
     #[cfg(all(target_os = "linux", feature = "onion"))]
     if plan.onion {
         // This is a separate operator choice. Approval or provider linking
