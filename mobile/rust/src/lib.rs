@@ -93,6 +93,7 @@ pub use core::cloud_assistant::{
 };
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
 pub use core::{MobileApprovalAuthorization, MobileCore};
+pub use core::uia_model::MobileUiaModelAccess;
 pub use core::personal_uia::{
     MobilePersonalUiaActivityKind, MobilePersonalUiaActivityReference, MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState, MobilePersonalUiaActivityStatus,
     MobilePersonalUiaWorkDriverObservation,

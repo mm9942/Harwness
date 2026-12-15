@@ -77,7 +77,8 @@ internal class StepUpAuthorization(private val activity: ComponentActivity) {
     fun cancel() {
         val request = pending ?: return
         pending = null
-        awaitingCredential = false
+        // Android 9/10 delivers the credential result asynchronously even after cancellation.
+        // Keep the launcher busy until that result drains, so it cannot approve a later review.
         request.cancellation.cancel()
     }
 
@@ -112,7 +113,7 @@ internal class StepUpAuthorization(private val activity: ComponentActivity) {
     private fun useDeviceCredential(request: Request, stepUp: ManageStepUp) {
         val lock = activity.getSystemService(KeyguardManager::class.java)
         val intent = lock?.takeIf { it.isDeviceSecure }
-            ?.createConfirmDeviceCredentialIntent(STEPUP_PROMPT_TITLE, stepUp.action)
+            ?.createConfirmDeviceCredentialIntent(STEPUP_PROMPT_TITLE, stepUp.uiaReviewText() ?: stepUp.action)
         if (intent == null) {
             finish(request, NO_SECURE_LOCK_TEXT)
         } else {
@@ -137,8 +138,11 @@ internal const val NO_SECURE_LOCK_TEXT =
 internal fun stepUpAuthError(code: Int, message: String): String =
     if (code == 5 || code == 10 || code == 13) STEPUP_CANCELED_TEXT else "Geräte-Authentifizierung: $message"
 
-/** The system prompt shows the full address when there is one, otherwise the target. */
-internal fun stepUpPromptDescription(stepUp: ManageStepUp): String = stepUp.address ?: stepUp.target
+private fun ManageStepUp.uiaReviewText(): String? = text.takeIf { action == "models.set" && target == "uia" }
+
+/** Include the exact old and new UIA models in the fresh device prompt. */
+internal fun stepUpPromptDescription(stepUp: ManageStepUp): String =
+    stepUp.uiaReviewText() ?: stepUp.address ?: stepUp.target
 
 /** Remaining validity in ms; may be negative. Pure so it can be tested without a clock. */
 internal fun stepUpRemainingMs(validForMs: Long, receivedAt: Long, now: Long): Long =
@@ -178,7 +182,7 @@ internal fun StepUpDialog(
         }
     }
     AlertDialog(
-        onDismissRequest = { onCancel(null) },
+        onDismissRequest = { if (!authorizing) onCancel(null) },
         properties = DialogProperties(dismissOnClickOutside = false),
         title = {
             Column {
@@ -221,7 +225,7 @@ internal fun StepUpDialog(
             TextButton(onClick = onConfirm, enabled = !authorizing && !expired) { Text("Bestätigen") }
         },
         dismissButton = {
-            TextButton(onClick = { onCancel(null) }) { Text("Abbrechen") }
+            TextButton(onClick = { onCancel(null) }, enabled = !authorizing) { Text("Abbrechen") }
         },
     )
 }

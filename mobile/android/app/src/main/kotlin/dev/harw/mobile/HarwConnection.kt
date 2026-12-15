@@ -57,6 +57,7 @@ import uniffi.harw_mobile_ffi.ManageRunResult
 import uniffi.harw_mobile_ffi.ManageStepUp
 import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.MobileCore
+import uniffi.harw_mobile_ffi.MobileUiaModelAccess
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.MobileHolder
 import uniffi.harw_mobile_ffi.MobileFleetHubWorker
@@ -118,6 +119,10 @@ internal data class ManageState(
     val catalog: CloudCatalog? = null,
     val catalogSessionId: String? = null,
     val catalogError: String? = null,
+    val catalogSource: CloudModelSource? = null,
+    val uiaModelAccess: MobileUiaModelAccess? = null,
+    val uiaModelReview: UiaModelReview? = null,
+    val modelError: String? = null,
     val known: List<ManageKnownProvider> = emptyList(),
     val knownError: String? = null,
     val config: List<ManageConfigEntry> = emptyList(),
@@ -129,9 +134,29 @@ internal data class ManageState(
     val stepUpError: String? = null,
 )
 
+internal class UiaModelReview(
+    val source: CloudModelSource,
+    val access: MobileUiaModelAccess,
+    val sessionId: String?,
+    val line: String,
+)
+
+internal fun ManageState.canConfirm(stepUp: ManageStepUp, now: Long): Boolean =
+    this.stepUp === stepUp && running == null &&
+        stepUpRemainingMs(stepUp.validForMs.toLong(), stepUpReceivedAt, now) > 0L
+
+internal const val UIA_MODEL_UNCONFIRMED =
+    "Die Bestätigung des UIA-Modellwechsels fehlt. Bitte nach dem Verbinden die Auswahl im Katalog prüfen."
+
+internal fun ManageState.disconnected(): ManageState {
+    val interrupted = uiaModelReview != null && running == STEPUP_CONFIRM_RUNNING
+    return ManageState(stepUpError = UIA_MODEL_UNCONFIRMED.takeIf { interrupted || stepUpError == it })
+}
+
 internal const val STEPUP_OPEN_TEXT = "Erst den offenen Step-up abschließen."
 internal const val STEPUP_EXPIRED_TEXT = "Bestätigung abgelaufen."
 internal const val STEPUP_CONFIRM_RUNNING = "stepup.confirm"
+private const val UIA_CANCEL_RUNNING = "uia.stepup.cancel"
 
 /** Wendet das Ergebnis einer Zeile an: Herausforderung oeffnet den Dialog, alles andere wird Karte. */
 internal fun applyManageResult(manage: ManageState, line: String, result: ManageRunResult, now: Long): ManageState {
@@ -1889,19 +1914,64 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
+    private var catalogRequest = 0L
+
     fun refreshCatalog(sessionId: String?) {
         val generation = gate.generation ?: return
         val native = core ?: return
+        val source = cloudModelSource(state.value)
+        val request = ++catalogRequest
+        fun current() = generation == gate.generation && core === native && request == catalogRequest &&
+            source == cloudModelSource(state.value)
         scope.launch {
             try {
-                val catalog = withContext(Dispatchers.IO) { native.catalog(sessionId) }
-                if (generation == gate.generation) changeManage {
-                    it.copy(catalog = catalog, catalogSessionId = sessionId, catalogError = null)
+                val (catalog, access) = withContext(Dispatchers.IO) {
+                    val access = source?.let { native.uiaModelAccess(it.profile) }
+                    native.catalog(sessionId) to access
+                }
+                if (current()) changeManage {
+                    it.copy(
+                        catalog = catalog, catalogSessionId = sessionId, catalogSource = source, catalogError = null,
+                        uiaModelAccess = access, modelError = null,
+                    )
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation) {
-                    changeManage { it.copy(catalogError = "Katalog laden: ${error.displayMessage()}") }
+                if (current()) changeManage {
+                    it.copy(catalogError = "Katalog laden: ${error.displayMessage()}", uiaModelAccess = null)
+                }
+            }
+        }
+    }
+
+    /** Stage only the exact UIA model from this cloud catalog. The device prompt confirms it separately. */
+    fun reviewUiaModel(source: CloudModelSource, catalog: CloudCatalog, provider: String, model: String) {
+        val native = core ?: return
+        val workspace = state.value
+        val manage = workspace.manage
+        if (!workspace.currentCloudCatalog(source, catalog) || gate.generation != source.generation ||
+            manage.running != null || manage.stepUp != null
+        ) return
+        val access = manage.uiaModelAccess ?: return
+        val line = uiaModelLine(catalog, provider, model) ?: return
+        if (uiaModelWriteBlock(manage.support, true) != null) return
+        val review = UiaModelReview(source, access, manage.catalogSessionId, line)
+        changeManage { it.copy(running = line, card = null, modelError = null) }
+        fun current() = core === native && gate.generation == source.generation &&
+            cloudModelSource(state.value) == source && state.value.manage.running == line
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { native.reviewUiaModel(access, provider, model, newMsgId()) }
+                if (!current()) return@launch
+                changeManage {
+                    applyManageResult(it, line, result, SystemClock.elapsedRealtime())
+                        .copy(uiaModelReview = review.takeIf { result.stepup != null })
+                }
+                if (result.reasonCode == "stale") refreshCatalog(review.sessionId)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                if (current()) changeManage {
+                    it.copy(running = null, modelError = "Prüfung der UIA-Auswahl fehlgeschlagen. ${error.displayMessage()}")
                 }
             }
         }
@@ -2011,29 +2081,51 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun confirmStepUp(stepUp: ManageStepUp) {
         val generation = gate.generation ?: return
         val native = core ?: return
-        if (state.value.manage.running == STEPUP_CONFIRM_RUNNING) return
+        val manage = state.value.manage
+        if (!manage.canConfirm(stepUp, SystemClock.elapsedRealtime())) return
+        val review = manage.uiaModelReview
+        if (review != null && review.source != cloudModelSource(state.value)) return
+        fun current() = generation == gate.generation && core === native && state.value.manage.stepUp === stepUp &&
+            (review == null || review.source == cloudModelSource(state.value))
         changeManage { it.copy(running = STEPUP_CONFIRM_RUNNING, stepUpError = null) }
         scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { native.stepupConfirm(stepUp) }
-                if (generation == gate.generation) {
-                    changeManage {
-                        it.copy(stepUp = null, running = null, stepUpError = null, card = ManageCard(stepUp.action, result))
-                    }
-                    val action = stepUp.action
-                    if (action.startsWith("models.") || action.startsWith("provider.")) refreshCatalog(null)
-                    if (action.startsWith("config.") || action.startsWith("mode.")) refreshConfig()
+                val result = withContext(Dispatchers.IO) {
+                    if (review != null) native.confirmUiaModel(review.access, stepUp)
+                    else native.stepupConfirm(stepUp)
                 }
+                if (!current()) return@launch
+                val saved = review != null && uiaModelSaved(result)
+                changeManage {
+                    val done = it.copy(
+                        stepUp = null, running = null, stepUpError = null, uiaModelReview = null,
+                        card = ManageCard(review?.line ?: stepUp.action, result),
+                    )
+                    if (saved) done.copy(catalog = null, uiaModelAccess = null) else done
+                }
+                val action = stepUp.action
+                if (review != null && (saved || result.reasonCode == "stale")) refreshCatalog(review.sessionId)
+                if (review == null && (action.startsWith("models.") || action.startsWith("provider."))) refreshCatalog(null)
+                if (action.startsWith("config.") || action.startsWith("mode.")) refreshConfig()
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation) {
-                    changeManage { it.copy(stepUp = null, running = null, stepUpError = error.displayMessage()) }
+                if (current()) changeManage {
+                    val message = when {
+                        review == null -> error.displayMessage()
+                        error is MobileException.Transport || error is MobileException.Disconnected ||
+                            error is MobileException.Ambiguous -> UIA_MODEL_UNCONFIRMED
+                        else -> "UIA-Modellwechsel nicht bestätigt. ${error.displayMessage()}"
+                    }
+                    it.copy(stepUp = null, running = null, uiaModelReview = null, stepUpError = message)
                 }
             }
         }
     }
 
     fun cancelStepUp(stepUp: ManageStepUp, reason: String? = null) {
+        val manage = state.value.manage
+        if (manage.stepUp !== stepUp || manage.running == STEPUP_CONFIRM_RUNNING) return
+        val review = manage.uiaModelReview
         val generation = gate.generation
         val native = core
         val shown = when (reason) {
@@ -2041,15 +2133,25 @@ internal class HarwConnection(private val context: Context, private val localBac
             "expired" -> STEPUP_EXPIRED_TEXT
             else -> reason
         }
-        changeManage { it.copy(stepUp = null, stepUpError = shown) }
+        changeManage {
+            val running = if (review != null && generation != null && native != null) UIA_CANCEL_RUNNING else it.running
+            it.copy(stepUp = null, uiaModelReview = null, stepUpError = shown, running = running)
+        }
         if (generation == null || native == null) return
         scope.launch {
             try {
-                withContext(Dispatchers.IO) { native.stepupCancel(stepUp.stepupId) }
+                withContext(Dispatchers.IO) {
+                    if (review != null) native.cancelUiaModel(review.access, stepUp)
+                    else native.stepupCancel(stepUp.stepupId)
+                }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (reason == null && generation == gate.generation) {
+                if (reason == null && generation == gate.generation && state.value.manage.stepUp == null) {
                     changeManage { it.copy(stepUpError = error.displayMessage()) }
+                }
+            } finally {
+                if (review != null && generation == gate.generation && state.value.manage.running == UIA_CANCEL_RUNNING) {
+                    changeManage { it.copy(running = null) }
                 }
             }
         }
@@ -2057,7 +2159,7 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     fun noteStepUpError(stepUp: ManageStepUp, text: String) {
         changeManage {
-            if (it.stepUp?.stepupId == stepUp.stepupId) it.copy(stepUpError = text) else it
+            if (it.stepUp === stepUp) it.copy(stepUpError = text) else it
         }
     }
 
@@ -4150,7 +4252,13 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun closeGate() {
         gate.close()
         accountJob?.cancel()
-        change { it.copy(generation = null, pendingActions = emptySet(), chatgpt = ChatgptAccountState()) }
+        // Capabilities, drafts and pending device approvals belong to the closed link.
+        change {
+            it.copy(
+                generation = null, pendingActions = emptySet(), chatgpt = ChatgptAccountState(),
+                manage = it.manage.disconnected(),
+            )
+        }
     }
 
     internal suspend fun fleetCore(): MobileCore {

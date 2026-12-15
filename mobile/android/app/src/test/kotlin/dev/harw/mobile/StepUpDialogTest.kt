@@ -75,6 +75,13 @@ class StepUpDialogTest {
     }
 
     @Test
+    fun modelPromptIncludesBothTargetsAndScope() {
+        val text = "models.set uia: old/m -> p/new\nFreigegebene UIAs folgen der Wahl ab der nächsten Nachricht. Für andere Sitzungen gilt sie ab dem nächsten Start."
+        val review = stepUpFixture(target = "uia").copy(action = "models.set", text = text)
+        assertEquals(text, stepUpPromptDescription(review))
+    }
+
+    @Test
     fun promptPrefersAddress() {
         val withAddress = stepUpFixture(target = "llm.example.test", address = "https://llm.example.test/v1")
         assertEquals("https://llm.example.test/v1", stepUpPromptDescription(withAddress))

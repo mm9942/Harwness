@@ -1066,6 +1066,9 @@ internal open class MainActivity : HarwLocaleActivity() {
         val manageState = if (manageRoute) cloudState else state
         // Step-up-Host: immer ueber allen Zweigen, auch im Hub. Nichts davon ueberlebt Prozesstod.
         manageState.manage.stepUp?.let { stepUp ->
+            DisposableEffect(manageConnection, stepUp) {
+                onDispose { stepUpAuthorization.cancel() }
+            }
             StepUpDialog(
                 stepUp = stepUp,
                 receivedAt = manageState.manage.stepUpReceivedAt,

@@ -359,7 +359,10 @@ internal fun CommandResultCard(
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(effectLabel(result.effect), style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (card.savedUiaModel) "UIA-Modell gespeichert" else effectLabel(result.effect),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
                     Text(card.line, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
                 }
                 TextButton(onClick = onClose) { Text("Schließen") }

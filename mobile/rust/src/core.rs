@@ -52,6 +52,7 @@ mod owner_status;
 pub(crate) mod personal_uia;
 pub(crate) mod cloud_assistant;
 pub(crate) mod auto_title;
+pub(crate) mod uia_model;
 pub(crate) mod local_assistant_sessions;
 pub(crate) mod dod_link;
 
@@ -2211,6 +2212,7 @@ async fn drive_connection(
         let mut options = ConnectOptions::new(&label);
         options.requested_caps = Some(ClientCaps::ALL);
         options.features = requested_features();
+        options = options.with_uia_models_stepup();
         options.features.push(features::CLOUD_ASSISTANT_V1.to_owned());
         options.features.push(features::CLOUD_ASSISTANT_RECALL_V1.to_owned());
         options.features.push(features::CLOUD_ASSISTANT_MODELS_V1.to_owned());
