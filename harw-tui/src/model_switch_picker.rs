@@ -90,6 +90,17 @@ pub(crate) enum PickerTarget {
     },
 }
 
+// The slash parser interprets both quote styles and backslash escapes.
+// Preserve the literal catalog ID even when removing quotes would produce
+// another valid model or provider.
+fn uia_switch_argument(id: &str) -> String {
+    if id.contains(['\'', '"', '\\']) {
+        format!("\"{}\"", id.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        id.to_owned()
+    }
+}
+
 impl PickerTarget {
     /// Slash-Zeile, die eine bestätigte Auswahl ausführt.
     ///
@@ -105,7 +116,11 @@ impl PickerTarget {
     pub(crate) fn command_line(&self, provider: &str, model: &str) -> String {
         match self {
             Self::Orchestrator => format!("/model switch {model}"),
-            Self::Uia => format!("/uia-model switch {model} {provider}"),
+            Self::Uia => format!(
+                "/uia-model switch {} {}",
+                uia_switch_argument(model),
+                uia_switch_argument(provider),
+            ),
             Self::UiaWorker { .. } => format!("/uia-worker-model switch {model}"),
             Self::Role { role } => format!("/models set {} {provider}/{model}", role.key()),
             Self::UiaWorkerRole { role } => format!("/models worker {role} {provider}/{model}"),
@@ -976,6 +991,24 @@ mod tests {
             PickerAction::Cancel
         );
         Ok(())
+    }
+
+    #[test]
+    fn uia_picker_keeps_the_literal_pair_through_command_parsing() {
+        for (provider, model) in [
+            ("provider-'a'", "vendor/m\"v2\""),
+            ("provider\\name", "vendor/m\\\"v2"),
+            ("openrouter", "vendor/model"),
+        ] {
+            let command = PickerTarget::Uia.command_line(provider, model);
+            assert_eq!(
+                crate::classify_input(&command),
+                Ok(crate::Invocation::Command {
+                    name: "uia-model".to_owned(),
+                    raw_args: vec!["switch".to_owned(), model.to_owned(), provider.to_owned()],
+                })
+            );
+        }
     }
 
     /// Die UIA-Auswahl behält sowohl die Modell-ID als auch den Provider.

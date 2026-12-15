@@ -388,12 +388,20 @@ fn resolve_role_target(
     role: ModelRole,
     target: &str,
 ) -> Result<(String, String), OpError> {
-    if role == ModelRole::Uia
-        && let Some((prefix, rest)) = target.split_once('/')
+    if role != ModelRole::Uia {
+        return resolve_target(config, target);
+    }
+    let invalid_pair = || {
+        OpError::InvalidArguments(
+            "Bitte einen aktiven Provider und das zugehörige UIA-Modell als 'provider/modell' angeben."
+                .to_owned(),
+        )
+    };
+    if let Some((prefix, rest)) = target.split_once('/')
         && let Some(provider) = config.providers.get(prefix.trim())
     {
         if !provider.enabled || rest.trim().is_empty() {
-            return Err(unavailable_uia());
+            return Err(invalid_pair());
         }
         let id = canonical_model_id(config, &provider.name, rest.trim())?;
         if config
@@ -407,11 +415,17 @@ fn resolve_role_target(
         // competing whole-string catalog match as a new, unlisted route.
         let resolved = resolve_target(config, target)?;
         if resolved.0 != provider.name || resolved.1 != id {
-            return Err(unavailable_uia());
+            return Err(invalid_pair());
         }
         return Ok(resolved);
     }
-    resolve_target(config, target)
+    // Resolving a bare catalog ID or alias can also yield a disabled or
+    // missing provider. Such a pin would silently fall back to the default.
+    let resolved = resolve_target(config, target)?;
+    if enabled_provider_name(config, &resolved.0).as_ref() != Some(&resolved.0) {
+        return Err(invalid_pair());
+    }
+    Ok(resolved)
 }
 
 /// Liefert den effektiven UIA-Provider: Live-/Config-UIA-Auswahl, sonst
@@ -2835,6 +2849,32 @@ mod tests {
                 2
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uia_rejects_unavailable_providers_even_for_bare_ids_and_aliases() -> TestResult {
+        let mut config = test_config();
+        config.models.insert(
+            "disabled-model".to_owned(),
+            model("disabled-model", "off", &["disabled-alias"]),
+        );
+        config.models.insert(
+            "vendor/orphan".to_owned(),
+            model("vendor/orphan", "missing", &["orphan-alias"]),
+        );
+        let fx = home_fixture(config)?;
+        for target in [
+            "off/disabled-model",
+            "disabled-model",
+            "disabled-alias",
+            "vendor/orphan",
+            "orphan-alias",
+        ] {
+            let args = ["set", "uia", target];
+            assert!(super::plan_models_change(&fx.ctx, &toks(&args)).is_err());
+            assert_refused_and_untouched(&fx, &args, &["aktiven Provider"]).await?;
+        }
         Ok(())
     }
 

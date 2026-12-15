@@ -581,7 +581,14 @@ fn handle_uia_model_switch(
     }
 
     let configured = configured_uia_model(&config, target, provider).ok_or_else(|| {
-        OpError::InvalidArguments("UIA-Modell fehlt oder die Auswahl ist mehrdeutig.".into())
+        let message = if provider.is_some() {
+            "Mit Provider ist die exakte Modell-ID dieses Providers erforderlich. \
+             Einen eindeutigen Alias kannst du ohne Provider angeben."
+        } else {
+            "UIA-Modell fehlt oder die Auswahl ist mehrdeutig. \
+             Gib das genaue Paar mit /uia-model switch <id> <provider> an."
+        };
+        OpError::InvalidArguments(message.to_owned())
     })?;
 
     // Delegate fully to the UIA provider switch core: validates the resolved
@@ -1637,7 +1644,7 @@ mod tests {
             .models
             .get_mut("model-a")
             .ok_or(TestError::Missing("model-a"))?
-            .aliases = vec!["shared".into()];
+            .aliases = vec!["shared".into(), "only-a".into()];
         config
             .models
             .get_mut("model-b")
@@ -1648,6 +1655,7 @@ mod tests {
         let before = ctrl.snapshot();
         for tokens in [
             &["switch", "shared"][..],
+            &["switch", "only-a", "provider-a"],
             &["switch", "model-a", "provider-b"],
             &["switch", "model-b", "provider-a"],
         ] {
@@ -1662,10 +1670,12 @@ mod tests {
                 SEEDED_PROFILE
             );
         }
-        // Both the picker and a typed exact model ID beat another model's alias.
+        // The picker and a typed ID beat another model's alias. A unique
+        // alias is still supported when no provider is supplied.
         for tokens in [
             &["switch", "model-a", "provider-a"][..],
             &["switch", "model-a"],
+            &["switch", "only-a"],
         ] {
             let args = ModelArgs::from_raw_args(&toks(tokens)).map_err(ctx("parse switch"))?;
             super::uia_model(&op, args)
