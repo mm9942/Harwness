@@ -158,19 +158,22 @@ The tool has no standalone CLI subcommand or slash command.
 The scope summary records what the operator reviewed. The plan's Ready
 nodes and inherited write permissions determine which files can change.
 
-Overrides can only **narrow**. Each must be at least 1 and not larger than
-the orchestrator's own value (a budget the definition leaves unbounded may
-be bounded); a larger value is rejected, never silently clamped. Roles and
-`verify` cannot be overridden at all. The job's budget mirrors the
-effective token and wall-clock budgets, so the job ledger enforces them
-too. Each WorkDriver job has a single attempt. The separate
+Overrides can only **narrow**. Each value must be at least 1 and at most
+the caller's effective limit. An omitted token budget inherits 2,000,000
+tokens. An omitted wall-clock budget inherits four hours (14,400 seconds).
+An explicit setting replaces its default even when higher. Enqueue rejects
+larger overrides. Roles and `verify` cannot be overridden.
+
+Each WorkDriver job has a single attempt. The separate
 `max_attempts_per_worker` limit applies to workers within the run.
 
 ### Reading a run
 
 Pass the returned `job_id` to `work_driver.status` in the same tenant and
 workspace. Its `lifecycle` object comes from the job record even before
-the first round. Status neither changes the job nor authorizes a retry.
+the first round. The status text shows the run's token and wall-clock
+limits, including inherited defaults. Reading status leaves the job
+unchanged and grants no permission to retry.
 
 - `lease_state` is `none`, `unexpired`, `expired` or `unknown` for an
   inconsistent claim. `lease_expires_at` is available for a matching
@@ -367,8 +370,9 @@ Every limit is absolute: reached means `GiveUp`.
 | parallelism | `max_parallel_workers` | further scopes wait for a free slot |
 | continuation chain | `max_attempts_per_worker` | the worker is respawned instead of continued |
 
-The token and wall-clock budgets are also written into the durable job's
-budget, so the job ledger enforces them independently of the driver.
+The job ledger also enforces token and wall-clock budgets supplied by the
+definition or an override. Omitted budgets stay unset in the stored input
+and job ledger. The driver applies its defaults when it runs the job.
 
 **Provider limits.** Workers share the service's provider instance and its
 rate limiter. The job worker respects the provider's limits instead of

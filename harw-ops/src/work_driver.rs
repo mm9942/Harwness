@@ -42,12 +42,11 @@
 //!
 //! # Narrowing only
 //! The job payload carries the caller's [`WorkDriverSpec`] narrowed by the
-//! optional [`WorkDriverOverrides`]. Every override must be `>= 1` and not
-//! larger than the caller's own value (a budget the caller leaves unbounded
-//! may be bounded). A larger value is [`OpError::InvalidArguments`], never a
-//! silent clamp. Roles and verification commands are not overridable at all
-//! (`deny_unknown_fields`). The job budget mirrors the narrowed token and
-//! wall-clock budgets, so the durable ledger enforces them too.
+//! optional [`WorkDriverOverrides`]. Every override must be `>= 1` and at
+//! most the caller's effective limit. Unset budgets inherit the driver's
+//! defaults. A larger value returns [`OpError::InvalidArguments`]. Roles and
+//! verification commands cannot be overridden (`deny_unknown_fields`). The
+//! durable job budget mirrors configured or overridden token and wall limits.
 //!
 //! # Job kind and payload
 //! The admitted job has `JobKind::Custom(`[`WORK_DRIVER_JOB_KIND`]`)` and
@@ -103,7 +102,9 @@ use harw_plan::goal::{GoalStatus, GoalStore};
 use harw_plan::store::PlanStore;
 use harw_plan::tenant_scope::{ScopedGoalStore, ScopedPlanStore};
 use harw_plan::{PathOrSymbol, Plan, PlanNode, PlanNodeKind, PlanNodeStatus, TaskId, VerificationStep};
-use harw_plan_bridge::{JudgeVerdict, OpContextPlanExt, VerificationState, WorkerState};
+use harw_plan_bridge::{
+    JudgeVerdict, OpContextPlanExt, VerificationState, WorkDriveLimits, WorkerState,
+};
 use harw_session_store::{CancelRequest, JobListQuery, JobStore, SessionStoreError};
 use harw_types::{ApprovalActor, ContentDigest, Principal, PrincipalKind, TenantId};
 use jiff::{SignedDuration, Timestamp};
@@ -429,8 +430,8 @@ impl harw_operations::OpArgsSchema for WorkDriverEnqueueArgs {
     fn json_schema() -> harw_tools::JsonSchema {
         use harw_operations::op_schema::{described_object_schema, integer_schema, string_schema};
         let overrides = described_object_schema(
-            "Optional limit overrides. Each value must be at least 1 and may only LOWER the \
-             caller's own [work_driver] limit; a larger value is rejected.",
+            "Each override must be at least 1 and at most the caller's [work_driver] limit. \
+             Unset budgets inherit the driver's defaults.",
             vec![
                 (
                     "max_iterations",
@@ -1358,6 +1359,9 @@ pub fn narrow_spec(
             stall
         }
     };
+    let (tokens, seconds) = effective_run_budgets(base);
+    check_budget("token_budget", tokens, overrides.token_budget)?;
+    check_budget("wall_budget_secs", seconds, overrides.wall_budget_secs)?;
     Ok(WorkDriverSpec {
         max_iterations,
         max_parallel_workers,
@@ -1366,12 +1370,8 @@ pub fn narrow_spec(
         worker_role: base.worker_role.clone(),
         judge_role: base.judge_role.clone(),
         verify: base.verify.clone(),
-        token_budget: narrow_budget("token_budget", base.token_budget, overrides.token_budget)?,
-        wall_budget_secs: narrow_budget(
-            "wall_budget_secs",
-            base.wall_budget_secs,
-            overrides.wall_budget_secs,
-        )?,
+        token_budget: overrides.token_budget.or(base.token_budget),
+        wall_budget_secs: overrides.wall_budget_secs.or(base.wall_budget_secs),
     })
 }
 
@@ -1386,18 +1386,23 @@ fn narrow_u32(field: &str, base: u32, requested: Option<u32>) -> Result<u32, OpE
     }
 }
 
-fn narrow_budget(
-    field: &str,
-    base: Option<u64>,
-    requested: Option<u64>,
-) -> Result<Option<u64>, OpError> {
-    match (base, requested) {
-        (base, None) => Ok(base),
-        (_, Some(0)) => Err(OpError::InvalidArguments(format!(
+// Use the worker's defaults for validation and display. Keep omitted budgets unset on disk.
+fn effective_run_budgets(spec: &WorkDriverSpec) -> (u64, u64) {
+    let defaults = WorkDriveLimits::default();
+    let seconds = u64::try_from(defaults.wall_budget.whole_seconds()).unwrap_or(0);
+    (
+        spec.token_budget.unwrap_or(defaults.token_budget),
+        spec.wall_budget_secs.unwrap_or(seconds),
+    )
+}
+
+fn check_budget(field: &str, limit: u64, requested: Option<u64>) -> Result<(), OpError> {
+    match requested {
+        Some(0) => Err(OpError::InvalidArguments(format!(
             "overrides.{field} must be at least 1"
         ))),
-        (Some(limit), Some(value)) if value > limit => Err(widening(field, value, limit)),
-        (_, Some(value)) => Ok(Some(value)),
+        Some(value) if value > limit => Err(widening(field, value, limit)),
+        _ => Ok(()),
     }
 }
 
@@ -2782,6 +2787,8 @@ fn render_status(
             "{target}, orchestrator `{role}`, limits: {} rounds, {} parallel, {} attempts/worker",
             spec.max_iterations, spec.max_parallel_workers, spec.max_attempts_per_worker,
         ));
+        let (tokens, seconds) = effective_run_budgets(spec);
+        lines.push(format!("run budgets: {tokens} tokens, {seconds} seconds"));
     }
     let cache_hit_ratio = state.and_then(|state| {
         state
@@ -4087,6 +4094,88 @@ judge_role = "critic"
         Ok(())
     }
 
+    #[tokio::test]
+    async fn unset_budgets_reject_wider_goal_and_plan_overrides_before_admission() -> TestResult {
+        let fx = fixture_with(Some(WorkDriverCaller::for_uia(None)), GoalStatus::Active)?;
+        for (field, value) in [
+            ("token_budget", 2_000_001),
+            ("wall_budget_secs", 14_401),
+            ("token_budget", 0),
+            ("wall_budget_secs", 0),
+        ] {
+            for mut args in [
+                serde_json::json!({ "goal_id": GOAL }),
+                serde_json::json!({
+                    "plan_target": { "plan_id": "p-review", "plan_revision": 7 },
+                    "frozen_scope": { "plan_revision": 7, "scope_summary": "Update docs/guide.md" }
+                }),
+            ] {
+                args["overrides"] = serde_json::json!({ (field): value });
+                let result = run_model(&WorkDriverEnqueueOperation, &fx.ctx, args).await;
+                assert!(
+                    matches!(&result, Err(OpError::InvalidArguments(msg)) if msg.contains(field)),
+                    "{field} = {value}: {result:?}"
+                );
+            }
+        }
+        let page = fx
+            .jobs
+            .list(&JobListQuery::default())
+            .map_err(ctx("list"))?;
+        assert!(page.jobs.is_empty());
+
+        let output = run_model(
+            &WorkDriverEnqueueOperation,
+            &fx.ctx,
+            serde_json::json!({
+                "goal_id": GOAL,
+                "overrides": { "token_budget": 2_000_000, "wall_budget_secs": 14_400 }
+            }),
+        )
+        .await
+        .map_err(ctx("admit at inherited limits"))?;
+        let work_id = job_id_of(&output)?;
+        let record = fx.jobs.get(&work_id).map_err(ctx("get job"))?;
+        assert_eq!(record.job.budget.max_tokens, Some(2_000_000));
+        assert_eq!(
+            record.job.budget.max_wall,
+            Some(SignedDuration::from_secs(14_400))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_budgets_above_defaults_remain_the_callers_limits() -> TestResult {
+        let base = WorkDriverSpec {
+            token_budget: Some(3_000_000),
+            wall_budget_secs: Some(21_600),
+            ..spec()
+        };
+        let unchanged = narrow_spec(&base, &WorkDriverOverrides::default()).map_err(ctx("id"))?;
+        assert_eq!(unchanged, base);
+
+        let mut overrides = WorkDriverOverrides {
+            token_budget: Some(2_500_000),
+            wall_budget_secs: Some(18_000),
+            ..WorkDriverOverrides::default()
+        };
+        let narrowed = narrow_spec(&base, &overrides).map_err(ctx("narrow configured limits"))?;
+        assert_eq!(narrowed.token_budget, overrides.token_budget);
+        assert_eq!(narrowed.wall_budget_secs, overrides.wall_budget_secs);
+        overrides.token_budget = Some(3_000_001);
+        assert!(matches!(
+            narrow_spec(&base, &overrides),
+            Err(OpError::InvalidArguments(_))
+        ));
+        overrides.token_budget = None;
+        overrides.wall_budget_secs = Some(21_601);
+        assert!(matches!(
+            narrow_spec(&base, &overrides),
+            Err(OpError::InvalidArguments(_))
+        ));
+        Ok(())
+    }
+
     #[test]
     fn narrowing_lowers_and_clamps_stall_but_never_widens() -> TestResult {
         let narrowed = narrow_spec(
@@ -4114,7 +4203,7 @@ judge_role = "critic"
                 ..WorkDriverOverrides::default()
             },
         )
-        .map_err(ctx("bound an unbounded budget"))?;
+        .map_err(ctx("narrow inherited wall budget"))?;
         assert_eq!(bounded.wall_budget_secs, Some(60));
         Ok(())
     }
@@ -4233,6 +4322,7 @@ judge_role = "critic"
         let ready = run_model(&WorkDriverStatusOperation, &fx.ctx, query.clone())
             .await
             .map_err(ctx("ready plan"))?;
+        assert!(ready.text.contains("1000000 tokens, 14400 seconds"));
         let data = ready.data.ok_or(TestError::Missing("status"))?;
         assert_eq!(data["input"]["target"]["plan_revision"], 7);
         assert_eq!(
@@ -5046,6 +5136,16 @@ judge_role = "critic"
         let input = WorkDriverJobInput::from_job(&record).map_err(ctx("decode input"))?;
         assert_eq!(input.orchestrator_role, UIA_WORK_DRIVER_ROLE);
         assert_eq!(input.spec, WorkDriverCaller::uia_default_spec());
+        assert_eq!(record.job.budget.max_tokens, None);
+        assert_eq!(record.job.budget.max_wall, None);
+        let status = run_model(
+            &WorkDriverStatusOperation,
+            &fx.ctx,
+            serde_json::json!({ "job_id": work_id.as_str() }),
+        )
+        .await
+        .map_err(ctx("status with inherited budgets"))?;
+        assert!(status.text.contains("2000000 tokens, 14400 seconds"));
 
         // Overrides narrow the UIA spec like any other caller's.
         let widened = run_model(
