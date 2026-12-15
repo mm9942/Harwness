@@ -49,6 +49,63 @@ pub(super) fn latest_user_contains(request: &Value, text: &str) -> bool {
         .is_some_and(|message| message["content"].to_string().contains(text))
 }
 
+// OpenAI Chat appends the guarded recall block as a separate user message
+// after the conversation. Neither an older question nor text in that block
+// identifies the current turn.
+fn check_result_turn(request: &Value, report: &str) -> Result<(), &'static str> {
+    let Some([.., question, recall]) = request["messages"].as_array().map(Vec::as_slice) else {
+        return Err("missing question and recall pair");
+    };
+    if question["role"] != "user" || question["content"] != RESULT_QUESTION {
+        return Err("wrong current result question");
+    }
+    let data = recall["content"].as_str().ok_or("missing recall text")?;
+    if recall["role"] != "user"
+        || !data.starts_with("=== BEGIN DATA BLOCK ===\n")
+        || !data.ends_with("=== END DATA BLOCK ===\n")
+    {
+        return Err("missing separate recall data block");
+    }
+    let guarded = format!(
+        "\n| {}\n",
+        report.trim_end_matches('\n').replace('\n', "\n| ")
+    );
+    if report.is_empty() || !data.contains(&guarded) {
+        return Err("recall block lacks the confirmed receipt");
+    }
+    Ok(())
+}
+
+#[test]
+fn result_turn_requires_the_current_question_and_its_separate_reviewed_data() {
+    let report = "Fixture receipt.\nAcceptance pending.\n";
+    let block = concat!(
+        "=== BEGIN DATA BLOCK ===\n",
+        "| Fixture receipt.\n| Acceptance pending.\n",
+        "=== END DATA BLOCK ===\n",
+    );
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let request = json!({"messages": [
+        user(MESSAGE), {"role": "assistant", "content": REPLY},
+        user(RESULT_QUESTION), user(block),
+    ]});
+    let preview = ForegroundBarrier::default();
+    assert!(preview.receive_result(request.clone()).is_err());
+    let confirmed = ForegroundBarrier::default();
+    assert!(confirmed.approved_report.set(report.to_owned()).is_ok());
+    assert!(confirmed.receive_result(request.clone()).is_ok());
+    assert!(confirmed.receive_result(request.clone()).is_err());
+    assert!(check_result_turn(&request, "Different receipt.\n").is_err());
+    for messages in [
+        json!([user(RESULT_QUESTION)]),
+        json!([user(RESULT_QUESTION), user(MESSAGE), user(block)]),
+        json!([user(RESULT_QUESTION), {"role": "system", "content": block}]),
+        json!([user(RESULT_QUESTION), user(report)]),
+    ] {
+        assert!(check_result_turn(&json!({"messages": messages}), report).is_err());
+    }
+}
+
 pub(super) fn install_definition(
     home: &Path,
     profile: &Path,
@@ -96,7 +153,22 @@ pub(super) struct ForegroundBarrier {
     pub(super) release: tokio::sync::Notify,
     pub(super) calls: AtomicUsize,
     pub(super) provider_requests: AtomicUsize,
-    pub(super) result_request: OnceLock<Value>,
+    pub(super) approved_report: OnceLock<String>,
+    pub(super) result_request: OnceLock<Result<Value, &'static str>>,
+}
+
+impl ForegroundBarrier {
+    pub(super) fn receive_result(&self, request: Value) -> Result<(), &'static str> {
+        let checked = self
+            .approved_report
+            .get()
+            .ok_or("result request before owner confirmation")
+            .and_then(|report| check_result_turn(&request, report));
+        self.result_request
+            .set(checked.map(|()| request))
+            .map_err(|_| "duplicate result request")?;
+        checked
+    }
 }
 
 pub(super) struct PendingForeground {
@@ -534,14 +606,18 @@ impl LiveHost {
             .history(fresh, revision, None, NonZeroU16::MIN, &cancel)
             .await?;
         assert!(page.can_submit);
+        let intent = author.prepare_submit(fresh, revision, RESULT_QUESTION)?;
+        let receipt = intent.receipt_handle();
         let AssistantSubmitOutcome::Completed {
             user_message,
             assistant_message,
-        } = author
-            .submit(fresh, revision, RESULT_QUESTION, &cancel)
-            .await?
+        } = author.submit_prepared(intent, &cancel).await?
         else {
-            return Err("approved result discussion did not complete".into());
+            return Err(format!(
+                "approved result discussion returned RefreshRequired (recoverable={})",
+                receipt.is_recoverable()
+            )
+            .into());
         };
         let limit = NonZeroU16::new(6).ok_or("history page size")?;
         let pair = NonZeroU16::new(2).ok_or("history pair size")?;

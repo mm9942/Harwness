@@ -717,14 +717,28 @@ fn run_overlap_fixture(
                 Ok(receipt)
             },
         )?;
-        authhub.block_on(live.complete(
+        foreground
+            .approved_report
+            .set(report)
+            .map_err(|_| "duplicate owner confirmation")?;
+        if let Err(error) = authhub.block_on(live.complete(
             &fresh,
             record.config_revision,
             &work,
             completed.revision,
             completed.lease_epoch,
             &ungranted,
-        ))?;
+        )) {
+            let count = foreground.provider_requests.load(Ordering::Acquire);
+            let stage = match foreground.result_request.get() {
+                None if count == before_review => "no result request reached the provider",
+                None => "provider received HTTP but did not reach the result check",
+                Some(Err(reason)) => *reason,
+                Some(Ok(_)) => "provider accepted the question and receipt",
+            };
+            let detail = format!("{error} (provider requests {before_review} -> {count}, {stage})");
+            return Err(detail.into());
+        }
         assert_eq!(
             foreground.provider_requests.load(Ordering::Acquire),
             before_review + 1
@@ -733,15 +747,10 @@ fn run_overlap_fixture(
         let reply_request = foreground
             .result_request
             .get()
-            .ok_or("missing result model request")?;
-        assert!(onion_overlap::latest_user_contains(
-            reply_request,
-            onion_overlap::RESULT_QUESTION,
-        ));
+            .ok_or("missing result model request")?
+            .as_ref()
+            .map_err(|reason| *reason)?;
         let messages = reply_request["messages"].to_string();
-        for line in report.lines() {
-            assert!(messages.contains(line));
-        }
         assert!(!messages.contains("fixture-file-excerpt-4711"));
         assert!(!messages.contains(workspace.to_str().ok_or("fixture workspace")?));
         assert_eq!(jobs.get(&work)?, completed);
@@ -996,14 +1005,14 @@ async fn script_reply(
             }
             return model_reply(onion_overlap::ORIGIN_REPLY.into());
         }
-        if script.request_count.load(Ordering::Acquire) == 3
-            && onion_overlap::latest_user_contains(&value, onion_overlap::RESULT_QUESTION)
-        {
-            script
-                .foreground
-                .result_request
-                .set(value)
-                .map_err(|_| "duplicate cycle result discussion")?;
+        if script.request_count.load(Ordering::Acquire) == 3 {
+            // After completion there is no fourth worker proposal. A malformed
+            // disclosure must fail here without advancing the worker counter.
+            if script.foreground.receive_result(value).is_err() {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Full::new(Bytes::new()))?);
+            }
             return model_reply(onion_overlap::RESULT_REPLY.into());
         }
     }
