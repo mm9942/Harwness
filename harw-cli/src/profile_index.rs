@@ -2,12 +2,12 @@
 //!
 //! # Description
 //! `FsProfileIndex` implementiert [`ProfileIndex`] über dem Transcript-Verzeichnis des
-//! Profils (`<profile>/sessions`). Je Session wird `meta::peek` gelesen (nie
-//! `discover_sessions`), die Herkunft (`ThreadOrigin`) stammt aus dem Thread des ERSTEN
-//! Datensatzes. Ergebnisse werden je Session zwischengespeichert; gültig bleibt ein Eintrag,
-//! solange (mtime, Länge) der `.jsonl` und die mtime der `.meta.json` gleich bleiben
-//! (ein `stat` je Datei und Abfrage). Die Herkunft wird nur neu gelesen, wenn die Datei
-//! kürzer wurde.
+//! Profils (`<profile>/sessions`). Für normale Seiten genügt zunächst die Zeit aus
+//! einem vollständig dekodierten Sidecar. Vor jeder sichtbaren Zeile prüft der Store
+//! die Herkunft und den Zweck am ersten Transcript-Datensatz. Fehlende Vorschauen
+//! und fehlerhafte Sidecars behandelt weiterhin `meta::peek`.
+//! Der Cache prüft bei jedem Scan beide Dateisignaturen, unter Unix auch Dateiidentität
+//! und Änderungsstatus. Ein noch unbestätigter Rang enthält keinen Anzeigetext.
 //!
 //! Sichtbar ist eine Session nur, wenn die `.jsonl` eine reguläre Datei ist (kein Symlink,
 //! kein `.corrupt-`), `meta::peek` gelingt, sie nicht leer ist und (falls gesetzt) nicht
@@ -17,7 +17,7 @@
 // Wird erst von der Verdrahtung (S4a) benutzt.
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -50,14 +50,41 @@ pub(crate) struct IndexOptions {
     pub new_project_root: Option<PathBuf>,
 }
 
-type FileSig = (SystemTime, u64);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileSig {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileSig {
+    fn of(md: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            len: md.len(),
+            #[cfg(unix)]
+            identity: (md.dev(), md.ino(), md.ctime(), md.ctime_nsec()),
+        }
+    }
+
+    fn updated_at(self, saved: &meta::SessionMeta) -> Timestamp {
+        let opened = saved.last_opened_at;
+        let modified = Timestamp::try_from(self.modified).unwrap_or(opened);
+        modified.max(opened).max(saved.last_activity_at.unwrap_or(opened))
+    }
+}
 
 /// Zwischengespeicherter Zustand einer Session.
 struct Entry {
     jsonl_sig: FileSig,
-    meta_mtime: Option<SystemTime>,
+    meta_sig: Option<FileSig>,
+    /// Only a sorting key. A deferred candidate cannot authorize a row or a project.
+    deferred_rank: Option<i64>,
     origin: ThreadOrigin,
-    /// `None`: `meta::peek` fehlgeschlagen.
+    /// `None`: noch nicht klassifiziert oder nicht lesbar.
     row: Option<ProfileRow>,
     project_root: Option<PathBuf>,
     /// Sichtbar für Listen (nicht leer, nicht vor `since`).
@@ -67,6 +94,27 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     entries: HashMap<SessionId, Arc<Entry>>,
+}
+
+#[derive(Default)]
+struct Scan {
+    entries: Vec<(SessionId, Arc<Entry>)>,
+    // Never cached. Keep at most one page plus the cursor witness per worker.
+    staged: BTreeMap<(i64, String), Box<meta::SessionMeta>>,
+}
+
+impl Scan {
+    fn stage(&mut self, rank: i64, id: &SessionId, saved: meta::SessionMeta) {
+        if self.staged.len() > MAX_LIMIT {
+            if self.staged.first_key_value().is_some_and(|((ms, key), _)| {
+                (*ms, key.as_str()) >= (rank, id.as_str())
+            }) {
+                return;
+            }
+            self.staged.pop_first();
+        }
+        self.staged.insert((rank, id.as_str().to_owned()), Box::new(saved));
+    }
 }
 
 pub(crate) struct FsProfileIndex {
@@ -117,102 +165,159 @@ impl FsProfileIndex {
 
     /// Alle Einträge (auch unsichtbare), Cache wird aufgefrischt und bereinigt.
     fn scan(&self) -> Result<Vec<(SessionId, Arc<Entry>)>, HostError> {
+        Ok(self.scan_candidates(false)?.entries)
+    }
+
+    fn scan_candidates(&self, defer: bool) -> Result<Scan, HostError> {
         let dir = match std::fs::read_dir(&self.sessions_root) {
             Ok(dir) => dir,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.lock().entries.clear();
-                return Ok(Vec::new());
+                return Ok(Scan::default());
             }
             Err(_) => return Err(HostError::Storage("sessions root unreadable".to_owned())),
         };
         let mut cache = self.lock();
-        let mut ids = Vec::new();
+        let mut ids = Vec::with_capacity(cache.entries.len());
         for item in dir.flatten() {
-            let name = item.file_name();
-            let Some(name) = name.to_str() else { continue };
+            let Ok(mut name) = item.file_name().into_string() else { continue };
             let Some(stem) = name.strip_suffix(JSONL_SUFFIX) else {
                 continue;
             };
             if stem.is_empty() || name.contains(".corrupt-") || !is_plain_component(stem) {
                 continue;
             }
-            ids.push(SessionId::from_str(stem));
+            name.truncate(stem.len());
+            ids.push(SessionId::from_str(name));
         }
         if cache.entries.is_empty() {
+            cache.entries.reserve(ids.len());
             if ids.len() >= PARALLEL_COLD_SCAN_MIN_SESSIONS
                 && std::thread::available_parallelism().is_ok_and(|count| count.get() > 1)
             {
-                return Ok(self.scan_cold_parallel(&mut cache, &ids));
+                return Ok(self.scan_cold_parallel(&mut cache, &ids, defer));
             }
-            return Ok(self.refresh_batch(&mut cache, &ids));
+            return Ok(self.refresh_batch(&mut cache, ids, defer));
         }
-        let out = self.refresh_batch(&mut cache, &ids);
-        let seen: HashSet<_> = out.iter().map(|(id, _)| id).collect();
+        let out = self.refresh_batch(&mut cache, ids, defer);
+        let seen: HashSet<_> = out.entries.iter().map(|(id, _)| id).collect();
         cache.entries.retain(|id, _| seen.contains(id));
         Ok(out)
     }
 
-    fn scan_cold_parallel(&self, cache: &mut Cache, ids: &[SessionId]) -> Vec<(SessionId, Arc<Entry>)> {
+    fn scan_cold_parallel(
+        &self,
+        cache: &mut Cache,
+        ids: &[SessionId],
+        defer: bool,
+    ) -> Scan {
         let (first, second) = ids.split_at(ids.len() / 2);
         // The worker has a disjoint cache while both halves read the same profile.
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new().spawn_scoped(scope, || {
-                let mut worker_cache = Cache::default();
-                let entries = self.refresh_batch(&mut worker_cache, second);
+                let mut worker_cache = Cache { entries: HashMap::with_capacity(second.len()) };
+                let entries = self.refresh_batch(&mut worker_cache, second.iter().cloned(), defer);
                 (worker_cache, entries)
             });
             let Ok(worker) = worker else {
-                return self.refresh_batch(cache, ids);
+                return self.refresh_batch(cache, ids.iter().cloned(), defer);
             };
-            let mut out = self.refresh_batch(cache, first);
-            let (worker_cache, entries) = worker
+            let mut out = self.refresh_batch(cache, first.iter().cloned(), defer);
+            let (worker_cache, mut entries) = worker
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             cache.entries.extend(worker_cache.entries);
-            out.extend(entries);
+            out.entries.extend(entries.entries);
+            out.staged.append(&mut entries.staged);
             out
         })
     }
 
-    fn refresh_batch(&self, cache: &mut Cache, ids: &[SessionId]) -> Vec<(SessionId, Arc<Entry>)> {
-        ids.iter()
-            .filter_map(|id| self.refresh(cache, id).map(|entry| (id.clone(), entry)))
-            .collect()
+    fn refresh_batch(
+        &self,
+        cache: &mut Cache,
+        ids: impl IntoIterator<Item = SessionId>,
+        defer: bool,
+    ) -> Scan {
+        let ids = ids.into_iter();
+        let mut out = Scan {
+            entries: Vec::with_capacity(ids.size_hint().0),
+            ..Scan::default()
+        };
+        // Directory enumeration has already validated each path component.
+        for id in ids {
+            if let Some(entry) = self.refresh(cache, &id, defer.then_some(&mut out)) {
+                out.entries.push((id, entry));
+            }
+        }
+        out
     }
 
-    /// Eintrag einer Session auffrischen (stat je Datei) oder aus dem Cache nehmen.
-    fn refresh(&self, cache: &mut Cache, id: &SessionId) -> Option<Arc<Entry>> {
-        if !is_plain_component(id.as_str()) {
-            return None;
-        }
+    fn signatures(&self, id: &SessionId) -> Option<(FileSig, Option<FileSig>)> {
         let jsonl = self
             .sessions_root
             .join(format!("{}{JSONL_SUFFIX}", id.as_str()));
-        let md = match std::fs::symlink_metadata(&jsonl) {
-            Ok(md) if md.file_type().is_file() => md,
-            _ => {
-                cache.entries.remove(id);
-                return None;
-            }
-        };
-        let jsonl_mtime = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let sig: FileSig = (jsonl_mtime, md.len());
-        let meta_mtime = std::fs::symlink_metadata(meta::meta_path(&self.sessions_root, id))
+        let md = std::fs::symlink_metadata(jsonl).ok()?;
+        if !md.file_type().is_file() {
+            return None;
+        }
+        let sig = FileSig::of(&md);
+        let meta_sig = std::fs::symlink_metadata(meta::meta_path(&self.sessions_root, id))
             .ok()
-            .and_then(|md| md.modified().ok());
+            .map(|md| FileSig::of(&md));
 
+        Some((sig, meta_sig))
+    }
+
+    /// The caller has checked that the ID is a single path component.
+    fn refresh(
+        &self,
+        cache: &mut Cache,
+        id: &SessionId,
+        scan: Option<&mut Scan>,
+    ) -> Option<Arc<Entry>> {
+        let Some((sig, meta_sig)) = self.signatures(id) else {
+            cache.entries.remove(id);
+            return None;
+        };
         let previous = cache.entries.get(id);
         if let Some(prev) = previous
             && prev.jsonl_sig == sig
-            && prev.meta_mtime == meta_mtime
+            && prev.meta_sig == meta_sig
+            && (scan.is_some() || prev.deferred_rank.is_none())
         {
             return Some(Arc::clone(prev));
         }
 
         let origin = previous
-            .filter(|prev| sig.1 >= prev.jsonl_sig.1)
+            .filter(|prev| prev.deferred_rank.is_none() && sig == prev.jsonl_sig)
             .map(|prev| prev.origin);
-        let entry = Arc::new(self.build_entry(id, sig, meta_mtime, origin));
+        // peek preserves both timestamps on a valid sidecar, even when it
+        // repairs a missing first message in memory. An invalid sidecar can
+        // instead derive a completely different timestamp from the transcript.
+        let entry = if let Some(scan) = scan
+            && origin.is_none()
+            && let Some(sidecar) = meta_sig
+            && let Ok(Some(saved)) = meta::load_for_catalog(&self.sessions_root, id)
+        {
+            let rank = sig.updated_at(&saved).as_millisecond();
+            // The complete-preview branch of meta::peek returns this exact
+            // value. Larger sidecars and missing previews still use peek.
+            if sidecar.len <= 8192 && saved.first_user_message.is_some() {
+                scan.stage(rank, id, saved);
+            }
+            Arc::new(Entry {
+                jsonl_sig: sig,
+                meta_sig,
+                deferred_rank: Some(rank),
+                origin: ThreadOrigin::Other,
+                row: None,
+                project_root: None,
+                visible: false,
+            })
+        } else {
+            Arc::new(self.build_entry(id, sig, meta_sig, origin, None))
+        };
         cache.entries.insert(id.clone(), Arc::clone(&entry));
         Some(entry)
     }
@@ -221,15 +326,17 @@ impl FsProfileIndex {
         &self,
         id: &SessionId,
         sig: FileSig,
-        meta_mtime: Option<SystemTime>,
+        meta_sig: Option<FileSig>,
         known_origin: Option<ThreadOrigin>,
+        staged: Option<Box<meta::SessionMeta>>,
     ) -> Entry {
         let Ok(opening) = TranscriptStore::new(&self.sessions_root)
             .catalog_session_opening(id, known_origin.is_none())
         else {
             return Entry {
                 jsonl_sig: sig,
-                meta_mtime,
+                meta_sig,
+                deferred_rank: None,
                 origin: known_origin.unwrap_or(ThreadOrigin::Other),
                 row: None,
                 project_root: None,
@@ -242,41 +349,42 @@ impl FsProfileIndex {
                 .as_deref()
                 .map_or(ThreadOrigin::Other, ThreadOrigin::from_thread)
         });
-        // System metadata is constructed without consulting or deriving any
-        // first-message preview. Other internal purposes stay fully hidden.
+        // System rows use the transcript clock and only the archival flag
+        // from the sidecar. Never derive or expose a preview for these rows.
         if let Some(purpose) = opening.purpose {
-            let archived = meta::load(&self.sessions_root, id)
-                .ok()
-                .flatten()
+            let archived = staged
+                .map(|saved| *saved)
+                .or_else(|| meta::load_for_catalog(&self.sessions_root, id).ok().flatten())
                 .is_some_and(|saved| saved.archived);
-            let updated_at = Timestamp::try_from(sig.0).unwrap_or(Timestamp::UNIX_EPOCH);
+            let updated_at = Timestamp::try_from(sig.modified).unwrap_or(Timestamp::UNIX_EPOCH);
             let row = ProfileRow::system_metadata(id.clone(), updated_at, archived, purpose);
             let visible = row.is_some()
                 && self.options.since.is_none_or(|since| updated_at >= since);
             return Entry {
                 jsonl_sig: sig,
-                meta_mtime,
+                meta_sig,
+                deferred_rank: None,
                 origin,
                 row,
                 project_root: None,
                 visible,
             };
         }
-        let Ok(session_meta) = meta::peek(&self.sessions_root, id) else {
+        let Ok(session_meta) = staged.map_or_else(
+            || meta::peek(&self.sessions_root, id),
+            |saved| Ok(*saved),
+        ) else {
             return Entry {
                 jsonl_sig: sig,
-                meta_mtime,
+                meta_sig,
+                deferred_rank: None,
                 origin,
                 row: None,
                 project_root: None,
                 visible: false,
             };
         };
-        let mut updated_at = Timestamp::try_from(sig.0).unwrap_or(session_meta.last_opened_at);
-        updated_at = updated_at.max(session_meta.last_opened_at);
-        if let Some(activity) = session_meta.last_activity_at {
-            updated_at = updated_at.max(activity);
-        }
+        let updated_at = sig.updated_at(&session_meta);
         let title = session_meta.display_title();
         let project_key = session_meta.project_key.filter(|key| !key.is_empty());
         let project_label = project_key
@@ -301,12 +409,93 @@ impl FsProfileIndex {
         };
         Entry {
             jsonl_sig: sig,
-            meta_mtime,
+            meta_sig,
+            deferred_rank: None,
             origin,
             row: Some(row),
             project_root: session_meta.project_root,
             visible,
         }
+    }
+
+    /// Ordinary rows have an exact rank even before opening their transcript.
+    /// System rows have different clocks and require the complete classification.
+    fn list_rows(
+        &self,
+        selection: ProfileSessionSelection,
+        wanted: usize,
+        accepts: impl Fn(&ProfileRow) -> bool,
+    ) -> Result<Vec<ProfileRow>, HostError> {
+        let complete = || {
+            let entries = self.scan()?;
+            let mut rows = Self::visible_rows(&entries, true, selection);
+            rows.retain(|row| accepts(row));
+            Ok(newest_rows(rows, wanted))
+        };
+        if selection != ProfileSessionSelection::Ordinary {
+            return complete();
+        }
+        let Scan { entries, mut staged } = self.scan_candidates(true)?;
+        let mut candidates = Vec::with_capacity(entries.len());
+        for (index, (id, entry)) in entries.iter().enumerate() {
+            let rank = entry.deferred_rank.or_else(|| {
+                entry.row.as_ref().filter(|_| entry.visible).map(|row| row.updated_at.as_millisecond())
+            });
+            if let Some(rank) = rank {
+                candidates.push((rank, id.as_str(), index));
+            }
+        }
+        // Heapify once. Tied timestamps use the exact same descending ID as
+        // newest_rows and the cursor. Only accepted ordinary rows spend a slot.
+        let mut ranked = BinaryHeap::from(candidates);
+        let mut rows = Vec::with_capacity(wanted.min(entries.len()));
+        let mut cache = self.lock();
+        while rows.len() < wanted && let Some((rank, _, index)) = ranked.pop() {
+            let (id, cached) = &entries[index];
+            // Another scan can refresh a classified row too while the heap is built.
+            if !cache.entries.get(id).is_some_and(|live| Arc::ptr_eq(live, cached)) {
+                drop(cache);
+                return complete();
+            }
+            let checked;
+            let entry = if cached.deferred_rank.is_some() {
+                let saved = staged.remove(&(rank, id.as_str().to_owned()));
+                checked = Arc::new(self.build_entry(id, cached.jsonl_sig, cached.meta_sig, None, saved));
+                if self.signatures(id) != Some((cached.jsonl_sig, cached.meta_sig)) {
+                    // A concurrent writer invalidated ordering. Rebuild once
+                    // through the normal complete path without retrying a scan loop.
+                    drop(cache);
+                    return complete();
+                }
+                cache.entries.insert(id.clone(), Arc::clone(&checked));
+                &checked
+            } else {
+                cached
+            };
+            let Some(row) = entry.row.as_ref().filter(|row| entry.visible && selection.allows(row)) else {
+                continue;
+            };
+            if row.updated_at.as_millisecond() != rank {
+                drop(cache);
+                return complete();
+            }
+            if accepts(row) {
+                rows.push(row.clone());
+            }
+        }
+        // A writer can replace a previously accepted transcript while later
+        // candidates are being classified. Recheck only the page and its
+        // cursor witness, including hits from a warm cache.
+        if rows.iter().any(|row| {
+            let id = &row.session_id;
+            !cache.entries.get(id).is_some_and(|entry| {
+                self.signatures(id) == Some((entry.jsonl_sig, entry.meta_sig))
+            })
+        }) {
+            drop(cache);
+            return complete();
+        }
+        Ok(rows)
     }
 
     /// Sichtbare Zeilen (optional ohne Archivierte), unsortiert.
@@ -499,38 +688,33 @@ impl ProfileIndex for FsProfileIndex {
 
     fn page(&self, params: &PageParams) -> Result<ProfilePage, HostError> {
         let selection = ProfileSessionSelection::from_page(params)?;
-        let entries = self.scan()?;
-        let mut rows = Self::visible_rows(&entries, params.include_archived, selection);
-        if let Some(wanted) = params.project_key.as_deref() {
-            if wanted.is_empty() {
-                rows.retain(|row| row.project_key.is_none());
-            } else {
-                rows.retain(|row| row.project_key.as_deref() == Some(wanted));
-            }
-        }
-        let query = params.query.as_deref().map(str::trim).unwrap_or_default();
-        if !query.is_empty() {
-            let needle = query.to_lowercase();
-            rows.retain(|row| {
-                row.title.to_lowercase().contains(&needle)
-                    || row
-                        .first_message
-                        .as_deref()
-                        .is_some_and(|text| text.to_lowercase().contains(&needle))
-            });
-        }
-        if let Some(cursor) = params.cursor.as_deref() {
-            let (at, key) = decode_cursor(cursor)
-                .ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))?;
-            let cur_ms = at.as_millisecond();
-            rows.retain(|row| {
-                let ms = row.updated_at.as_millisecond();
-                ms < cur_ms || (ms == cur_ms && row.session_id.as_str() < key.as_str())
-            });
-        }
+        let cursor = params.cursor.as_deref().map(|cursor| {
+            decode_cursor(cursor).ok_or_else(|| HostError::Protocol("invalid cursor".to_owned()))
+        }).transpose()?;
+        let needle = params.query.as_deref().unwrap_or_default().trim().to_lowercase();
         let limit = clamp_limit(params.limit);
+        // Verify one extra visible row before issuing a continuation cursor.
+        let mut rows = self.list_rows(selection, limit + 1, |row| {
+            if row.archived && !params.include_archived {
+                return false;
+            }
+            if let Some(wanted) = params.project_key.as_deref()
+                && row.project_key.as_deref().unwrap_or_default() != wanted
+            {
+                return false;
+            }
+            if let Some((at, key)) = &cursor {
+                let ms = row.updated_at.as_millisecond();
+                let cur_ms = at.as_millisecond();
+                if ms > cur_ms || (ms == cur_ms && row.session_id.as_str() >= key.as_str()) {
+                    return false;
+                }
+            }
+            needle.is_empty() || row.title.to_lowercase().contains(&needle)
+                || row.first_message.as_deref().is_some_and(|text| text.to_lowercase().contains(&needle))
+        })?;
         let has_more = rows.len() > limit;
-        let rows = newest_rows(rows, limit);
+        rows.truncate(limit);
         let next_cursor = if has_more {
             rows.last()
                 .map(|last| encode_cursor(last.updated_at, last.session_id.as_str()))
@@ -541,18 +725,19 @@ impl ProfileIndex for FsProfileIndex {
     }
 
     fn row(&self, id: &SessionId) -> Result<Option<ProfileRow>, HostError> {
+        if !is_plain_component(id.as_str()) {
+            return Ok(None);
+        }
         let mut cache = self.lock();
         Ok(self
-            .refresh(&mut cache, id)
+            .refresh(&mut cache, id, None)
             .filter(|entry| entry.visible)
             .and_then(|entry| entry.row.clone())
             .filter(|row| !row.is_system()))
     }
 
     fn newest(&self, limit: usize) -> Result<Vec<ProfileRow>, HostError> {
-        let entries = self.scan()?;
-        let rows = Self::visible_rows(&entries, false, ProfileSessionSelection::Ordinary);
-        Ok(newest_rows(rows, limit))
+        self.list_rows(ProfileSessionSelection::Ordinary, limit, |row| !row.archived)
     }
 
     fn resolve_project(&self, project_key: &str) -> Result<Option<ResolvedProject>, HostError> {
@@ -620,7 +805,7 @@ impl ProfileIndex for FsProfileIndex {
         if !is_plain_component(id.as_str()) {
             return Ok(None);
         }
-        let Ok(Some(session_meta)) = meta::load(&self.sessions_root, id) else {
+        let Ok(Some(session_meta)) = meta::load_for_catalog(&self.sessions_root, id) else {
             return Ok(None);
         };
         let Some(dir) = session_meta
@@ -1004,6 +1189,234 @@ mod tests {
         let warm = started.elapsed();
         assert_eq!(rows.len(), 200);
         assert!(warm < Duration::from_millis(50), "warm {warm:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_candidates_do_not_count_as_visible_or_supply_unverified_previews() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let store = TranscriptStore::new(root);
+        let hidden = SessionId::from_str("z-hidden");
+        store.ensure_session_purpose(&hidden, &ThreadRef::from_str("typed"), SessionPurpose::Internal)?;
+        write_meta(root, hidden.as_str(), &visible_spec())?;
+        write_session(root, "y-archived", &Spec { archived: true, ..visible_spec() })?;
+        write_session(root, "x-empty", &Spec::default())?;
+        for id in ["a-active", "b-deferred", "c-next", "d-first"] {
+            write_session(root, id, &visible_spec())?;
+        }
+        let active = SessionId::from_str("a-active");
+        let mut saved = meta::load(root, &active)?.ok_or("missing fixture")?;
+        saved.last_activity_at = Some("2035-01-01T00:00:00Z".parse()?);
+        meta::save(root, &saved)?;
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for item in std::fs::read_dir(root)? {
+            let path = item?.path();
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                std::fs::OpenOptions::new().write(true).open(path)?.set_modified(stamp)?;
+            }
+        }
+        let index = open(root);
+        let page = index.page(&PageParams { limit: Some(1), ..PageParams::default() })?;
+        assert_eq!(page.rows[0].session_id, active);
+        assert!(page.next_cursor.is_some());
+        let later = SessionId::from_str("b-deferred");
+        {
+            let cache = index.lock();
+            let entry = cache.entries.get(&later).ok_or("candidate missing")?;
+            assert!(entry.deferred_rank.is_some() && entry.row.is_none() && !entry.visible);
+            assert!(cache.entries.get(&hidden).is_some_and(|entry| entry.row.is_none()));
+        }
+        let row = index.row(&later)?.ok_or("row lookup did not classify candidate")?;
+        assert_eq!(row.origin, ThreadOrigin::Cli);
+        let next = index.page(&PageParams {
+            cursor: page.next_cursor, limit: Some(3), ..PageParams::default()
+        })?;
+        let ids: Vec<_> = next.rows.iter().map(|row| row.session_id.as_str()).collect();
+        assert_eq!(ids, ["d-first", "c-next", "b-deferred"]);
+        assert!(next.next_cursor.is_none());
+        assert_eq!(index.projects(&ProjectsParams::default())?.projects[0].session_count, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_sidecar_cannot_supply_a_rank_or_a_preview() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        write_session(root, "older", &visible_spec())?;
+        write_session(root, "derived", &visible_spec())?;
+        let id = SessionId::from_str("derived");
+        let sidecar = meta::meta_path(root, &id);
+        let mut invalid: serde_json::Value = serde_json::from_slice(&std::fs::read(&sidecar)?)?;
+        // A timestamps-only decoder would incorrectly place this row last.
+        invalid["turns"] = serde_json::json!(-1);
+        std::fs::write(&sidecar, serde_json::to_vec(&invalid)?)?;
+        for (name, seconds) in [("older", 1_700_000_000), ("derived", 1_600_000_000)] {
+            std::fs::OpenOptions::new().write(true).open(root.join(format!("{name}.jsonl")))?
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))?;
+        }
+        let rows = open(root).newest(1)?;
+        assert_eq!(rows[0].session_id, id);
+        assert!(rows[0].first_message.is_none());
+        assert_eq!(std::fs::read(&sidecar)?, serde_json::to_vec(&invalid)?);
+        Ok(())
+    }
+
+    #[test]
+    fn unbound_sidecar_cannot_supply_rank_preview_or_project() -> TestResult {
+        for field in ["session_id", "version"] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            write_session(root, "actual", &visible_spec())?;
+            write_session(root, "other", &visible_spec())?;
+            let id = SessionId::from_str("actual");
+            let path = meta::meta_path(root, &id);
+            let mut foreign: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            foreign[field] = match field {
+                "session_id" => serde_json::json!("other"),
+                _ => serde_json::json!(meta::SESSION_META_VERSION + 1),
+            };
+            foreign["last_opened_at"] = serde_json::json!("2035-01-01T00:00:00Z");
+            foreign["first_user_message"] = serde_json::json!("foreign preview");
+            foreign["project_root"] = serde_json::json!(root.canonicalize()?);
+            foreign["project_key"] = serde_json::json!("foreign");
+            let bytes = serde_json::to_vec(&foreign)?;
+            std::fs::write(&path, &bytes)?;
+            for (name, seconds) in [("actual", 1_700_000_000), ("other", 1_900_000_000)] {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(root.join(format!("{name}.jsonl")))?
+                    .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))?;
+            }
+            let index = open(root);
+            assert_eq!(index.newest(1)?[0].session_id.as_str(), "other");
+            let row = index.row(&id)?.ok_or("lost the transcript behind an invalid sidecar")?;
+            assert!(row.first_message.is_none() && row.project_key.is_none());
+            assert!(index.workdir(&id)?.is_none());
+            assert_eq!(std::fs::read(path)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_preview_is_repaired_in_memory_without_changing_the_sidecar() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let id = SessionId::from_str("missing-preview");
+        TranscriptStore::new(root).append(&TranscriptRecord {
+            session_id: id.clone(),
+            thread: ThreadRef::from_str("cli-session:example"),
+            sequence: 0,
+            recorded_at: Timestamp::now(),
+            kind: RecordKind::Item,
+            payload: serde_json::json!({
+                "type": "user_message",
+                "content": [{"type": "text", "text": "restored"}],
+            }),
+        })?;
+        write_meta(root, id.as_str(), &Spec::default())?;
+        let path = meta::meta_path(root, &id);
+        let before = std::fs::read(&path)?;
+        let rows = open(root).newest(1)?;
+        assert_eq!(rows[0].first_message.as_deref(), Some("restored"));
+        assert_eq!(std::fs::read(path)?, before);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_sidecar_between_ranking_and_opening_forces_reordering() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for id in ["a-changed", "z-first"] {
+            write_session(root, id, &visible_spec())?;
+            for suffix in [".jsonl", ".meta.json"] {
+                std::fs::OpenOptions::new().write(true)
+                    .open(root.join(format!("{id}{suffix}")))?.set_modified(stamp)?;
+            }
+        }
+        let id = SessionId::from_str("a-changed");
+        let path = meta::meta_path(root, &id);
+        let replacement = root.join("replacement");
+        let bytes = std::fs::read(&path)?;
+        let mut next: serde_json::Value = serde_json::from_slice(&bytes)?;
+        next["last_opened_at"] = serde_json::json!("2035-01-01T00:00:00Z");
+        next["first_user_message"] = serde_json::json!("neuer text");
+        let data = serde_json::to_vec(&next)?;
+        assert_eq!(bytes.len(), data.len());
+        std::fs::write(&replacement, data)?;
+        std::fs::OpenOptions::new().write(true).open(&replacement)?.set_modified(stamp)?;
+
+        // Change the next candidate deterministically after both were ranked.
+        let swapped = std::cell::Cell::new(false);
+        let index = open(root);
+        let rows = index.list_rows(ProfileSessionSelection::Ordinary, 2, |row| {
+            if row.session_id.as_str() == "z-first" && !swapped.get() {
+                swapped.set(std::fs::rename(&replacement, &path).is_ok());
+            }
+            true
+        })?;
+        assert!(swapped.get());
+        assert_eq!(rows[0].session_id, id);
+        assert_eq!(rows[0].first_message.as_deref(), Some("neuer text"));
+        assert_eq!(index.newest(1)?[0].session_id, id);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_page_rechecks_a_selected_chat_replaced_by_an_internal_session() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let hidden = SessionId::from_str("z-first");
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        for id in [hidden.as_str(), "a-second"] {
+            write_session(root, id, &visible_spec())?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join(format!("{id}.jsonl")))?
+                .set_modified(stamp)?;
+        }
+        let index = open(root);
+        assert_eq!(index.newest(2)?[0].session_id, hidden);
+        let other = root.join("incoming");
+        TranscriptStore::new(&other).ensure_session_purpose(
+            &hidden,
+            &ThreadRef::from_str("typed"),
+            SessionPurpose::Internal,
+        )?;
+        let replaced = std::cell::Cell::new(false);
+        let rows = index.list_rows(ProfileSessionSelection::Ordinary, 2, |row| {
+            if row.session_id.as_str() == "a-second" && !replaced.get() {
+                let name = "z-first.jsonl";
+                replaced.set(std::fs::rename(other.join(name), root.join(name)).is_ok());
+            }
+            true
+        })?;
+        assert!(replaced.get());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id.as_str(), "a-second");
+        assert!(index.row(&hidden)?.is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_equal_size_transcript_with_same_mtime_rechecks_origin() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let index = open(root);
+        let id = SessionId::from_str("same");
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        write_meta(root, id.as_str(), &visible_spec())?;
+        for (thread, expected) in [("cli-session:test", ThreadOrigin::Cli), ("web:abcdefghijkl", ThreadOrigin::Web)] {
+            let path = root.join("replacement");
+            std::fs::write(&path, record_line(id.as_str(), thread))?;
+            std::fs::OpenOptions::new().write(true).open(&path)?.set_modified(stamp)?;
+            std::fs::rename(path, root.join("same.jsonl"))?;
+            assert_eq!(index.row(&id)?.ok_or("missing row")?.origin, expected);
+        }
         Ok(())
     }
 
