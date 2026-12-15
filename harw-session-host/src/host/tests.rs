@@ -2603,6 +2603,56 @@ async fn dod_decision_orders_revocation_without_discarding_committed_receipt() -
     Ok(())
 }
 
+#[tokio::test]
+async fn live_catalog_epoch_preserves_ordinary_approval_replay_and_owner_fences() -> TestResult {
+    use std::num::NonZeroU64;
+
+    let fx = fixture_with(|driver| driver.park = true)?;
+    let host = &fx.host;
+    let client = connect(host, local(1, PermissionTier::Operator)).await?;
+    let session = client.create(CreateParams::default()).await?.session_id;
+    let (_, mut frames) = client.attach(attach(&session, None)).await?;
+    client.submit(submit(&session, "wait", "before-refresh", Cursor::default())).await?;
+    let frame = wait_for(&mut frames, |f| matches!(f, SessionFrame::ApprovalRequested(_))).await?;
+    let SessionFrame::ApprovalRequested(pending) = frame.frame else {
+        return Err("missing approval before reconciliation".into());
+    };
+
+    let epoch = NonZeroU64::new(host.epoch()).ok_or("missing epoch")?;
+    let records = &host.inner.records;
+    let mut replay = None;
+    // A worker already holds a read fence. Reattach a normal chat during
+    // reconciliation and ensure that an exclusive epoch writer cannot enter.
+    records.with_stable_epoch(epoch.get(), || {
+        host.with_live_catalog_epoch(epoch, || {
+            assert!(host.inner.owner_epoch_effect.try_lock().is_err());
+            assert!(records.with_current_epoch(epoch.get(), || ()).is_none());
+            replay = Some(client.attach_sync(&attach(&session, None))?.1);
+            Ok(())
+        })
+    }).flatten().ok_or("shared catalog epoch unavailable")??;
+    let mut replay: Box<dyn FrameSource> = Box::new(replay.ok_or("missing ordinary attachment")?);
+    let frame = wait_for(&mut replay, |f| matches!(
+        f,
+        SessionFrame::ApprovalRequested(_) | SessionFrame::Presence { .. } |
+        SessionFrame::Session(SessionEvent::SessionError { .. })
+    )).await?;
+    assert!(matches!(frame.frame, SessionFrame::ApprovalRequested(request) if request.id == pending.id));
+
+    records.with_current_epoch(epoch.get(), || {
+        assert!(host.with_live_catalog_epoch(epoch, || Ok(())).is_none());
+    }).ok_or("exclusive owner fence unavailable")?;
+    host.drain(0);
+    assert!(host.with_live_catalog_epoch(epoch, || Ok(())).is_none());
+
+    let other = fixture()?;
+    let retired = &other.host;
+    let previous = NonZeroU64::new(retired.epoch()).ok_or("missing original epoch")?;
+    retired.inner.records.next_epoch()?;
+    assert!(retired.with_live_catalog_epoch(previous, || Ok(())).is_none());
+    Ok(())
+}
+
 #[test]
 fn human_effect_orders_host_drain_and_refuses_following_effects() -> TestResult {
     use std::sync::{TryLockError, mpsc};

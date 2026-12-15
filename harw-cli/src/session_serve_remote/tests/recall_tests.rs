@@ -1159,6 +1159,10 @@ async fn model_response(
         .to_bytes();
     let value: Value = serde_json::from_slice(&body)?;
     let stream = value["stream"] == true;
+    let model = value["model"]
+        .as_str()
+        .ok_or("missing completion model")?
+        .to_owned();
     let pause = reply_gate
         .lock()
         .map_err(|_| "fixture reply gate poisoned")?
@@ -1173,18 +1177,18 @@ async fn model_response(
             format!(
                 "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
                 json!({
-                    "id": "recall-fixture-reply", "object": "chat.completion.chunk", "created": 1, "model": MODEL,
+                    "id": "recall-fixture-reply", "object": "chat.completion.chunk", "created": 1, "model": model,
                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": MODEL_REPLY}, "finish_reason": null}],
                 }),
                 json!({
-                    "id": "recall-fixture-reply", "object": "chat.completion.chunk", "created": 1, "model": MODEL,
+                    "id": "recall-fixture-reply", "object": "chat.completion.chunk", "created": 1, "model": model,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                 }),
             ),
         )
     } else {
         ("application/json", json!({
-            "id": "recall-fixture-reply", "object": "chat.completion", "created": 1, "model": MODEL,
+            "id": "recall-fixture-reply", "object": "chat.completion", "created": 1, "model": model,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": MODEL_REPLY}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
         }).to_string())

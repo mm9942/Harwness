@@ -2,8 +2,7 @@
 //! requests. A read, discovery or submit never edits the catalog.
 
 use std::{
-    fs::{self, File},
-    io,
+    fs::File,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     sync::Arc,
@@ -27,75 +26,8 @@ use super::{
 };
 use crate::personal_uia_model::{authorizes_follow, followed_selection};
 
-// A replacement, in-place edit or rollback to the old bytes invalidates an
-// in-flight turn. Directory timestamps also cover atomic changes to other
-// files in the catalog. At dispatch, resolve and compare the actual profile
-// again, independently of these cheap change detectors.
-#[derive(Clone, PartialEq, Eq)]
-struct Stamp {
-    dev: u64,
-    ino: u64,
-    ctime: i64,
-    nanos: i64,
-    len: u64,
-}
-
-fn stamp(path: &Path) -> Result<Option<Stamp>, HostError> {
-    match fs::symlink_metadata(path) {
-        Ok(info) if info.is_file() || info.is_dir() => Ok(Some(Stamp {
-            dev: info.dev(),
-            ino: info.ino(),
-            ctime: info.ctime(),
-            nanos: info.ctime_nsec(),
-            len: info.len(),
-        })),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        _ => Err(HostError::Revoked),
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct Inputs {
-    profile_name: String,
-    files: Vec<(PathBuf, Option<Stamp>)>,
-}
-
-impl Inputs {
-    fn read(home: &Path, profile: &Path, record: &PersonalUiaRecord) -> Result<Self, HostError> {
-        let profile_name = harw_home::active_profile_name(home);
-        if harw_home::profile_dir(home, &profile_name).map_err(|_| HostError::Revoked)? != profile {
-            return Err(HostError::Revoked);
-        }
-        let policy = record.profile_policy.as_ref().ok_or(HostError::Revoked)?;
-        let mut files = Vec::new();
-        for layer in [home, profile] {
-            for name in ["config.toml", "providers", "models"] {
-                let path = layer.join(name);
-                files.push((path.clone(), stamp(&path)?));
-            }
-            for id in policy.destinations.keys() {
-                let name = format!("{id}.toml");
-                if Path::new(&name).file_name() != Some(name.as_ref()) {
-                    return Err(HostError::Revoked);
-                }
-                let path = layer.join("providers").join(name);
-                files.push((path.clone(), stamp(&path)?));
-            }
-        }
-        Ok(Self {
-            profile_name,
-            files,
-        })
-    }
-
-    fn current(&self, home: &Path) -> bool {
-        self.profile_name == harw_home::active_profile_name(home)
-            && self
-                .files
-                .iter()
-                .all(|(path, original)| stamp(path).is_ok_and(|new| &new == original))
-    }
-}
+mod inputs;
+use inputs::Inputs;
 
 /// A fresh grant, different epoch or later provider choice cannot authorize
 /// work built from this snapshot. No provider credentials are retained.
@@ -292,15 +224,14 @@ impl ProfileWatch {
             return Err(HostError::Revoked);
         }
         registry.with_current_member(&member, &mut || {
-            host.with_live_owner_epoch(mounted.instance.coordinator.epoch, || {
+            host.with_live_catalog_epoch(mounted.instance.coordinator.epoch, || {
                 if !guard.inputs.current(&self.home) {
                     return Err(HostError::Revoked);
                 }
                 if current == next {
                     self.catalog.with_exact_records(&[current], || Ok(()))
                 } else {
-                    self.catalog
-                        .compare_and_set(Some(current.config_revision), next)
+                    self.catalog.try_replace_profile_route(current, next)
                 }
             })
             .ok_or(HostError::Revoked)?

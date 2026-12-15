@@ -593,6 +593,28 @@ impl SessionHost {
             .with_current_epoch(expected.get(), effect)
     }
 
+    /// Reconcile one already authorized personal UIA profile route. The
+    /// caller holds the separate membership and policy guards and must use
+    /// a nonblocking catalog transaction. This fence grants no authority.
+    /// No network I/O, host re-entry or other owner effects are permitted.
+    ///
+    /// The catalog serializes its own edits. Keep the durable epoch stable
+    /// alongside ordinary approval replay, excluding restart and drain.
+    /// Returns None if the host or epoch is unavailable.
+    pub fn with_live_catalog_epoch(
+        &self,
+        expected: std::num::NonZeroU64,
+        transaction: impl FnOnce() -> Result<(), HostError>,
+    ) -> Option<Result<(), HostError>> {
+        let _decision = self.inner.owner_epoch_effect.try_lock().ok()?;
+        if self.epoch() != expected.get() || self.is_draining() {
+            return None;
+        }
+        self.inner
+            .records
+            .with_stable_epoch(expected.get(), transaction)
+    }
+
     /// Install the operations backend of the minor-4 `manage`/`stepup`
     /// methods (contract K-W3c §8.2). Without it hello never grants these
     /// features and the methods are denied. Installing twice is refused.

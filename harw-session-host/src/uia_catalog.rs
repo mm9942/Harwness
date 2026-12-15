@@ -303,6 +303,41 @@ impl PersonalUiaCatalog {
         expected: Option<NonZeroU64>,
         record: &PersonalUiaRecord,
     ) -> Result<(), HostError> {
+        self.commit(expected, record, None)
+    }
+
+    /// Reconcile one pre-approved profile route without waiting for catalog
+    /// readers under an owner epoch. The caller must independently verify the
+    /// live owner, exact provider destination and current profile selection.
+    ///
+    /// # Errors
+    /// Refuses a busy catalog, a different snapshot, a policy change or
+    /// anything other than a model route change at the next revision.
+    pub fn try_replace_profile_route(
+        &self,
+        current: &PersonalUiaRecord,
+        next: &PersonalUiaRecord,
+    ) -> Result<(), HostError> {
+        let candidate = PersonalUiaRecord {
+            config_revision: next.config_revision,
+            model_route: next.model_route.clone(),
+            ..current.clone()
+        };
+        if current.profile_policy.is_none()
+            || current.model_route == next.model_route
+            || &candidate != next
+        {
+            return Err(HostError::Revoked);
+        }
+        self.commit(Some(current.config_revision), next, Some(current))
+    }
+
+    fn commit(
+        &self,
+        expected: Option<NonZeroU64>,
+        record: &PersonalUiaRecord,
+        exact: Option<&PersonalUiaRecord>,
+    ) -> Result<(), HostError> {
         let name = Self::record_name(&record.instance)?;
         Self::validate_record(record)
             .map_err(|()| HostError::Protocol("invalid personal UIA metadata".into()))?;
@@ -312,8 +347,11 @@ impl PersonalUiaCatalog {
         };
         let bytes = Self::encode(&entry)?;
 
-        let _lock = self.lock()?;
+        let _lock = self.lock(exact.is_some())?;
         let current = self.read_entry(&record.instance, Path::new(&name))?;
+        if exact.is_some_and(|snapshot| current.as_ref() != Some(snapshot)) {
+            return Err(HostError::Revoked);
+        }
         if current.as_ref().map(|old| old.config_revision) != expected {
             return Err(HostError::Busy(
                 "personal UIA configuration revision changed".into(),
@@ -475,19 +513,26 @@ impl PersonalUiaCatalog {
             .map_err(|_| HostError::Storage("invalid personal UIA catalog record".into()))
     }
 
-    fn lock(&self) -> Result<File, HostError> {
+    fn lock(&self, nonblocking: bool) -> Result<File, HostError> {
         let fd = self.directory.as_fd();
         let name = Path::new(LOCK_NAME);
         let lock = open_beneath(
             fd,
             name,
             OpenMode {
-                create: true,
+                create: !nonblocking,
                 ..OpenMode::read_write()
             },
         )?;
         ensure_private_regular(&lock)?;
-        lock.lock()?;
+        if nonblocking {
+            lock.try_lock().map_err(|error| match error {
+                std::fs::TryLockError::WouldBlock => HostError::Busy("personal UIA catalog in use".into()),
+                std::fs::TryLockError::Error(error) => HostError::from(error),
+            })?;
+        } else {
+            lock.lock()?;
+        }
         if lock.metadata()?.nlink() != 1 || !same_file_at(fd, name, &lock)? {
             return Err(HostError::Storage(
                 "personal UIA catalog lock changed".into(),
@@ -566,6 +611,31 @@ mod tests {
             .ok_or("missing route")?
             .provider = ProviderId::try_from_str("approved")?;
         assert!(PersonalUiaCatalog::validate_record(&opted_in).is_ok());
+        let routes = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        let catalog = PersonalUiaCatalog::open(routes.path())?;
+        catalog.compare_and_set(None, &opted_in)?;
+        let mut next = opted_in.clone();
+        next.config_revision = second;
+        next.model_route.as_mut().ok_or("missing route")?.model = ModelId::try_from_str("next")?;
+        let reader = catalog.try_read_lock()?;
+        assert!(matches!(
+            catalog.try_replace_profile_route(&opted_in, &next),
+            Err(HostError::Busy(_))
+        ));
+        drop(reader);
+        let mut altered = next.clone();
+        altered.profile_policy = None;
+        assert!(catalog.try_replace_profile_route(&opted_in, &altered).is_err());
+        let mut stale = opted_in.clone();
+        stale.model_route.as_mut().ok_or("missing route")?.model = ModelId::try_from_str("stale")?;
+        assert!(catalog.try_replace_profile_route(&stale, &next).is_err());
+        assert!(catalog.read(&opted_in.instance)?.as_ref() == Some(&opted_in));
+        catalog.try_replace_profile_route(&opted_in, &next)?;
+        assert!(catalog.read(&opted_in.instance)?.as_ref() == Some(&next));
+        assert!(catalog.try_replace_profile_route(&opted_in, &next).is_err());
+
         opted_in
             .profile_policy
             .as_mut()
