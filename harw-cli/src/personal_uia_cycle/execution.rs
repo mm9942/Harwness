@@ -618,7 +618,7 @@ fn load_config(home: &Path, profile_name: &str) -> Result<harw_config::ResolvedC
     harw_config::discover_config(&layers.layers).map_err(as_host_error)
 }
 
-fn destination(
+pub(crate) fn destination(
     config: &harw_config::ResolvedConfig,
     route: &PersonalUiaModelRoute,
 ) -> Result<ContentDigest, HostError> {

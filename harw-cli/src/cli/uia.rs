@@ -113,10 +113,8 @@ pub enum UiaAction {
         device: String,
         #[arg(long)]
         instance: Option<String>,
-        #[arg(long)]
-        provider_id: String,
-        #[arg(long)]
-        model_id: String,
+        #[command(flatten)]
+        selection: crate::personal_uia_model::RouteArgs,
         #[arg(long)]
         confirm: Option<String>,
     },

@@ -1,7 +1,8 @@
 //! Explicit owner selection of the model route stored by one Personal UIA.
 
-use std::num::NonZeroU64;
+use std::{num::NonZeroU64, path::Path};
 
+use harw_config::ResolvedConfig;
 use harw_session_host::{
     HostError,
     uia_catalog::{PersonalUiaModelRoute, PersonalUiaRecord},
@@ -24,16 +25,111 @@ const HISTORY_NOTICE: &str = concat!(
     "Freigabe erforderlich.",
 );
 
+#[derive(Debug, clap::Args)]
+pub struct RouteArgs {
+    /// Übernimmt die UIA-Modellwahl des Gateway-Profils einmalig.
+    #[arg(long, conflicts_with_all = ["provider_id", "model_id"])]
+    from_profile: bool,
+    #[arg(long, required_unless_present = "from_profile")]
+    provider_id: Option<String>,
+    #[arg(long, required_unless_present = "from_profile")]
+    model_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProfileSource {
+    UiaPin,
+    ProfileDefault,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct ProfileModelSnapshot {
+    pub(crate) route: PersonalUiaModelRoute,
+    pub(crate) destination: ContentDigest,
+    source: ProfileSource,
+}
+
+/// Resolve exactly the Owner's persisted UIA choice. The ordinary role
+/// resolver may fall back on a broken pin or trim identifiers. Neither is
+/// appropriate for approving a destination for a private conversation.
+pub(crate) fn resolve_profile_model(
+    config: &ResolvedConfig,
+) -> Result<ProfileModelSnapshot, String> {
+    let settings = &config.harness;
+    let (source, provider, model) = match (
+        settings.uia_provider.as_deref(),
+        settings.uia_model.as_deref(),
+    ) {
+        (Some(provider), Some(model)) => (ProfileSource::UiaPin, provider, model),
+        (None, None) => {
+            let (provider, model) = settings
+                .default_provider
+                .as_deref()
+                .zip(settings.default_model.as_deref())
+                .ok_or("Im Profil fehlt ein vollständiges Standardmodell mit Anbieter.")?;
+            (ProfileSource::ProfileDefault, provider, model)
+        }
+        _ => return Err("Im Profil sind UIA-Anbieter und UIA-Modell unvollständig.".into()),
+    };
+    let route = model_route(provider, model)?;
+    if config
+        .providers
+        .get(provider)
+        .is_some_and(|entry| entry.api == "anthropic-messages" && entry.auth.is_none())
+    {
+        return Err("Für den gewählten UIA-Anbieter fehlt die Anmeldereferenz.".into());
+    }
+    // Same exact enabled provider, model, lifecycle and endpoint checks as
+    // governed work. The digest includes routing metadata, never resolved keys.
+    let destination = crate::personal_uia_cycle::execution::destination(config, &route)
+        .map_err(|_| "Profilmodell und Anbieter sind für die Personal UIA nicht verfügbar.")?;
+    Ok(ProfileModelSnapshot {
+        route,
+        destination,
+        source,
+    })
+}
+
+fn load_snapshot(home: &Path, target: &Target) -> Result<ProfileModelSnapshot, String> {
+    if harw_home::active_profile_name(home) != target.profile_name() {
+        return Err(INVALID_CONFIRMATION.into());
+    }
+    let profile = harw_home::profile_dir(home, target.profile_name())
+        .map_err(|_| "Aktives Profil nicht verfügbar.")?;
+    let config = harw_config::discover_config(&[home.to_path_buf(), profile])
+        .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
+    resolve_profile_model(&config)
+}
+
 /// Preview or persist the exact model metadata for the provisioned UIA.
 pub(crate) fn run(
     global: &GlobalArgs,
     device: &str,
     instance: Option<&str>,
-    provider: &str,
-    model: &str,
+    selection: &RouteArgs,
     confirm: Option<&str>,
 ) -> Result<(), String> {
-    let desired = model_route(provider, model)?;
+    let (text, json) = configure(global, device, instance, selection, confirm)?;
+    Printer::new(global.output()).value(&text, json)
+}
+
+pub(crate) fn configure(
+    global: &GlobalArgs,
+    device: &str,
+    instance: Option<&str>,
+    selection: &RouteArgs,
+    confirm: Option<&str>,
+) -> Result<(String, serde_json::Value), String> {
+    let explicit = match (
+        selection.from_profile,
+        selection.provider_id.as_deref(),
+        selection.model_id.as_deref(),
+    ) {
+        (true, None, None) => None,
+        (false, Some(provider), Some(model)) => Some(model_route(provider, model)?),
+        _ => return Err("Wähle --from-profile oder --provider-id und --model-id.".into()),
+    };
     if confirm.is_some_and(|token| {
         token.len() != 64
             || !token
@@ -50,14 +146,26 @@ pub(crate) fn run(
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
     let target = runtime.block_on(Target::open(&home, &device, instance))?;
+    let snapshot = selection
+        .from_profile
+        .then(|| load_snapshot(&home, &target))
+        .transpose()?;
+    let desired = explicit
+        .or_else(|| snapshot.as_ref().map(|selected| selected.route.clone()))
+        .ok_or(INVALID_CONFIRMATION)?;
     let current = target.record();
     let next = next_record(current, &desired).map_err(|error| error.to_string())?;
     let history_notice = next.is_some().then_some(HISTORY_NOTICE);
-    let token = confirmation(&target, &desired, history_notice)?;
+    let token = confirmation(&target, &desired, history_notice, snapshot.as_ref())?;
     let state = match confirm {
         Some(confirmed) if confirmed == token.as_str() => {
             target
                 .with_current_catalog(|catalog, exact| {
+                    if let Some(reviewed) = &snapshot
+                        && load_snapshot(&home, &target).as_ref().ok() != Some(reviewed)
+                    {
+                        return Err(HostError::Busy(INVALID_CONFIRMATION.into()));
+                    }
                     if let Some(record) = &next {
                         catalog.compare_and_set(Some(exact.config_revision), record)?;
                     }
@@ -89,13 +197,14 @@ pub(crate) fn run(
             .map_or(current.config_revision, |record| record.config_revision),
         previous_route: current.model_route.as_ref(),
         selected_route: &desired,
+        profile_snapshot: snapshot.as_ref().map(|reviewed| reviewed.source),
         runtime_verified: false,
         history_notice,
         confirmation: confirm.is_none().then_some(token.as_str()),
     };
     let json = serde_json::to_value(&report)
         .map_err(|_| "Die Personal-UIA-Modellroute konnte nicht ausgegeben werden.")?;
-    Printer::new(global.output()).value(&report.text(), json)
+    Ok((report.text(), json))
 }
 
 fn model_route(provider: &str, model: &str) -> Result<PersonalUiaModelRoute, String> {
@@ -128,6 +237,7 @@ fn confirmation(
     target: &Target,
     route: &PersonalUiaModelRoute,
     history_notice: Option<&str>,
+    snapshot: Option<&ProfileModelSnapshot>,
 ) -> Result<String, String> {
     let member = target.member();
     let exact = serde_json::to_vec(&(
@@ -143,7 +253,18 @@ fn confirmation(
         history_notice,
     ))
     .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
-    Ok(ContentDigest::of(&exact).to_string())
+    let manual = ContentDigest::of(&exact);
+    let Some(snapshot) = snapshot else {
+        return Ok(manual.to_string());
+    };
+    let review = serde_json::to_vec(&(
+        "harw.personal-uia.configure-model.profile-snapshot/v1",
+        manual,
+        snapshot.source,
+        snapshot.destination,
+    ))
+    .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+    Ok(ContentDigest::of(&review).to_string())
 }
 
 #[derive(Serialize)]
@@ -161,6 +282,8 @@ struct Report<'a> {
     resulting_config_revision: NonZeroU64,
     previous_route: Option<&'a PersonalUiaModelRoute>,
     selected_route: &'a PersonalUiaModelRoute,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_snapshot: Option<ProfileSource>,
     runtime_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     history_notice: Option<&'static str>,
@@ -180,6 +303,15 @@ impl Report<'_> {
                 )
             },
         );
+        let snapshot = match self.profile_snapshot {
+            Some(ProfileSource::UiaPin) => {
+                "Einmalige Übernahme der UIA-Auswahl. Spätere Profiländerungen gelten nicht automatisch.\n"
+            }
+            Some(ProfileSource::ProfileDefault) => {
+                "Einmalige Übernahme des Profilstandards. Spätere Profiländerungen gelten nicht automatisch.\n"
+            }
+            None => "",
+        };
         let notice = self
             .history_notice
             .map_or_else(String::new, |text| format!("{text}\n"));
@@ -192,7 +324,7 @@ impl Report<'_> {
             None => "Modellroute bereits gespeichert.".to_owned(),
         };
         format!(
-            "Personal UIA · Modellroute\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {}\nDefinition: {} (Revision {}, {})\nKonfigurationsrevision: {} → {}\nBisher: {old}\nAuswahl: {} / {}\n{notice}{action}\nVerfügbarkeit und Berechtigungen prüft der Laufzeitdienst.",
+            "Personal UIA · Modellroute\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {}\nDefinition: {} (Revision {}, {})\nKonfigurationsrevision: {} → {}\nBisher: {old}\nAuswahl: {} / {}\n{snapshot}{notice}{action}\nVerfügbarkeit und Berechtigungen prüft der Laufzeitdienst.",
             self.profile.escape_default(),
             self.coordinator.escape_default(),
             self.instance_id.escape_default(),
@@ -247,6 +379,7 @@ mod tests {
             resulting_config_revision: some_or(NonZeroU64::new(2), "next revision")?,
             previous_route: Some(&old),
             selected_route: &new,
+            profile_snapshot: None,
             runtime_verified: false,
             history_notice: Some(HISTORY_NOTICE),
             confirmation: Some("review-token"),

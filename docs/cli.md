@@ -210,10 +210,18 @@ same absolute expiry when confirming.
 |---|---|
 | `provision-personal --device A --definition ID` | Create a fresh instance and canonical conversation for that membership. Keep the returned `instance_id` for subsequent commands. Skip this step for an existing instance. |
 | `configure-personal-model --device A --instance I --provider-id P --model-id M` | Record the approved route. Start or restart the gateway to mount the instance and route. |
+| `configure-personal-model --device A --instance I --from-profile` | Review a one-time copy of the gateway profile's UIA model. Confirm with the same flag, then start or restart the gateway. |
 | `grant-personal --device A --instance I --expires-at TIME` | Grant discovery to this device until an absolute RFC 3339 timestamp within 24 hours. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
 | `revoke-personal --device A --instance I` | Revoke this device's grant on the selected instance. |
 | `capabilities --device A --instance I --purpose converse` | Read the configured conversation surface. `configured_conversation` reports stored model metadata only. |
 | `export-personal-reference --device A --instance I` | Optionally obtain an exact selector for diagnostics or an SDK client with a current grant. The selector conveys no authority. |
+
+`--from-profile` uses the saved UIA role selection from the gateway profile
+(`uia_provider` and `uia_model`). Only when both fields are absent does it
+use `default_provider` and `default_model`. An incomplete or unusable selection
+stops the preview. Check the provider, model and history disclosure before
+confirming. Repeat for each intended instance. Later profile changes require
+a new preview and confirmation. Phone access stays unchanged.
 
 Android discovers authorized instances over the pinned Client Onion connection
 without importing a file. See the [two-device walkthrough](planning/pr180-persistent-uia/v0-walkthrough.md#provision-and-grant-access)

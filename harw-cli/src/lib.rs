@@ -1448,15 +1448,13 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             cli::UiaAction::ConfigurePersonalModel {
                 device,
                 instance,
-                provider_id,
-                model_id,
+                selection,
                 confirm,
             } => personal_uia_model::run(
                 &global,
                 &device,
                 instance.as_deref(),
-                &provider_id,
-                &model_id,
+                &selection,
                 confirm.as_deref(),
             ),
             cli::UiaAction::New => {

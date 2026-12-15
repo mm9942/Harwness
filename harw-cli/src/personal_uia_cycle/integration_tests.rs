@@ -68,6 +68,8 @@ use crate::{
 
 #[path = "../personal_uia_memory/correction/integration.rs"]
 mod memory_corrections;
+#[path = "../personal_uia_model/integration.rs"]
+mod profile_model;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
