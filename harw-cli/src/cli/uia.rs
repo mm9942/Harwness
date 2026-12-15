@@ -6,7 +6,12 @@ use clap::Subcommand;
 #[derive(Debug, Subcommand)]
 pub enum UiaAction {
     /// Listet installierte lokale UIA-Definitionen für das aktive Profil.
-    List,
+    List {
+        /// Prüft zusätzlich die gespeicherte Einrichtung für ein Mitgliedsgerät am Gateway.
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        #[arg(long, value_name = "DEVICE")]
+        device: Option<String>,
+    },
     /// Listet die für dieses Gerät freigegebenen persönlichen UIAs am Onion-Host.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Discover {
@@ -126,7 +131,7 @@ pub enum UiaAction {
 impl UiaAction {
     pub(crate) fn uses_own_configuration_flow(&self) -> bool {
         match self {
-            Self::List => true,
+            Self::List { .. } => true,
             #[cfg(all(target_os = "linux", feature = "onion"))]
             Self::Discover { .. }
             | Self::ProvisionPersonal { .. }

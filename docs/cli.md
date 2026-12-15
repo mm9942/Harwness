@@ -40,7 +40,7 @@ Configuration
 
 Agents and knowledge
   agent uia-new | list [QUERY] | skills [ARGS…] | plugins [ARGS…]
-  uia list                                      Installed UIA definitions
+  uia list [--device DEVICE]                    Installed UIAs and optional device setup
   uia discover --host ALIAS                     Personal UIAs visible to this device (Linux with Onion)
   uia provision-personal | configure-personal-model | grant-personal
       | revoke-personal | export-personal-reference | capabilities
@@ -176,6 +176,26 @@ definitions from the home and profile layers. Use
 `.definitions[].definition_id` to identify a definition with a safe display
 name. `selected_for_profile` marks the local default. It grants no phone
 access.
+
+### Check setup for a phone on the gateway
+
+On Linux with `onion`, run `harw uia list --device A` in the same gateway
+profile. Use the exact enrolled device ID for `A`. This read-only check needs
+an active membership and the local AuthHub public key for the configured
+Client Onion listener. It opens no conversation and changes no grant.
+
+`harw --json uia list --device A` lists definitions eligible for
+`provision-personal` and every stored instance for that membership's owner.
+Match `definition_id` and use the exact `instance_id` if several instances share
+a definition. The name belongs to the installed definition. The phone may
+show an edited Persona name. Check `definition_current` before changing grants.
+If false, verify the installed definition against the approved snapshot.
+
+`device_grant` reports `selection`, `history` or `messages` for the stored access.
+For `missing`, `expired`, `revoked` or `stale`, review the membership and decide
+whether to grant access again. Sending also needs `model_configured` and
+gateway steering permission. `runtime_verified` is always false. After mounting
+the configuration, verify the picker on the enrolled phone. No file is needed.
 
 ### Manage personal instances on the gateway
 

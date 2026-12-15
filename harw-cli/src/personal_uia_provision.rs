@@ -1,5 +1,7 @@
 //! Explicit local operator provisioning of the read-only Personal UIA route.
 
+pub(crate) mod device_list;
+
 use std::{
     ffi::OsStr,
     fs::File,
@@ -148,25 +150,22 @@ pub(crate) fn run(
     )
 }
 
-async fn prepare(
+#[cfg(test)]
+pub(crate) async fn provision_fixture(
     home: &Path,
-    definition_id: &str,
     device: &DeviceId,
-    ids: Ids,
-) -> Result<ProvisionPlan, String> {
-    let profile_name = harw_home::active_profile_name(home);
-    let profile = harw_home::profile_dir(home, &profile_name)
-        .map_err(|_| "Aktives Profil nicht verfügbar.")?;
-    let remote_dir = profile.join(STATE_DIR_NAME).join("remote");
-    let remote = open_private(&remote_dir).map_err(|_| STORAGE_ERROR)?;
-    let registry = Registry::open(remote_dir.clone())?;
-    let member = registry.owner_provisioning_membership(device)?;
-    let config = harw_config::discover_config(&[home.to_path_buf(), profile.clone()])
-        .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
-    let (node, fingerprint) = local_coordinator(&config).await?;
+    definition_id: &str,
+) -> Result<PersonalUiaRecord, String> {
+    let plan = prepare(home, definition_id, device, Ids::new()?).await?;
+    plan.check_preview()?;
+    plan.apply()?;
+    Ok(plan.record)
+}
 
-    let installed = ConfigAgents::from_config(&config)
-        .map_err(|_| "Installierte UIA-Definitionen konnten nicht aufgelöst werden.")?;
+fn installed_definition(
+    installed: &ConfigAgents,
+    definition_id: &str,
+) -> Result<(DefinitionRef, String), String> {
     let executable = installed
         .executable_agents
         .get(definition_id)
@@ -192,6 +191,29 @@ async fn prepare(
     definition
         .validate()
         .map_err(|_| "Installierte UIA-Definition ist ungültig.")?;
+    Ok((definition, display_name))
+}
+
+async fn prepare(
+    home: &Path,
+    definition_id: &str,
+    device: &DeviceId,
+    ids: Ids,
+) -> Result<ProvisionPlan, String> {
+    let profile_name = harw_home::active_profile_name(home);
+    let profile = harw_home::profile_dir(home, &profile_name)
+        .map_err(|_| "Aktives Profil nicht verfügbar.")?;
+    let remote_dir = profile.join(STATE_DIR_NAME).join("remote");
+    let remote = open_private(&remote_dir).map_err(|_| STORAGE_ERROR)?;
+    let registry = Registry::open(remote_dir.clone())?;
+    let member = registry.owner_provisioning_membership(device)?;
+    let config = harw_config::discover_config(&[home.to_path_buf(), profile.clone()])
+        .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
+    let (node, fingerprint) = local_coordinator(&config).await?;
+
+    let installed = ConfigAgents::from_config(&config)
+        .map_err(|_| "Installierte UIA-Definitionen konnten nicht aufgelöst werden.")?;
+    let (definition, display_name) = installed_definition(&installed, definition_id)?;
     let scope = AssistantScope {
         issuer: node.clone(),
         issuer_key_fingerprint: fingerprint,

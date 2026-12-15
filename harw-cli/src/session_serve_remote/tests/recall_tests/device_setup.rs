@@ -1,0 +1,156 @@
+//! Device-specific setup is local and read-only, even before the first mount.
+
+use super::*;
+use crate::{
+    personal_uia_provision::{device_list::inspect, provision_fixture},
+    session_serve_remote::personal_uia::StoreSlot,
+};
+
+async fn list(home: &Path, device: &DeviceId) -> TestResult<Value> {
+    Ok(serde_json::to_value(inspect(home, device).await?)?)
+}
+
+#[tokio::test]
+async fn device_list_checks_the_exact_owner_slot_and_grant_without_mounting() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let profile = harw_home::profile_dir(&home, &harw_home::active_profile_name(&home))?;
+    let remote = profile
+        .join(crate::session_serve::STATE_DIR_NAME)
+        .join("remote");
+    private_dir(&remote)?;
+    let gateway = wrapped_node("setup-gateway", 40)?;
+    let phone = wrapped_node("setup-phone", 41)?;
+    let peer = wrapped_node("setup-peer", 42)?;
+    let outsider = wrapped_node("setup-outsider", 43)?;
+    let tenant = TenantId::try_from_str("setup-tenant")?;
+    let a = DeviceId::try_from_str("a")?;
+    let b = DeviceId::try_from_str("b")?;
+    let c = DeviceId::try_from_str("c")?;
+    enroll_devices(
+        &remote,
+        &tenant,
+        &[
+            (&phone, a.clone(), OWNER, 1),
+            (&peer, b.clone(), OWNER, 2),
+            (&outsider, c.clone(), OTHER_OWNER, 3),
+        ],
+    )?;
+    let _socket = persona::owner_socket(&home, &gateway)?;
+    for (name, role) in [("fixture-uia", "user-interface"), ("worker", "worker")] {
+        let agent = profile.join("agents").join(name);
+        fs::create_dir_all(&agent)?;
+        fs::write(
+            agent.join("definition.toml"),
+            format!(
+                r#"schema = "harwness.agent/v1"
+id = "harwness.agent.{name}@1"
+version = "1.0.0"
+role = "{role}"
+specialization = "fixture"
+name = "Studio"
+description = "Private fixture text"
+"#
+            ),
+        )?;
+    }
+    fs::write(
+        profile.join("config.toml"),
+        format!("active_uia_definition = {DEFINITION:?}\n"),
+    )?;
+    let state = remote.join(STORE);
+    let initial = inspect(&home, &a).await?;
+    assert!(initial.text().contains("provision-personal"));
+    let initial = serde_json::to_value(initial)?;
+    assert_eq!(
+        initial["definitions"],
+        json!([{
+            "definition_id": DEFINITION, "display_name": "Studio",
+            "selected_for_profile": true, "provisioned": false,
+        }])
+    );
+    assert_eq!(initial["instances"], json!([]));
+    assert!(!state.exists());
+    assert!(
+        list(&home, &DeviceId::try_from_str("unknown")?)
+            .await
+            .is_err()
+    );
+
+    let mut first = provision_fixture(&home, &a, DEFINITION).await?;
+    let mut second = provision_fixture(&home, &a, DEFINITION).await?;
+    let catalog = PersonalUiaCatalog::open(&state.join("catalog"))?;
+    let next = NonZeroU64::new(2).ok_or("missing next revision")?;
+    first.model_route = Some(PersonalUiaModelRoute {
+        provider: ProviderId::try_from_str(PROVIDER)?,
+        model: ModelId::try_from_str(MODEL)?,
+    });
+    first.config_revision = next;
+    catalog.compare_and_set(Some(NonZeroU64::MIN), &first)?;
+    second.config_revision = next;
+    second.definition.revision = next;
+    second.definition.digest = ContentDigest::of(b"different snapshot");
+    catalog.compare_and_set(Some(NonZeroU64::MIN), &second)?;
+    let slot = state.join(StoreSlot::Independent.relative_root(&second.instance)?);
+
+    let registry = Arc::new(Registry::open(remote.clone())?);
+    let member = registry.owner_provisioning_membership(&a)?;
+    let grants = PersonalUiaGrantStore::from_maintenance_directory(
+        open_private(&state.join("grants"))?,
+        first.instance.clone(),
+        gateway.id.clone(),
+        first.coordinator_key,
+        registry,
+    )?;
+    let until = Timestamp::now().checked_add(SignedDuration::from_secs(600))?;
+    let revision = grants.grant(&member, None, until, &[AssistantCapability::Discover])?;
+    let original = grants.administrative_state(&a)?;
+    let report = inspect(&home, &a).await?;
+    let text = report.text();
+    assert!(text.contains("Verbindung ungeprüft") && text.contains("configure-personal-model"));
+    let report = serde_json::to_value(report)?;
+    assert_eq!(report["runtime_verified"], false);
+    assert_eq!(report["definitions"][0]["provisioned"], true);
+    assert_eq!(
+        report["instances"],
+        json!([
+            {
+                "instance_id": first.instance.instance_id, "definition_id": DEFINITION,
+                "definition_current": true, "model_configured": true, "device_grant": "selection"
+            },
+            {
+                "instance_id": second.instance.instance_id, "definition_id": DEFINITION,
+                "definition_current": false, "model_configured": false, "device_grant": "missing"
+            }
+        ])
+    );
+    for private in [
+        OWNER,
+        first.canonical_session.as_str(),
+        MODEL,
+        "Private fixture text",
+        "capabilities",
+    ] {
+        assert!(!report.to_string().contains(private));
+        assert!(!text.contains(private));
+    }
+    assert_eq!(
+        list(&home, &b).await?["instances"][0]["device_grant"],
+        "missing"
+    );
+    assert!(list(&home, &c).await.is_err());
+    assert_eq!(grants.administrative_state(&a)?, original);
+    assert!(grants.administrative_state(&b)?.is_none());
+    assert!(fs::read_dir(slot.join("grants"))?.next().is_none());
+    assert!(!remote.join("host").exists());
+    assert!(fs::read_dir(state.join("transcripts"))?.next().is_none());
+    assert!(fs::read_dir(slot.join("transcripts"))?.next().is_none());
+    grants.revoke(&a, revision)?;
+    let revoked = inspect(&home, &a).await?;
+    assert!(revoked.text().contains("grant-personal"));
+    assert_eq!(
+        serde_json::to_value(revoked)?["instances"][0]["device_grant"],
+        "revoked"
+    );
+    Ok(())
+}

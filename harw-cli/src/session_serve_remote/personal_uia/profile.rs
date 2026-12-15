@@ -108,6 +108,10 @@ impl ProfileCatalog {
         Ok(selected)
     }
 
+    pub(crate) fn has_capacity(&self) -> bool {
+        self.additional.len() < MAX_INSTANCES - 1
+    }
+
     pub(crate) fn slot_for_provisioning(
         &self,
         key: &AssistantInstanceKey,
@@ -117,7 +121,7 @@ impl ProfileCatalog {
             Some(legacy) if &legacy.scope != &key.scope => Err(HostError::Revoked),
             Some(_) => match self.slot(key) {
                 Some(slot) => Ok(slot),
-                None if self.additional.len() < MAX_INSTANCES - 1 => Ok(StoreSlot::Independent),
+                None if self.has_capacity() => Ok(StoreSlot::Independent),
                 None => Err(HostError::Busy(
                     "Personal-UIA-Profil ist vollständig belegt.".into(),
                 )),

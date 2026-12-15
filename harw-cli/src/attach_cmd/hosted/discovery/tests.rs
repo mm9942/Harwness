@@ -25,9 +25,16 @@ fn discovery_requires_a_host_alias_and_keeps_list_local() -> TestResult {
     assert!(matches!(
         parse(&["list"])?.command,
         Some(Command::Uia {
-            action: UiaAction::List
+            action: UiaAction::List { device: None }
         })
     ));
+    assert!(matches!(
+        parse(&["list", "--device", "phone"])?.command,
+        Some(Command::Uia {
+            action: UiaAction::List { device: Some(id) }
+        }) if id == "phone"
+    ));
+    assert!(parse(&["list", "--device", "phone", "--host", "studio"]).is_err());
     assert!(require_onion(&Target::Unix("/tmp/fixture".into())).is_err());
     let direct = Target::Node {
         alias: "studio".into(),
@@ -55,6 +62,8 @@ fn discovery_help_and_json_use_the_noninteractive_cli_path() -> TestResult {
     for argv in [
         ["harw", "--json", "uia", "discover", "--host", "studio"],
         ["harw", "uia", "discover", "--host", "studio", "--json"],
+        ["harw", "--json", "uia", "list", "--device", "phone"],
+        ["harw", "uia", "list", "--device", "phone", "--json"],
     ] {
         let (cli, _) = crate::try_parse_cli_from(argv.map(Into::into))?;
         assert!(cli.global.json);

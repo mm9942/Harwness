@@ -1,0 +1,350 @@
+//! Local Owner inventory. This view cannot grant access or attest to a live mount.
+
+use std::{fs::File, os::fd::AsFd as _, path::Path, sync::Arc};
+
+use harw_fsutil::open_dir_at;
+use harw_protocol::uia::{AssistantCapability, AssistantScope};
+use harw_registry_defaults::ConfigAgents;
+use harw_session_host::{
+    HostError,
+    membership::VerifiedUserMembership,
+    uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
+    uia_grants::{AssistantMembershipGate, PersonalUiaGrantState, PersonalUiaGrantStore},
+};
+use harw_types::DeviceId;
+use jiff::Timestamp;
+use serde::Serialize;
+
+use super::{
+    STORAGE_ERROR, STORE, installed_definition, local_coordinator, lock_current_remote,
+    open_private, require_private_directory,
+};
+use crate::{
+    admin::membership::Registry, cli::GlobalArgs, output::Printer, session_serve::STATE_DIR_NAME,
+    session_serve_remote::personal_uia::load_profile,
+};
+
+#[derive(Serialize)]
+pub(crate) struct DeviceSetup {
+    version: u8,
+    scope: &'static str,
+    device: String,
+    runtime_verified: bool,
+    profile_has_capacity: bool,
+    definitions: Vec<Definition>,
+    instances: Vec<Instance>,
+}
+
+#[derive(Serialize)]
+struct Definition {
+    definition_id: String,
+    display_name: String,
+    selected_for_profile: bool,
+    provisioned: bool,
+}
+
+#[derive(Serialize)]
+struct Instance {
+    instance_id: String,
+    definition_id: String,
+    definition_current: bool,
+    model_configured: bool,
+    device_grant: Grant,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Grant {
+    Missing,
+    Revoked,
+    Expired,
+    Stale,
+    Selection,
+    History,
+    Messages,
+}
+
+impl Grant {
+    fn inspect(
+        state: Option<&PersonalUiaGrantState>,
+        member: &VerifiedUserMembership,
+        now: Timestamp,
+    ) -> Self {
+        let Some(row) = state else {
+            return Self::Missing;
+        };
+        if row.node != member.node
+            || row.key_fingerprint != member.key_fingerprint
+            || row.membership_revision != member.issued_revision
+        {
+            return Self::Stale;
+        }
+        let has = |cap| row.capabilities.contains(&cap);
+        if row.revoked {
+            Self::Revoked
+        } else if row.expires_at <= now {
+            Self::Expired
+        } else if !has(AssistantCapability::Discover) {
+            Self::Missing
+        } else if !has(AssistantCapability::ReadConversation) {
+            Self::Selection
+        } else if !has(AssistantCapability::SendMessage) {
+            Self::History
+        } else {
+            Self::Messages
+        }
+    }
+}
+
+pub(crate) fn run(global: &GlobalArgs, device: &str) -> Result<(), String> {
+    let home = crate::home::resolve_home(global.home.clone())?;
+    let device = DeviceId::try_from_str(device)
+        .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
+    let report = runtime.block_on(inspect(&home, &device))?;
+    let value = serde_json::to_value(&report)
+        .map_err(|_| "Geräteeinrichtung konnte nicht ausgegeben werden.")?;
+    Printer::new(global.output()).value(&report.text(), value)
+}
+
+pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetup, String> {
+    let name = harw_home::active_profile_name(home);
+    let profile =
+        harw_home::profile_dir(home, &name).map_err(|_| "Aktives Profil nicht verfügbar.")?;
+    let path = profile.join(STATE_DIR_NAME).join("remote");
+    let remote = open_private(&path).map_err(|_| STORAGE_ERROR)?;
+    let registry = Arc::new(Registry::open(path.clone())?);
+    let member = registry.owner_provisioning_membership(device)?;
+    let config = harw_config::discover_config(&[home.to_path_buf(), profile])
+        .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
+    let (issuer, issuer_key_fingerprint) = local_coordinator(&config)
+        .await
+        .map_err(|_| "Client-Onion-Listener und lokalen AuthHub-Schlüssel prüfen.")?;
+    let owner = AssistantScope {
+        issuer,
+        issuer_key_fingerprint,
+        tenant: member.tenant.clone(),
+        user_id: member.user_id.clone(),
+    };
+    owner
+        .validate()
+        .map_err(|_| "Ungültige lokale UIA-Mitgliedschaft.")?;
+    let installed = ConfigAgents::from_config(&config)
+        .map_err(|_| "Installierte UIA-Definitionen konnten nicht aufgelöst werden.")?;
+    let mut definitions: Vec<_> = installed
+        .executable_agents
+        .keys()
+        .filter_map(|id| installed_definition(&installed, id).ok())
+        .collect();
+    definitions.sort_unstable_by(|a, b| a.0.id.cmp(&b.0.id));
+
+    let _policy = lock_current_remote(&path, &remote)?;
+    let mut snapshot = None;
+    registry
+        .with_current_member(&member, &mut || {
+            // Maintenance reads never create grant locks. Reopen all slots
+            // and compare complete records before projecting a single row.
+            let first = read_slots(&remote, &registry, &owner, device)?;
+            if first != read_slots(&remote, &registry, &owner, device)? {
+                return Err(HostError::Revoked);
+            }
+            snapshot = Some(first);
+            Ok(())
+        })
+        .map_err(
+            |_| "Einrichtung nicht eindeutig. Profil, Mitgliedschaft und Gateway-Schlüssel prüfen.",
+        )?;
+    let (profile_has_capacity, slots) = snapshot.ok_or(STORAGE_ERROR)?;
+    if harw_home::active_profile_name(home) != name {
+        return Err("Aktives Profil hat sich geändert. Erneut prüfen.".into());
+    }
+    let now = Timestamp::now();
+    let instances: Vec<_> = slots
+        .into_iter()
+        .map(|(record, grant)| Instance {
+            instance_id: record.instance.instance_id.as_str().to_owned(),
+            definition_current: definitions.iter().any(|(definition, _)| {
+                definition.id == record.definition.id
+                    && definition.digest == record.definition.digest
+            }),
+            definition_id: record.definition.id,
+            model_configured: record.model_route.is_some(),
+            device_grant: Grant::inspect(grant.as_ref(), &member, now),
+        })
+        .collect();
+    let selected = config.harness.active_uia_definition.as_deref();
+    let definitions = definitions
+        .into_iter()
+        .map(|(definition, display_name)| Definition {
+            selected_for_profile: selected == Some(definition.id.as_str()),
+            provisioned: instances
+                .iter()
+                .any(|row| row.definition_id == definition.id),
+            definition_id: definition.id,
+            display_name,
+        })
+        .collect();
+    Ok(DeviceSetup {
+        version: 1,
+        scope: "local_personal_uia_setup",
+        device: device.as_str().to_owned(),
+        runtime_verified: false,
+        profile_has_capacity,
+        definitions,
+        instances,
+    })
+}
+
+type Slot = (PersonalUiaRecord, Option<PersonalUiaGrantState>);
+
+fn read_slots(
+    remote: &File,
+    registry: &Arc<Registry>,
+    owner: &AssistantScope,
+    device: &DeviceId,
+) -> Result<(bool, Vec<Slot>), HostError> {
+    let profile = load_profile(remote)?;
+    let mut slots = Vec::new();
+    if profile.entries().next().is_none() {
+        return Ok((profile.has_capacity(), slots));
+    }
+    if profile.entries().any(|(key, _)| &key.scope != owner) {
+        return Err(HostError::Revoked);
+    }
+    let state = open_dir_at(remote.as_fd(), Path::new(STORE))?;
+    require_private_directory(&state)?;
+    let catalog =
+        PersonalUiaCatalog::from_directory(open_dir_at(state.as_fd(), Path::new("catalog"))?)?;
+    for (key, slot) in profile.entries() {
+        let record = catalog.read(key)?.ok_or(HostError::Revoked)?;
+        if record.coordinator_node != owner.issuer
+            || record.coordinator_key != owner.issuer_key_fingerprint
+        {
+            return Err(HostError::Revoked);
+        }
+        let root = slot.open_root(&state, key)?;
+        let store = PersonalUiaGrantStore::from_maintenance_directory(
+            open_dir_at(root.as_fd(), Path::new("grants"))?,
+            key.clone(),
+            owner.issuer.clone(),
+            owner.issuer_key_fingerprint,
+            registry.clone(),
+        )?;
+        slots.push((record, store.administrative_state(device)?));
+    }
+    Ok((profile.has_capacity(), slots))
+}
+
+impl DeviceSetup {
+    pub(crate) fn text(&self) -> String {
+        let mut lines = vec![
+            format!(
+                "Lokale Einrichtung für Gerät {} (Verbindung ungeprüft)",
+                self.device.escape_default(),
+            ),
+            "Installierte UIA-Definitionen".to_owned(),
+        ];
+        for entry in &self.definitions {
+            let id = entry.definition_id.escape_default();
+            let active = if entry.selected_for_profile {
+                " (lokaler Standard)"
+            } else {
+                ""
+            };
+            let state = if entry.provisioned {
+                "Instanz vorhanden"
+            } else if self.profile_has_capacity {
+                "Keine Instanz. Bei Bedarf provision-personal"
+            } else {
+                "Keine Instanz. Profil voll"
+            };
+            lines.push(format!("{id}\t{}{active}\t{state}", entry.display_name));
+        }
+        if self.definitions.is_empty() {
+            lines.push("Keine geeignete UIA-Definition installiert.".into());
+        }
+        lines.push("Persönliche Instanzen".into());
+        if self.instances.is_empty() {
+            lines.push("Keine Instanz eingerichtet.".into());
+        } else {
+            lines.push("Für Nachrichten sind Modellroute und Nachrichtenfreigabe nötig.".into());
+        }
+        for row in &self.instances {
+            let grant = match row.device_grant {
+                Grant::Missing => "Freigabe fehlt",
+                Grant::Revoked => "Freigabe widerrufen",
+                Grant::Expired => "Freigabe abgelaufen",
+                Grant::Stale => "Gerätebindung geändert",
+                Grant::Selection => "Freigabe für Auswahl",
+                Grant::History => "Freigabe für Auswahl und Verlauf",
+                Grant::Messages => "Freigabe für Auswahl, Verlauf und Nachrichten",
+            };
+            let model = if row.model_configured {
+                "Modellroute hinterlegt"
+            } else {
+                "Modellroute fehlt (configure-personal-model)"
+            };
+            let check = if !row.definition_current {
+                " (Definition fehlt oder wurde geändert)"
+            } else if matches!(
+                row.device_grant,
+                Grant::Missing | Grant::Revoked | Grant::Expired | Grant::Stale
+            ) {
+                " (grant-personal prüfen)"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "{}\t{}{check}\t{grant}\t{model}",
+                row.instance_id.escape_default(),
+                row.definition_id.escape_default(),
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+#[test]
+fn device_grant_expires_and_cannot_follow_reenrollment() -> Result<(), Box<dyn std::error::Error>> {
+    use std::num::NonZeroU64;
+
+    use harw_types::{NodeId, TenantId};
+
+    let member = VerifiedUserMembership {
+        user_id: "fixture".into(),
+        tenant: TenantId::try_from_str("fixture")?,
+        device: DeviceId::try_from_str("phone")?,
+        node: NodeId::try_from_str("phone-node")?,
+        key_fingerprint: [1; 32],
+        issued_revision: 1,
+    };
+    let now = Timestamp::now();
+    let mut row = PersonalUiaGrantState {
+        node: member.node.clone(),
+        key_fingerprint: member.key_fingerprint,
+        membership_revision: member.issued_revision,
+        revision: NonZeroU64::MIN,
+        expires_at: now.checked_add(jiff::SignedDuration::from_secs(60))?,
+        capabilities: vec![AssistantCapability::Discover],
+        revoked: false,
+    };
+    let inspect = |state: &PersonalUiaGrantState| Grant::inspect(Some(state), &member, now);
+    assert!(matches!(inspect(&row), Grant::Selection));
+    row.capabilities.push(AssistantCapability::ReadConversation);
+    assert!(matches!(inspect(&row), Grant::History));
+    row.capabilities.push(AssistantCapability::SendMessage);
+    assert!(matches!(inspect(&row), Grant::Messages));
+    assert!(matches!(
+        Grant::inspect(Some(&row), &member, row.expires_at),
+        Grant::Expired
+    ));
+    row.membership_revision += 1;
+    assert!(matches!(inspect(&row), Grant::Stale));
+    row.membership_revision = member.issued_revision;
+    row.key_fingerprint = [2; 32];
+    assert!(matches!(inspect(&row), Grant::Stale));
+    Ok(())
+}
