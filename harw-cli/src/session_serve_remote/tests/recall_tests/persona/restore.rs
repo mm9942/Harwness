@@ -110,6 +110,20 @@ impl Gateway {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> TestResult {
+    Box::pin(run_gateway_fixture(Exercise::Persona)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_skips_only_absent_catalog_slots_on_restart() -> TestResult {
+    Box::pin(run_gateway_fixture(Exercise::MissingSibling)).await
+}
+
+enum Exercise {
+    Persona,
+    MissingSibling,
+}
+
+async fn run_gateway_fixture(exercise: Exercise) -> TestResult {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let profile = harw_home::profile_dir(&home, &harw_home::active_profile_name(&home))?;
@@ -187,6 +201,56 @@ async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> T
     other.apply_fixture_grant(expiry, &[AssistantCapability::Discover])?;
     initial_host.assert_name(&peer, PERSONA_NAME)?;
     initial_host.assert_name(&other, PERSONA_NAME)?;
+    if matches!(exercise, Exercise::MissingSibling) {
+        assert!(initial_host.host.persistent_uia_history_available());
+        drop(initial_host);
+        // Keep the roster, reverse mapping and both real device grants intact.
+        let name = ContentDigest::of(&serde_json::to_vec(&sibling.instance)?);
+        let path = state.join("catalog").join(format!("{name}.json"));
+        let original = fs::read(&path)?;
+        fs::remove_file(&path)?;
+        let partial = Gateway::open(&remote, &home, &gateway)?;
+        partial.assert_name(&peer, PERSONA_NAME)?;
+        assert!(partial.host.persistent_uia_history_available());
+        let directory = partial
+            .services
+            .grants
+            .mounted_instances()
+            .ok_or("missing partial directory")?;
+        let [only] = directory.as_slice() else {
+            return Err("unexpected partial roster".into());
+        };
+        assert!(only.key == record.instance);
+        let omitted = AssistantInstanceRef {
+            key: sibling.instance.clone(),
+            coordinator: only.coordinator.clone(),
+        };
+        fixture_key(&path, &original)?;
+        assert!(
+            partial
+                .services
+                .grants
+                .current_grant(&omitted, other.member())?
+                .is_none()
+        );
+        drop(partial);
+
+        // A misplaced or damaged record must still fail closed.
+        let mut wrong: Value = serde_json::from_slice(&original)?;
+        wrong["record"]["coordinator_key"] = serde_json::to_value([9u8; 32])?;
+        fs::write(&path, serde_json::to_vec(&wrong)?)?;
+        assert!(Gateway::open(&remote, &home, &gateway).is_err());
+        fs::write(&path, b"{")?;
+        assert!(Gateway::open(&remote, &home, &gateway).is_err());
+
+        fs::write(&path, original)?;
+        let recovered = Gateway::open(&remote, &home, &gateway)?;
+        recovered.assert_name(&peer, PERSONA_NAME)?;
+        recovered.assert_name(&other, PERSONA_NAME)?;
+        assert!(recovered.host.persistent_uia_history_available());
+        return Ok(());
+    }
+
     let permissions =
         |target: &Target| target.with_current_catalog(|_, _| target.current_send_grant());
     let before = [permissions(&sender)?, permissions(&peer)?];

@@ -146,9 +146,19 @@ pub(super) fn mount_services(
             key: key.clone(),
             coordinator: coordinator.clone(),
         };
-        let record = catalog
-            .read_for_coordinator(&instance)?
-            .ok_or_else(unavailable)?;
+        instance.validate().map_err(|_| unavailable())?;
+        // Distinguish an absent record from a binding mismatch in one read.
+        // Never install a grant, history reader or writer for an absent slot.
+        // The remaining instances still share the normal atomic writer check.
+        let Some(record) = catalog.read(key)? else {
+            tracing::warn!("Personal UIA catalog entry is absent, skipping this instance");
+            continue;
+        };
+        if record.coordinator_node != coordinator.node
+            || record.coordinator_key != coordinator.key_fingerprint
+        {
+            return Err(unavailable());
+        }
         let instance_state = slot.open_root(&state, key)?;
         let directory = remote_dir.join(STORE).join(slot.relative_root(key)?);
         let grant = PersonalUiaGrantStore::from_directory(
@@ -173,6 +183,9 @@ pub(super) fn mount_services(
         });
     }
 
+    if instances.is_empty() {
+        return Err(unavailable());
+    }
     let grants: Arc<dyn AssistantGrantAuthority> = Arc::new(FleetGrants(grants));
     host.install_persistent_uia_admission(
         AssistantTrust {
