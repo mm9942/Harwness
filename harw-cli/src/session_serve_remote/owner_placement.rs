@@ -188,6 +188,77 @@ impl HubPinGate {
     }
 }
 
+/// Cross-check an independently retained historical snapshot. This never
+/// opens a credential, constructs a signer or installs a placement authority.
+#[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+pub(crate) fn check_static_recovery_pin(
+    remote: &Path,
+    expected: &OwnerFence,
+    digest: [u8; 32],
+) -> Result<(), String> {
+    let invalid = "Owner Hub: static recovery pins or report assignment do not match";
+    let directory = HubPinGate::open_directory(remote).map_err(|_| invalid)?;
+    let snapshot = HubPinGate::read(&directory).map_err(|_| invalid)?;
+    if blake3::hash(snapshot.as_bytes()).as_bytes() != &digest {
+        return Err(invalid.into());
+    }
+    let pin: HubPinFile = toml::from_str(&snapshot).map_err(|_| invalid)?;
+    let owner = NodeId::try_from_str(&expected.node_id).map_err(|_| invalid)?;
+    let hub = NodeId::try_from_str(&pin.node_id).map_err(|_| invalid)?;
+    if pin.managed_status
+        || pin.loopback_address.is_some()
+        || owner == hub
+        || pin.owner_epoch.get() != expected.owner_epoch
+        || pin
+            .onion_locator
+            .as_deref()
+            .and_then(|s| s.parse::<harw_onion::OnionLocator>().ok())
+            .is_none()
+    {
+        return Err(invalid.into());
+    }
+    let rows = configured_assignments(
+        pin.report_assignments,
+        &owner,
+        &expected.host_instance,
+        pin.owner_epoch,
+    )?;
+    if !rows.iter().any(|row| row.fence == *expected) {
+        return Err(invalid.into());
+    }
+
+    let fingerprint = |raw: &str| decode_public_key(raw).and_then(|key| node_key_fingerprint(&key));
+    let hub_key = fingerprint(&pin.public_key_hex).ok_or(invalid)?;
+    let process_key = fingerprint(&pin.process_public_key_hex).ok_or(invalid)?;
+    let peers = super::read_private_peer_pins(remote)?;
+    let keys = crate::session_listener::peer_key_fingerprints(&peers);
+    let devices = super::DeviceRegistry::new(remote)
+        .scan_bounded(super::POLICY_MAX_BYTES)
+        .map_err(|_| invalid)?;
+    if keys.get(hub.as_str()) != Some(&hub_key)
+        || keys.values().filter(|key| **key == hub_key).count() != 1
+        || keys.values().any(|key| *key == process_key)
+        || !devices.rejected.is_empty()
+        || devices
+            .records
+            .iter()
+            .any(|row| !row.revoked && row.node_id == hub)
+    {
+        return Err(invalid.into());
+    }
+    let gate = HubPinGate {
+        path: remote.to_owned(),
+        directory,
+        digest,
+        withdrawn: AtomicBool::new(false),
+    };
+    gate.current().map_err(|_| invalid)?;
+    if super::read_private_peer_pins(remote)? != peers {
+        return Err(invalid.into());
+    }
+    Ok(())
+}
+
 pub(super) struct ConfiguredPlacementAuthority {
     gate: Arc<ProofGate>,
     client: Arc<OwnerPlacementLookupClient>,

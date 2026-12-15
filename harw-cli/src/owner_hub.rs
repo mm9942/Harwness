@@ -87,6 +87,7 @@ struct SessionSelection {
     netsec_socket: PathBuf,
     netsec_peer_uid: u32,
     refresh: Option<preparation::PreviousAssignment>,
+    recovery: Option<preparation::Recovery>,
 }
 
 #[derive(Deserialize)]
@@ -346,15 +347,18 @@ pub(crate) fn prepare_session(home_override: Option<PathBuf>, path: &Path) -> Re
     }
     let profile = harw_home::profile_dir(&home, &selected.profile)
         .map_err(|_| "Owner Hub: invalid profile")?;
-    let resolved = harw_config::discover_config(&[home])
+    let resolved = harw_config::discover_config(std::slice::from_ref(&home))
         .map_err(|_| "Owner Hub: cannot read the configured Owner listener")?;
     let listener = &resolved.harness.session_listener;
     if !listener.enabled || listener.node_id.as_deref() != Some(selected.owner_node.as_str()) {
         return Err("Owner Hub: selected owner does not match the configured Owner listener".into());
     }
+    if selected.recovery.is_some() && !listener.onion {
+        return Err("Owner Hub: recovery requires the static Onion listener".into());
+    }
     let remote = profile.join(crate::session_serve::STATE_DIR_NAME).join("remote");
     let records = RecordStore::new(&remote.join("host"));
-    let registry = crate::admin::membership::Registry::open(remote)?;
+    let registry = crate::admin::membership::Registry::open(remote.clone())?;
     let member = registry.owner_provisioning_membership(&selected.device)?;
     let read_previous_epoch = || {
         records.owner_provisioning_epoch(
@@ -380,7 +384,12 @@ pub(crate) fn prepare_session(home_override: Option<PathBuf>, path: &Path) -> Re
         if member != registry.owner_provisioning_membership(&selected.device)? {
             return Err("Owner Hub: selected membership changed".into());
         }
-        selected.prepare_assignment(tenant, next_epoch)
+        if selected.recovery.is_some()
+            && crate::session_serve_remote::remote_state_dir(&home)? != remote
+        {
+            return Err("Owner Hub: recovery requires the active Owner profile".into());
+        }
+        selected.prepare_assignment(tenant, next_epoch, &remote)
     }).map_err(|error| format!("Owner Hub: cannot lock the selected stopped owner epoch: {error}"))??;
     let report = serde_json::json!({
         "tenant": tenant, "session": session, "generation": fence.generation,

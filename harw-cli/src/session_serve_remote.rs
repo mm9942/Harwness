@@ -138,6 +138,8 @@ use crate::session_serve::{GatewayCoreFactory, SessionCwdResolver, private_dir};
 
 #[cfg(all(unix, feature = "direct-owner-placement"))]
 mod owner_placement;
+#[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+pub(crate) use owner_placement::check_static_recovery_pin;
 
 #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
 mod writer_namespace;

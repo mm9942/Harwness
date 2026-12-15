@@ -91,6 +91,13 @@ pub enum GatewayAction {
         config: PathBuf,
     },
     /// Prepare one initial Owner Hub assignment (v1) or refresh it during maintenance (v2).
+    ///
+    /// For a stopped static Onion Owner after one or two unplanned starts, v3
+    /// requires the active profile and full v2 predecessor. Add `[recovery]`
+    /// with `stopped_epoch` and `owner_pin_blake3` from the exact previous
+    /// `owner-placement-hub.toml` independently retained by the operator.
+    /// Keep the old pin in place until all selected assignments are advanced.
+    /// Each v3 selection is single-use. Provision fresh process trust before restart.
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
     OwnerHubPrepareSession {
         /// Absolute path to a private, exact session selection.
