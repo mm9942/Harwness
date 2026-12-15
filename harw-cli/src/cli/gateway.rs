@@ -90,7 +90,7 @@ pub enum GatewayAction {
         #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
         config: PathBuf,
     },
-    /// Prepare a single initial Owner Hub assignment during local writer maintenance.
+    /// Prepare one initial Owner Hub assignment (v1) or refresh it during maintenance (v2).
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
     OwnerHubPrepareSession {
         /// Absolute path to a private, exact session selection.

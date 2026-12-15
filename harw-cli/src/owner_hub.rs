@@ -16,7 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use harw_cloud_gateway::owner_direct_link::{ConfiguredOwnerDirectLink, OwnerDirectLinks};
-use harw_cloud_gateway::owner_directory::{InitialOwner, OwnerDirectory};
+use harw_cloud_gateway::owner_directory::OwnerDirectory;
 use harw_cloud_gateway::owner_ingress::HubTransportIngress;
 use harw_cloud_gateway::owner_placement_listener::serve_owner_placement_listener;
 #[cfg(feature = "owner-placement-hub-onion")]
@@ -44,6 +44,7 @@ pub(crate) mod observer_floor;
 mod managed_observer;
 #[cfg(all(test, feature = "owner-placement-hub-onion"))]
 pub(crate) mod managed_status_fixture;
+mod preparation;
 
 const CONFIG_MAX: u64 = 512 * 1024;
 const PEERS_MAX: u64 = 1024 * 1024;
@@ -85,6 +86,7 @@ struct SessionSelection {
     owner_directory: PathBuf,
     netsec_socket: PathBuf,
     netsec_peer_uid: u32,
+    refresh: Option<preparation::PreviousAssignment>,
 }
 
 #[derive(Deserialize)]
@@ -337,11 +339,7 @@ pub(crate) fn read_exact_peers(
 pub(crate) fn prepare_session(home_override: Option<PathBuf>, path: &Path) -> Result<(), String> {
     let source = read_private(path, CONFIG_MAX)
         .ok_or("Owner Hub: select an operator-private absolute session configuration file")?;
-    let selected: SessionSelection = toml::from_str(&source)
-        .map_err(|_| "Owner Hub: invalid session selection schema")?;
-    if selected.version != 1 || !plain_absolute(&selected.owner_directory) {
-        return Err("Owner Hub: invalid session selection version or owner directory".into());
-    }
+    let selected = SessionSelection::parse(&source)?;
     let home = crate::home::resolve_home(home_override)?;
     if !plain_absolute(&home) {
         return Err("Owner Hub: the selected Harwness home must be absolute".into());
@@ -366,7 +364,7 @@ pub(crate) fn prepare_session(home_override: Option<PathBuf>, path: &Path) -> Re
     let previous_epoch = read_previous_epoch()?;
     let next_epoch = previous_epoch.get().checked_add(1)
         .and_then(NonZeroU64::new).ok_or("Owner Hub: owner epoch exhausted")?;
-    let netsec = OwnerEpochClient::new(selected.netsec_socket, selected.netsec_peer_uid)
+    let netsec = OwnerEpochClient::new(selected.netsec_socket.as_path(), selected.netsec_peer_uid)
         .map_err(|_| "Owner Hub: invalid NetSec socket configuration")?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
         .map_err(|_| "Owner Hub: runtime unavailable")?;
@@ -378,32 +376,26 @@ pub(crate) fn prepare_session(home_override: Option<PathBuf>, path: &Path) -> Re
 
     let tenant = member.tenant.as_str();
     let session = selected.session.as_str();
-    let owner = selected.owner_node.as_str();
-    let instance = selected.owner_instance.as_str();
     let fence = records.with_owner_provisioning_epoch(previous_epoch, || {
         if member != registry.owner_provisioning_membership(&selected.device)? {
             return Err("Owner Hub: selected membership changed".into());
         }
-        let directory = match std::fs::symlink_metadata(&selected.owner_directory) {
-            Ok(_) => OwnerDirectory::open(&selected.owner_directory),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                OwnerDirectory::provision(&selected.owner_directory)
-            }
-            Err(error) => return Err(format!("Owner Hub: cannot inspect owner directory: {error}")),
-        }.map_err(|error| error.to_string())?;
-        match directory.current(tenant, session).map_err(|error| error.to_string())? {
-            Some(fence) if fence.node_id == owner && fence.host_instance == instance
-                && fence.owner_epoch == next_epoch.get() && fence.generation == NonZeroU64::MIN => Ok(fence),
-            Some(_) => Err("Owner Hub: an independently assigned owner already exists".into()),
-            None => directory.assign_initial(InitialOwner {
-                tenant, session_id: session, node_id: owner, host_instance: instance,
-                owner_epoch: next_epoch.get(),
-            }).map_err(|error| error.to_string()),
-        }
+        selected.prepare_assignment(tenant, next_epoch)
     }).map_err(|error| format!("Owner Hub: cannot lock the selected stopped owner epoch: {error}"))??;
+    let report = serde_json::json!({
+        "tenant": tenant, "session": session, "generation": fence.generation,
+    });
+    if selected.refresh.is_some() {
+        // An existing assignment is not evidence that Observe is still granted.
+        println!("{}", serde_json::json!({
+            "owner_epoch": next_epoch,
+            "report_assignment": report,
+        }));
+        return Ok(());
+    }
     println!("{}", serde_json::json!({
         "owner_epoch": next_epoch,
-        "report_assignment": { "tenant": tenant, "session": session, "generation": fence.generation },
+        "report_assignment": report,
         "observe_grant": {
             "tenant": tenant, "session": session, "device": member.device.as_str(),
             "node": member.node.as_str(), "key_fingerprint": member.key_fingerprint,

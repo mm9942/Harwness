@@ -77,6 +77,33 @@ Observe key and exact Hub pin, then start the Hub. After the Owner reports to
 the Hub, verify the exact chat from its original device before distributing
 the updated ServerProfile.
 
+### Refresh a running assignment during the next maintenance window
+
+Stop and fence the previous Owner. Keep the same device, session, node, instance
+label and Owner Directory. Independently confirm the previous placement and
+its Observe authorization. Change the selection's top-level `version` to `2`
+and append the exact **previous** values from the authorized assignment.
+
+```toml
+[refresh]
+owner_instance = "owner-a"
+owner_epoch = 41
+generation = 3
+```
+
+With the stopped host still at epoch 41 and NetSec already active at 42, run
+the same `harw gateway owner-hub-prepare-session --config /absolute/private/session-selection.toml`.
+The directory compares the complete predecessor and advances to generation 4.
+An identical retry before startup returns that assignment. Missing rows,
+changed instances, stale epochs and mismatched generations fail closed.
+Version 1 remains initial-only. A refresh emits only `owner_epoch` and
+`report_assignment`. It leaves topology and Observe grants unchanged.
+
+Use the returned generation in the Owner report and the next epoch and fresh
+process public key in both trust configurations. Supply the matching dedicated
+Owner credential. Restart the Owner and Hub and verify the new report and
+status from the original device. Keep any withdrawn Observe grant withdrawn.
+
 In Onion mode, requests are disabled until Arti reports the separately
 configured service locator exactly. A different service identity never opens a
 Hub route. The Hub supervises its own publisher. If the accept loop or service
