@@ -196,9 +196,15 @@ impl TeamContributionStore {
         check_grant(grant)?;
         let selector = ledger_selector(&grant.issuer.instance.key.scope, &grant.team_id)?;
         authority.with_current_owner(grant, |clock| {
-            if !grant.revoked && grant.expires_at <= clock.now() {
-                return Err(TeamError::Denied);
-            }
+            // A revocation must still be recordable after the old grant expires.
+            let commit_allowed = || {
+                if grant.revoked {
+                    Ok(())
+                } else {
+                    check_deadline(clock, grant.expires_at)
+                }
+            };
+            commit_allowed()?;
             let _lock = self.store.lock(&selector)?;
             let mut ledger = self.read_ledger(&selector)?.unwrap_or_else(|| Ledger {
                 version: VERSION,
@@ -241,7 +247,7 @@ impl TeamContributionStore {
                 }
                 ledger.grants.push(grant.clone());
             }
-            self.write_ledger(&selector, &ledger)
+            self.write_ledger_checked(&selector, &ledger, commit_allowed)
         })
     }
 
@@ -284,10 +290,10 @@ impl TeamContributionStore {
             let _lock = self.store.lock(&selector)?;
             let mut ledger = self.read_ledger(&selector)?.ok_or(TeamError::Denied)?;
             let still_current = || {
-                if grant.revoked || grant.expires_at <= clock.now() {
+                if grant.revoked {
                     return Err(TeamError::Denied);
                 }
-                Ok(())
+                check_deadline(clock, grant.expires_at)
             };
             still_current()?;
             if !ledger.grants.contains(grant) {
@@ -295,7 +301,10 @@ impl TeamContributionStore {
             }
             if let Some(row) = matching_receipt(&ledger, request)? {
                 return match row.status {
-                    ContributionStatus::CancelledBeforeDispatch => Ok(row.clone()),
+                    ContributionStatus::CancelledBeforeDispatch => {
+                        still_current()?;
+                        Ok(row.clone())
+                    }
                     ContributionStatus::Pending
                     | ContributionStatus::Verified { .. }
                     | ContributionStatus::Failed => Err(TeamError::AlreadyStarted),
@@ -313,13 +322,15 @@ impl TeamContributionStore {
             ledger.entries.push(receipt.clone());
             // Recheck the deadline after syncing the temporary file, before rename.
             self.write_ledger_checked(&selector, &ledger, still_current)?;
+            still_current()?;
             Ok(receipt)
         })
     }
 
     /// Reserve, execute one bounded read through the authenticated peer and
     /// persist its receipt before exposing it. An already observed input
-    /// returns its original status without invoking the reader again.
+    /// returns its original status without invoking the reader again. Expiry
+    /// between reservation and the final rename leaves Pending charged.
     pub fn execute(
         &self,
         authority: &impl TeamAuthority,
@@ -348,19 +359,23 @@ impl TeamContributionStore {
                     status: ContributionStatus::Pending,
                 };
                 ledger.entries.push(receipt.clone());
-                self.write_ledger(selector, &ledger)?;
+                // Authority and ledger locks pin the exact grant through this
+                // call. Its deadline can still pass while either sync blocks.
+                let current = || check_deadline(clock, expires_at);
+                self.write_ledger_checked(selector, &ledger, current)?;
+                current()?;
                 receipt.status = match reader.verify(&request.artifact) {
                     Ok(evidence)
                         if evidence.digest == request.artifact.digest
-                            && evidence.bytes <= request.artifact.max_bytes.get()
-                            && clock.now() < expires_at =>
+                            && evidence.bytes <= request.artifact.max_bytes.get() =>
                     {
                         ContributionStatus::Verified { evidence }
                     }
                     _ => ContributionStatus::Failed,
                 };
+                current()?;
                 *ledger.entries.last_mut().ok_or(TeamError::InvalidLedger)? = receipt.clone();
-                self.write_ledger(selector, &ledger)?;
+                self.write_ledger_checked(selector, &ledger, current)?;
                 Ok(receipt)
             },
         )
@@ -397,11 +412,16 @@ impl TeamContributionStore {
                 .iter()
                 .find(|grant| matches_approval(grant, request))
                 .ok_or(TeamError::Denied)?;
-            if grant.revoked || grant.expires_at <= clock.now() {
+            if grant.revoked {
                 return Err(TeamError::Denied);
             }
             let expires_at = grant.expires_at;
-            operation(&selector, ledger, expires_at, clock)
+            check_deadline(clock, expires_at)?;
+            let result = operation(&selector, ledger, expires_at, clock)?;
+            // A delayed acknowledgement, replay or read-only lookup must
+            // not expose a receipt beyond the grant's disclosure window.
+            check_deadline(clock, expires_at)?;
+            Ok(result)
         })
     }
 
@@ -455,6 +475,7 @@ impl TeamContributionStore {
         Ok(Some(ledger))
     }
 
+    #[cfg(test)]
     fn write_ledger(&self, selector: &str, ledger: &Ledger) -> TeamResult<()> {
         self.write_ledger_checked(selector, ledger, || Ok(()))
     }
@@ -472,6 +493,13 @@ impl TeamContributionStore {
         self.store
             .write_sidecar_checked(LEDGERS, selector, &bytes, commit_ok)
     }
+}
+
+fn check_deadline(clock: &dyn Clock, expires_at: Timestamp) -> TeamResult<()> {
+    if clock.now() >= expires_at {
+        return Err(TeamError::Denied);
+    }
+    Ok(())
 }
 
 fn check_grant(grant: &PeerReadGrant) -> TeamResult<()> {

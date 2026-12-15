@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use harw_protocol::uia::{AssistantInstanceId, AssistantInstanceKey, CoordinatorRef};
@@ -16,15 +16,31 @@ struct Authority {
     owner: bool,
     peer: bool,
     now: Timestamp,
-    expire_after_first_check: Option<(Timestamp, AtomicBool)>,
+    expiry: Option<Expiry>,
+}
+
+struct Expiry {
+    at: Timestamp,
+    fresh_samples: usize,
+    samples: AtomicUsize,
+}
+
+impl Authority {
+    fn expire_after(&mut self, fresh_samples: usize, at: Timestamp) {
+        self.expiry = Some(Expiry {
+            at,
+            fresh_samples,
+            samples: AtomicUsize::new(0),
+        });
+    }
 }
 
 impl Clock for Authority {
     fn now(&self) -> Timestamp {
-        if let Some((expiry, checked)) = &self.expire_after_first_check
-            && checked.swap(true, Ordering::SeqCst)
+        if let Some(expiry) = &self.expiry
+            && expiry.samples.fetch_add(1, Ordering::SeqCst) >= expiry.fresh_samples
         {
-            return *expiry;
+            return expiry.at;
         }
         self.now
     }
@@ -116,7 +132,7 @@ fn fixture() -> TestResult<(Authority, PeerReadGrant, ContributionRequest)> {
         owner: true,
         peer: true,
         now: Timestamp::UNIX_EPOCH,
-        expire_after_first_check: None,
+        expiry: None,
     };
     let request = ContributionRequest {
         team_id: scope.team_id.clone(),
@@ -399,12 +415,12 @@ fn cancellation_needs_current_owner_exact_grant_and_an_unexpired_commit() -> Tes
         store.cancel_before_dispatch(&authority, &edited, &request),
         Err(TeamError::Denied)
     ));
-    authority.expire_after_first_check = Some((grant.expires_at, AtomicBool::new(false)));
+    authority.expire_after(1, grant.expires_at);
     assert!(matches!(
         store.cancel_before_dispatch(&authority, &grant, &request),
         Err(TeamError::Denied)
     ));
-    authority.expire_after_first_check = None;
+    authority.expiry = None;
     assert!(store.receipt(&authority, &request)?.is_none());
     edited.revoked = true;
     edited.revision = NonZeroU64::new(2).ok_or("revocation revision")?;
@@ -473,6 +489,189 @@ fn cancellation_and_reservation_are_serialized_and_zero_is_only_for_cancellation
     row.status = ContributionStatus::Pending;
     row.reserved_bytes = 0;
     assert!(matches!(reserved(&[row]), Err(TeamError::InvalidLedger)));
+    Ok(())
+}
+
+#[test]
+fn team_grant_deadline_fences_the_commit_but_allows_late_revocation() -> TestResult {
+    let (mut authority, mut grant, request) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let store = TeamContributionStore::open(directory.path())?;
+    let selector = ledger_selector(&grant.issuer.instance.key.scope, &grant.team_id)?;
+    authority.expire_after(1, grant.expires_at);
+    assert!(matches!(
+        store.replace_grant(&authority, None, &grant),
+        Err(TeamError::Denied)
+    ));
+    assert!(store.read_ledger(&selector)?.is_none());
+    authority.expiry = None;
+    store.replace_grant(&authority, None, &grant)?;
+    authority.now = grant.expires_at;
+    grant.revoked = true;
+    grant.revision = NonZeroU64::new(2).ok_or("revocation revision")?;
+    store.replace_grant(&authority, Some(request.grant_revision), &grant)?;
+    let ledger = store.read_ledger(&selector)?.ok_or("missing revocation")?;
+    assert!(ledger.grants.contains(&grant));
+    Ok(())
+}
+
+#[test]
+fn team_deadline_fences_pending_dispatch_result_and_reply_across_restart() -> TestResult {
+    enum Snapshot {
+        Empty,
+        Pending,
+        Verified,
+    }
+
+    // Sample one admits the exact grant. Expire at each subsequent boundary.
+    for (fresh_samples, expected_reads, snapshot) in [
+        (1, 0, Snapshot::Empty),    // Pending rename
+        (2, 0, Snapshot::Pending),  // dispatch after directory sync
+        (3, 1, Snapshot::Pending),  // reader returned
+        (4, 1, Snapshot::Pending),  // terminal receipt rename
+        (5, 1, Snapshot::Verified), // committed, but too late to return the result
+    ] {
+        let (mut authority, grant, request) = fixture()?;
+        let directory = tempfile::tempdir()?;
+        let store = TeamContributionStore::open(directory.path())?;
+        store.replace_grant(&authority, None, &grant)?;
+        let evidence = Evidence::default();
+        authority.expire_after(fresh_samples, grant.expires_at);
+        assert!(matches!(
+            store.execute(&authority, &evidence, &request),
+            Err(TeamError::Denied)
+        ));
+        assert_eq!(
+            evidence.0.get(),
+            expected_reads,
+            "after {fresh_samples} samples"
+        );
+        drop(store);
+
+        let store = TeamContributionStore::open_existing(directory.path())?;
+        assert!(matches!(
+            store.receipt(&authority, &request),
+            Err(TeamError::Denied)
+        ));
+        assert!(matches!(
+            store.execute(&authority, &evidence, &request),
+            Err(TeamError::Denied)
+        ));
+        assert_eq!(evidence.0.get(), expected_reads);
+        // Inspect only the fixture's private snapshot, without renewing authority.
+        let selector = ledger_selector(&grant.issuer.instance.key.scope, &grant.team_id)?;
+        let ledger = store.read_ledger(&selector)?.ok_or("missing ledger")?;
+        let status = matching_receipt(&ledger, &request)?.map(|row| row.status);
+        let charge = reserved(&ledger.entries)?;
+        match snapshot {
+            Snapshot::Empty => {
+                assert!(status.is_none());
+                assert_eq!(charge, 0);
+            }
+            Snapshot::Pending => {
+                assert!(matches!(status, Some(ContributionStatus::Pending)));
+                assert_eq!(charge, u64::from(request.artifact.max_bytes.get()));
+            }
+            Snapshot::Verified => {
+                assert!(matches!(status, Some(ContributionStatus::Verified { .. })));
+                assert_eq!(charge, 3);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn renewed_team_grant_cannot_resume_or_refund_a_pending_occurrence() -> TestResult {
+    let (mut authority, mut grant, mut request) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let store = TeamContributionStore::open(directory.path())?;
+    store.replace_grant(&authority, None, &grant)?;
+    let evidence = Evidence::default();
+    authority.expire_after(2, grant.expires_at);
+    assert!(matches!(
+        store.execute(&authority, &evidence, &request),
+        Err(TeamError::Denied)
+    ));
+    drop(store);
+    let store = TeamContributionStore::open_existing(directory.path())?;
+    authority.expiry = None;
+    authority.now = grant.expires_at;
+    grant.revision = NonZeroU64::new(2).ok_or("renewed revision")?;
+    grant.expires_at = Timestamp::from_second(200)?;
+    store.replace_grant(&authority, Some(request.grant_revision), &grant)?;
+    assert!(matches!(
+        store.execute(&authority, &evidence, &request),
+        Err(TeamError::Denied)
+    ));
+    request.grant_revision = grant.revision;
+    assert!(matches!(
+        store.execute(&authority, &evidence, &request),
+        Err(TeamError::Conflict)
+    ));
+    assert!(matches!(
+        store.cancel_before_dispatch(&authority, &grant, &request),
+        Err(TeamError::Conflict)
+    ));
+    grant.occurrence = NonZeroU64::new(2).ok_or("sibling occurrence")?;
+    grant.revision = NonZeroU64::MIN;
+    request.occurrence = grant.occurrence;
+    request.grant_revision = grant.revision;
+    store.replace_grant(&authority, None, &grant)?;
+    assert!(matches!(
+        store.execute(&authority, &evidence, &request),
+        Err(TeamError::Budget)
+    ));
+    assert_eq!(evidence.0.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn team_receipt_and_deduplicated_reply_recheck_expiry_before_disclosure() -> TestResult {
+    let (mut authority, grant, request) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let store = TeamContributionStore::open(directory.path())?;
+    store.replace_grant(&authority, None, &grant)?;
+    let evidence = Evidence::default();
+    store.execute(&authority, &evidence, &request)?;
+    authority.expire_after(1, grant.expires_at);
+    assert!(matches!(
+        store.receipt(&authority, &request),
+        Err(TeamError::Denied)
+    ));
+    authority.expire_after(1, grant.expires_at);
+    assert!(matches!(
+        store.execute(&authority, &evidence, &request),
+        Err(TeamError::Denied)
+    ));
+    assert_eq!(evidence.0.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn team_cancel_acknowledgement_and_replay_stop_at_expiry() -> TestResult {
+    let (mut authority, grant, request) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let store = TeamContributionStore::open(directory.path())?;
+    store.replace_grant(&authority, None, &grant)?;
+    // The cancellation is published before its acknowledgement expires.
+    // A replay still requires a current grant before returning that receipt.
+    for samples in [2, 1] {
+        authority.expire_after(samples, grant.expires_at);
+        assert!(matches!(
+            store.cancel_before_dispatch(&authority, &grant, &request),
+            Err(TeamError::Denied)
+        ));
+    }
+    let selector = ledger_selector(&grant.issuer.instance.key.scope, &grant.team_id)?;
+    let ledger = store.read_ledger(&selector)?.ok_or("missing ledger")?;
+    assert_eq!(ledger.entries.len(), 1);
+    let row = matching_receipt(&ledger, &request)?.ok_or("missing cancellation")?;
+    assert!(matches!(
+        row.status,
+        ContributionStatus::CancelledBeforeDispatch
+    ));
+    assert_eq!(reserved(&ledger.entries)?, 0);
     Ok(())
 }
 
