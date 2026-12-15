@@ -91,7 +91,8 @@ pub(super) async fn run<T, F, Attempt>(
         // Dropping the JoinSet cancels every in-flight report on shutdown.
         let (index, confirmed) = tokio::select! {
             biased;
-            _ = stop.wait_for(|stop| *stop) => return,
+            // Consume the watch reference before select enters another arm.
+            _ = async { let _ = stop.wait_for(|stop| *stop).await; } => return,
             Some(result) = work.join_next_with_id(), if !work.is_empty() => {
                 let (id, confirmed) = match result {
                     Ok((id, confirmed)) => (id, confirmed),
