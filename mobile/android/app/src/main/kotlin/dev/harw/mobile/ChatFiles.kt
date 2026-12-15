@@ -30,7 +30,10 @@ internal data class ChatFileOwner(
 ) {
     companion object {
         fun of(state: WorkspaceState) = ChatFileOwner(
-            state.local, state.profile.takeUnless { state.local }, state.deviceNodeId, state.profileVisit(),
+            // The optional status-only pin does not own chat drafts. Native
+            // file operations still receive the complete current profile.
+            state.local, state.profile.takeUnless { state.local }?.copy(ownerStatusHub = null),
+            state.deviceNodeId, state.profileVisit(),
         )
     }
 }

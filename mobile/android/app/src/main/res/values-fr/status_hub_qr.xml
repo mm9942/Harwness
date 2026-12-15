@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="status_hub_scan_title">Scanner le code du hub de statut</string>
+    <string name="status_hub_scan_hint">Scannez le code privé du hub de statut fourni par votre administrateur. Vérifiez les adresses et les empreintes auprès d’une source indépendante avant de confirmer.</string>
+    <string name="status_hub_scan_invalid">Ce code QR ne correspond pas au hub de statut. Scannez le code réservé au hub.</string>
+    <string name="status_hub_scan_unavailable">La caméra est indisponible. Revenez en arrière pour ajouter le fichier privé du hub de statut.</string>
+</resources>

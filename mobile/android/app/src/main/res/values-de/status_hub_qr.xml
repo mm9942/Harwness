@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="status_hub_scan_title">Status-Hub-Code scannen</string>
+    <string name="status_hub_scan_hint">Scanne den privaten Status-Hub-Code deines Betreibers. Vergleiche die Adressen und Fingerabdrücke vor dem Bestätigen mit unabhängigen Unterlagen.</string>
+    <string name="status_hub_scan_invalid">Ungültiger QR-Code für den Status-Hub. Scanne den separaten Hub-Code.</string>
+    <string name="status_hub_scan_unavailable">Kein Kamerazugriff. Gehe zurück, um die private Status-Hub-Datei hinzuzufügen.</string>
+</resources>

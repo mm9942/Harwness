@@ -82,6 +82,7 @@ internal fun ConnectionScreen(
     onConnect: () -> Unit,
     onConnectLocal: () -> Unit,
     onDisconnect: () -> Unit,
+    onStopFailedCloud: (WorkspaceState) -> Unit,
     onSelectRoute: (ServerProfile, RoutePreference) -> Unit,
     onForgetSetup: () -> Unit,
     onRetryCleanup: () -> Unit,
@@ -92,6 +93,7 @@ internal fun ConnectionScreen(
     onDismissPlanNotice: () -> Unit,
     onManageChatgpt: () -> Unit,
     onOpenPersonalUia: (() -> Unit)? = null,
+    statusHubActions: @Composable () -> Unit = {},
 ) {
     var routeConsent by remember(state.profile) { mutableStateOf<RoutePreference?>(null) }
     val routeProfile = state.profile
@@ -253,6 +255,7 @@ internal fun ConnectionScreen(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
+                                        if (!state.workerProfile) statusHubActions()
                                     } else {
                                         val hubStatus = if (state.ownerStatusHubVerification?.currentFor(state) == true) {
                                             R.string.harw_route_status_hub_verified
@@ -330,6 +333,11 @@ internal fun ConnectionScreen(
                             if (state.hasConnection || state.stopping) {
                                 Button(onClick = onDisconnect, enabled = !state.stopping) { Text("Trennen") }
                             } else {
+                                if (state.canStopFailedCloud()) {
+                                    OutlinedButton(onClick = { onStopFailedCloud(state) }) {
+                                        Text(stringResource(R.string.harw_route_stop_failed))
+                                    }
+                                }
                                 Button(
                                     onClick = onConnect,
                                     enabled = state.canSetUp && state.profileReady && routeChoiceEnabled(state.routePreference, saved),

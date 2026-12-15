@@ -171,6 +171,10 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
     }
 
+    private val statusHubFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        window.statusHubFile.finish(cloud.state.value, uri?.takeIf { it.scheme == "content" })
+    }
+
     private fun pickPrivateLibraryPhoto(
         owner: LocalUiaDevSession, vault: VaultPinScope, revision: ULong,
     ) {
@@ -608,6 +612,14 @@ internal open class MainActivity : HarwLocaleActivity() {
         val settingsRoute = settingsRouteName?.let { runCatching { SettingsRoute.valueOf(it) }.getOrNull() }
         fun openSettings(route: SettingsRoute?) {
             settingsRouteName = route?.name
+        }
+        // A file result may arrive behind the startup PIN. Return to the same
+        // profile after unlocking. Opening a document never confirms its pin.
+        LaunchedEffect(window.statusHubFile.item) {
+            if (window.statusHubFile.item != null) {
+                if (window.statusHubFile.source === cloud.state.value) openSettings(SettingsRoute.Connection)
+                else window.statusHubFile.clear()
+            }
         }
         var devProfile by remember { mutableStateOf<LocalUiaProfile?>(null) }
         val app = application as HarwApplication
@@ -1365,6 +1377,11 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onImport = {
                         profilePicker.launch(serverProfileImportMimeTypes())
                     },
+                    statusHubActions = {
+                        StatusHubLinkAction(cloud, cloudState, window.statusHubFile) {
+                            statusHubFilePicker.launch(serverProfileImportMimeTypes())
+                        }
+                    },
                     onRolloverImport = {
                         rolloverPicker.launch(serverProfileImportMimeTypes())
                     },
@@ -1416,6 +1433,12 @@ internal open class MainActivity : HarwLocaleActivity() {
                         writeManualDisconnect(this@MainActivity, true)
                         (application as HarwApplication).localAutostart.suppress()
                         cloud.disconnect(); onDevice.disconnect()
+                    },
+                    onStopFailedCloud = { expected ->
+                        if (cloud.stopFailedCloud(expected)) {
+                            writeManualDisconnect(this@MainActivity, true)
+                            connectingFromSetup = false
+                        }
                     },
                     onSelectRoute = cloud::selectRoute,
                     onForgetSetup = cloud::forgetSetup,
@@ -1787,6 +1810,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val chatNotices = ChatNoticeLedger()
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)
+    val statusHubFile = StatusHubFilePick<Uri>()
     var dodRoute by mutableStateOf<DodRoute?>(null)
     var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
         private set
@@ -2150,7 +2174,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     private data class RewriteScope(
-        val connection: HarwConnection, val profile: ServerProfile?, val deviceNodeId: String?, val sessionId: String,
+        val connection: HarwConnection, val owner: ChatFileOwner, val sessionId: String,
     )
     private data class PendingRewrite(val attempt: DraftAttempt, val variant: RewriteVersionCandidate)
 
@@ -2159,7 +2183,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
 
     private fun rewriteScope(connection: HarwConnection, id: String): RewriteScope {
         val current = connection.state.value
-        return RewriteScope(connection, current.profile, current.deviceNodeId, id)
+        return RewriteScope(connection, ChatFileOwner.of(current), id)
     }
 
     fun uncertainRewriteRequestId(connection: HarwConnection, id: String): String? =
@@ -2217,7 +2241,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         pending: PendingRewrite,
         onResult: (DraftResult, RewriteVersionCandidate) -> Unit,
     ): Boolean {
-        val (connection, _, _, id) = key
+        val (connection, _, id) = key
         val resolving = unresolvedRewrites[key] === pending
         if (key in rewriting || !connection.exactRewindAvailable(id, generation, requireReceipt = resolving)) {
             return false

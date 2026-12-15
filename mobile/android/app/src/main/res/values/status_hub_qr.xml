@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="status_hub_scan_title">Scan Status Hub code</string>
+    <string name="status_hub_scan_hint">Scan the private Status Hub code from your operator. Check the addresses and fingerprints against independent records before confirming.</string>
+    <string name="status_hub_scan_invalid">This QR code is not a valid Status Hub code. Scan the separate Hub code.</string>
+    <string name="status_hub_scan_unavailable">Camera access is unavailable. Go back to add the private Status Hub file instead.</string>
+</resources>
