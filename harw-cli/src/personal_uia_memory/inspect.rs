@@ -8,7 +8,9 @@ use harw_session_host::{
 use jiff::Timestamp;
 use serde::Serialize;
 
-use super::{RecallDirectory, Target, correction::Feedback, current_processor, storage, valid_fact_name};
+use super::{
+    RecallDirectory, Target, correction::Feedback, current_processor, storage, valid_fact_name,
+};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,7 +144,9 @@ impl Inspection {
         };
         let feedback = match self.feedback {
             Some(Feedback::Useful) => "\nBestätigte Rückmeldung zu dieser Revision: hilfreich.",
-            Some(Feedback::Unhelpful) => "\nBestätigte Rückmeldung zu dieser Revision: nicht hilfreich.",
+            Some(Feedback::Unhelpful) => {
+                "\nBestätigte Rückmeldung zu dieser Revision: nicht hilfreich."
+            }
             None => "",
         };
         let corrections = if self.corrections_opted_in {

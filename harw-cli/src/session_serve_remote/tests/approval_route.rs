@@ -17,13 +17,17 @@ struct RequestWrite;
 impl ModelProvider for RequestWrite {
     fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
         let history = request.history.items();
-        let asked = history.iter().any(|item| matches!(
-            item,
-            TurnItem::UserMessage(message) if message.content.iter().any(|part| matches!(
-                part, ContentPart::Text { text } if text == PROMPT,
-            )),
-        ));
-        let started = history.iter().any(|item| matches!(item, TurnItem::ToolCall(_)));
+        let asked = history.iter().any(|item| {
+            matches!(
+                item,
+                TurnItem::UserMessage(message) if message.content.iter().any(|part| matches!(
+                    part, ContentPart::Text { text } if text == PROMPT,
+                )),
+            )
+        });
+        let started = history
+            .iter()
+            .any(|item| matches!(item, TurnItem::ToolCall(_)));
         let response = if asked && !started {
             ModelResponse {
                 tool_calls: vec![ToolCall {
@@ -56,8 +60,12 @@ async fn next_approval(frames: &mut dyn harw_protocol::FrameSource) -> TestResul
             match frame.frame {
                 SessionFrame::ApprovalRequested(request) => return TestResult::<_>::Ok(request),
                 SessionFrame::Session(SessionEvent::SessionError { message, .. })
-                | SessionFrame::Session(SessionEvent::SessionFailed { reason: message, .. })
-                | SessionFrame::Turn(TurnEvent::TurnFailed { reason: message, .. }) => {
+                | SessionFrame::Session(SessionEvent::SessionFailed {
+                    reason: message, ..
+                })
+                | SessionFrame::Turn(TurnEvent::TurnFailed {
+                    reason: message, ..
+                }) => {
                     return Err(message.into());
                 }
                 SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => {
@@ -94,7 +102,10 @@ async fn park_request(port: &RemotePort, store: &ApprovalStore) -> TestResult<Ap
             rewind_before: None,
         })
         .await?;
-    assert!(matches!(result, SubmitResult::Accepted { .. }), "{result:?}");
+    assert!(
+        matches!(result, SubmitResult::Accepted { .. }),
+        "{result:?}"
+    );
     let id = next_approval(frames.as_mut()).await?;
     assert!(store.is_hosted_turn(&session, &id)?);
     let record = store.pending(&session, &id)?;
