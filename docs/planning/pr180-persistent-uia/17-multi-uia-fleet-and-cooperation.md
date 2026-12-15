@@ -1,6 +1,6 @@
 # 17 — Persistent UIA fleet, cooperation and independent evolution
 
-Status: PROPOSED. Extends 02, 05, 06, 08–16. Pinned current PR180 cf54070faeef10526073f49ae296a56bcd1ca3c8. Plan 16 already exists at that revision and defines reflective identity and user learning. Source integration #177–179, exact Cargo graph and acceptance remain open. No new instance, grant, role, code or deployment is created by this document. Examples are synthetic.
+The proposed fleet design extends 02, 05, 06, 08–16. T3 distinguishes the implemented local read from the proposed modes. T1 uses the historical PR180 snapshot cf54070faeef10526073f49ae296a56bcd1ca3c8. Plan 16 already exists at that revision and defines reflective identity and user learning. Source integration #177–179, exact Cargo graph and acceptance remain open. No new instance, grant, role, code or deployment is created by this document. Examples are synthetic.
 
 ## T0 — Product contract
 
@@ -25,7 +25,10 @@ Each instance has one authority and one canonical writer per thread; distinct in
 
 ## T3 — Independent work and collaboration
 
-Modes:
+At `2829e87c`, `harw uia team` covers part of T-C. The local owner selects two existing instances on one coordinator and authorizes a bounded check of a shared artifact. The [operating sequence in plan 19](19-collaborative-work-and-coordination.md#local-team-walkthrough) shows how to verify the bytes, cancel before reservation or recover a receipt. A read grant conveys no authority to assign work. T-D still requires a request from one UIA, independent admission by the receiving coordinator, execution and return of the recipient's result.
+
+### Proposed modes
+
 1. Owner-direct: owner sends tasks separately to any authorized UIA; independent personal threads and existing work trees. Owner can compare results or ask another UIA to critique a selected artifact. No auto sharing.
 2. Owner-coordinated team: explicit group task with one designated coordinating instance for this task, finite goal/plan, exact participant instances, their contributions, shared evidence space and budget; each participant retains independent identity and can decline or report unavailable. The coordinator receives scoped results, not peer history. The owner can change coordinator via explicit reassignment and exact receipts, not an implicit hierarchy.
 3. Peer request: explicit standing or per-task owner grant permits assistant A to ask assistant B for a bounded result. A cannot start B as a child UIA or inherit B's privileges; B's trusted coordinator receives a durable work request and separately admits a task under its own narrower policy. The peer interface is purpose-bound work admission, not arbitrary conversational agent bus. No direct unrestricted peer messaging or autonomous recruiting. The receiving assistant's owner may configure accepted purposes, availability, cost, concurrency and review. Cross-owner/tenant collaboration disabled in first slice; future explicit federation needs independent consent and threat review.
@@ -59,4 +62,4 @@ T-A create/select two independent instances from same base, effective revisions,
 
 Acceptance: same base and same name instances have distinct IDs, clocks, memory, fields and jobs; Dream of A cannot update B or write shared definition; two UIAs learn different owner preferences without conflict. Peer disabled -> no target visibility or request; grant read not delegate, same group not authorization. Peer request cannot widen originating role/scope or use recipient as deputy; target rejects wrong owner/tenant, stale epoch/grant, duplicate changed digest and recursive loop. No private transcript/candidate/embedding leakage. Restart after each dispatch/receipt/publication boundary; idempotency, exact cancellation and actual evidence. User chat remains responsive during concurrent work; model/provider/route/rename do not merge identities. Owner can revoke peer/memory grants and pause only one instance. Test generated capability/role constraints, budgets, real transport and legacy private room invariants. No measured metrics or green CI claimed.
 
-Open decisions: exact directory and grants schema/custody, reviewed role adapter, transport operation availability, per-owner budget composition, cross-host fairness, safe shared-memory retention, concrete Cargo/IR/SDK consumers after merge. Proposed defaults owner-direct only, no implicit shared memories, peer recursion off, per-instance private evolution, explicit task delegation. No code implemented.
+Open decisions include directory and grant schemas and custody, role adapter review, transport availability, per-owner budgets, cross-host fairness, shared-memory retention and Cargo/IR/SDK consumers after merge. Proposed defaults keep work owner-directed, memories and evolution private per instance, peer recursion off and task delegation explicit.

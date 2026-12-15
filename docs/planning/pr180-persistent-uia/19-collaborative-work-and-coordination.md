@@ -1,6 +1,6 @@
 # 19 — Multi-UIA collaborative work: contracts, scheduling and evidence
 
-Status: PROPOSED implementation design extending 02, 06, 08, 12, 13, 16–18. Pinned implementation evidence at PR180 a5bd7629e68ed13717267cb2e3f8aa4bfc8bae36. Separate personal UIAs are not worker roles. This plan does not create actual assistants, grants, jobs or a new transport. All names, budgets and tasks are illustrative.
+This design extends 02, 06, 08, 12, 13, 16–18. See the [local team walkthrough](#local-team-walkthrough) for the implemented part of C-B. C1 describes the historical PR180 snapshot a5bd7629e68ed13717267cb2e3f8aa4bfc8bae36. The example uses synthetic names, budgets and tasks. Running the owner commands changes local state.
 
 ## C0. Purpose and invariants
 
@@ -62,4 +62,143 @@ C-A owner-direct parallel instances on same host with distinct per-instance auth
 
 Tests: wrong tenant/instance/epoch/grant, same-name collision, no peer visibility absent grant, stale approval, model forged scope, direct peer route denied, request cannot widen originating or target ceilings, budget reserve/release and retry accounting with lost ACK, partition prevents double admission, concurrent conflicting write scopes, stale artifact, duplicate/conflicting result, blocked approval while personal chat remains available, independently evolving learned profiles, private sources never sent; no cross-user collaboration in v1. Test fake clock, crashes at every persist/dispatch/ACK boundary, exact cancel and revoke, queue bounds and aggregate reservation cap. Verify existing run-local organization invariants and native role/schema gates. Track actual source receipts and verification, not model assertions.
 
-Ownership: existing runtime/application composes instance directory, typed cooperation/admission, reservation and team projection; plan/goal/WorkDriver own existing decision and task graph; job stores own execution; memory/knowledge own evidence; protocol/SDK/remote expose closed authenticated operations; UI adapters remain thin. DSL/compiler continue static role/organization; no fleet scheduler/storage dependencies into generic job core or privileged DoD. Safe Rust baseline. Open decisions: exact source admission actor mapping, reservation accounting/provider capability, store transaction semantics, cross-host fairness, protocol compatibility and actual Cargo graph after source merge. No code implemented or tests run by this plan.
+The runtime and application compose the instance directory, admission, reservations and team view. Plan, goal and WorkDriver own decisions and the task graph. Job stores own execution, and memory and knowledge stores own evidence. Protocol, SDK and remote expose authenticated operations to thin UI adapters. The DSL and compiler retain static role and organization checks. Keep fleet scheduling and storage dependencies out of generic job core and privileged DoD. Preserve the safe Rust baseline.
+
+Open decisions include actor mapping at admission, reservation accounting, provider capabilities, store transaction semantics, cross-host fairness, protocol compatibility and the Cargo graph after source merge.
+
+## Local team walkthrough
+
+The [Linux CLI](../../../harw-cli/src/personal_uia_team.rs) and [contribution ledger](../../../harw-plan-bridge/src/team_contribution.rs) at `2829e87c` implement part of C-B. An owner names two instances, publishes a specific file and asks the local coordinator to verify the shared copy. A `verified` receipt proves that its bytes matched the approved digest and limit. Neither assistant gets a message or runs a model. The recipient makes no decision, produces no review and gains no access to private files, memories or conversations. The command creates no `WorkId` and leaves the plan step unchanged. Recipient admission, delegated work and result delivery in C2–C6 remain proposals. This walkthrough describes source behavior and makes no runtime acceptance claim.
+
+### Select the pair and an existing step
+
+Use the Linux gateway with `onion` support, its active home and profile, and an enrolled owner device. The team command refuses a profile where `private-writer-v1` exists. Leave that namespace intact. Work from the trusted project root with plan persistence enabled.
+
+For this example the default plan space already contains plan `release` at revision `4` in the owner's tenant. Substitute the current plan, revision and step below. Choose an `Analysis` or `Verification` step with empty write scope. Superseded or invalidated steps are ineligible. Starting a contribution also requires `Ready` or `InProgress` and all dependencies `Completed`.
+
+Use a private Bash session with Python 3.8+ and `b3sum`. Replace the sample device, stop on any error and keep the directory path for recovery.
+
+```bash
+set -eu
+umask 077
+device=owner-lab
+harw project status
+harw --json uia list --device "$device"
+d=$(mktemp -d "$HOME/harw-team.XXXXXXXX")
+printf 'Private team files in %s\n' "$d"
+```
+
+Check that the project status is `Trusted`. Select two distinct `instances[].instance_id` values for the same owner and coordinator. Reference export needs an existing `discover` grant for this device on each instance. The example also requires the [per-instance view](../../setup/personal-uia-inspection.md) of `uia list --device … --instance …` for `config_revision`. The device grant revision and the team grant revision are separate.
+
+```bash
+issuer='<issuer-instance-id>'
+recipient='<recipient-instance-id>'
+capture_team_instance() {
+    harw --json uia list --device "$device" --instance "$2" > "$d/$1-info.json" &&
+    harw --json uia export-personal-reference --device "$device" --instance "$2" > "$d/$1-ref.json"
+}
+capture_team_instance issuer "$issuer"
+capture_team_instance recipient "$recipient"
+```
+
+### Prepare and review the exact inputs
+
+Use a fresh team ID for this example. Team IDs and step IDs use up to 96 ASCII letters, digits, dots, underscores or hyphens. The helper reproduces the [project key](../../../harw-home/src/project.rs) for a normal UTF-8 project root, keeps the full coordinator references and creates a 12-byte synthetic file. Each JSON specification must fit in 8 KiB. The example requests 64 bytes under a 256-byte grant and a 512-byte team budget. The maximums are 256 KiB per artifact and 16 MiB per team.
+
+```bash
+python3 - "$d" "$device" "$issuer" "$recipient" <<'PY'
+import json, os, re, subprocess, sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+directory, device, issuer, recipient = sys.argv[1:]
+d = Path(directory)
+
+def digest(data):
+    return subprocess.check_output(["b3sum"], input=data).decode().split()[0]
+
+def peer(role, expected):
+    info = json.loads((d / f"{role}-info.json").read_bytes())
+    ref = json.loads((d / f"{role}-ref.json").read_bytes())
+    if (info["device"], info["instance_id"], ref["key"]["instance_id"]) != (device, expected, expected):
+        raise ValueError("Check the device and selected instance")
+    return dict(instance=ref, config_revision=info["config_revision"])
+
+a, b = peer("issuer", issuer), peer("recipient", recipient)
+if issuer == recipient or a["instance"]["key"]["scope"] != b["instance"]["key"]["scope"]:
+    raise ValueError("Choose distinct instances in one owner scope")
+if a["instance"]["coordinator"] != b["instance"]["coordinator"]:
+    raise ValueError("Check the coordinator identity and epoch")
+
+root = Path.cwd()
+name = re.sub(r"[^a-zA-Z0-9_-]", "-", root.name)[:40] or "root"
+project = name + "-" + digest(os.fsencode(root))[:12]
+common = dict(team_id="release-lab-7", project=project, plan_id="release",
+              plan_revision=4, step="verify-evidence", contribution_revision=1,
+              occurrence=1, issuer=a, recipient=b)
+data = b"build=lab-7\n"
+(d / "evidence.txt").write_bytes(data)
+artifact = dict(digest=digest(data), max_bytes=256)
+until = datetime.now(timezone.utc) + timedelta(minutes=15)
+grant = dict(common, artifact=artifact, revision=1, revoked=False,
+             team_bytes=512, expires_at=until.isoformat(timespec="seconds"))
+request = dict(common, artifact=dict(artifact, max_bytes=64), grant_revision=1)
+for name, spec in [("grant", grant), ("request", request),
+                   ("revoke", dict(grant, revision=2, revoked=True))]:
+    (d / f"{name}.json").write_text(json.dumps(spec, indent=2) + "\n")
+PY
+cat "$d/grant.json" "$d/request.json"
+b3sum "$d/evidence.txt"
+```
+
+Check the ordered pair, revisions, plan, occurrence, 15-minute deadline, digest and byte limits before acting. `grant` commits immediately. Omit `--expected` only when creating revision 1. Keep the original files private and unchanged, including the narrower request limit. Rebuilding the grant changes its expiry.
+
+```bash
+harw --json uia team --device "$device" grant --spec "$d/grant.json"
+harw --json uia team --device "$device" receipt --spec "$d/request.json"
+```
+
+Expect `{"revision":1,"revoked":false}` and initially `null` for a fresh authorized occurrence. Choose **one** of the following paths.
+
+### Verify the shared copy
+
+```bash
+harw --json uia team --device "$device" publish --spec "$d/grant.json" --from "$d/evidence.txt"
+```
+
+Check that `publish` returns the approved `digest` and `bytes=12` before contributing.
+
+```bash
+harw --json uia team --device "$device" contribute --spec "$d/request.json"
+harw --json uia team --device "$device" receipt --spec "$d/request.json"
+```
+
+On success, compare the receipt's `request` with the submitted request. `intent` commits to that request. `status.state` is `verified` and `status.evidence` contains the published digest and byte count. The ledger charges 12 bytes while `reserved_bytes` retains the original 64. A missing or mismatched copy can consume the attempt as `failed`. Inspect `status.state` even when the CLI exits successfully.
+
+### Cancel before reservation
+
+```bash
+harw --json uia team --device "$device" cancel --grant "$d/grant.json" --spec "$d/request.json"
+harw --json uia team --device "$device" receipt --spec "$d/request.json"
+```
+
+Cancellation needs the exact current grant and request. It can succeed before publication. It competes with reservation under one lock. Success records `status.state=cancelled_before_dispatch` with `reserved_bytes=0`. An exact authorized replay returns that receipt without reading evidence. For an existing `pending`, `failed` or `verified` contribution, cancellation reports `contribution already admitted, check the exact receipt` and preserves the charge.
+
+### Recover from a timeout or revoke
+
+- After contention or a lost `contribute` or `cancel` reply, restore `device` and `d` if needed and run only the `receipt` command above with the original request. It observes one authorized snapshot without starting work. A `null` snapshot can race with admission. Only `cancelled_before_dispatch` confirms cancellation. Never change the occurrence to retry an uncertain effect. An exact authorized replay returns the recorded state. Changed inputs for an occupied occurrence conflict or lose authorization.
+- Active grants must be unexpired both at admission and just before commit. If the deadline check before committing the reservation fails, there is no new entry. A failed check after reservation blocks dispatch and leaves `pending`. Expiry during the read or before the result commits can also leave `pending` even if the bytes were read. Both `pending` and `failed` charge all 64 bytes here. A new grant cannot resume or refund that attempt.
+- A result or cancellation can commit before its reply is withheld at expiry. Expired, revoked or replaced grants block lookup with the old request. After a coordinator restart, only `receipt` accepts the original earlier epoch, still subject to current identity, catalog, plan and grant checks. Keep unresolved outcomes explicit.
+- To revoke revision 1, review the prepared replacement first. The current owner can revoke even after expiry if the other checks still hold. Revocation prevents further use of that grant. It preserves prior charges and published evidence.
+
+```bash
+cat "$d/revoke.json"
+```
+
+After review, commit the revocation and check for `{"revision":2,"revoked":true}`.
+
+```bash
+harw --json uia team --device "$device" grant --expected 1 --spec "$d/revoke.json"
+```
+
+For the same step, contribution revision and occurrence, each replacement keeps the ordered instance keys and increments the preceding grant revision by one. Each owner's team ID binds one project, plan ID and byte budget. Installing a grant for a newer plan revision clears earlier grants and retains recorded charges. The [ledger tests](../../../harw-plan-bridge/src/team_contribution/tests.rs) cover races, restart, deadlines and uncertain reads.
