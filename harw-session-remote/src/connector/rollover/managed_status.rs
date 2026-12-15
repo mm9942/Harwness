@@ -8,7 +8,8 @@ use harw_protocol::{
 use harw_types::SessionId;
 
 use super::*;
-use crate::{ConnectionProfile, OwnerStatusDevice, rollover::by_deadline};
+use crate::rollover::{ManagedStatusStage, by_deadline};
+use crate::{ConnectionProfile, OwnerStatusDevice};
 
 pub(crate) struct ManagedStatusOutcome {
     status: OwnerObservationStatus,
@@ -89,19 +90,23 @@ impl ManagedOnionRollover {
                     &transport,
                     lifetime.clone(),
                 ),
-                device.connect_hub_over(hub_io, hub.node_id(), &hub_verifier, &transport),
+                async {
+                    device
+                        .connect_hub_over(hub_io, hub.node_id(), &hub_verifier, &transport)
+                        .await
+                        .map_err(|_| ManagedStatusStage::HubAuthentication)
+                },
             )
-            .map_err(|_| RolloverError::Probe)?;
+            .map_err(RolloverError::ManagedStatus)?;
             drop(permit);
             self.connector.require_network(network)?;
-            let reservation = owner_link
-                .reserve(session)
-                .await
-                .map_err(|_| RolloverError::Probe)?;
+            let reservation = owner_link.reserve(session).await.map_err(|_| {
+                RolloverError::ManagedStatus(ManagedStatusStage::OwnerReservation)
+            })?;
             reservation
                 .read_managed(&mut hub_link, tuple)
                 .await
-                .map_err(|_| RolloverError::Probe)
+                .map_err(RolloverError::ManagedStatus)
         };
 
         let status = tokio::select! {
@@ -151,6 +156,29 @@ fn status_isolation(record: Digest, visit: &SessionId, role: &[u8]) -> Result<Is
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_status_reports_only_the_failed_step() {
+        use std::error::Error as _;
+
+        let mut labels = std::collections::HashSet::new();
+        for stage in [
+            ManagedStatusStage::OwnerAuthentication,
+            ManagedStatusStage::OwnerUpgrade,
+            ManagedStatusStage::OwnerHello,
+            ManagedStatusStage::HubAuthentication,
+            ManagedStatusStage::OwnerReservation,
+            ManagedStatusStage::PairRequest,
+            ManagedStatusStage::HubExchange,
+            ManagedStatusStage::PairVerification,
+            ManagedStatusStage::OwnerRead,
+        ] {
+            let error = RolloverError::ManagedStatus(stage);
+            assert!(error.source().is_none());
+            assert!(labels.insert(error.to_string()));
+        }
+        assert!(labels.contains("managed Owner status failed during Owner observation reservation"));
+    }
 
     #[test]
     fn managed_status_roles_visits_and_signed_records_use_separate_isolation() -> Result<()> {

@@ -10,6 +10,7 @@ use harw_protocol::onion_rollover::hub_observer::managed_status::{
 };
 
 use super::*;
+use crate::rollover::ManagedStatusStage as Stage;
 
 impl OwnerStatusDevice {
     pub(crate) async fn connect_managed_owner(
@@ -21,17 +22,18 @@ impl OwnerStatusDevice {
         generation: LocatorGeneration,
         transport: &ClientOptions,
         lifetime: crate::ChannelLiveness,
-    ) -> Result<FencedOwnerStatusLink, PortError> {
+    ) -> Result<FencedOwnerStatusLink, Stage> {
         let mut options = ConnectOptions::new("Harw managed Owner Status");
         options.features = vec![MANAGED_OWNER_STATUS_FEATURE.into()];
         options.requested_caps = Some(ClientCaps::OBSERVE);
         let client =
             NodeTransportClient::connect_over(io, &self.local, expected, verifier, transport)
                 .await
-                .map_err(|_| transport_error())?;
-        let witness = verified_channel(&client, expected)?;
+                .map_err(|_| Stage::OwnerAuthentication)?;
+        let witness =
+            verified_channel(&client, expected).map_err(|_| Stage::OwnerAuthentication)?;
         if witness.verified_peer_key_fingerprint() != Some(expected_key) {
-            return Err(unavailable());
+            return Err(Stage::OwnerAuthentication);
         }
         let (ws, node) = crate::conn::open_node_socket_for_route(
             client,
@@ -41,16 +43,17 @@ impl OwnerStatusDevice {
             Some(generation),
         )
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|_| Stage::OwnerUpgrade)?;
         let connection =
             crate::conn::start_with_liveness(ws, &options, Some(node), false, Some(lifetime))
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(|_| Stage::OwnerHello)?;
         if !only_managed_lane(&connection.hello_ack().features) {
             connection.abort_transport();
-            return Err(unavailable());
+            return Err(Stage::OwnerHello);
         }
         self.owner_link_with_feature(connection, expected.clone(), MANAGED_OWNER_STATUS_FEATURE)
+            .map_err(|_| Stage::OwnerHello)
     }
 }
 
@@ -63,7 +66,7 @@ impl ReservedOwnerStatus<'_> {
         self,
         hub: &mut OwnerStatusHubLink,
         client: ManagedStatusClient,
-    ) -> Result<OwnerObservationStatus, PortError> {
+    ) -> Result<OwnerObservationStatus, Stage> {
         let Self {
             owner,
             session,
@@ -74,12 +77,12 @@ impl ReservedOwnerStatus<'_> {
             || Instant::now() >= deadline
             || !only_managed_lane(&owner.connection.hello_ack().features)
         {
-            return Err(unavailable());
+            return Err(Stage::PairRequest);
         }
-        owner.require_live()?;
+        owner.require_live().map_err(|_| Stage::PairRequest)?;
         let request = ManagedStatusPairRequest::new(session.clone(), &reservation, client)
-            .ok_or_else(invalid_response)?;
-        let body = serde_json::to_vec(&request).map_err(|_| invalid_response())?;
+            .ok_or(Stage::PairRequest)?;
+        let body = serde_json::to_vec(&request).map_err(|_| Stage::PairRequest)?;
         let response: ManagedStatusPairReply = hub
             .exchange_pair(
                 MANAGED_OWNER_STATUS_PAIR_PATH,
@@ -88,17 +91,18 @@ impl ReservedOwnerStatus<'_> {
                 MAX_MANAGED_STATUS_PAIR_BYTES,
                 deadline,
             )
-            .await?;
-        owner.require_live()?;
-        hub.require_live()?;
+            .await
+            .map_err(|_| Stage::HubExchange)?;
+        owner.require_live().map_err(|_| Stage::PairVerification)?;
+        hub.require_live().map_err(|_| Stage::PairVerification)?;
         let (pair, reply_owner, _stamp) = response
             .match_request(&session, &reservation, client)
-            .ok_or_else(invalid_response)?;
+            .ok_or(Stage::PairVerification)?;
         if reply_owner.node != owner.owner_node
             || reply_owner.owner_epoch.get() != owner.connection.hello_ack().host_epoch
             || Instant::now() >= deadline
         {
-            return Err(unavailable());
+            return Err(Stage::PairVerification);
         }
         let expected = DirectOwnerStatusExpectation {
             session_id: session,
@@ -110,7 +114,7 @@ impl ReservedOwnerStatus<'_> {
         // A managed visit is always single-use, including a definitive result.
         owner.usable = false;
         hub.usable = false;
-        result
+        result.map_err(|_| Stage::OwnerRead)
     }
 }
 

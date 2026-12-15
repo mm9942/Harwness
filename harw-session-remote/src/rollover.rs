@@ -32,6 +32,38 @@ pub use managed::{CheckpointOwner, ExternalRolloverRoute, MountedRollover, PinMo
 
 const AUTHORITY_KEY_BYTES: usize = 2592;
 
+/// Local step only. A single-use read must not expose peer responses,
+/// reservations, session identifiers or route details through its error chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ManagedStatusStage {
+    OwnerAuthentication,
+    OwnerUpgrade,
+    OwnerHello,
+    HubAuthentication,
+    OwnerReservation,
+    PairRequest,
+    HubExchange,
+    PairVerification,
+    OwnerRead,
+}
+
+impl std::fmt::Display for ManagedStatusStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OwnerAuthentication => "Owner authentication",
+            Self::OwnerUpgrade => "Owner WebSocket upgrade",
+            Self::OwnerHello => "Owner session negotiation",
+            Self::HubAuthentication => "Hub authentication",
+            Self::OwnerReservation => "Owner observation reservation",
+            Self::PairRequest => "Hub request preparation",
+            Self::HubExchange => "Hub placement exchange",
+            Self::PairVerification => "Hub placement verification",
+            Self::OwnerRead => "final Owner read",
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RolloverError {
@@ -57,6 +89,8 @@ pub enum RolloverError {
     Capacity,
     #[error("candidate did not prove the pending publication on its exact authenticated route")]
     Probe,
+    #[error("managed Owner status failed during {0}")]
+    ManagedStatus(ManagedStatusStage),
     #[error("the controller did not confirm the durable Agent stage receipt")]
     StageUnconfirmed,
     #[error("the Agent commit is durable locally but its controller acknowledgment is unconfirmed")]
