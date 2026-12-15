@@ -426,7 +426,7 @@ impl OwnerStatusHubLink {
         Ok(response)
     }
 
-    fn require_live(&self) -> Result<(), PortError> {
+    pub(crate) fn require_live(&self) -> Result<(), PortError> {
         let current = self.client.owner_process_channel_binding().ok_or_else(transport_error)?;
         if !self.channel.same_live_channel(&current) {
             return Err(transport_error());

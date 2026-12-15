@@ -38,9 +38,13 @@ const AUTHORITY_KEY_BYTES: usize = 2592;
 #[non_exhaustive]
 pub enum ManagedStatusStage {
     OwnerAuthentication,
+    OwnerHandshakeTimeout,
+    OwnerTransport,
+    OwnerChannelBinding,
     OwnerUpgrade,
     OwnerHello,
     HubAuthentication,
+    HubClosed,
     OwnerReservation,
     PairRequest,
     HubExchange,
@@ -52,9 +56,13 @@ impl std::fmt::Display for ManagedStatusStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::OwnerAuthentication => "Owner authentication",
+            Self::OwnerHandshakeTimeout => "Owner handshake timeout",
+            Self::OwnerTransport => "Owner handshake transport",
+            Self::OwnerChannelBinding => "Owner channel binding verification",
             Self::OwnerUpgrade => "Owner WebSocket upgrade",
             Self::OwnerHello => "Owner session negotiation",
             Self::HubAuthentication => "Hub authentication",
+            Self::HubClosed => "Hub liveness check before reservation",
             Self::OwnerReservation => "Owner observation reservation",
             Self::PairRequest => "Hub request preparation",
             Self::HubExchange => "Hub placement exchange",

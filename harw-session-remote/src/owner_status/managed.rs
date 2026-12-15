@@ -2,6 +2,7 @@
 //! transport for its observer-floor assertion, then compare the independently
 //! retained Client record. Standalone observer authority is not enrolled here.
 
+use harw_node_transport::TransportError;
 use harw_onion::{OnionStream, rotation::LocatorGeneration};
 use harw_protocol::onion_rollover::hub_observer::managed_status::{
     MANAGED_OWNER_STATUS_FEATURE, MANAGED_OWNER_STATUS_PAIR_PATH, MANAGED_OWNER_STATUS_SUBPROTOCOL,
@@ -29,11 +30,11 @@ impl OwnerStatusDevice {
         let client =
             NodeTransportClient::connect_over(io, &self.local, expected, verifier, transport)
                 .await
-                .map_err(|_| Stage::OwnerAuthentication)?;
+                .map_err(owner_handshake_stage)?;
         let witness =
-            verified_channel(&client, expected).map_err(|_| Stage::OwnerAuthentication)?;
+            verified_channel(&client, expected).map_err(|_| Stage::OwnerChannelBinding)?;
         if witness.verified_peer_key_fingerprint() != Some(expected_key) {
-            return Err(Stage::OwnerAuthentication);
+            return Err(Stage::OwnerChannelBinding);
         }
         let (ws, node) = crate::conn::open_node_socket_for_route(
             client,
@@ -54,6 +55,16 @@ impl OwnerStatusDevice {
         }
         self.owner_link_with_feature(connection, expected.clone(), MANAGED_OWNER_STATUS_FEATURE)
             .map_err(|_| Stage::OwnerHello)
+    }
+}
+
+// Only report the local phase. Never carry transport diagnostics, peer names
+// or key material through the single-use status error.
+fn owner_handshake_stage(error: TransportError) -> Stage {
+    match error {
+        TransportError::HandshakeTimeout => Stage::OwnerHandshakeTimeout,
+        TransportError::Io(_) | TransportError::Http(_) => Stage::OwnerTransport,
+        _ => Stage::OwnerAuthentication,
     }
 }
 
@@ -121,6 +132,20 @@ impl ReservedOwnerStatus<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_handshake_diagnostics_do_not_include_transport_details() {
+        let io = TransportError::Io(std::io::Error::other("private connection detail"));
+        assert_eq!(owner_handshake_stage(io), Stage::OwnerTransport);
+        assert_eq!(
+            owner_handshake_stage(TransportError::HandshakeTimeout),
+            Stage::OwnerHandshakeTimeout
+        );
+        assert_eq!(
+            owner_handshake_stage(TransportError::Signer(SignerError::new("private signer"))),
+            Stage::OwnerAuthentication
+        );
+    }
 
     #[test]
     fn managed_hello_never_accepts_static_or_mixed_negotiation() {
