@@ -1336,6 +1336,17 @@ internal open class MainActivity : HarwLocaleActivity() {
                 )
             }
             showSetup -> {
+                fun openPersonalUiaFromSetup() {
+                    if (isFinishing || lifecycle.currentState != Lifecycle.State.RESUMED ||
+                        (startupPin != null && !startupAuthenticated) || settingsRouteName != null ||
+                        window.newChat != null || window.sessionId != null ||
+                        !canBrowsePersonalUiasFromSetup(onDevice.state.value, cloud.state.value)
+                    ) return
+                    // A late connection result must not close the newly opened directory.
+                    connectingFromSetup = false
+                    connectingLocalFromSetup = false
+                    openSettings(SettingsRoute.PersonalUia)
+                }
                 ConnectionScreen(
                     state = cloudState,
                     localState = localState,
@@ -1390,6 +1401,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                         connectingFromSetup = false
                         connectingLocalFromSetup = startLocalChatHost()
                     },
+                    onOpenPersonalUia = if (settingsRoute == null && canBrowsePersonalUiasFromSetup(localState, cloudState)) {
+                        ::openPersonalUiaFromSetup
+                    } else null,
                     onDisconnect = {
                         writeManualDisconnect(this@MainActivity, true)
                         (application as HarwApplication).localAutostart.suppress()

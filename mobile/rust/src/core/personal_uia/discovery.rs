@@ -293,7 +293,7 @@ mod tests {
             request.cursor.as_ref().map(DiscoveryCursor::as_str),
             Some(cursor.as_str())
         );
-        assert!(pages.push(&pin, &request, page(&second, None)?).is_none());
+        assert!(pages.push(&pin, &request, page(&second, None)?)?.is_none());
         let choices = pages.choices(
             &profile()?,
             ContentDigest::of(b"source"),
@@ -320,7 +320,7 @@ mod tests {
                 .push(&pin, &request, page("last", Some("more"))?)
                 .is_err()
         );
-        assert!(pages.push(&pin, &request, page("last", None)?).is_none());
+        assert!(pages.push(&pin, &request, page("last", None)?)?.is_none());
         assert_eq!(pages.rows.len(), usize::from(MAX_CHOICES));
         Ok(())
     }

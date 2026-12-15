@@ -9,6 +9,13 @@ internal fun localOnlyHomeAvailable(firstRunDone: Boolean, local: WorkspaceState
     firstRunDone && local.local && local.canSetUp && !local.stopping &&
         cloud.profile == null && cloud.canSetUp && !cloud.forgetting && cloud.setupError == null
 
+// A paired phone can land on Connection before either host has started.
+// The device definitions are available independently of both connections.
+internal fun canBrowsePersonalUiasFromSetup(local: WorkspaceState, cloud: WorkspaceState): Boolean =
+    local.localPersonalUiaSource() != null && !cloud.local && cloud.profile != null &&
+        cloud.canSetUp && !cloud.forgetting && !cloud.stopping && !cloud.online &&
+        cloud.phase != uniffi.harw_mobile_ffi.ConnectionPhase.REVOKED
+
 internal enum class HomeAction {
     LocalAssistant,
     PersonalUia,

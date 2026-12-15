@@ -114,6 +114,23 @@ class HomeNavigationTest {
     }
 
     @Test
+    fun pairedPhoneCanBrowseLocalUiasWhileBothHostsAreUnavailable() {
+        val local = WorkspaceState(local = true, setupPending = false)
+        val profile = ServerProfile(version = 1u, label = "Gateway", serverNodeId = "owner", serverPublicKeyHex = "pin")
+        val cloud = WorkspaceState(profile = profile, setupPending = false)
+        assertFalse(localOnlyHomeAvailable(true, local, cloud))
+        assertTrue(canBrowsePersonalUiasFromSetup(local, cloud))
+        assertTrue(canBrowsePersonalUiasFromSetup(
+            local.copy(phase = ConnectionPhase.FAILED), cloud.copy(phase = ConnectionPhase.FAILED),
+        ))
+        assertFalse(canBrowsePersonalUiasFromSetup(local, cloud.copy(profile = null)))
+        assertFalse(canBrowsePersonalUiasFromSetup(local, cloud.copy(setupPending = true)))
+        assertFalse(canBrowsePersonalUiasFromSetup(local, cloud.copy(forgetting = true)))
+        assertFalse(canBrowsePersonalUiasFromSetup(local, cloud.copy(phase = ConnectionPhase.REVOKED)))
+        assertFalse(canBrowsePersonalUiasFromSetup(local.copy(stopping = true), cloud))
+    }
+
+    @Test
     fun unpairedPhoneCanBrowseDefinitionsBeforeStartingAHostAfterOnboarding() {
         val local = WorkspaceState(local = true, setupPending = false)
         val cloud = WorkspaceState(setupPending = false)

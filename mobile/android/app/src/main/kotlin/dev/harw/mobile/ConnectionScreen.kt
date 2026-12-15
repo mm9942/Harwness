@@ -91,6 +91,7 @@ internal fun ConnectionScreen(
     onChatgptCancel: () -> Unit,
     onDismissPlanNotice: () -> Unit,
     onManageChatgpt: () -> Unit,
+    onOpenPersonalUia: (() -> Unit)? = null,
 ) {
     var routeConsent by remember(state.profile) { mutableStateOf<RoutePreference?>(null) }
     val routeProfile = state.profile
@@ -364,6 +365,11 @@ internal fun ConnectionScreen(
                         "Der lokale Host konnte nicht gestartet werden. Du kannst es erneut versuchen.",
                         color = MaterialTheme.colorScheme.error,
                     )
+                }
+                if (onOpenPersonalUia != null) {
+                    OutlinedButton(onClick = onOpenPersonalUia) {
+                        Text(stringResource(R.string.personal_uia_title))
+                    }
                 }
                 if (wide) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
