@@ -54,6 +54,7 @@ use crate::{
 
 mod correction;
 mod persona;
+mod shared_profile;
 mod stale_coordinator;
 
 const OWNER: &str = "u_10000000000000000000000000000000";
@@ -74,10 +75,23 @@ const TOR_STEP: Duration = Duration::from_secs(60);
 async fn live_onion_personal_submit_only_discloses_the_exact_approved_recall() -> TestResult {
     // The complete ceremony includes several multi-device joins. Keep their
     // state off the test thread stack in debug builds.
-    tokio::time::timeout(Duration::from_secs(720), Box::pin(run_fixture())).await?
+    let fixture = run_fixture(FixtureCarrier::Onion);
+    tokio::time::timeout(Duration::from_secs(720), Box::pin(fixture)).await?
 }
 
-async fn run_fixture() -> TestResult {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_continue_mounts_isolated_personal_history_on_the_same_gateway() -> TestResult {
+    let fixture = run_fixture(FixtureCarrier::Loopback);
+    tokio::time::timeout(Duration::from_secs(30), Box::pin(fixture)).await?
+}
+
+#[derive(Clone, Copy)]
+enum FixtureCarrier {
+    Loopback,
+    Onion,
+}
+
+async fn run_fixture(carrier: FixtureCarrier) -> TestResult {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let profile_name = harw_home::active_profile_name(&home);
@@ -98,6 +112,7 @@ async fn run_fixture() -> TestResult {
         &home,
         &profile_dir,
     );
+    shared_profile::seed(&mut serve, &tenant).await?;
     let remote = serve.remote_dir();
     private_dir(&remote)?;
     let devices = [
@@ -139,20 +154,36 @@ async fn run_fixture() -> TestResult {
 
     let verifier = Arc::new(TranscriptWrappedVerifier::new(pins));
     let start = async || -> TestResult<RemoteIngress> {
-        Ok(start_remote_composed(
+        let listener = match carrier {
+            FixtureCarrier::Loopback => Some(TcpListener::bind("127.0.0.1:0").await?),
+            FixtureCarrier::Onion => None,
+        };
+        // Use the production profile index, CLI thread mapper and archive
+        // journal binding on both starts. Personal turns use the HTTP fixture.
+        Ok(start_remote_ingress(
             &serve,
-            None,
-            Arc::new(NoopDriver),
-            None,
+            Arc::new(harw_core::RecordingModelProvider::new()),
             gateway.local.clone(),
             verifier.clone(),
-            None,
+            listener,
         )
         .await?)
     };
     let mut ingress = Some(Box::pin(start()).await?);
     let result = async {
         let epoch = RecordStore::new(&remote.join("host")).durable_epoch()?;
+        let running = ingress.as_ref().ok_or("missing fixture ingress")?;
+        assert!(running.host.persistent_uia_history_available());
+        if matches!(carrier, FixtureCarrier::Loopback) {
+            return Box::pin(shared_profile::check_loopback(
+                running,
+                &gateway,
+                &other_owner,
+                &record.canonical_session,
+                epoch,
+            ))
+            .await;
+        }
         let instance = AssistantInstanceRef {
             key: record.instance.clone(),
             coordinator: CoordinatorRef {
@@ -566,6 +597,16 @@ async fn exercise_ingress(
         ));
 
         drop(different_owner);
+        // A private turn is now durable. The other tenant member can still
+        // read the shared TUI chat but cannot open this UIA via SessionPort.
+        Box::pin(shared_profile::check_onion(
+            connector(other_owner)?,
+            &profile,
+            &record.canonical_session,
+            instance.coordinator.epoch,
+            &cancel,
+        ))
+        .await?;
         Box::pin(persona::exercise_admission(persona::AdmissionFixture {
             root,
             owner_device: &phone.id,
@@ -748,6 +789,14 @@ async fn exercise_ingress(
         let epoch = NonZeroU64::new(restarted.host.epoch()).ok_or("invalid restarted epoch")?;
         assert!(epoch > instance.coordinator.epoch);
         *intake.lock().map_err(|_| "fixture routing lock poisoned")? = Some(restarted.intake());
+        Box::pin(shared_profile::check_onion(
+            connector(other_owner)?,
+            &profile,
+            &record.canonical_session,
+            epoch,
+            &cancel,
+        ))
+        .await?;
         let mut expected = instance.clone();
         expected.coordinator.epoch = epoch;
 

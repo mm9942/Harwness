@@ -9,10 +9,10 @@
 //! Der Cache prüft bei jedem Scan beide Dateisignaturen, unter Unix auch Dateiidentität
 //! und Änderungsstatus. Ein noch unbestätigter Rang enthält keinen Anzeigetext.
 //!
-//! Sichtbar ist eine Session nur, wenn die `.jsonl` eine reguläre Datei ist (kein Symlink,
-//! kein `.corrupt-`), `meta::peek` gelingt, sie nicht leer ist und (falls gesetzt) nicht
-//! älter als `since` ist. Verwaiste Metas (ohne `.jsonl`) werden nie aufgezählt. Der Index
-//! schreibt nie.
+//! Transcript und vorhandener Sidecar müssen reguläre Dateien sein und unter Unix
+//! genau einen Verzeichniseintrag besitzen. Verwaiste Metas und Quarantänedateien
+//! werden nie aufgezählt. Leere Sessions und Einträge vor `since` bleiben unsichtbar.
+//! Der Index schreibt nie.
 
 // Wird erst von der Verdrahtung (S4a) benutzt.
 #![allow(dead_code)]
@@ -59,6 +59,17 @@ struct FileSig {
 }
 
 impl FileSig {
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(md) => {
+                harw_session_store::store::check_session_file(&md)?;
+                Ok(Some(Self::of(&md)))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn of(md: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -165,10 +176,34 @@ impl FsProfileIndex {
 
     /// Alle Einträge (auch unsichtbare), Cache wird aufgefrischt und bereinigt.
     fn scan(&self) -> Result<Vec<(SessionId, Arc<Entry>)>, HostError> {
-        Ok(self.scan_candidates(false)?.entries)
+        self.finish_read(self.scan_candidates(false)?.entries)
+    }
+
+    fn directory_available(&self) -> Result<bool, HostError> {
+        match std::fs::symlink_metadata(&self.sessions_root) {
+            Ok(md) if md.is_dir() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(HostError::Storage("sessions root unreadable".to_owned())),
+        }
+        self.lock().entries.clear();
+        Ok(false)
+    }
+
+    // A symlink to a renamed root can preserve every individual file signature.
+    // Recheck the directory once per result, without holding the cache lock.
+    fn finish_read<T: Default>(&self, result: T) -> Result<T, HostError> {
+        if self.directory_available()? {
+            Ok(result)
+        } else {
+            Ok(T::default())
+        }
     }
 
     fn scan_candidates(&self, defer: bool) -> Result<Scan, HostError> {
+        if !self.directory_available()? {
+            return Ok(Scan::default());
+        }
         let dir = match std::fs::read_dir(&self.sessions_root) {
             Ok(dir) => dir,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -253,20 +288,20 @@ impl FsProfileIndex {
         out
     }
 
-    fn signatures(&self, id: &SessionId) -> Option<(FileSig, Option<FileSig>)> {
+    // Only absence allows fallback. An existing alias invalidates the whole pair.
+    fn inputs(&self, id: &SessionId) -> Option<(Option<FileSig>, Option<FileSig>)> {
         let jsonl = self
             .sessions_root
             .join(format!("{}{JSONL_SUFFIX}", id.as_str()));
-        let md = std::fs::symlink_metadata(jsonl).ok()?;
-        if !md.file_type().is_file() {
-            return None;
-        }
-        let sig = FileSig::of(&md);
-        let meta_sig = std::fs::symlink_metadata(meta::meta_path(&self.sessions_root, id))
-            .ok()
-            .map(|md| FileSig::of(&md));
+        Some((
+            FileSig::read(&jsonl).ok()?,
+            FileSig::read(&meta::meta_path(&self.sessions_root, id)).ok()?,
+        ))
+    }
 
-        Some((sig, meta_sig))
+    fn signatures(&self, id: &SessionId) -> Option<(FileSig, Option<FileSig>)> {
+        let (jsonl, sidecar) = self.inputs(id)?;
+        Some((jsonl?, sidecar))
     }
 
     /// The caller has checked that the ID is a single path component.
@@ -316,7 +351,12 @@ impl FsProfileIndex {
                 visible: false,
             })
         } else {
-            Arc::new(self.build_entry(id, sig, meta_sig, origin, None))
+            let built = self.build_entry(id, sig, meta_sig, origin, None);
+            if self.signatures(id) != Some((sig, meta_sig)) {
+                cache.entries.remove(id);
+                return None;
+            }
+            Arc::new(built)
         };
         cache.entries.insert(id.clone(), Arc::clone(&entry));
         Some(entry)
@@ -418,6 +458,13 @@ impl FsProfileIndex {
         }
     }
 
+    fn row_current(&self, cache: &Cache, row: &ProfileRow) -> bool {
+        cache.entries.get(&row.session_id).is_some_and(|entry| {
+            entry.row.as_ref() == Some(row)
+                && self.signatures(&row.session_id) == Some((entry.jsonl_sig, entry.meta_sig))
+        })
+    }
+
     /// Ordinary rows have an exact rank even before opening their transcript.
     /// System rows have different clocks and require the complete classification.
     fn list_rows(
@@ -430,7 +477,11 @@ impl FsProfileIndex {
             let entries = self.scan()?;
             let mut rows = Self::visible_rows(&entries, true, selection);
             rows.retain(|row| accepts(row));
-            Ok(newest_rows(rows, wanted))
+            let mut rows = newest_rows(rows, wanted);
+            let cache = self.lock();
+            rows.retain(|row| self.row_current(&cache, row));
+            drop(cache);
+            self.finish_read(rows)
         };
         if selection != ProfileSessionSelection::Ordinary {
             return complete();
@@ -486,16 +537,12 @@ impl FsProfileIndex {
         // A writer can replace a previously accepted transcript while later
         // candidates are being classified. Recheck only the page and its
         // cursor witness, including hits from a warm cache.
-        if rows.iter().any(|row| {
-            let id = &row.session_id;
-            !cache.entries.get(id).is_some_and(|entry| {
-                self.signatures(id) == Some((entry.jsonl_sig, entry.meta_sig))
-            })
-        }) {
+        if rows.iter().any(|row| !self.row_current(&cache, row)) {
             drop(cache);
             return complete();
         }
-        Ok(rows)
+        drop(cache);
+        self.finish_read(rows)
     }
 
     /// Sichtbare Zeilen (optional ohne Archivierte), unsortiert.
@@ -725,15 +772,15 @@ impl ProfileIndex for FsProfileIndex {
     }
 
     fn row(&self, id: &SessionId) -> Result<Option<ProfileRow>, HostError> {
-        if !is_plain_component(id.as_str()) {
+        if !is_plain_component(id.as_str()) || !self.directory_available()? {
             return Ok(None);
         }
-        let mut cache = self.lock();
-        Ok(self
-            .refresh(&mut cache, id, None)
+        let row = self
+            .refresh(&mut self.lock(), id, None)
             .filter(|entry| entry.visible)
             .and_then(|entry| entry.row.clone())
-            .filter(|row| !row.is_system()))
+            .filter(|row| !row.is_system());
+        self.finish_read(row)
     }
 
     fn newest(&self, limit: usize) -> Result<Vec<ProfileRow>, HostError> {
@@ -802,9 +849,14 @@ impl ProfileIndex for FsProfileIndex {
     }
 
     fn workdir(&self, id: &SessionId) -> Result<Option<PathBuf>, HostError> {
-        if !is_plain_component(id.as_str()) {
+        if !is_plain_component(id.as_str()) || !self.directory_available()? {
             return Ok(None);
         }
+        // create_in writes the project sidecar before the first transcript exists.
+        let Some(inputs @ (_, Some(_))) = self.inputs(id) else {
+            self.lock().entries.remove(id);
+            return Ok(None);
+        };
         let Ok(Some(session_meta)) = meta::load_for_catalog(&self.sessions_root, id) else {
             return Ok(None);
         };
@@ -837,8 +889,8 @@ impl ProfileIndex for FsProfileIndex {
                 known.insert(root);
             }
         }
-        if known.iter().any(|root| canonical.starts_with(root)) {
-            Ok(Some(canonical))
+        if known.iter().any(|root| canonical.starts_with(root)) && self.inputs(id) == Some(inputs) {
+            self.finish_read(Some(canonical))
         } else {
             Ok(None)
         }
@@ -1361,6 +1413,137 @@ mod tests {
         assert_eq!(rows[0].session_id, id);
         assert_eq!(rows[0].first_message.as_deref(), Some("neuer text"));
         assert_eq!(index.newest(1)?[0].session_id, id);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_transcript_or_sidecar_cannot_supply_a_row_project_or_workdir() -> TestResult {
+        for name in ["chat.jsonl", "chat.meta.json"] {
+            for hard_link in [false, true] {
+                let temp = tempfile::tempdir()?;
+                let project = temp.path().canonicalize()?;
+                let key = harw_home::project::project_key(&project);
+                let root = project.join("shared");
+                let private = project.join("private");
+                std::fs::create_dir(&root)?;
+                std::fs::create_dir(&private)?;
+                let id = SessionId::from_str("chat");
+                let spec = Spec {
+                    project: Some((project.to_str().ok_or("invalid fixture path")?, &key)),
+                    ..visible_spec()
+                };
+                write_session(&root, "chat", &spec)?;
+                write_session(&root, "healthy", &visible_spec())?;
+                write_session(
+                    &private,
+                    "chat",
+                    &Spec {
+                        first: Some("private"),
+                        ..spec
+                    },
+                )?;
+                let warm = open(&root);
+                assert!(warm.row(&id)?.is_some());
+                assert_eq!(warm.workdir(&id)?.as_ref(), Some(&project));
+                assert!(warm.resolve_existing_project(&key)?.is_some());
+
+                let target = root.join(name);
+                std::fs::remove_file(&target)?;
+                if hard_link {
+                    std::fs::hard_link(private.join(name), &target)?;
+                    if name == "chat.jsonl" {
+                        let store = TranscriptStore::new(&root);
+                        assert!(store.catalog_session_opening(&id, true).is_err());
+                        assert!(store.reader(&id).is_err());
+                    } else {
+                        assert!(meta::load_for_catalog(&root, &id).is_err());
+                    }
+                } else {
+                    std::os::unix::fs::symlink(private.join(name), &target)?;
+                }
+                let cold = open(&root);
+                for index in [&warm, &cold] {
+                    let rows = all(index)?;
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].session_id.as_str(), "healthy");
+                    assert!(!index.lock().entries.contains_key(&id));
+                    assert!(index.row(&id)?.is_none());
+                    assert!(index.workdir(&id)?.is_none());
+                    assert!(index.resolve_project(&key)?.is_none());
+                    assert!(index.resolve_existing_project(&key)?.is_none());
+                    let projects = index.projects(&ProjectsParams::default())?.projects;
+                    assert_eq!(projects.len(), 1);
+                    assert!(projects[0].project_key.is_empty());
+                }
+                std::fs::remove_file(&target)?;
+                write_session(&root, "chat", &visible_spec())?;
+                assert!(warm.row(&id)?.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_hard_link_invalidates_an_already_selected_cached_row() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        write_session(root, "chat", &visible_spec())?;
+        let index = open(root);
+        let id = SessionId::from_str("chat");
+        for name in ["chat.jsonl", "chat.meta.json"] {
+            assert_eq!(index.newest(1)?.len(), 1);
+            let alias = root.join("alias");
+            let linked = std::cell::Cell::new(false);
+            let rows = index.list_rows(ProfileSessionSelection::Ordinary, 1, |_| {
+                if !linked.get() {
+                    linked.set(std::fs::hard_link(root.join(name), &alias).is_ok());
+                }
+                true
+            })?;
+            assert!(linked.get());
+            assert!(rows.is_empty());
+            assert!(!index.lock().entries.contains_key(&id));
+            std::fs::remove_file(alias)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workdir_allows_a_fresh_sidecar_but_rejects_a_replaced_sessions_directory() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().canonicalize()?;
+        let root = project.join("shared");
+        std::fs::create_dir(&root)?;
+        let spec = Spec {
+            project: Some((project.to_str().ok_or("invalid fixture path")?, "project")),
+            ..visible_spec()
+        };
+        write_meta(&root, "chat", &spec)?;
+        let id = SessionId::from_str("chat");
+        let index = open(&root);
+        assert_eq!(index.workdir(&id)?.as_ref(), Some(&project));
+        assert!(all(&index)?.is_empty());
+        write_session(&root, "chat", &spec)?;
+        assert!(index.row(&id)?.is_some());
+        let moved = project.join("moved");
+        let replaced = std::cell::Cell::new(false);
+        let rows = index.list_rows(ProfileSessionSelection::Ordinary, 1, |_| {
+            if !replaced.get() {
+                let swap = std::fs::rename(&root, &moved)
+                    .and_then(|()| std::os::unix::fs::symlink(&moved, &root));
+                replaced.set(swap.is_ok());
+            }
+            true
+        })?;
+        assert!(replaced.get());
+        assert!(rows.is_empty());
+        assert!(index.row(&id)?.is_none());
+        assert!(index.workdir(&id)?.is_none());
+        assert!(all(&index)?.is_empty());
+        assert!(index.lock().entries.is_empty());
         Ok(())
     }
 

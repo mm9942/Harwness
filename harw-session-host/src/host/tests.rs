@@ -2269,34 +2269,79 @@ async fn session_file_requires_steering_and_a_canonical_message_in_the_reader_se
     Ok(())
 }
 
-#[tokio::test]
-async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers() -> TestResult {
-    use harw_protocol::{dod, session_wire::features};
-    use harw_types::{AuthStrength, FindingId, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
-    use std::sync::atomic::AtomicBool;
+fn dod_phone_identity() -> TestResult<ClientIdentity> {
+    use harw_types::{AuthStrength, IngressSurface, NodeId, Principal, PrincipalKind, TrustZone};
 
-    let fx = fixture()?;
-    let source_current = Arc::new(AtomicBool::new(false));
-    let key = [0x12; 32];
-    let grant_text = format!("tenant-a phone-a node-a {}", "12".repeat(32));
-    let read = crate::dod_read::DodReadGrant::parse(&grant_text).ok_or("read grant")?;
-    let answer = crate::dod_read::DodReadGrant::parse(&grant_text).ok_or("answer grant")?;
-    let actor = answer.answer_actor();
-    let epoch = FindingId::new().to_string();
-    let request_id = FindingId::new().to_string();
-    let receipt = dod::AnswerReceipt {
+    let mut identity = scoped(
+        912,
+        PermissionTier::Owner,
+        &TenantId::try_from_str("tenant-a")?,
+    );
+    identity.principal = Principal::trusted_ingress(
+        PrincipalKind::Human,
+        "device:phone-a",
+        IngressSurface::Gateway,
+        PermissionTier::Owner,
+    );
+    identity.device = Some(DeviceId::try_from_str("phone-a")?);
+    identity.authenticated_node = Some(NodeId::try_from_str("node-a")?);
+    identity.authenticated_key_fingerprint = Some([0x12; 32]);
+    identity.zone = TrustZone::Remote;
+    identity.strength = AuthStrength::MutualTls;
+    Ok(identity)
+}
+
+fn dod_routing_receipt(digest: harw_types::ContentDigest) -> harw_protocol::dod::AnswerReceipt {
+    use harw_protocol::dod;
+    use harw_types::FindingId;
+
+    dod::AnswerReceipt {
         request: dod::AnswerRequest {
-            request_id: request_id.clone(),
+            request_id: FindingId::new().to_string(),
             ticket: dod::QuestionTicket {
-                owner_epoch: epoch.clone(), finding_id: FindingId::new().to_string(),
-                record_digest: "ab".repeat(32), revision: 1,
+                owner_epoch: FindingId::new().to_string(),
+                finding_id: FindingId::new().to_string(),
+                record_digest: digest.to_string(),
+                revision: 1,
             },
             answer: dod::TriageAnswer::AllowCurrent,
         },
         accepted_unix: 1,
         disposition: dod::AnswerDisposition::SkippedCurrentTriage,
+    }
+}
+
+#[tokio::test]
+async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers() -> TestResult {
+    use harw_protocol::{dod, session_wire::features};
+    use harw_types::dod_audit::{DefenseAction, DefenseAudit, DefenseAuditRow, DefenseOutcome};
+    use std::sync::atomic::AtomicBool;
+
+    let fx = fixture()?;
+    let source_current = Arc::new(AtomicBool::new(false));
+    let grant_text = format!("tenant-a phone-a node-a {}", "12".repeat(32));
+    let read = crate::dod_read::DodReadGrant::parse(&grant_text).ok_or("read grant")?;
+    let answer = crate::dod_read::DodReadGrant::parse(&grant_text).ok_or("answer grant")?;
+    let actor = answer.answer_actor();
+    let digest = harw_types::ContentDigest::of(b"synthetic finding");
+    let frozen = DefenseAuditRow {
+        record_digest: digest,
+        issued_unix: 1,
+        action: DefenseAction::Freeze,
+        outcome: DefenseOutcome::ObservedFrozen,
     };
+    let failed = DefenseAuditRow {
+        record_digest: digest,
+        issued_unix: 2,
+        action: DefenseAction::Thaw,
+        outcome: DefenseOutcome::RecordedFailure,
+    };
+    let history = DefenseAudit::capture(2, true, vec![frozen, failed]);
+    let receipt = dod_routing_receipt(digest);
+    let epoch = receipt.request.ticket.owner_epoch.clone();
+    let request_id = receipt.request.request_id.clone();
     let reader = {
+        let history = history.clone();
         let source_current = Arc::clone(&source_current);
         let actor = actor.clone();
         Arc::new(move |request: dod::SnapshotRequest, options: crate::dod_read::DodReadOptions| {
@@ -2308,7 +2353,7 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
                 warden: dod::WardenState::Unknown, health: dod::ReadState::Missing,
                 health_schema_version: None, health_written_unix: None, health_stale: None, sensors: Vec::new(), sensors_truncated: false, probes: None, coverage: None,
                 findings_state: dod::ReadState::Missing, findings_complete: false, verified_empty: false,
-                defense_audit: None, defense_audit_unreadable: false,
+                defense_audit: Some(history.clone()), defense_audit_unreadable: false,
                 owner_status: Some(if current { "source current" } else { "source unavailable" }.into()),
                 findings: Vec::new(), verdicts: None, feed_head: None, feed: None,
                 inbox: request.include_inbox.then(|| dod::InboxPage {
@@ -2324,14 +2369,7 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
     let answer_provider: crate::dod_read::DodAnswerProvider = Arc::new(|_, _, _|
         Err(PortError::Denied("verified source unavailable".into())));
     fx.host.install_dod_owner(read, reader, true, Some((answer, answer_provider)))?;
-    let mut identity = scoped(912, PermissionTier::Owner, &TenantId::try_from_str("tenant-a")?);
-    identity.principal = Principal::trusted_ingress(PrincipalKind::Human, "device:phone-a", IngressSurface::Gateway, PermissionTier::Owner);
-    identity.device = Some(DeviceId::try_from_str("phone-a")?);
-    identity.authenticated_node = Some(NodeId::try_from_str("node-a")?);
-    identity.authenticated_key_fingerprint = Some(key);
-    identity.zone = TrustZone::Remote;
-    identity.strength = AuthStrength::MutualTls;
-    let mut connection = fx.host.connect(identity)?;
+    let mut connection = fx.host.connect(dod_phone_identity()?)?;
     // The pinned Onion witness supplies this current-identity guard after admission.
     connection.dod_read_current = Some(Arc::new(|| true));
     let requested = [features::DOD_READ_V1, features::DOD_INBOX_V1, features::DOD_INBOX_PAGES_V1, features::DOD_ANSWER_V1];
@@ -2341,7 +2379,16 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
     }).await?;
     assert!(requested.iter().all(|feature| hello.features.iter().any(|name| name == feature)));
     let query = dod::SnapshotRequest { include_inbox: true, receipt_request_id: Some(request_id.clone()), ..dod::SnapshotRequest::default() };
-    let stale = connection.dod_snapshot(query).await?.inbox.ok_or("stale inbox")?;
+    let snapshot = connection.dod_snapshot(query).await?;
+    // A verified journal can coexist with a stale Inbox and unknown Warden service status.
+    assert_eq!(
+        snapshot.defense_audit_state(Duration::from_secs(30)),
+        dod::DefenseAuditState::Verified
+    );
+    assert_eq!(snapshot.defense_audit.as_ref(), Some(&history));
+    assert_eq!(snapshot.warden, dod::WardenState::Unknown);
+    assert_eq!(snapshot.health, dod::ReadState::Missing);
+    let stale = snapshot.inbox.ok_or("stale inbox")?;
     assert!(!stale.source_current);
     assert_eq!(stale.answer_scope.as_deref(), Some(actor.as_str()));
     assert_eq!(stale.receipt.as_ref().map(|row| row.request.request_id.as_str()), Some(request_id.as_str()));
@@ -2350,6 +2397,113 @@ async fn mounted_inbox_keeps_negotiated_scope_and_receipts_while_source_recovers
         .inbox.ok_or("recovered inbox")?;
     assert!(recovered.source_current);
     assert_eq!(recovered.answer_scope.as_deref(), Some(actor.as_str()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dod_receipt_lookup_rechecks_authority_and_never_resubmits_an_answer() -> TestResult {
+    use crate::dod_read::{DodAnswerProvider, DodReadGrant, DodReceiptProvider};
+    use harw_protocol::{dod, session_wire::features};
+    use harw_types::FindingId;
+    use std::sync::atomic::AtomicBool;
+
+    let fx = fixture()?;
+    let grant_text = format!("tenant-a phone-a node-a {}", "12".repeat(32));
+    let grant = || DodReadGrant::parse(&grant_text).ok_or("missing test grant");
+    let actor = grant()?.answer_actor();
+    let receipt = dod_routing_receipt(harw_types::ContentDigest::of(b"saved routing answer"));
+    let admitted = Arc::new(AtomicBool::new(true));
+    let revoke_during_read = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let lookup: DodReceiptProvider = {
+        let saved = receipt.clone();
+        let admitted = Arc::clone(&admitted);
+        let revoke = Arc::clone(&revoke_during_read);
+        let reads = Arc::clone(&reads);
+        Arc::new(move |caller, request, current| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(caller, actor.as_str());
+            assert!(current());
+            if revoke.load(Ordering::Acquire) {
+                admitted.store(false, Ordering::Release);
+            }
+            // Model a legacy lookup by ID. The host must still compare the entire request.
+            Ok((request.request_id == saved.request.request_id).then(|| saved.clone()))
+        })
+    };
+    let answer: DodAnswerProvider = {
+        let writes = Arc::clone(&writes);
+        Arc::new(move |_, _, _| {
+            writes.fetch_add(1, Ordering::SeqCst);
+            Err(PortError::Denied("unexpected dispatch".into()))
+        })
+    };
+    fx.host.install_dod_owner_with_receipts(
+        grant()?,
+        Arc::new(|_, _| Err(PortError::Busy("live snapshot unavailable".into()))),
+        true,
+        Some((grant()?, answer)),
+        Some(lookup),
+    )?;
+
+    for (with_answer, with_lookup) in [(false, true), (true, false), (true, true)] {
+        let mut connection = fx.host.connect(dod_phone_identity()?)?;
+        let current = Arc::clone(&admitted);
+        connection.dod_read_current = Some(Arc::new(move || current.load(Ordering::Acquire)));
+        let mut requested = vec![features::DOD_READ_V1.into(), features::DOD_INBOX_V1.into()];
+        if with_answer {
+            requested.push(features::DOD_ANSWER_V1.to_owned());
+        }
+        if with_lookup {
+            requested.push(features::DOD_ANSWER_RECEIPT_V1.to_owned());
+        }
+        let hello = connection
+            .hello(HelloParams {
+                client_label: "dod-receipt".into(),
+                wire_minor: dod::WIRE_MINOR,
+                features: requested,
+                requested_caps: None,
+            })
+            .await?;
+        assert_eq!(
+            hello
+                .features
+                .iter()
+                .any(|name| name == features::DOD_ANSWER_RECEIPT_V1),
+            with_answer && with_lookup,
+        );
+        let request = receipt.request.clone();
+        if !with_answer || !with_lookup {
+            assert!(matches!(
+                connection.dod_answer_receipt(request).await,
+                Err(PortError::Denied(_))
+            ));
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+            continue;
+        }
+
+        assert_eq!(
+            connection.dod_answer_receipt(request.clone()).await?,
+            Some(receipt.clone())
+        );
+        let mut missing = request.clone();
+        missing.request_id = FindingId::new().to_string();
+        assert_eq!(connection.dod_answer_receipt(missing).await?, None);
+        let mut reopened = request.clone();
+        reopened.ticket.revision += 1;
+        assert!(matches!(
+            connection.dod_answer_receipt(reopened).await,
+            Err(PortError::Protocol(_))
+        ));
+        revoke_during_read.store(true, Ordering::Release);
+        assert!(matches!(
+            connection.dod_answer_receipt(request).await,
+            Err(PortError::Revoked)
+        ));
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
     Ok(())
 }
 

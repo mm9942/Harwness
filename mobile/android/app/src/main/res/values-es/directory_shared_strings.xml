@@ -80,6 +80,9 @@
     <string name="personal_uia_directory_server_failed">No se pudo cargar la lista del servidor. Comprueba la conexión y si la puerta de enlace permite buscar UIA.</string>
     <string name="personal_uia_directory_available">Disponible</string>
     <string name="personal_uia_directory_loading">Cargando UIA…</string>
+    <string name="personal_uia_draft_title">¿Usar el borrador local con esta UIA?</string>
+    <string name="personal_uia_draft_detail">El borrador tiene otra selección de UIA. Revisa el texto, los adjuntos y el modelo antes de enviarlo con esta UIA. Si cancelas, el borrador no cambiará.</string>
+    <string name="personal_uia_draft_review">Revisar borrador</string>
     <string name="personal_uia_directory_switch">Cambiar de UIA</string>
     <string name="personal_uia_directory_saved">Gestionar selecciones guardadas</string>
     <string name="personal_uia_directory_work">Estado de las tareas y referencias de trabajo</string>

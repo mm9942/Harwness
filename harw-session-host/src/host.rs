@@ -317,6 +317,8 @@ struct HostInner {
     listeners: crate::listeners::ListenerRegistry,
     /// Sharing of profile (TUI) sessions; `None` without sharing.
     profile: Option<ProfileShare>,
+    /// Present only when this host constructed both profile stores itself.
+    profile_journals: Option<Arc<profile_journals::ProfileJournals>>,
     /// Minor-4 operations backend (`manage`/`stepup`); empty until
     /// [`SessionHost::install_ops`].
     ops: std::sync::OnceLock<Arc<dyn OpsPort>>,
@@ -372,7 +374,7 @@ impl SessionHost {
         approvals: Arc<dyn ApprovalBackend>,
         tools: ToolHost,
     ) -> Result<Self, HostError> {
-        Self::open_inner(config, driver, transcripts, approvals, tools, None)
+        Self::open_inner(config, driver, transcripts, approvals, tools, None, None)
     }
 
     /// Like [`SessionHost::open_with_tools`], sharing the profile sessions of
@@ -387,7 +389,15 @@ impl SessionHost {
         tools: ToolHost,
         share: ProfileShare,
     ) -> Result<Self, HostError> {
-        Self::open_inner(config, driver, transcripts, approvals, tools, Some(share))
+        Self::open_inner(
+            config,
+            driver,
+            transcripts,
+            approvals,
+            tools,
+            Some(share),
+            None,
+        )
     }
 
     fn open_inner(
@@ -397,6 +407,7 @@ impl SessionHost {
         approvals: Arc<dyn ApprovalBackend>,
         tools: ToolHost,
         profile: Option<ProfileShare>,
+        profile_journals: Option<Arc<profile_journals::ProfileJournals>>,
     ) -> Result<Self, HostError> {
         let records = RecordStore::new(&config.state_dir);
         let epoch = records.next_epoch()?;
@@ -432,6 +443,7 @@ impl SessionHost {
                 connections: Mutex::new(BTreeMap::new()),
                 listeners: crate::listeners::ListenerRegistry::default(),
                 profile,
+                profile_journals,
                 ops: std::sync::OnceLock::new(),
                 overview: std::sync::OnceLock::new(),
                 cloud_assistant: std::sync::OnceLock::new(),
@@ -5977,6 +5989,7 @@ mod session_files;
 mod owner_relay;
 mod fleet_turn;
 mod persistent_uia;
+mod profile_journals;
 mod endpoint_diagnostics;
 pub use endpoint_diagnostics::{
     EndpointDiagnosticIdentity, EndpointDiagnosticScope, EndpointDiagnosticTransport,

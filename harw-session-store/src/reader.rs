@@ -52,6 +52,8 @@ impl TranscriptReader {
             options.read(true);
             options.open(path).map_err(SessionStoreError::Io)?
         };
+        // Metadata repair may reopen the transcript after the catalog lookup.
+        crate::store::check_session_file(&file.metadata()?)?;
         Ok(Self {
             reader: BufReader::new(file),
             snapshot_remaining: None,

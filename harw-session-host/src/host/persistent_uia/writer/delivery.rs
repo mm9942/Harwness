@@ -173,6 +173,7 @@ impl AssistantDeliveryGuard {
                         .owner_epoch_effect
                         .try_lock()
                         .map_err(|_| HostError::Revoked)?;
+                    mount.confirm_directory()?;
                     host.records
                         .with_stable_epoch(admission.instance.coordinator.epoch.get(), || {
                             mount.catalog.with_current_delivery(

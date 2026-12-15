@@ -82,6 +82,25 @@ const LEGACY_OPENING_LIMIT: u64 = 128 * 1024;
 // Preserve the profile index's existing allowance for reading thread provenance.
 const CATALOG_THREAD_READ_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Check transcript and sidecar inputs both at lookup and on the opened file.
+/// Callers inspecting a path must use `symlink_metadata` and open without following links.
+///
+/// # Errors
+/// Reject non-regular files and, on Unix, files without exactly one directory entry.
+pub fn check_session_file(metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() != 1 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 /// The independently interpreted purpose and display provenance of the first record.
 pub struct CatalogSessionOpening {
     /// A recognized typed marker or an exact historical Dream opening.
@@ -738,9 +757,7 @@ fn read_catalog_opening(
         return Err(std::io::Error::other("catalog opening requires a regular transcript").into());
     }
     let file = open_without_following_symlinks(OpenMode::read_only(), path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("catalog opening requires a regular transcript").into());
-    }
+    check_session_file(&file.metadata()?)?;
     let legacy = legacy_dream_id(session_id.as_str());
     let purpose_limit = if legacy {
         LEGACY_OPENING_LIMIT

@@ -80,6 +80,9 @@
     <string name="personal_uia_directory_server_failed">Could not load the server list. Check the connection and whether the gateway supports UIA discovery.</string>
     <string name="personal_uia_directory_available">Available</string>
     <string name="personal_uia_directory_loading">Loading UIAs…</string>
+    <string name="personal_uia_draft_title">Use the local draft with this UIA?</string>
+    <string name="personal_uia_draft_detail">The draft has a different UIA selection. Review its text, attachments and model choice with this UIA before sending. Cancel to leave the draft unchanged.</string>
+    <string name="personal_uia_draft_review">Review draft</string>
     <string name="personal_uia_directory_switch">Switch UIA</string>
     <string name="personal_uia_directory_saved">Manage saved selections</string>
     <string name="personal_uia_directory_work">Job status and work references</string>

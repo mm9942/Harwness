@@ -2,7 +2,7 @@
 
 use std::{
     fs::DirBuilder,
-    num::NonZeroU64,
+    num::{NonZeroU16, NonZeroU64},
     os::unix::fs::DirBuilderExt as _,
     path::Path,
     sync::{
@@ -15,49 +15,42 @@ use harw_protocol::{
     Cursor, PortError,
     items::{AssistantMessageItem, ContentPart, TurnItem, UserMessageItem},
     uia::{
-        AssistantCapability::{ReadConversation, SendMessage},
+        AssistantCapability::{Discover, ReadConversation, SendMessage},
         AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef, AssistantScope,
         CoordinatorRef, DefinitionRef,
     },
 };
 use harw_session_store::TranscriptStore;
 use harw_types::{
-    AuthStrength, ContentDigest, DeviceId, IngressSurface, ItemId, MessagePhase, ModelId, NodeId,
-    PermissionTier, Principal, PrincipalKind, ProviderId, SessionId, TenantId, TrustZone,
+    ContentDigest, DeviceId, ItemId, MessagePhase, ModelId, NodeId, ProviderId, SessionId, TenantId,
 };
 
-use super::{TestResult, connect, fixture, scoped};
+use super::{
+    TestResult, fixture, hello,
+    personal_uia_discovery::{Roster, member, phone_identity},
+};
 use crate::{
-    AssistantSendGate, AssistantSubmitStatus, AssistantTrust, AssistantTurnTarget,
-    AssistantTurnWriter, ClientIdentity, HostConfig, HostConnection, HostError, SessionHost,
-    canonical_persistent_uia_user_message_id,
-    membership::{UserMembershipResolver, VerifiedUserMembership},
+    AssistantDeliveryScope, AssistantHistoryRequest, AssistantHistoryRole, AssistantSendGate,
+    AssistantSubmitStatus, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter, HostConfig,
+    HostConnection, HostError, SessionHost, canonical_persistent_uia_user_message_id,
+    membership::VerifiedUserMembership,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaModelRoute, PersonalUiaRecord},
-    uia_grants::{AssistantMembershipGate, PersonalUiaGrantStore},
+    uia_grants::PersonalUiaGrantStore,
 };
 
-struct Phone(VerifiedUserMembership);
-
-impl UserMembershipResolver for Phone {
-    fn resolve_current(
-        &self,
-        identity: &ClientIdentity,
-    ) -> Result<Option<VerifiedUserMembership>, HostError> {
-        Ok(self.0.matches(identity).then(|| self.0.clone()))
-    }
-}
-
-impl AssistantMembershipGate for Phone {
-    fn with_current_member(
-        &self,
-        member: &VerifiedUserMembership,
-        operation: &mut dyn FnMut() -> Result<(), HostError>,
-    ) -> Result<(), HostError> {
-        if member != &self.0 {
-            return Err(HostError::Revoked);
-        }
-        operation()
-    }
+async fn visit(
+    host: &SessionHost,
+    member: &VerifiedUserMembership,
+    number: u32,
+    gate: AssistantSendGate,
+) -> TestResult<Arc<HostConnection>> {
+    let mut client = host.connect(phone_identity(member, number))?;
+    client.bind_transport_admission(Arc::new(|| true));
+    client.persistent_uia_client = Some(Arc::new(|| true));
+    client.bind_persistent_uia_send_gate(Arc::clone(&gate))?;
+    client.bind_persistent_uia_delivery_gate(gate)?;
+    hello(&client).await?;
+    Ok(Arc::new(client))
 }
 
 async fn mount(
@@ -65,7 +58,12 @@ async fn mount(
     root: &Path,
     record: &PersonalUiaRecord,
     gate: AssistantSendGate,
-) -> TestResult<(Arc<HostConnection>, AssistantInstanceRef)> {
+    readers: &[VerifiedUserMembership],
+) -> TestResult<(
+    Arc<HostConnection>,
+    AssistantInstanceRef,
+    Arc<PersonalUiaGrantStore>,
+)> {
     let scope = &record.instance.scope;
     let instance = AssistantInstanceRef {
         key: record.instance.clone(),
@@ -75,27 +73,33 @@ async fn mount(
             epoch: NonZeroU64::new(host.epoch()).ok_or("missing host epoch")?,
         },
     };
-    let phone = Arc::new(Phone(VerifiedUserMembership {
+    let author = VerifiedUserMembership {
         user_id: scope.user_id.clone(),
         tenant: scope.tenant.clone(),
         device: DeviceId::try_from_str("uia-client")?,
         node: NodeId::try_from_str("uia-phone")?,
         key_fingerprint: [17; 32],
         issued_revision: 3,
-    }));
+    };
+    let mut members = vec![author.clone()];
+    members.extend_from_slice(readers);
+    let roster = Arc::new(Roster(members));
     let catalog = Arc::new(PersonalUiaCatalog::open(&root.join("catalog"))?);
-    let grants =
-        PersonalUiaGrantStore::open(&root.join("grants"), instance.clone(), phone.clone())?;
+    let grants = Arc::new(PersonalUiaGrantStore::open(
+        &root.join("grants"),
+        instance.clone(),
+        roster.clone(),
+    )?);
     if host.epoch() == 1 {
         catalog.compare_and_set(None, record)?;
         grants.grant(
-            &phone.0,
+            &author,
             None,
             jiff::Timestamp::MAX,
             &[ReadConversation, SendMessage],
         )?;
     }
-    host.install_user_memberships(phone.clone())?;
+    host.install_user_memberships(roster)?;
     host.install_persistent_uia_admission(
         AssistantTrust {
             issuer: scope.issuer.clone(),
@@ -103,30 +107,13 @@ async fn mount(
             coordinator: record.coordinator_node.clone(),
             coordinator_key_fingerprint: record.coordinator_key,
         },
-        Arc::new(grants),
+        grants.clone(),
     )?;
     let transcripts = Arc::new(TranscriptStore::new(&root.join("transcript")));
     host.install_persistent_uia_writers(catalog, vec![(instance.clone(), transcripts)])?;
 
-    // Keep the connection number and every identity pin fixed across restart.
-    let mut identity = scoped(834, PermissionTier::Owner, &scope.tenant);
-    identity.principal = Principal::trusted_ingress(
-        PrincipalKind::Human,
-        "device:uia-client",
-        IngressSurface::Gateway,
-        PermissionTier::Owner,
-    );
-    identity.zone = TrustZone::Remote;
-    identity.strength = AuthStrength::MutualTls;
-    identity.device = Some(phone.0.device.clone());
-    identity.authenticated_node = Some(phone.0.node.clone());
-    identity.authenticated_key_fingerprint = Some(phone.0.key_fingerprint);
-    let mut client = connect(host, identity).await?;
-    client.bind_transport_admission(Arc::new(|| true));
-    client.persistent_uia_client = Some(Arc::new(|| true));
-    client.persistent_uia_send = Some(Arc::clone(&gate));
-    client.persistent_uia_delivery = Some(gate);
-    Ok((Arc::new(client), instance))
+    // Keep the author's enrollment and device pins stable across restart.
+    Ok((visit(host, &author, 834, gate).await?, instance, grants))
 }
 
 async fn write_pair(
@@ -171,16 +158,13 @@ async fn write_pair(
     Ok((writer, user, assistant))
 }
 
-#[tokio::test]
-async fn restart_fences_late_completion_and_recovers_the_durable_receipt() -> TestResult {
-    let fx = fixture()?;
-    let root = tempfile::tempdir()?;
+fn create_record(root: &Path) -> TestResult<PersonalUiaRecord> {
     for name in ["catalog", "grants", "transcript"] {
         DirBuilder::new()
             .mode(0o700)
-            .create(root.path().join(name))?;
+            .create(root.join(name))?;
     }
-    let record = PersonalUiaRecord {
+    Ok(PersonalUiaRecord {
         instance: AssistantInstanceKey {
             scope: AssistantScope {
                 issuer: NodeId::try_from_str("issuer")?,
@@ -203,7 +187,14 @@ async fn restart_fences_late_completion_and_recovers_the_durable_receipt() -> Te
             provider: ProviderId::try_from_str("approved-provider")?,
             model: ModelId::try_from_str("approved-model")?,
         }),
-    };
+    })
+}
+
+#[tokio::test]
+async fn restart_fences_late_completion_and_recovers_the_durable_receipt() -> TestResult {
+    let fx = fixture()?;
+    let root = tempfile::tempdir()?;
+    let record = create_record(root.path())?;
     let countdown = Arc::new(AtomicUsize::new(0));
     let restarted = Arc::new(OnceLock::<SessionHost>::new());
     let gate: AssistantSendGate = {
@@ -226,7 +217,7 @@ async fn restart_fences_late_completion_and_recovers_the_durable_receipt() -> Te
             effect()
         })
     };
-    let (old, first) = mount(&fx.host, root.path(), &record, gate).await?;
+    let (old, first, _) = mount(&fx.host, root.path(), &record, gate, &[]).await?;
     let revision = record.config_revision;
     let digest = ContentDigest::of(b"hello");
     let completed = ItemId::new();
@@ -265,7 +256,8 @@ async fn restart_fences_late_completion_and_recovers_the_durable_receipt() -> Te
         .get()
         .ok_or("restart did not overlap the append")?;
     assert_eq!(next.epoch(), fx.host.epoch() + 1);
-    let (fresh, second) = mount(next, root.path(), &record, Arc::new(|effect| effect())).await?;
+    let (fresh, second, _) =
+        mount(next, root.path(), &record, Arc::new(|effect| effect()), &[]).await?;
     let mut delivered = 0;
     assert!(matches!(
         delayed.release(&mut || {
@@ -318,6 +310,164 @@ async fn restart_fences_late_completion_and_recovers_the_durable_receipt() -> Te
     assert_eq!(
         harw_session_store::head(&transcripts, session)?.next_sequence,
         8
+    );
+    assert_eq!(fx.driver.turns.load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_preserves_shared_turn_and_fences_revoked_reader_delivery() -> TestResult {
+    let fx = fixture()?;
+    let root = tempfile::tempdir()?;
+    let record = create_record(root.path())?;
+    let revision = record.config_revision;
+    let readers = [
+        member("tablet", "owner", "tenant", 41)?,
+        member("directory", "owner", "tenant", 43)?,
+    ];
+    let gate: AssistantSendGate = Arc::new(|effect| effect());
+    let (writer_device, first, grants) =
+        mount(&fx.host, root.path(), &record, gate.clone(), &readers).await?;
+    let reader_revision =
+        grants.grant(&readers[0], None, jiff::Timestamp::MAX, &[ReadConversation])?;
+    grants.grant(&readers[1], None, jiff::Timestamp::MAX, &[Discover])?;
+
+    // A commits one turn, then loses the connection before receiving its ACK.
+    let request = ItemId::new();
+    let digest = ContentDigest::of(b"hello");
+    let (writer, user, reply) = write_pair(&writer_device, &record, &request, 0).await?;
+    writer.complete_foreground_receipt(&user, &reply, digest)?;
+    drop(writer);
+    drop(writer_device);
+    drop(grants);
+    let next = SessionHost::open(
+        HostConfig::new(fx._dir.path().to_owned()),
+        fx.driver.clone(),
+        fx.driver.transcripts.clone(),
+        fx.driver.approvals.clone(),
+    )?;
+    let (author, current, grants) =
+        mount(&next, root.path(), &record, gate.clone(), &readers).await?;
+    assert!(current.key == first.key && current.coordinator.epoch > first.coordinator.epoch);
+    let reader = visit(&next, &readers[0], 835, gate.clone()).await?;
+    let directory = visit(&next, &readers[1], 836, gate).await?;
+    let limit = NonZeroU16::new(2).ok_or("missing history limit")?;
+    let history = || AssistantHistoryRequest {
+        instance_id: current.key.instance_id.clone(),
+        config_revision: revision,
+        before: None,
+        limit,
+    };
+
+    let (receipt, author_reply) = author
+        .read_persistent_uia_submit_status_guarded(&current, revision, &request, Some(digest))
+        .await?;
+    assert_eq!(
+        receipt,
+        AssistantSubmitStatus::Completed {
+            user_message: user.clone(),
+            assistant_message: reply.clone(),
+        }
+    );
+    let a = author.read_persistent_uia_history(history()).await?;
+    let b = reader.read_persistent_uia_history(history()).await?;
+    for page in [&a, &b] {
+        assert!(page.instance == current && page.config_revision == revision);
+        let [question, answer] = page.messages.as_slice() else {
+            return Err("expected exactly one committed turn".into());
+        };
+        assert!(question.role == AssistantHistoryRole::User && question.id == user);
+        assert!(answer.role == AssistantHistoryRole::Assistant && answer.id == reply);
+        assert_eq!(question.text, "hello");
+        assert_eq!(answer.text, "reply");
+        assert!(!question.truncated && !answer.truncated && page.next.is_none());
+    }
+    let pending = reader
+        .persistent_uia_delivery_guard(b.submit_horizon(), AssistantDeliveryScope::History)?;
+    assert!(matches!(
+        reader.persistent_uia_delivery_guard(a.submit_horizon(), AssistantDeliveryScope::History),
+        Err(HostError::Revoked)
+    ));
+    let (not_mine, other_reply) = reader
+        .read_persistent_uia_submit_status_guarded(&current, revision, &request, Some(digest))
+        .await?;
+    assert_eq!(not_mine, AssistantSubmitStatus::Unknown);
+    assert!(matches!(
+        reader
+            .admit_persistent_uia(current.key.instance_id.clone(), SendMessage)
+            .await,
+        Err(HostError::NotFound)
+    ));
+
+    // C is a verified device for this same owner and knows the exact target.
+    directory
+        .admit_persistent_uia(current.key.instance_id.clone(), Discover)
+        .await?;
+    assert!(matches!(
+        directory.revalidate_persistent_uia_history(&a).await,
+        Err(HostError::Revoked)
+    ));
+    assert!(matches!(
+        directory.read_persistent_uia_history(history()).await,
+        Err(HostError::NotFound)
+    ));
+    assert!(matches!(
+        directory
+            .read_persistent_uia_submit_status(&current, revision, &request)
+            .await,
+        Err(HostError::NotFound)
+    ));
+
+    // Withdraw B between projection and the transport poll. Regranting the
+    // same capability later cannot resurrect a response from the old revision.
+    let tombstone = grants.revoke(&readers[0].device, reader_revision)?;
+    assert!(matches!(
+        reader.read_persistent_uia_history(history()).await,
+        Err(HostError::NotFound)
+    ));
+    let mut transmitted = 0;
+    for guard in [&pending, &other_reply] {
+        assert!(matches!(
+            guard.release(&mut || {
+                transmitted += 1;
+                Ok(())
+            }),
+            Err(PortError::Revoked)
+        ));
+    }
+    assert_eq!(transmitted, 0);
+    author.revalidate_persistent_uia_history(&a).await?;
+    author_reply.release(&mut || {
+        transmitted += 1;
+        Ok(())
+    })?;
+    assert_eq!(transmitted, 1);
+    grants.grant(
+        &readers[0],
+        Some(tombstone),
+        jiff::Timestamp::MAX,
+        &[ReadConversation],
+    )?;
+    assert!(matches!(
+        reader.revalidate_persistent_uia_history(&b).await,
+        Err(HostError::Revoked)
+    ));
+    assert!(matches!(
+        pending.release(&mut || {
+            transmitted += 1;
+            Ok(())
+        }),
+        Err(PortError::Revoked)
+    ));
+    assert_eq!(transmitted, 1);
+    let fresh = reader.read_persistent_uia_history(history()).await?;
+    reader
+        .persistent_uia_delivery_guard(fresh.submit_horizon(), AssistantDeliveryScope::History)?
+        .release(&mut || Ok(()))?;
+    let transcripts = TranscriptStore::new(&root.path().join("transcript"));
+    assert_eq!(
+        harw_session_store::head(&transcripts, &record.canonical_session)?.next_sequence,
+        3
     );
     assert_eq!(fx.driver.turns.load(Ordering::Acquire), 0);
     Ok(())

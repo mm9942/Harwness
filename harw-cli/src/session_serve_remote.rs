@@ -123,11 +123,10 @@ use harw_node_listener::{
     RegistryIdentityMapper, RevocationSink,
 };
 use harw_node_transport::{LocalNode, NodeTransportServer, NodeVerifier, ServerOptions};
-use harw_session_daemon::DaemonServices;
 use harw_session_driver::{CoreDriverConfig, CoreTurnDriver};
 use harw_session_host::driver::TurnDriver;
 use harw_session_host::index::{ProfileIndex, ProfileShare, ShareMode, ShareSettings};
-use harw_session_host::{DurableApprovals, DurableTranscripts, HostConfig, SessionHost, ToolHost};
+use harw_session_host::{HostConfig, SessionHost, ToolHost};
 use harw_session_ws::WsLimits;
 use harw_types::{ApprovalActor, DeviceId, NodeId, PermissionTier};
 use tokio::net::TcpListener;
@@ -1263,21 +1262,6 @@ async fn start_remote_composed(
     let creation_authority = config.private_writer_creation_receipts
         .then(|| writer_creation::open(&remote_dir, &local))
         .transpose()?;
-    let transcripts = DurableTranscripts::open(&sessions_root)
-        .map_err(|error| format!("remote transcripts: {error}"))?;
-    // Only the host's own records: profile sessions may have live writers.
-    let persisted_ids: Vec<_> = harw_session_host::record::RecordStore::new(&host_dir)
-        .list()
-        .map_err(|error| format!("remote hosted session records: {error}"))?
-        .into_iter()
-        .map(|record| record.session_id)
-        .collect();
-    transcripts
-        .repair_tails(&persisted_ids)
-        .map_err(|error| format!("remote transcript startup recovery: {error}"))?;
-    let approvals = DurableApprovals::open(&sessions_root)
-        .map_err(|error| format!("remote approvals: {error}"))?;
-    let services = DaemonServices::new(driver, Arc::new(transcripts), Arc::new(approvals));
     let manage = share.is_some();
     let tool_host = ToolHost::disabled();
     #[cfg(all(unix, feature = "onion-agent-tools"))]
@@ -1290,26 +1274,16 @@ async fn start_remote_composed(
         Some(leases) => leases.tool_host()?,
         None => tool_host,
     };
-    let host = match share {
-        None => SessionHost::open_with_tools(
-            HostConfig::new(host_dir),
-            services.driver,
-            services.transcripts,
-            services.approvals,
-            tool_host,
-        ),
-        Some(shared) => SessionHost::open_with_profile(
-            HostConfig::new(host_dir),
-            services.driver,
-            services.transcripts,
-            services.approvals,
-            tool_host,
-            ProfileShare {
-                settings: shared.settings,
-                index: shared.index,
-            },
-        ),
-    };
+    let host = SessionHost::open_with_journals(
+        HostConfig::new(host_dir),
+        driver,
+        &sessions_root,
+        tool_host,
+        share.map(|shared| ProfileShare {
+            settings: shared.settings,
+            index: shared.index,
+        }),
+    );
     let host = Arc::new(host.map_err(|error| format!("remote host: {error}"))?);
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     if let Some((authority, namespace)) = creation_authority {

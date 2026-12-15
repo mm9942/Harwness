@@ -240,6 +240,7 @@ internal class ChatFileDrafts(private val scope: CoroutineScope) {
     }
 
     fun clear(slot: ChatFileSlot) = get(slot).forEach { remove(slot, it.id) }
+    fun hasNew(id: String) = rows.keys.any { it.newChat && it.id == id }
     fun clearNew(id: String) = rows.keys.filter { it.newChat && it.id == id }.forEach(::clear)
     fun clearCloud() = rows.keys.filterNot { it.owner.local }.forEach(::clear)
     fun clearAll() = rows.keys.toList().forEach(::clear)

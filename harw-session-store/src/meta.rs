@@ -340,6 +340,7 @@ pub fn load(root: &Path, id: &SessionId) -> SessionStoreResult<Option<SessionMet
         }
         Err(error) => return Err(SessionStoreError::Io(error)),
     };
+    crate::store::check_session_file(&file.metadata()?)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(SessionStoreError::Io)?;

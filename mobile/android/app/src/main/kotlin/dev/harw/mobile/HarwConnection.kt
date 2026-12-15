@@ -1207,7 +1207,6 @@ internal class HarwConnection(private val context: Context, private val localBac
         opened: (String, String?) -> Unit,
         notice: (String) -> Unit,
         uiaId: String? = null,
-        onConfigurationFailed: ((String, String?) -> Unit)? = null,
     ) {
         val generation = gate.generation ?: return
         val native = core ?: return
@@ -1253,8 +1252,9 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
                 if (generation == gate.generation) {
                     change { it.copy(sessions = listOf(session) + it.sessions.filterNot { s -> s.sessionId == session.sessionId }) }
+                    // On failure keep the original unsent draft and its route. The new
+                    // session may still inherit a different model or project UIA.
                     if (configured) opened(session.sessionId, assigned)
-                    else onConfigurationFailed?.invoke(session.sessionId, assigned)
                     note?.let(notice)
                     refreshSessions()
                     refreshProjectsQuietly()

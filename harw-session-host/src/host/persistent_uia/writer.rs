@@ -71,6 +71,7 @@ pub(super) struct WriterMount {
     catalog: Arc<PersonalUiaCatalog>,
     transcripts: Arc<TranscriptStore>,
     directory: File,
+    isolation: Option<crate::host::profile_journals::SeparateJournal>,
     claimed: Mutex<HashMap<SessionId, Weak<()>>>,
 }
 
@@ -102,6 +103,7 @@ impl WriterMount {
             catalog,
             transcripts,
             directory,
+            isolation: None,
             claimed: Mutex::new(HashMap::new()),
         })
     }
@@ -147,7 +149,7 @@ impl SessionHost {
         catalog: Arc<PersonalUiaCatalog>,
         instances: Vec<(AssistantInstanceRef, Arc<TranscriptStore>)>,
     ) -> Result<(), HostError> {
-        if self.inner.profile.is_some()
+        if (self.inner.profile.is_some() && self.inner.profile_journals.is_none())
             || self.is_draining()
             || instances.is_empty()
             || instances.len() > usize::from(harw_protocol::uia::MAX_DISCOVERY_LIMIT)
@@ -157,16 +159,29 @@ impl SessionHost {
         let authority = self.inner.persistent_uia.get().ok_or_else(unavailable)?;
         let mut mounts = HashMap::with_capacity(instances.len());
         let mut directories = HashSet::with_capacity(instances.len());
+        let mut sessions = HashSet::with_capacity(instances.len());
         for (instance, transcripts) in instances {
             if instance.coordinator != authority.coordinator
                 || instance.key.scope.issuer != authority.issuer
                 || instance.key.scope.issuer_key_fingerprint != authority.issuer_key_fingerprint
-                || catalog.read_for_coordinator(&instance)?.is_none()
                 || mounts.contains_key(&instance)
             {
                 return Err(unavailable());
             }
-            let mount = WriterMount::new(Arc::clone(&catalog), transcripts)?;
+            let record = catalog
+                .read_for_coordinator(&instance)?
+                .ok_or_else(unavailable)?;
+            if !sessions.insert(record.canonical_session.clone()) {
+                return Err(unavailable());
+            }
+            let mut mount = WriterMount::new(Arc::clone(&catalog), transcripts)?;
+            if let Some(profile) = &self.inner.profile_journals {
+                mount.isolation = Some(profile.separate(
+                    self.inner.driver.as_ref(),
+                    &record.canonical_session,
+                    &mount.transcripts,
+                )?);
+            }
             let identity = mount.directory.metadata()?;
             if !directories.insert((identity.dev(), identity.ino())) {
                 return Err(unavailable());
@@ -368,6 +383,9 @@ impl HostConnection {
 
 impl WriterMount {
     fn confirm_directory(&self) -> Result<(), HostError> {
+        if let Some(isolation) = &self.isolation {
+            isolation.confirm()?;
+        }
         let candidate = File::from(open_dir_nofollow(self.transcripts.root())?);
         ensure_owned_directory(&candidate)?;
         let current = candidate.metadata()?;

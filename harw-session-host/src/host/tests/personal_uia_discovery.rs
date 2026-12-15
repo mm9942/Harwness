@@ -33,7 +33,7 @@ use crate::{
     uia_grants::{AssistantMembershipGate, PersonalUiaGrantStore},
 };
 
-struct Roster(Vec<VerifiedUserMembership>);
+pub(super) struct Roster(pub(super) Vec<VerifiedUserMembership>);
 
 impl UserMembershipResolver for Roster {
     fn resolve_current(
@@ -117,7 +117,12 @@ impl AssistantPresentationProvider for Directory {
     }
 }
 
-fn member(name: &str, user: &str, tenant: &str, pin: u8) -> TestResult<VerifiedUserMembership> {
+pub(super) fn member(
+    name: &str,
+    user: &str,
+    tenant: &str,
+    pin: u8,
+) -> TestResult<VerifiedUserMembership> {
     Ok(VerifiedUserMembership {
         user_id: user.into(),
         tenant: TenantId::try_from_str(tenant)?,
@@ -128,11 +133,7 @@ fn member(name: &str, user: &str, tenant: &str, pin: u8) -> TestResult<VerifiedU
     })
 }
 
-async fn phone(
-    host: &SessionHost,
-    member: &VerifiedUserMembership,
-    number: u32,
-) -> TestResult<HostConnection> {
+pub(super) fn phone_identity(member: &VerifiedUserMembership, number: u32) -> ClientIdentity {
     let mut identity = scoped(number, PermissionTier::Owner, &member.tenant);
     identity.principal = Principal::trusted_ingress(
         PrincipalKind::Human,
@@ -145,7 +146,15 @@ async fn phone(
     identity.device = Some(member.device.clone());
     identity.authenticated_node = Some(member.node.clone());
     identity.authenticated_key_fingerprint = Some(member.key_fingerprint);
-    let mut client = connect(host, identity).await?;
+    identity
+}
+
+async fn phone(
+    host: &SessionHost,
+    member: &VerifiedUserMembership,
+    number: u32,
+) -> TestResult<HostConnection> {
+    let mut client = connect(host, phone_identity(member, number)).await?;
     client.bind_transport_admission(Arc::new(|| true));
     client.persistent_uia_client = Some(Arc::new(|| true));
     Ok(client)

@@ -142,6 +142,11 @@ import uniffi.harw_mobile_ffi.ProviderStore
 import uniffi.harw_mobile_ffi.TranscriptEntry
 import uniffi.harw_mobile_ffi.TranscriptKind
 
+// A draft has no session. A catalog fetched for another conversation can list
+// available models, but its live route belongs only to that conversation.
+internal fun ManageState.modelCatalogFor(sessionId: String?) =
+    catalog?.takeIf { catalogSessionId == sessionId }
+
 internal fun modelChipLabel(sessionModel: String?, liveModel: String?, liveProvider: String? = null): String =
     when {
         liveModel != null && liveProvider != null -> "$liveProvider/$liveModel"
@@ -2727,7 +2732,7 @@ internal fun ModelSwitchSheet(
 ) {
     val manage = state.manage
     val catalog = manage.catalog
-    val liveCatalog = catalog?.takeIf { sessionId.isEmpty() || manage.catalogSessionId == sessionId }
+    val liveCatalog = manage.modelCatalogFor(sessionId.takeIf { it.isNotEmpty() })
     val models = switchableModels(catalog?.models.orEmpty()) { it.lifecycle }
     val allowed = modelChipBlock(manage.support, active) == null
     var provider by remember { mutableStateOf<String?>(null) }
@@ -2755,7 +2760,7 @@ internal fun ModelSwitchSheet(
         } else if (provider == null) {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
                 items(providers.keys.toList(), key = { it }) { name ->
-                    val live = liveCatalog?.liveProvider == name
+                    val live = (pending?.substringBefore('/') ?: liveCatalog?.liveProvider) == name
                     Row(
                         Modifier.fillMaxWidth()
                             .selectable(selected = live, enabled = allowed && !busy, role = Role.Button) { provider = name }

@@ -80,6 +80,9 @@
     <string name="personal_uia_directory_server_failed">Die Serverliste konnte nicht geladen werden. Prüfe die Verbindung und ob das Gateway die UIA-Suche unterstützt.</string>
     <string name="personal_uia_directory_available">Verfügbar</string>
     <string name="personal_uia_directory_loading">UIAs werden geladen…</string>
+    <string name="personal_uia_draft_title">Lokalen Entwurf für diese UIA übernehmen?</string>
+    <string name="personal_uia_draft_detail">Für den Entwurf gilt eine andere UIA-Auswahl. Prüfe Text, Anhänge und Modellwahl vor dem Senden mit dieser UIA. Bei Abbruch bleibt der Entwurf unverändert.</string>
+    <string name="personal_uia_draft_review">Entwurf prüfen</string>
     <string name="personal_uia_directory_switch">UIA wechseln</string>
     <string name="personal_uia_directory_saved">Gespeicherte Auswahlen verwalten</string>
     <string name="personal_uia_directory_work">Jobstatus und Arbeitsreferenzen</string>
