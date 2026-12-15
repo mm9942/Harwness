@@ -295,6 +295,40 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
     tasks.finish(outcome).await
 }
 
+// Only RecoveryPending leaves a verified plan awaiting the live proof.
+// The fixture owns this mount exclusively until Chat opens. Resume that
+// same plan without importing the bundle again or extending its budget.
+async fn finish_fixture_recovery<T, F>(
+    mut result: Result<T, RolloverError>,
+    until: tokio::time::Instant,
+    cancel: &ConnectCancellation,
+    backoff: Duration,
+    mut resume: impl FnMut(tokio::time::Instant) -> F,
+) -> Result<T, RolloverError>
+where
+    F: std::future::Future<Output = Result<T, RolloverError>>,
+{
+    for _ in 0..2 {
+        if !matches!(result, Err(RolloverError::RecoveryPending)) {
+            break;
+        }
+        let retry = tokio::time::Instant::now() + backoff;
+        if retry >= until {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep_until(retry) => {}
+        }
+        if cancel.is_cancelled() || tokio::time::Instant::now() >= until {
+            break;
+        }
+        result = resume(until).await;
+    }
+    result
+}
+
 async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
     let onion = FixtureOnion::provision(root)?;
     let owner = wrapped_node("managed-fixture-owner", 1)?;
@@ -567,10 +601,17 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
     let recovery = RecoveryBundle::from_json(&history)?;
     drop(wait_for_fixture_onion(&onion.phone, &onion.owner_locator).await?);
     let cancel = ConnectCancellation::new();
-    let observed = client
-        .recover_from_chain(recovery.transitions(), deadline(), &cancel)
-        .await
-        .map_err(|error| format!("managed Client recovery failed ({error})"))?;
+    let until = deadline();
+    let first = client
+        .recover_from_chain(recovery.transitions(), until, &cancel)
+        .await;
+    let mut attempts = 1;
+    let observed = finish_fixture_recovery(first, until, &cancel, Duration::from_secs(2), |end| {
+        attempts += 1;
+        client.synchronize_before(end, &cancel)
+    })
+    .await
+    .map_err(|error| format!("managed Client recovery failed ({error}, attempts {attempts})"))?;
     assert_eq!(observed.active_generation, successor);
     assert!(observed.commit_confirmed);
     let chat = client
@@ -855,6 +896,70 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
     drop(attachment);
     drop(phone_port);
     Ok(())
+}
+
+#[tokio::test]
+async fn managed_fixture_resumes_only_pending_proofs_with_the_original_deadline() -> TestResult {
+    let cancel = ConnectCancellation::new();
+    let until = deadline();
+    let mut attempts = 0;
+    let pending = || Err(RolloverError::RecoveryPending);
+    finish_fixture_recovery(pending(), until, &cancel, Duration::ZERO, |budget| {
+        assert_eq!(budget, until);
+        attempts += 1;
+        std::future::ready(if attempts == 1 { pending() } else { Ok(()) })
+    })
+    .await?;
+    assert_eq!(attempts, 2);
+
+    for stop in [
+        Ok(()),
+        Err(RolloverError::Probe),
+        Err(RolloverError::Signature),
+        Err(RolloverError::Conflict),
+        Err(RolloverError::Checkpoint),
+        Err(RolloverError::OutcomeUncertain),
+    ] {
+        let expected = stop.as_ref().err().map(std::mem::discriminant);
+        let result = finish_fixture_recovery(stop, until, &cancel, Duration::ZERO, |_| {
+            attempts += 1;
+            std::future::ready(Ok(()))
+        })
+        .await;
+        assert_eq!(result.as_ref().err().map(std::mem::discriminant), expected);
+    }
+    assert_eq!(attempts, 2);
+    let rejected = finish_fixture_recovery(pending(), until, &cancel, Duration::ZERO, |_| {
+        attempts += 1;
+        std::future::ready(Err(RolloverError::Probe))
+    })
+    .await;
+    assert!(matches!(rejected, Err(RolloverError::Probe)));
+    assert_eq!(attempts, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_fixture_bounds_pending_proofs_and_respects_cancellation() {
+    let cancel = ConnectCancellation::new();
+    for (until, cancelled, expected) in [
+        (deadline(), false, 2),
+        (tokio::time::Instant::now(), false, 0),
+        (deadline(), true, 0),
+    ] {
+        let mut resumes = 0;
+        if cancelled {
+            cancel.cancel();
+        }
+        let pending = || Err::<(), _>(RolloverError::RecoveryPending);
+        let result = finish_fixture_recovery(pending(), until, &cancel, Duration::ZERO, |_| {
+            resumes += 1;
+            std::future::ready(pending())
+        })
+        .await;
+        assert!(matches!(result, Err(RolloverError::RecoveryPending)));
+        assert_eq!(resumes, expected);
+    }
 }
 
 /// A managed reservation revalidates the full registry identity. It must
