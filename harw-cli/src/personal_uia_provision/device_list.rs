@@ -1,9 +1,11 @@
 //! Local Owner inventory. This view cannot grant access or attest to a live mount.
 
+mod detail;
+
 use std::{fs::File, os::fd::AsFd as _, path::Path, sync::Arc};
 
 use harw_fsutil::open_dir_at;
-use harw_protocol::uia::{AssistantCapability, AssistantScope};
+use harw_protocol::uia::{AssistantCapability, AssistantInstanceId, AssistantScope};
 use harw_registry_defaults::ConfigAgents;
 use harw_session_host::{
     HostError,
@@ -52,6 +54,9 @@ struct Instance {
     definition_current: bool,
     model_configured: bool,
     device_grant: Grant,
+    // Preserve the minimal inventory. Only an exact instance query emits these fields.
+    #[serde(skip)]
+    details: detail::Details,
 }
 
 #[derive(Serialize)]
@@ -67,6 +72,18 @@ enum Grant {
 }
 
 impl Grant {
+    fn label(&self) -> &'static str {
+        match self {
+            Grant::Missing => "Freigabe fehlt",
+            Grant::Revoked => "Freigabe widerrufen",
+            Grant::Expired => "Freigabe abgelaufen",
+            Grant::Stale => "Gerätebindung geändert",
+            Grant::Selection => "Freigabe für Auswahl",
+            Grant::History => "Freigabe für Auswahl und Verlauf",
+            Grant::Messages => "Freigabe für Auswahl, Verlauf und Nachrichten",
+        }
+    }
+
     fn inspect(
         state: Option<&PersonalUiaGrantState>,
         member: &VerifiedUserMembership,
@@ -98,7 +115,11 @@ impl Grant {
     }
 }
 
-pub(crate) fn run(global: &GlobalArgs, device: &str) -> Result<(), String> {
+pub(crate) fn run(global: &GlobalArgs, device: &str, instance: Option<&str>) -> Result<(), String> {
+    let requested = instance
+        .map(AssistantInstanceId::parse)
+        .transpose()
+        .map_err(|_| "Ungültige Personal-UIA-Instanz-ID.")?;
     let home = crate::home::resolve_home(global.home.clone())?;
     let device = DeviceId::try_from_str(device)
         .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
@@ -107,9 +128,15 @@ pub(crate) fn run(global: &GlobalArgs, device: &str) -> Result<(), String> {
         .build()
         .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
     let report = runtime.block_on(inspect(&home, &device))?;
-    let value = serde_json::to_value(&report)
-        .map_err(|_| "Geräteeinrichtung konnte nicht ausgegeben werden.")?;
-    Printer::new(global.output()).value(&report.text(), value)
+    let (text, value) = match requested {
+        Some(id) => {
+            let view = report.instance(&id)?;
+            (view.text(), serde_json::to_value(&view))
+        }
+        None => (report.text(), serde_json::to_value(&report)),
+    };
+    let value = value.map_err(|_| "Geräteeinrichtung konnte nicht ausgegeben werden.")?;
+    Printer::new(global.output()).value(&text, value)
 }
 
 pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetup, String> {
@@ -170,15 +197,20 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
     let now = Timestamp::now();
     let instances: Vec<_> = slots
         .into_iter()
-        .map(|(record, grant)| Instance {
-            instance_id: record.instance.instance_id.as_str().to_owned(),
-            definition_current: definitions.iter().any(|(definition, _)| {
-                definition.id == record.definition.id
-                    && definition.digest == record.definition.digest
-            }),
-            definition_id: record.definition.id,
-            model_configured: record.model_route.is_some(),
-            device_grant: Grant::inspect(grant.as_ref(), &member, now),
+        .map(|(record, grant)| {
+            let device_grant = Grant::inspect(grant.as_ref(), &member, now);
+            let details = detail::Details::new(&record, grant.as_ref(), &device_grant);
+            Instance {
+                instance_id: record.instance.instance_id.as_str().to_owned(),
+                definition_current: definitions.iter().any(|(definition, _)| {
+                    definition.id == record.definition.id
+                        && definition.digest == record.definition.digest
+                }),
+                definition_id: record.definition.id,
+                model_configured: record.model_route.is_some(),
+                device_grant,
+                details,
+            }
         })
         .collect();
     let selected = config.harness.active_uia_definition.as_deref();
@@ -303,15 +335,7 @@ impl DeviceSetup {
             lines.push("Keine Instanz eingerichtet.".into());
         }
         for row in &self.instances {
-            let grant = match row.device_grant {
-                Grant::Missing => "Freigabe fehlt",
-                Grant::Revoked => "Freigabe widerrufen",
-                Grant::Expired => "Freigabe abgelaufen",
-                Grant::Stale => "Gerätebindung geändert",
-                Grant::Selection => "Freigabe für Auswahl",
-                Grant::History => "Freigabe für Auswahl und Verlauf",
-                Grant::Messages => "Freigabe für Auswahl, Verlauf und Nachrichten",
-            };
+            let grant = row.device_grant.label();
             let model = if row.model_configured {
                 "Modellroute hinterlegt"
             } else {
@@ -367,14 +391,34 @@ fn device_grant_expires_and_cannot_follow_reenrollment() -> Result<(), Box<dyn s
     assert!(matches!(inspect(&row), Grant::History));
     row.capabilities.push(AssistantCapability::SendMessage);
     assert!(matches!(inspect(&row), Grant::Messages));
+    row.capabilities.push(AssistantCapability::ObserveActivity);
+    let details = |state: &PersonalUiaGrantState, at| {
+        let status = Grant::inspect(Some(state), &member, at);
+        serde_json::to_value(detail::GrantDetails::for_binding(Some(state), &status))
+    };
+    assert_eq!(
+        details(&row, now)?["permissions"],
+        serde_json::json!([
+            "discover",
+            "read_conversation",
+            "send_message",
+            "observe_activity"
+        ])
+    );
+    assert_eq!(
+        details(&row, row.expires_at)?,
+        serde_json::json!({"revision": 1, "expires_at": row.expires_at, "permissions": []})
+    );
     assert!(matches!(
         Grant::inspect(Some(&row), &member, row.expires_at),
         Grant::Expired
     ));
     row.membership_revision += 1;
     assert!(matches!(inspect(&row), Grant::Stale));
+    assert!(details(&row, now)?.is_null());
     row.membership_revision = member.issued_revision;
     row.key_fingerprint = [2; 32];
     assert!(matches!(inspect(&row), Grant::Stale));
+    assert!(details(&row, now)?.is_null());
     Ok(())
 }

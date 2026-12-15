@@ -11,6 +11,10 @@ pub enum UiaAction {
         #[cfg(all(target_os = "linux", feature = "onion"))]
         #[arg(long, value_name = "DEVICE")]
         device: Option<String>,
+        /// Zeigt nur für diese Instanz Modellbindung, Geräterechte und Ablauf der Freigabe.
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        #[arg(long, requires = "device", value_name = "INSTANCE")]
+        instance: Option<String>,
     },
     /// Listet die für dieses Gerät freigegebenen persönlichen UIAs am Onion-Host.
     #[cfg(all(target_os = "linux", feature = "onion"))]
@@ -156,6 +160,25 @@ mod tests {
         cli::Cli,
         test_support::{TestResult, ctx},
     };
+
+    #[test]
+    fn personal_uia_list_requires_device_for_instance_details() -> TestResult {
+        let args = ["harw", "uia", "list", "--instance", "test-personal-uia"];
+        assert!(Cli::try_parse_from(args).is_err());
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--device", "phone", "--json"]))
+            .map_err(ctx("explicit personal UIA instance details"))?;
+        assert!(cli.global.json);
+        assert!(matches!(
+            cli.command,
+            Some(crate::cli::Command::Uia {
+                action: super::UiaAction::List {
+                    device: Some(device),
+                    instance: Some(instance),
+                }
+            }) if device == "phone" && instance == "test-personal-uia"
+        ));
+        Ok(())
+    }
 
     #[test]
     fn personal_uia_send_requires_an_explicit_read_grant() -> TestResult {

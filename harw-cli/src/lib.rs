@@ -1374,9 +1374,10 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         }
         Some(Command::Uia { action }) => match action {
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            cli::UiaAction::List { device: Some(device) } => {
-                personal_uia_provision::device_list::run(&global, &device)
-            }
+            cli::UiaAction::List {
+                device: Some(device),
+                instance,
+            } => personal_uia_provision::device_list::run(&global, &device, instance.as_deref()),
             cli::UiaAction::List { .. } => uia_cmd::list(&global),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Discover { host } => attach_cmd::hosted::discovery::run(&global, &host),

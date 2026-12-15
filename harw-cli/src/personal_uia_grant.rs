@@ -737,7 +737,7 @@ struct Report<'a> {
     reviewed_catalog: Option<&'a PersonalUiaRecord>,
 }
 
-fn capability_labels(capabilities: &[AssistantCapability]) -> String {
+pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String {
     use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
 
     [

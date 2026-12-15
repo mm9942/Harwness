@@ -108,6 +108,31 @@ description = "Private fixture text"
     let report = inspect(&home, &a).await?;
     let text = report.text();
     assert!(text.contains("Verbindung ungeprüft") && text.contains("configure-personal-model"));
+    let view = report.instance(&first.instance.instance_id)?;
+    let detail_text = view.text();
+    assert!(detail_text.contains("Modellbindung fest"));
+    assert!(detail_text.contains(until.to_string().as_str()));
+    assert!(detail_text.contains("Gespeicherte Rechte für Ansicht"));
+    assert_eq!(
+        serde_json::to_value(view)?,
+        json!({
+            "version": 1, "scope": "local_personal_uia_instance",
+            "device": a, "runtime_verified": false,
+            "instance_id": first.instance.instance_id, "definition_id": DEFINITION,
+            "definition_current": true, "model_configured": true, "device_grant": "selection",
+            "model_binding": "fixed", "config_revision": 2,
+            "grant": { "revision": 1, "expires_at": until, "permissions": ["discover"] }
+        })
+    );
+    let other = serde_json::to_value(report.instance(&second.instance.instance_id)?)?;
+    assert_eq!(other["model_binding"], "unconfigured");
+    assert_eq!(other["definition_current"], false);
+    assert_eq!(other.get("grant"), Some(&Value::Null));
+    assert!(
+        report
+            .instance(&AssistantInstanceId::parse("unknown")?)
+            .is_err()
+    );
     let report = serde_json::to_value(report)?;
     assert_eq!(report["runtime_verified"], false);
     assert_eq!(report["definitions"][0]["provisioned"], true);
@@ -128,14 +153,21 @@ description = "Private fixture text"
         OWNER,
         first.canonical_session.as_str(),
         MODEL,
+        PROVIDER,
         "Private fixture text",
         "capabilities",
     ] {
         assert!(!report.to_string().contains(private));
         assert!(!text.contains(private));
+        assert!(!detail_text.contains(private));
     }
+    assert!(!detail_text.contains(second.instance.instance_id.as_str()));
+    let peer_report = inspect(&home, &b).await?;
+    let peer_view = serde_json::to_value(peer_report.instance(&first.instance.instance_id)?)?;
+    assert_eq!(peer_view["device_grant"], "missing");
+    assert_eq!(peer_view.get("grant"), Some(&Value::Null));
     assert_eq!(
-        list(&home, &b).await?["instances"][0]["device_grant"],
+        serde_json::to_value(peer_report)?["instances"][0]["device_grant"],
         "missing"
     );
     assert!(list(&home, &c).await.is_err());
@@ -147,9 +179,40 @@ description = "Private fixture text"
     assert!(!remote.join("host").exists());
     assert!(fs::read_dir(state.join("transcripts"))?.next().is_none());
     assert!(fs::read_dir(slot.join("transcripts"))?.next().is_none());
-    grants.revoke(&a, revision)?;
+    first.profile_policy = Some(harw_session_host::uia_catalog::PersonalUiaProfilePolicy {
+        owner_device: b,
+        membership_revision: 2,
+        destinations: [(
+            PROVIDER.to_owned(),
+            ContentDigest::of(b"private destination"),
+        )]
+        .into(),
+    });
+    first.config_revision = NonZeroU64::new(3).ok_or("missing policy revision")?;
+    catalog.compare_and_set(Some(next), &first)?;
+    let retired = grants.revoke(&a, revision)?;
     let revoked = inspect(&home, &a).await?;
     assert!(revoked.text().contains("grant-personal"));
+    let view = revoked.instance(&first.instance.instance_id)?;
+    assert!(view.text().contains("folgt dem Profil"));
+    assert!(!view.text().contains("Gespeicherte Rechte"));
+    let details = serde_json::to_value(view)?;
+    assert_eq!(details["model_binding"], "follow_profile");
+    assert_eq!(details["config_revision"], 3);
+    assert_eq!(details["device_grant"], "revoked");
+    assert_eq!(
+        details["grant"],
+        json!({"revision": retired, "expires_at": until, "permissions": []})
+    );
+    for private in [
+        PROVIDER,
+        MODEL,
+        "owner_device",
+        "destinations",
+        "membership_revision",
+    ] {
+        assert!(!details.to_string().contains(private));
+    }
     assert_eq!(
         serde_json::to_value(revoked)?["instances"][0]["device_grant"],
         "revoked"
@@ -177,6 +240,15 @@ async fn check_partial_catalog(
     // The primary still has a real grant. A roster ID alone cannot report it.
     fs::remove_file(&primary)?;
     let partial = inspect(home, device).await?;
+    assert!(partial.instance(&first.instance.instance_id).is_err());
+    let exact = serde_json::to_value(partial.instance(&second.instance.instance_id)?)?;
+    assert_eq!(exact["instance_id"], second.instance.instance_id.as_str());
+    assert_eq!(exact.get("grant"), Some(&Value::Null));
+    assert!(
+        !exact
+            .to_string()
+            .contains(first.instance.instance_id.as_str())
+    );
     let text = partial.text();
     assert!(
         text.contains("Katalogeintrag fehlt") && text.contains(first.instance.instance_id.as_str())
