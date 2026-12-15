@@ -94,19 +94,33 @@ struct Endpoint<'a> {
 
 impl Endpoint<'_> {
     async fn lookup(&self, peer: &LocalNode, frame: &Bytes) -> TestResult<(StatusCode, Bytes)> {
+        self.read_on_fresh_channel(peer, frame, true).await
+    }
+
+    async fn read_on_fresh_channel(
+        &self,
+        peer: &LocalNode,
+        frame: &Bytes,
+        probe_first: bool,
+    ) -> TestResult<(StatusCode, Bytes)> {
         let mut channel = internal_dial(self.client, self.version, peer, self.server).await?;
         tokio::time::timeout(WIRE_STEP, async {
-            let probe = request(Method::GET, INTERNAL_PROBE_PATH, empty_body())?;
-            let reply = channel.send_request(probe).await?;
-            assert_eq!(reply.status(), StatusCode::OK);
-            let bytes = Limited::new(reply.into_body(), MAX_INTERNAL_PROBE_RESPONSE)
-                .collect()
-                .await?
-                .to_bytes();
-            assert_eq!(
-                serde_json::from_slice::<InternalProbeReply>(&bytes)?,
-                self.expected
-            );
+            let witness = channel
+                .owner_process_channel_binding()
+                .ok_or("missing authenticated receipt channel")?;
+            if probe_first {
+                let probe = request(Method::GET, INTERNAL_PROBE_PATH, empty_body())?;
+                let reply = channel.send_request(probe).await?;
+                assert_eq!(reply.status(), StatusCode::OK);
+                let bytes = Limited::new(reply.into_body(), MAX_INTERNAL_PROBE_RESPONSE)
+                    .collect()
+                    .await?
+                    .to_bytes();
+                assert_eq!(
+                    serde_json::from_slice::<InternalProbeReply>(&bytes)?,
+                    self.expected
+                );
+            }
             let query = Request::post(INTERNAL_CHILD_INFO_RECEIPT_PATH)
                 .header(http::header::HOST, "localhost")
                 .header(
@@ -127,6 +141,9 @@ impl Endpoint<'_> {
                 .collect()
                 .await?
                 .to_bytes();
+            // The one-use route must close before we drop our own client.
+            witness.retired().await;
+            assert!(!witness.is_live());
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, bytes))
         })
         .await?
@@ -268,11 +285,11 @@ async fn actual_internal_receipt_requires_the_registered_running_attempt() -> Te
             },
         };
         let approved = context.commitment().map_err(|_| "owner context")?;
-        let frame = |tenant: &str, attempt, owner_epoch, plane| -> TestResult<Bytes> {
+        let frame = |id: &WorkId, tenant: &str, attempt, owner_epoch, plane| -> TestResult<Bytes> {
             let context = SealedControlContext {
                 tenant,
                 fence: ControlFence::Work {
-                    work_id: work.as_str(),
+                    work_id: id.as_str(),
                     attempt: NonZeroU32::new(attempt).ok_or("attempt")?,
                     owner_epoch,
                 },
@@ -297,7 +314,7 @@ async fn actual_internal_receipt_requires_the_registered_running_attempt() -> Te
                 .map_err(|_| "frame")?
                 .into())
         };
-        let wire = frame("acme", attempt, epoch, internal)?;
+        let wire = frame(&work, "acme", attempt, epoch, internal)?;
         let receipt =
             ChildInfoReceipt::from_frame(&wire, SealedChildInfoOutcome::Consumed, now_ms()?)
                 .map_err(|_| "receipt")?;
@@ -359,16 +376,18 @@ async fn actual_internal_receipt_requires_the_registered_running_attempt() -> Te
         let denied = (StatusCode::FORBIDDEN, Bytes::new());
         assert_eq!(endpoint.lookup(&fixed, &wire).await?, denied);
         for other in [
-            frame("acme", attempt + 1, epoch, internal)?,
-            frame("other", attempt, epoch, internal)?,
+            frame(&WorkId::new(), "acme", attempt, epoch, internal)?,
+            frame(&work, "acme", attempt + 1, epoch, internal)?,
+            frame(&work, "other", attempt, epoch, internal)?,
             frame(
+                &work,
                 "acme",
                 attempt,
                 epoch.checked_add(1).ok_or("epoch")?,
                 internal,
             )?,
             // Keep the correct Internal commitment and change only the header plane.
-            frame("acme", attempt, epoch, SealedControlPlane::Client)?,
+            frame(&work, "acme", attempt, epoch, SealedControlPlane::Client)?,
         ] {
             assert_eq!(
                 endpoint.lookup(&worker, &other).await?,
@@ -376,7 +395,16 @@ async fn actual_internal_receipt_requires_the_registered_running_attempt() -> Te
             );
         }
         assert_eq!(reader.reads.load(Ordering::SeqCst), 0);
-        for _ in 0..2 {
+        for delivered in 0..2 {
+            if delivered == 1 {
+                // A successful probe on the first channel cannot authorize
+                // the same worker and exact signed frame on a new channel.
+                let unprobed = endpoint
+                    .read_on_fresh_channel(&worker, &wire, false)
+                    .await?;
+                assert_eq!(unprobed, denied);
+                assert_eq!(reader.reads.load(Ordering::SeqCst), 1);
+            }
             let (status, bytes) = endpoint.lookup(&worker, &wire).await?;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(bytes.as_ref(), retained.as_slice());
