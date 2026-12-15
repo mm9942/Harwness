@@ -133,7 +133,7 @@ async fn restart_preserves_unbound_record_and_replays_only_the_new_parked_reques
         };
         assert!(matches!(
             phone.respond_sync(&stale),
-            Err(HostError::Storage(_))
+            Err(HostError::Denied(_))
         ));
         phone.resume(session.clone()).await?;
         phone
@@ -278,6 +278,7 @@ fn only_unambiguous_unmarked_missing_payloads_are_candidates() -> TestResult {
         "marked",
         "ambiguous",
         "bad-marker",
+        "wrong-key",
     ] {
         let root = tempfile::tempdir()?;
         let store = ApprovalStore::new(root.path());
@@ -294,10 +295,14 @@ fn only_unambiguous_unmarked_missing_payloads_are_candidates() -> TestResult {
             "directory" => fs::create_dir(&payload)?,
             "marked" => store.mark_hosted_turn(&session, &id)?,
             "ambiguous" => store.issue(&row(&SessionId::new(), id.clone(), &identity))?,
-            "bad-marker" => {
+            "bad-marker" | "wrong-key" => {
                 let pending = dir.join(format!("{id}.pending.json"));
                 let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&pending)?)?;
-                value["hosted_turn"] = serde_json::json!("untrusted");
+                if failure == "bad-marker" {
+                    value["hosted_turn"] = serde_json::json!("untrusted");
+                } else {
+                    value["request"] = serde_json::json!("another-id");
+                }
                 fs::write(pending, serde_json::to_vec(&value)?)?;
             }
             _ => return Err("unknown fixture".into()),
@@ -306,6 +311,16 @@ fn only_unambiguous_unmarked_missing_payloads_are_candidates() -> TestResult {
             matches!(backend.pending(&session), Err(HostError::Storage(_))),
             "{failure}"
         );
+        if failure == "wrong-key" {
+            let request = ApprovalId::try_from_str(id.as_str())?;
+            assert!(matches!(
+                backend.is_pending_hosted_turn(&session, &request),
+                Err(HostError::Storage(_))
+            ));
+            assert!(backend.pending_for_attachment(&session).is_err());
+            assert!(store.resolution(&session, &id)?.is_none());
+            continue;
+        }
         assert!(
             backend.pending_for_attachment(&session)?.incomplete,
             "{failure}"

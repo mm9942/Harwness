@@ -1,5 +1,7 @@
 //! Exercise the regular hosted approval path across a static gateway restart.
 
+mod legacy_resume;
+
 use super::*;
 use harw_core::{ModelFuture, ModelRequest, ModelResponse, model::StopReason};
 use harw_protocol::session_wire::{

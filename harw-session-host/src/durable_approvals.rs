@@ -137,13 +137,6 @@ impl DurableApprovals {
             })
     }
 
-    /// Wire request of an issued approval; a missing or undecodable payload
-    /// is corruption.
-    fn load_request(&self, session: &SessionId, id: &ItemId) -> Result<ApprovalRequest, HostError> {
-        self.load_request_payload(session, id)
-            .map(|(request, _)| request)
-    }
-
     fn load_request_payload(
         &self,
         session: &SessionId,
@@ -335,7 +328,19 @@ impl ApprovalBackend for DurableApprovals {
         // separate wire WorkId. Independently issued approvals store the
         // wire WorkId as their call ID. Keep those resolvable on restart.
         let record = self.store.pending(session, &id).map_err(storage)?;
-        let wire = self.load_request(session, &id)?;
+        if record.session != *session || record.request != id {
+            return Err(HostError::Storage(
+                "approval record is keyed to another path".into(),
+            ));
+        }
+        let Some((wire, _)) = self.read_payload(session, &id)? else {
+            // An unmarked legacy row can have no request details. A stale
+            // reply must not turn a normal refusal into a transport failure
+            // or consume a row the bridge could still be preparing.
+            return Err(HostError::Denied(
+                "This approval has no request details and cannot be answered.".into(),
+            ));
+        };
         Ok(record.call_id.as_str() != wire.work_id.as_str())
     }
 
