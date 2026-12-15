@@ -14,7 +14,7 @@ use harw_runtime::{
 };
 use harw_session_host::{
     membership::VerifiedUserMembership,
-    uia_catalog::{PersonalUiaModelRoute, PersonalUiaRecord},
+    uia_catalog::PersonalUiaModelRoute,
 };
 use harw_tui::{
     FixedAgentUiRestrictions, TuiClientSources, TuiRunOptions, TuiSessionWiring,
@@ -94,7 +94,7 @@ pub(crate) fn list(
         capabilities,
         work_driver: mounted
             .as_ref()
-            .is_some_and(|mount| driver_endpoint(&mount.assembly, target.record()).is_some()),
+            .is_some_and(|mount| driver_endpoint(&mount.assembly, &home, &target).is_some()),
         last_work,
     };
     let mut text = vec![format!(
@@ -145,28 +145,32 @@ pub(crate) fn work(
         .with_current_work_directory(|directory, record| origin::publish(directory, record, &work))
         .map_err(|error| error.to_string())?;
 
-    let endpoint = driver_endpoint(&mounted.assembly, target.record());
+    let endpoint = driver_endpoint(&mounted.assembly, &home, &target);
     let workspace = mounted
         .assembly
         .sandbox()
         .workspace()
         .canonical_root()
         .to_path_buf();
+    let spec = runtime_spec(
+        EntryKind::Tui,
+        &home,
+        &workspace,
+        local_principal(IngressSurface::Tui),
+    );
     let activity_target = Arc::clone(&target);
-    let activity_home = home.clone();
-    let activity_workspace = workspace.clone();
+    let activity_spec = spec.clone();
     let mut sources = TuiClientSources::default().with_work_driver_activity_filter(Arc::new(
         move |jobs, id| {
             let Some(endpoint) = endpoint else { return false };
             let Some(route) =
-                crate::chat_work_driver::personal_activity_route(jobs, &activity_workspace, id)
+                crate::chat_work_driver::personal_activity_route(jobs, &activity_spec.cwd, id)
             else {
                 return false;
             };
             serde_json::from_slice::<DetachedOrigin>(&route).is_ok_and(|candidate| {
                 candidate.endpoint == endpoint
-                    && candidate.work.require_workspace(&activity_home, &activity_workspace)
-                    && candidate.check(&activity_target, id).is_ok()
+                    && candidate.current_link(&activity_spec, &activity_target, id)
             })
         },
     ));
@@ -177,12 +181,6 @@ pub(crate) fn work(
             mounted.assembly.sandbox().workspace().canonical_root(),
         );
         let detached_home = home.clone();
-        let spec = runtime_spec(
-            EntryKind::Tui,
-            &home,
-            &workspace,
-            local_principal(IngressSurface::Tui),
-        );
         let detached = DetachedOrigin {
             device: target.member().device.clone(),
             owner: owner_fingerprint(target.member())?,
@@ -196,7 +194,7 @@ pub(crate) fn work(
                     .record()
                     .model_route
                     .as_ref()
-                    .is_some_and(|route| route_is_current(&spec, route, detached.endpoint))
+                    .is_some_and(|route| route_is_current(&spec, &target, route, detached.endpoint))
             {
                 return Err("Personal UIA WorkDriver workspace or provider route changed.".into());
             }
@@ -260,6 +258,16 @@ pub(crate) struct DetachedOrigin {
 }
 
 impl DetachedOrigin {
+    /// The same filter protects the work session's job access and automatic
+    /// recovery of a previously prepared launch.
+    fn current_link(&self, spec: &RuntimeSpec, target: &Target, job: &WorkId) -> bool {
+        self.work.require_workspace(&spec.home, &spec.cwd)
+            && self.check(target, job).is_ok_and(|route| {
+                target.record().profile_policy.is_none()
+                    || route_is_current(spec, target, &route, self.endpoint)
+            })
+    }
+
     fn check(&self, target: &Target, job: &WorkId) -> Result<PersonalUiaModelRoute, String> {
         if self.device != target.member().device
             || self.owner != owner_fingerprint(target.member())?
@@ -358,6 +366,12 @@ fn recover_catalog_work(
         .canonical_root()
         .to_path_buf();
     let profile = target.profile_name().to_owned();
+    let spec = runtime_spec(
+        EntryKind::Tui,
+        &home,
+        &workspace,
+        local_principal(IngressSurface::Tui),
+    );
     if let Err(error) = std::thread::Builder::new()
         .name("harw-personal-work-recovery".to_owned())
         .spawn(move || {
@@ -368,8 +382,7 @@ fn recover_catalog_work(
                 |id, bytes| {
                     serde_json::from_slice::<DetachedOrigin>(bytes).is_ok_and(|candidate| {
                         candidate.endpoint == endpoint
-                            && candidate.work.require_workspace(&home, &workspace)
-                            && candidate.check(&target, id).is_ok()
+                            && candidate.current_link(&spec, &target, id)
                     })
                 },
             );
@@ -404,7 +417,7 @@ pub(crate) fn build_detached_provider(
         Some(binding.work.instance_id()),
     ))?;
     let route = binding.check(&target, job)?;
-    if endpoint_fingerprint(config, &route)? != binding.endpoint {
+    if approved_endpoint(home, &target, config, &route)? != binding.endpoint {
         return Err("WorkDriver personal endpoint changed after approval.".into());
     }
     let resolver =
@@ -422,7 +435,7 @@ pub(crate) fn build_detached_provider(
     let admission = Arc::new(move || {
         binding.work.require_workspace(&trusted_home, &root)
             && binding.check(&target, &job).is_ok()
-            && route_is_current(&spec, &approved_route, binding.endpoint)
+            && route_is_current(&spec, &target, &approved_route, binding.endpoint)
     });
     harw_runtime::model::build_personal_work_model(
         home,
@@ -437,13 +450,66 @@ pub(crate) fn build_detached_provider(
     .map_err(|error| error.to_string())
 }
 
+/// Bind the effective workspace endpoint to the owner's gateway policy.
+/// A trusted project may overlay the runtime configuration, but it cannot
+/// select the followed role or add destinations to the approved set.
+fn approved_endpoint(
+    home: &Path,
+    target: &Target,
+    effective: &harw_config::ResolvedConfig,
+    route: &PersonalUiaModelRoute,
+) -> Result<ContentDigest, String> {
+    use crate::personal_uia_model::{authorizes_follow, followed_selection, profile_destination};
+
+    let endpoint = endpoint_fingerprint(effective, route)?;
+    let Some(policy) = &target.record().profile_policy else {
+        return Ok(endpoint);
+    };
+    let unavailable = || "Personal UIA WorkDriver profile authorization changed.".to_owned();
+    if harw_home::active_profile_name(home) != target.profile_name() {
+        return Err(unavailable());
+    }
+    let profile = harw_home::profile_dir(home, target.profile_name()).map_err(|_| unavailable())?;
+    let gateway =
+        harw_config::discover_config(&[home.to_path_buf(), profile]).map_err(|_| unavailable())?;
+    let selected = followed_selection(&gateway, policy).map_err(|_| unavailable())?;
+    let provider = route.provider.as_str();
+    if &selected.route != route
+        || policy.destinations.get(provider) != Some(&profile_destination(effective, provider)?)
+        || crate::personal_uia_cycle::execution::destination(effective, route).ok()
+            != Some(selected.destination)
+    {
+        return Err(unavailable());
+    }
+
+    // Model and workspace resolution run outside the policy locks. Recheck
+    // both the job owner and the possibly different policy signer together.
+    target
+        .with_current_catalog(|_, record| {
+            if record.model_route.as_ref() != Some(route)
+                || harw_home::active_profile_name(home) != target.profile_name()
+                || !authorizes_follow(target.remote_dir(), record)
+            {
+                return Err(harw_session_host::HostError::Revoked);
+            }
+            Ok(endpoint)
+        })
+        .map_err(|_| unavailable())
+}
+
 fn route_is_current(
     spec: &RuntimeSpec,
+    target: &Target,
     route: &PersonalUiaModelRoute,
     expected: ContentDigest,
 ) -> bool {
-    harw_runtime::load_config(spec).is_ok_and(|(config, _)| {
-        endpoint_fingerprint(&config, route).is_ok_and(|actual| actual == expected)
+    let loaded = if target.record().profile_policy.is_some() {
+        harw_runtime::load_config_for_profile(spec, target.profile_name())
+    } else {
+        harw_runtime::load_config(spec)
+    };
+    loaded.is_ok_and(|(config, _)| {
+        approved_endpoint(&spec.home, target, &config, route).is_ok_and(|actual| actual == expected)
     })
 }
 
@@ -491,10 +557,11 @@ fn assemble(global: &GlobalArgs, home: &Path, target: Arc<Target>) -> Result<Mou
         local_principal(IngressSurface::Tui),
     );
     let (reviewed, _) = harw_runtime::load_config(&spec).map_err(|error| error.to_string())?;
-    let endpoint = endpoint_fingerprint(&reviewed, &route)?;
+    let endpoint = approved_endpoint(home, &target, &reviewed, &route)?;
     let workspace = Arc::new(OnceLock::<(PathBuf, ContentDigest)>::new());
     let admission = {
         let workspace = Arc::clone(&workspace);
+        let target = Arc::clone(&target);
         let trusted_home = home.to_path_buf();
         let spec = spec.clone();
         let approved_route = route.clone();
@@ -504,7 +571,7 @@ fn assemble(global: &GlobalArgs, home: &Path, target: Arc<Target>) -> Result<Mou
                     origin::workspace_fingerprint(&trusted_home, root)
                         .is_ok_and(|actual| actual == *expected)
                 })
-                && route_is_current(&spec, &approved_route, endpoint)
+                && route_is_current(&spec, &target, &approved_route, endpoint)
         })
     };
     let planning = crate::prepare_planning_startup(&spec, global.mode.as_deref(), None)?;
@@ -538,7 +605,7 @@ fn assemble(global: &GlobalArgs, home: &Path, target: Arc<Target>) -> Result<Mou
     {
         return Err("The assembled UIA work root does not match the authorized selection.".into());
     }
-    if endpoint_fingerprint(assembly.config(), &route)? != endpoint {
+    if approved_endpoint(home, &target, assembly.config(), &route)? != endpoint {
         return Err("Personal UIA model route changed during work assembly.".into());
     }
     let root = assembly
@@ -555,7 +622,8 @@ fn assemble(global: &GlobalArgs, home: &Path, target: Arc<Target>) -> Result<Mou
 
 fn driver_endpoint(
     assembly: &RuntimeAssembly,
-    record: &PersonalUiaRecord,
+    home: &Path,
+    target: &Target,
 ) -> Option<ContentDigest> {
     let config = assembly.config();
     if !config.harness.tools.plan.enabled
@@ -567,8 +635,8 @@ fn driver_endpoint(
     {
         return None;
     }
-    let route = record.model_route.as_ref()?;
-    endpoint_fingerprint(config, route).ok()
+    let route = target.record().model_route.as_ref()?;
+    approved_endpoint(home, target, config, route).ok()
 }
 
 fn inventory(mount: &MountedWork) -> Result<Vec<Capability>, String> {

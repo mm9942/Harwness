@@ -8,6 +8,7 @@ use harw_ops::work_driver::{
     frozen_start_is_current, prepared_goal_is_current, proposed_starts, require_prepared_launch,
 };
 use harw_plan::{FileGoalStore, GoalStore};
+use harw_session_host::uia_catalog::PersonalUiaRecord;
 use harw_session_store::{JobListQuery, JobStore};
 use harw_types::TurnId;
 
@@ -38,6 +39,11 @@ pub(crate) fn admit(
     let local = local_principal(IngressSurface::Tui);
     let spec = runtime_spec(EntryKind::Tui, home, workspace, local.clone());
     let (config, _) = harw_runtime::load_config(&spec)?;
+    let route = record
+        .model_route
+        .as_ref()
+        .ok_or("missing Goal model route")?;
+    let endpoint = approved_endpoint(home, &target, &config, route)?;
     let plan = crate::plan_tool_config_from_section(&config.harness.tools.plan)?;
     assert!(plan.enabled && plan.persist);
     let sandbox = harw_runtime::root_sandbox(EntryKind::Tui, workspace)?;
@@ -54,31 +60,25 @@ pub(crate) fn admit(
     chat_work_driver::real_worker_tests::set_goal(&store).map_err(|error| error.to_string())?;
     let store: Arc<dyn GoalStore> = Arc::new(store);
     let session = SessionId::new();
-    let route = record
-        .model_route
-        .as_ref()
-        .ok_or("missing Goal model route")?;
     let origin = DetachedOrigin {
         device: device.clone(),
         owner: owner_fingerprint(target.member())?,
         work: origin::WorkOrigin::new(record, session.clone(), home, workspace)?,
-        endpoint: endpoint_fingerprint(&config, route)?,
+        endpoint,
     };
     target.with_current_work_directory(|directory, current| {
         origin::publish(directory, current, &origin.work)
     })?;
     let filter: WorkDriverLaunchFilter = {
-        let home = home.to_path_buf();
-        let workspace = workspace.to_path_buf();
+        let spec = spec.clone();
         let target = Arc::clone(&target);
         let endpoint = origin.endpoint;
         Arc::new(move |jobs, id| {
-            chat_work_driver::personal_activity_route(jobs, &workspace, id)
+            chat_work_driver::personal_activity_route(jobs, &spec.cwd, id)
                 .and_then(|bytes| serde_json::from_slice::<DetachedOrigin>(&bytes).ok())
                 .is_some_and(|candidate| {
                     candidate.endpoint == endpoint
-                        && candidate.work.require_workspace(&home, &workspace)
-                        && candidate.check(&target, id).is_ok()
+                        && candidate.current_link(&spec, &target, id)
                 })
         })
     };
@@ -108,7 +108,7 @@ pub(crate) fn admit(
     assert!(submit(proposal.arguments.clone()).is_err());
     assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
     assert!(frozen_start_is_current(&ctx, &work, &proposal.arguments));
-    assert!(route_is_current(&spec, route, origin.endpoint));
+    assert!(route_is_current(&spec, &target, route, origin.endpoint));
     target.with_current_work_directory(|directory, current| {
         origin::require_current(directory, current, &origin.work)?;
         origin::link_job(directory, &origin.work, &work)

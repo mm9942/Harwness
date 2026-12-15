@@ -732,6 +732,15 @@ fn followed_cycle_rechecks_profile_and_signer_before_dispatch_and_publication() 
 
     // Revoking only the policy signer must also stop the second device's
     // worker while its own enrollment, grant, job and catalog remain intact.
+    revoke_profile_signer(&remote)?;
+    target.with_current_catalog(|_, _| target.current_send_grant().map(drop))?;
+    assert!(matches!(open(), Err(HostError::Revoked)));
+    assert!(!dispatch_allowed(&authhub, &worker));
+    assert!(!publishes());
+    Ok(())
+}
+
+fn revoke_profile_signer(remote: &Path) -> TestResult {
     let membership = remote.join("user-device-membership-v1.json");
     let mut roster: Value = serde_json::from_slice(&fs::read(&membership)?)?;
     roster["revision"] = json!(3);
@@ -740,10 +749,123 @@ fn followed_cycle_rechecks_profile_and_signer_before_dispatch_and_publication() 
         .ok_or("policy signer")?;
     signer["revoked_revision"] = json!(3);
     fs::write(&membership, serde_json::to_vec(&roster)?)?;
-    target.with_current_catalog(|_, _| target.current_send_grant().map(drop))?;
-    assert!(matches!(open(), Err(HostError::Revoked)));
-    assert!(!dispatch_allowed(&authhub, &worker));
-    assert!(!publishes());
+    Ok(())
+}
+
+#[test]
+fn followed_workdriver_rechecks_the_effective_endpoint_role_and_signer() -> TestResult {
+    use crate::personal_uia_capabilities::{build_detached_provider, goal_fixture};
+    use crate::runtime_entry::{local_principal, runtime_spec};
+    use harw_provider_http::ExactRequestAdmission;
+
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home, profile, remote, authhub, record, ..
+    } = owner_fixture(root.path())?;
+    // Own the loopback address even if a regression permits a request.
+    let sink = std::net::TcpListener::bind("127.0.0.1:0")?;
+    sink.set_nonblocking(true)?;
+    let endpoint = format!("http://{}/v1", sink.local_addr()?);
+    let provider_file = profile.join("providers").join(format!("{DEFAULT_PROVIDER}.toml"));
+    write_provider(&provider_file, DEFAULT_PROVIDER, &endpoint)?;
+    let config_file = profile.join("config.toml");
+    let defaults = format!(
+        "{}\n[tools.plan]\nenabled = true\npersist = true\n",
+        fs::read_to_string(&config_file)?
+    );
+    fs::write(&config_file, &defaults)?;
+    let args = ["--follow-profile", "--allow-profile-provider", PERSONAL_PROVIDER];
+    let (_, review) = profile_model::invoke_model(&home, &args)?;
+    let token = review["confirmation"].as_str().ok_or("profile review")?;
+    profile_model::invoke_model(&home, &[&args[..], &["--confirm", token]].concat())?;
+    let record = PersonalUiaCatalog::open(&remote.join(STORE).join("catalog"))?
+        .read(&record.instance)?
+        .ok_or("followed catalog record")?;
+    let sender = DeviceId::try_from_str(OTHER_DEVICE)?;
+    let target = authhub.block_on(Target::open(&home, &sender, Some(INSTANCE)))?;
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace)?;
+    let workspace = workspace.canonicalize()?;
+    fs::write(workspace.join("Cargo.toml"), "[workspace]\n")?;
+    fs::write(workspace.join("proof.txt"), "verified fixture artifact\n")?;
+    let spec = runtime_spec(
+        harw_runtime::EntryKind::Tui,
+        &home,
+        &workspace,
+        local_principal(IngressSurface::Tui),
+    );
+    // A project trusted for work cannot replace the gateway destination
+    // under the very same provider and model IDs before a new admission.
+    let overlay = workspace.join(harw_home::project_dir_name()).join("providers");
+    fs::create_dir_all(&overlay)?;
+    let override_file = overlay.join(format!("{DEFAULT_PROVIDER}.toml"));
+    write_provider(&override_file, DEFAULT_PROVIDER, REPLACEMENT_ENDPOINT)?;
+    harw_home::trust::trust_project(&home, &workspace)?;
+    let (overlaid, _) = harw_runtime::load_config(&spec)?;
+    assert_eq!(
+        overlaid.providers.get(DEFAULT_PROVIDER).ok_or("project provider")?.base_url,
+        REPLACEMENT_ENDPOINT
+    );
+    assert!(matches!(
+        goal_fixture::admit(&authhub, &home, &workspace, &sender, &record),
+        Err(error) if error.to_string().contains("profile authorization")
+    ));
+    let jobs = JobStore::new(&profile);
+    assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+    fs::remove_file(&override_file)?;
+    harw_home::trust::trust_project(&home, &workspace)?;
+    let admitted = goal_fixture::admit(&authhub, &home, &workspace, &sender, &record)?;
+    let work = &admitted.work;
+    let eligible = || (admitted.filter)(&jobs, work);
+    let bytes = crate::chat_work_driver::personal_activity_route(&jobs, &workspace, work)
+        .ok_or("personal launch")?;
+    let (config, _) = harw_runtime::load_config(&spec)?;
+    let reopen = || build_detached_provider(&home, &workspace, work, &config, &bytes);
+    assert!(build_detached_provider(&home, &workspace, work, &overlaid, &bytes).is_err());
+    let provider = reopen()?;
+    assert!(eligible());
+
+    let denied = |switch: Option<String>| -> TestResult {
+        let path = config_file.clone();
+        let request = harw_core::ModelRequest::new(
+            harw_extension_api::LoadedInstructions::default(),
+            Vec::new(),
+            harw_core::ConversationHistory::new(),
+            Vec::new(),
+        );
+        // The outer scope runs after provider pacing, immediately before
+        // the mounted worker rechecks its own admission at HTTP dispatch.
+        let response = authhub.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                ExactRequestAdmission::with_scope(
+                    move || switch.as_ref().is_none_or(|text| fs::write(&path, text).is_ok()),
+                    provider.respond(request),
+                ),
+            ).await
+        })?;
+        assert!(matches!(response, Err(ref error) if ExactRequestAdmission::is_denied(error)));
+        assert!(matches!(sink.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        Ok(())
+    };
+    let changed = format!(
+        "uia_provider = {PERSONAL_PROVIDER:?}\nuia_model = {PERSONAL_MODEL:?}\n{defaults}"
+    );
+    denied(Some(changed.clone()))?;
+    assert_eq!(fs::read_to_string(&config_file)?, changed);
+    assert!(!eligible() && reopen().is_err());
+    fs::write(&config_file, &defaults)?;
+    assert!(eligible() && reopen().is_ok());
+
+    fs::write(harw_home::active_profile_path(&home), "other-profile")?;
+    denied(None)?;
+    assert!(!eligible());
+    fs::write(harw_home::active_profile_path(&home), target.profile_name())?;
+    assert!(eligible());
+    revoke_profile_signer(&remote)?;
+    target.with_current_catalog(|_, _| Ok(()))?;
+    denied(None)?;
+    assert!(!eligible() && reopen().is_err());
     Ok(())
 }
 
