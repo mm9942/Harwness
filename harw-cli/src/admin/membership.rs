@@ -289,6 +289,24 @@ impl Registry {
         })
     }
 
+    /// Keep enrollment, peer pins and the exact issued membership stable
+    /// through the local placement write. Never wait for a competing writer.
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+    pub(crate) fn with_owner_provisioning<T>(
+        &self,
+        member: &VerifiedUserMembership,
+        effect: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _policy = harw_node_listener::RegistryIdentityMapper::new(&self.path)
+            .try_lock_human_policy()
+            .map_err(|_| policy_error())?;
+        let _reader = self
+            .current_binding_guard(member)
+            .map_err(|error| error.to_string())?
+            .ok_or("Owner Hub: selected membership changed")?;
+        effect()
+    }
+
     fn current_policy(&self, device: &DeviceId) -> Result<(DeviceBinding, DeviceRecord)> {
         self.require_pinned_path()?;
         let registry = DeviceRegistry::new(&self.path);
@@ -623,8 +641,13 @@ mod tests {
 
     use crate::test_support::{TestResult, ctx};
 
-    #[test]
-    fn assistant_membership_holds_writer_out_through_the_effect() -> TestResult {
+    fn issued_membership() -> TestResult<(
+        tempfile::TempDir,
+        Registry,
+        Registry,
+        DeviceBinding,
+        VerifiedUserMembership,
+    )> {
         let directory = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir()
@@ -667,7 +690,73 @@ mod tests {
             key_fingerprint: enrolled.fingerprint,
             issued_revision,
         };
+        Ok((directory, registry, rival, enrolled, member))
+    }
 
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+    #[test]
+    fn owner_provisioning_serializes_enrollment_and_membership_with_assignment() -> TestResult {
+        let (_directory, registry, rival, enrolled, member) = issued_membership()?;
+        let mut writes = 0;
+        registry
+            .with_owner_provisioning(&member, || {
+                assert!(matches!(
+                    rival.dir.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                assert!(rival.revoke(&enrolled, &member.user_id).is_err());
+                writes += 1;
+                Ok(())
+            })
+            .map_err(ctx("prepare while both policies are current"))?;
+
+        let stale = VerifiedUserMembership {
+            issued_revision: member.issued_revision + 1,
+            ..member.clone()
+        };
+        assert!(
+            registry
+                .with_owner_provisioning(&stale, || {
+                    writes += 1;
+                    Ok(())
+                })
+                .is_err()
+        );
+        rival
+            .dir
+            .try_lock()
+            .map_err(ctx("enrollment writer after assignment"))?;
+        assert!(
+            registry
+                .with_owner_provisioning(&member, || {
+                    writes += 1;
+                    Ok(())
+                })
+                .is_err()
+        );
+        rival
+            .dir
+            .unlock()
+            .map_err(ctx("release enrollment writer"))?;
+        rival
+            .revoke(&enrolled, &member.user_id)
+            .map_err(ctx("revoke after assignment"))?;
+        assert!(
+            registry
+                .with_owner_provisioning(&member, || {
+                    writes += 1;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(writes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_membership_holds_writer_out_through_the_effect() -> TestResult {
+        let (_directory, registry, rival, enrolled, member) = issued_membership()?;
+        let issued_revision = member.issued_revision;
         let mut effects = 0;
         registry.with_current_member(&member, &mut || {
             assert!(rival.revoke(&enrolled, &member.user_id).is_err());

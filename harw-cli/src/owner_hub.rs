@@ -381,15 +381,14 @@ pub(crate) fn prepare_session(home_override: Option<PathBuf>, path: &Path) -> Re
     let tenant = member.tenant.as_str();
     let session = selected.session.as_str();
     let fence = records.with_owner_provisioning_epoch(previous_epoch, || {
-        if member != registry.owner_provisioning_membership(&selected.device)? {
-            return Err("Owner Hub: selected membership changed".into());
-        }
-        if selected.recovery.is_some()
-            && crate::session_serve_remote::remote_state_dir(&home)? != remote
-        {
-            return Err("Owner Hub: recovery requires the active Owner profile".into());
-        }
-        selected.prepare_assignment(tenant, next_epoch, &remote)
+        registry.with_owner_provisioning(&member, || {
+            if selected.recovery.is_some()
+                && crate::session_serve_remote::remote_state_dir(&home)? != remote
+            {
+                return Err("Owner Hub: recovery requires the active Owner profile".into());
+            }
+            selected.prepare_assignment(tenant, next_epoch, &remote)
+        })
     }).map_err(|error| format!("Owner Hub: cannot lock the selected stopped owner epoch: {error}"))??;
     let report = serde_json::json!({
         "tenant": tenant, "session": session, "generation": fence.generation,
