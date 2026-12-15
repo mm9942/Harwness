@@ -526,7 +526,7 @@ async fn status_upgrade(
         let stamp = mount.handler.select_stamp(publication).await?;
         Ok::<_, ListenerError>((identity, stamp))
     };
-    let Ok(Ok((mut identity, stamp))) = tokio::time::timeout(SELECT_TIMEOUT, work).await else {
+    let Ok(Ok((identity, stamp))) = tokio::time::timeout(SELECT_TIMEOUT, work).await else {
         return refused();
     };
     if !same_peer()
@@ -556,9 +556,9 @@ async fn status_upgrade(
         live: handler.live.clone(),
         connection,
     };
-    identity.caps = identity
-        .caps
-        .intersect(harw_protocol::session_wire::ClientCaps::OBSERVE);
+    // Live membership compares the complete identity to DeviceRecord.
+    // Keep that enrollment intact. The mandatory managed binding below
+    // limits Hello to OBSERVE and the socket admits only status methods.
     let Ok(mut port) = handler.host.connect(identity) else {
         return refused();
     };

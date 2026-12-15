@@ -857,6 +857,133 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
     Ok(())
 }
 
+/// A managed reservation revalidates the full registry identity. It must
+/// still grant only OBSERVE, including when a device asks for every cap.
+#[tokio::test]
+async fn managed_owner_status_keeps_operator_enrollment_and_grants_only_observe() -> TestResult {
+    use harw_protocol::{
+        ClientCaps, PortError, PortFuture,
+        onion_rollover::hub_observer::managed_status::{
+            MANAGED_OWNER_STATUS_FEATURE, ManagedStatusStamp,
+        },
+        owner_placement::OwnerPlacementLookupId,
+        session_wire::{
+            GatewayListenerInfo, HelloParams, ListenerKind, SESSION_WIRE_MINOR, features,
+        },
+    };
+    use harw_session_host::{
+        ConnectionId, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, HostConnection,
+        ManagedOwnerStatusPublication, approvals::MemoryApprovals, replay::MemoryTranscripts,
+    };
+
+    // This local preflight ends at reservation. It cannot issue a placement.
+    struct ReservationOnly;
+    impl DirectOwnerPlacementAuthority for ReservationOnly {
+        fn supports_managed_status(&self) -> bool {
+            true
+        }
+
+        fn lookup(&self, _: OwnerPlacementLookupId) -> PortFuture<'_, CurrentOwnerPlacement> {
+            Box::pin(async { Err(PortError::Denied("no placement in this fixture".into())) })
+        }
+    }
+    impl ManagedOwnerStatusPublication for ReservationOnly {
+        fn is_current(&self) -> bool {
+            true
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut config = RemoteServeConfig::new(root, root, root);
+    let phone = wrapped_node("fixture-phone", 2)?;
+    let hub = wrapped_node("fixture-hub", 3)?;
+    let tenant = TenantId::try_from_str("fixture-tenant")?;
+    enroll_hub_phone(&mut config, &phone, &hub, &tenant)?;
+    let remote = config.remote_dir();
+    let mapper = PolicyIdentityMapper {
+        mapper: RegistryIdentityMapper::new(&remote),
+        pins: Arc::new(PeerPolicyGate::open(&config)?),
+        proof_only_hub: Some(hub.id),
+    };
+    let peer = AuthenticatedPeer {
+        node_id: phone.id,
+        protocol_version: 1,
+    };
+    let host = SessionHost::open(
+        HostConfig::new(root.join("host")),
+        Arc::new(NoopDriver),
+        Arc::new(MemoryTranscripts::new()),
+        Arc::new(MemoryApprovals::new()),
+    )?;
+    let members = crate::admin::membership::Registry::open(remote.clone())?;
+    host.install_user_memberships(Arc::new(members))?;
+    let pin = Arc::new(host.pin_owner_process("fixture-owner", "fixture-instance")?);
+    host.install_direct_owner_placement_authority(Arc::new(ReservationOnly))?;
+    let listener = host.register_listener_scoped(GatewayListenerInfo {
+        name: "fixture-node".into(),
+        kind: ListenerKind::Node,
+        address: "accepted-stream".into(),
+        enabled: true,
+    })?;
+    let hello = |features| HelloParams {
+        client_label: "fixture device".into(),
+        wire_minor: SESSION_WIRE_MINOR,
+        features,
+        requested_caps: Some(ClientCaps::ALL),
+    };
+    let creator = host.connect(mapper.map(&peer, ConnectionId::next()).await?)?;
+    assert!(creator.hello(hello(Vec::new())).await?.granted.steer);
+    let session = creator.create(CreateParams::default()).await?.session_id;
+    let stamp: ManagedStatusStamp = serde_json::from_value(serde_json::json!({
+        "client": {"scope": vec![1_u8; 32], "locator_generation": 2, "commit": vec![2_u8; 32]},
+        "observer_scope": vec![3_u8; 32], "observer_checkpoint": vec![4_u8; 32]
+    }))?;
+    for rewrite_enrollment in [true, false] {
+        let mut identity = mapper.map(&peer, ConnectionId::next()).await?;
+        if rewrite_enrollment {
+            // Reproduce the old listener's input to the live membership gate.
+            identity.caps = ClientCaps::OBSERVE;
+        }
+        let mut port = host.connect(identity)?;
+        let (_task, task_closed) = watch::channel(false);
+        let (_listener, listener_closed) = watch::channel(false);
+        port.bind_managed_owner_status(
+            Arc::clone(&pin),
+            task_closed,
+            listener_closed,
+            listener.admission(),
+            stamp,
+            Arc::new(ReservationOnly),
+        )?;
+        let port = Arc::new(port);
+        HostConnection::bind_direct_owner_connection(&port);
+        let ack = port
+            .hello(hello(vec![
+                MANAGED_OWNER_STATUS_FEATURE.into(),
+                features::DIRECT_OWNER_STATUS_FENCED_V1.into(),
+            ]))
+            .await?;
+        assert_eq!(ack.granted, ClientCaps::OBSERVE);
+        assert_eq!(ack.features, vec![MANAGED_OWNER_STATUS_FEATURE.to_owned()]);
+        let result = port.reserve_owner_observation(session.clone()).await;
+        if rewrite_enrollment {
+            assert!(matches!(result, Err(PortError::Denied(_))));
+            continue;
+        }
+        result?;
+        DeviceRegistry::new(&remote).set_tier(
+            &DeviceId::try_from_str("dev-test-1")?,
+            PermissionTier::Observer,
+        )?;
+        assert!(matches!(
+            port.reserve_owner_observation(session.clone()).await,
+            Err(PortError::Denied(_))
+        ));
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn managed_fixture_joins_owner_before_returning_a_setup_error() -> TestResult {
     let root = tempfile::tempdir()?;
