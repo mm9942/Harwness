@@ -43,9 +43,26 @@ async fn personal_recall_withholds_http_when_device_grant_is_revoked_at_dispatch
     tokio::time::timeout(Duration::from_secs(30), Box::pin(fixture)).await?
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn combined_recall_reply_requires_both_current_disclosures() -> TestResult {
+    for expiry in [Expiry::Neither, Expiry::Persona, Expiry::Recall] {
+        let fixture = run_local_fixture(RevokeAt::CombinedReply(expiry));
+        tokio::time::timeout(Duration::from_secs(30), Box::pin(fixture)).await??;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Expiry {
+    Neither,
+    Persona,
+    Recall,
+}
+
 enum RevokeAt {
     BeforeCompose,
     Dispatch,
+    CombinedReply(Expiry),
 }
 
 async fn run_local_fixture(revoke_at: RevokeAt) -> TestResult {
@@ -262,6 +279,74 @@ async fn run_local_fixture(revoke_at: RevokeAt) -> TestResult {
         assert!(request["messages"].to_string().contains(APPROVED_BODY));
 
         let expected_head = Cursor { durable: 4, ..head };
+        if let RevokeAt::CombinedReply(expiry) = revoke_at {
+            let (fact_until, persona_until) = match expiry {
+                Expiry::Neither => (grant.expires_at, grant.expires_at),
+                Expiry::Persona => (grant.expires_at, Timestamp::MIN),
+                Expiry::Recall => (Timestamp::MIN, grant.expires_at),
+            };
+            let combined = PersonalTurnMessage {
+                id: ItemId::new(),
+                text: format!("/recall+persona {FACT} Which fact is approved?"),
+            };
+            let id = combined.id.clone();
+            let recall = composer
+                .prepare_recall(
+                    expected_head,
+                    purpose,
+                    &combined,
+                    input_with_deadline(member.clone(), fact_until)?,
+                )
+                .await?;
+            let approval = LocalPersonaDisclosure {
+                digest: composer.persona_projection_digest()?,
+                route: processor.clone(),
+                commit_expires_at: persona_until,
+            };
+            let persona = composer
+                .prepare_persona(expected_head, purpose, &combined, Arc::new(approval))
+                .await?;
+            let outcome = composer
+                .compose_with_persona(
+                    &LocalLease(&transcript, &record.canonical_session),
+                    expected_head,
+                    purpose,
+                    combined,
+                    CancelToken::new(),
+                    PersonalContextDisclosure {
+                        persona,
+                        recall: Some(recall),
+                    },
+                )
+                .await;
+            let payload = next_request(&mut model.requests).await?;
+            persona::assert_original_projection(&payload)?;
+            let messages = payload["messages"].as_array().ok_or("missing messages")?;
+            assert!(messages.iter().any(|message| {
+                let content = message["content"].to_string();
+                message["role"] == "user"
+                    && content.contains("personal.recall")
+                    && content.contains("trust=Data")
+                    && content.contains(APPROVED_BODY)
+            }));
+            assert_no_provider_request(&mut model.requests);
+            let history = transcript.load_history(&record.canonical_session).await?;
+            if matches!(expiry, Expiry::Neither) {
+                assert!(matches!(outcome?, TurnOutcome::Completed));
+                assert_eq!(history.len(), 6);
+                assert!(matches!(history.last(), Some(TurnItem::AssistantMessage(_))));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Err(harw_core::CoreError::SessionStore(
+                        harw_session_store::SessionStoreError::Io(error)
+                    )) if error.kind() == std::io::ErrorKind::PermissionDenied
+                ));
+                assert_eq!(history.len(), 5);
+                assert!(matches!(history.last(), Some(TurnItem::UserMessage(user)) if user.id == id));
+            }
+            return Ok(());
+        }
         if matches!(revoke_at, RevokeAt::Dispatch) {
             let queued = message();
             let queued_id = queued.id.clone();
@@ -369,9 +454,10 @@ async fn run_local_fixture(revoke_at: RevokeAt) -> TestResult {
             text: persona::PERSONA_REQUEST.to_owned(),
         };
         let persona_id = persona_message.id.clone();
-        let approval = ExpiredPersonaReply {
+        let approval = LocalPersonaDisclosure {
             digest: successor_composer.persona_projection_digest()?,
             route: processor.clone(),
+            commit_expires_at: Timestamp::MIN,
         };
         let prepared = successor_composer
             .prepare_persona(head, purpose, &persona_message, Arc::new(approval))
@@ -492,12 +578,13 @@ fn assert_no_provider_request(requests: &mut mpsc::Receiver<Value>) {
     ));
 }
 
-struct ExpiredPersonaReply {
+struct LocalPersonaDisclosure {
     digest: ContentDigest,
     route: String,
+    commit_expires_at: Timestamp,
 }
 
-impl PersonalPersonaDisclosureAuthority for ExpiredPersonaReply {
+impl PersonalPersonaDisclosureAuthority for LocalPersonaDisclosure {
     fn current_disclosure(
         &self,
         check: &PersonalPersonaCheck<'_>,
@@ -515,7 +602,7 @@ impl PersonalPersonaDisclosureAuthority for ExpiredPersonaReply {
     ) -> Option<(PersonalRecallCommitGate, Timestamp)> {
         self.current_disclosure(check)?;
         let gate: PersonalRecallCommitGate = Arc::new(|append| append());
-        Some((gate, Timestamp::MIN))
+        Some((gate, self.commit_expires_at))
     }
 }
 

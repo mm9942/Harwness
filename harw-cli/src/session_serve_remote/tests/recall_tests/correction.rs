@@ -112,6 +112,10 @@ pub(super) async fn commit(
     Ok(replay)
 }
 
+pub(super) fn combined_request() -> String {
+    format!("/recall+persona {FACT} What was corrected?")
+}
+
 pub(super) async fn assert_recalled_after_restart(
     instance: &AssistantInstanceRef,
     revision: NonZeroU64,
@@ -125,6 +129,12 @@ pub(super) async fn assert_recalled_after_restart(
         AssistantSubmitOutcome::Completed { .. }
     ));
     let payload = next_request(requests).await?;
+    assert_corrected_projection(&payload)?;
+    assert!(!payload.to_string().contains("personal.persona"));
+    Ok(())
+}
+
+pub(super) fn assert_corrected_projection(payload: &Value) -> TestResult {
     let messages = payload["messages"]
         .as_array()
         .ok_or("missing provider messages")?;
@@ -133,8 +143,12 @@ pub(super) async fn assert_recalled_after_restart(
         .find(|msg| msg["content"].to_string().contains("personal.recall"))
         .ok_or("missing dedicated recall data")?;
     assert_eq!(recall["role"], "user");
-    assert!(recall["content"].to_string().contains(NEW));
-    assert!(!recall["content"].to_string().contains(OLD));
+    // The correction also appeared as user text. Only its dedicated data
+    // projection proves that the approved memory revision reached the model.
+    let content = recall["content"].to_string();
+    assert!(content.contains("trust=Data") && content.contains(NEW));
+    assert!(!content.contains(OLD));
+    assert!(!content.contains(APPROVED_BODY));
     Ok(())
 }
 

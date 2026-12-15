@@ -14,7 +14,11 @@ harw uia persona --device DEVICE --instance UIA grant \
   --expires-at RFC3339_TIME --allow-canonical-readership --confirm TOKEN
 ```
 
-Send `/persona How would you describe yourself?` in the selected personal conversation from the enrolled device. The prefix selects disclosure for that message. Messages without the prefix continue to use ordinary conversation. The model may repeat the disclosed fields in its reply, which can be seen by the authorized readers of the canonical conversation.
+Send `/persona How would you describe yourself?` in the selected personal conversation from the enrolled device. This selects the Persona for one message. The model may repeat the disclosed fields in its reply, which can be seen by the authorized readers of the canonical conversation.
+
+To include one separately approved fact in the same message, send `/recall+persona timezone What time should we meet?` Replace `timezone` with the exact fact name. The gateway checks both approvals for the same device, conversation and model destination. If either approval is missing or stale, the combined request stops. The earlier expiry applies to the reply. A [reviewed correction](personal-uia-memory-forget.md) supplies the latest approved version of the fact.
+
+Use `/recall timezone What time should we meet?` for the fact alone. Only the leading command selects a disclosure. Quoting another command in the question leaves that selection unchanged.
 
 To stop future Persona disclosures, preview the revocation and confirm it with its own token.
 
@@ -47,7 +51,7 @@ harw uia persona --device DEVICE --instance UIA restore --revision 0 --allow-dis
 harw uia persona --device DEVICE --instance UIA restore --revision 0 --allow-discover-readership --confirm TOKEN
 ```
 
-The coordinator stores the reviewed revision and its receipt together in the private instance directory. An approved restore appends a revision with the selected historical values. The stored history belongs to that installed definition and instance. Discover readers see only the effective name. Self-description and style remain local to the Owner review and the explicitly requested, separately granted `/persona` context. After an edit or restore, approve a fresh processor disclosure for that Persona revision. Restoring previous text leaves prior disclosure grants unusable. The journal currently holds up to 2 MiB. Keep sensitive source material in its existing private storage and use the edit document for the descriptive fields you intend to retain in the coordinator's revision history.
+The coordinator stores the reviewed revision and its receipt together in the private instance directory. An approved restore appends a revision with the selected historical values. The stored history belongs to that installed definition and instance. Discover readers see only the effective name. Self-description and style remain local to the Owner review until an authorized device explicitly selects `/persona` or `/recall+persona`. After an edit or restore, approve a fresh processor disclosure for that Persona revision. Restoring previous text leaves prior disclosure grants unusable. The journal currently holds up to 2 MiB. Keep sensitive source material in its existing private storage and use the edit document for the descriptive fields you intend to retain in the coordinator's revision history.
 
 The current revision is selected by a private, scope-bound head containing its revision and journal digest. The coordinator writes the complete inactive journal first and publishes the head last. An interrupted write before publication leaves the previous revision active. After an uncertain write, read the current revision before repeating the operation. A missing, older or altered active journal makes Persona unavailable. The coordinator does not fall back to another copy or to revision zero after an anchored revision. Keep both journal images and their head in a consistent backup. Each journal image is bounded to 2 MiB.
 

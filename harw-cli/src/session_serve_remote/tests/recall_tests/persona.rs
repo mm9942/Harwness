@@ -148,6 +148,17 @@ pub(super) async fn renew_after_restore(
     let payload = next_request(requests).await?;
     assert_original_projection(&payload)?;
 
+    // The corrected fact survived the restart. Both device grants must
+    // authorize this exact message before the same request can carry both.
+    let combined = correction::combined_request();
+    assert!(matches!(
+        submit(connection, instance, revision, &combined, cancel).await?,
+        AssistantSubmitOutcome::Completed { .. }
+    ));
+    let payload = next_request(requests).await?;
+    assert_original_projection(&payload)?;
+    correction::assert_corrected_projection(&payload)?;
+
     // Reapply the same historical fields. The revision-2 consent is still
     // unexpired, with identical data and route, but cannot cover revision 3.
     let restore = ["restore", "--revision", "0"];
@@ -156,10 +167,12 @@ pub(super) async fn renew_after_restore(
     assert_eq!(review["previous"], review["proposed"]);
     let restored = owner_cli(home, device, &with_confirmation(&restore, &review)?).await?;
     assert_eq!(restored["persona_revision"], 3);
-    assert!(matches!(
-        submit(connection, instance, revision, PERSONA_REQUEST, cancel).await?,
-        AssistantSubmitOutcome::RefreshRequired
-    ));
+    for text in [PERSONA_REQUEST, combined.as_str()] {
+        assert!(matches!(
+            submit(connection, instance, revision, text, cancel).await?,
+            AssistantSubmitOutcome::RefreshRequired
+        ));
+    }
     assert!(matches!(
         requests.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -167,7 +180,7 @@ pub(super) async fn renew_after_restore(
     Ok(())
 }
 
-fn assert_original_projection(payload: &Value) -> TestResult {
+pub(super) fn assert_original_projection(payload: &Value) -> TestResult {
     let messages = payload["messages"]
         .as_array()
         .ok_or("provider messages missing")?;
@@ -284,6 +297,19 @@ pub(super) async fn exercise_admission(fixture: AdmissionFixture<'_>) -> TestRes
     ));
     let payload = next_request(requests).await?;
     assert_original_projection(&payload)?;
+    assert!(!payload.to_string().contains("personal.recall"));
+
+    // Persona alone is approved. The selected correction fact does not
+    // exist yet, so the combined request cannot fall back to Persona alone.
+    let combined = correction::combined_request();
+    assert!(matches!(
+        submit(authorized, instance, revision, &combined, cancel).await?,
+        AssistantSubmitOutcome::RefreshRequired
+    ));
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 
     let revoke = owner_cli(&home, owner_device, &["revoke"]).await?;
     let token = revoke["confirmation"]

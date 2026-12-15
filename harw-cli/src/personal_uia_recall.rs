@@ -85,39 +85,41 @@ impl ProcessorRoutePolicy {
     }
 }
 
-fn asks_for_persona(text: &str) -> Result<bool, PortError> {
-    let Some(rest) = text.strip_prefix("/persona") else {
-        return Ok(false);
-    };
-    if rest.starts_with(|c: char| !c.is_whitespace()) {
-        return Ok(false);
-    }
-    if rest.trim().is_empty() {
-        return Err(persona_unavailable());
-    }
-    Ok(true)
-}
-
 fn persona_unavailable() -> PortError {
     PortError::Denied("personal persona disclosure unavailable".into())
 }
 
-/// The directive remains part of the authenticated text. A lost ACK can
-/// therefore only be resolved for the same selection and message bytes.
-fn selection(text: &str) -> Result<Option<&str>, PortError> {
-    let Some(rest) = text.strip_prefix("/recall") else {
-        return Ok(None);
-    };
-    if rest.starts_with(|c: char| !c.is_whitespace()) {
-        return Ok(None);
+#[derive(Default)]
+struct Selection<'a> {
+    fact: Option<&'a str>,
+    persona: bool,
+}
+
+/// Only the leading token selects disclosures. A quoted directive in the
+/// question cannot opt into another source. Both requests bind the original
+/// message bytes and require their own current grant.
+fn selection(text: &str) -> Result<Selection<'_>, PortError> {
+    let (directive, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    match directive {
+        "/persona" if rest.trim().is_empty() => Err(persona_unavailable()),
+        "/persona" => Ok(Selection {
+            fact: None,
+            persona: true,
+        }),
+        "/recall" | "/recall+persona" => {
+            let Some((name, question)) = rest.trim_start().split_once(char::is_whitespace) else {
+                return Err(unavailable());
+            };
+            if !valid_fact_name(name) || question.trim().is_empty() {
+                return Err(unavailable());
+            }
+            Ok(Selection {
+                fact: Some(name),
+                persona: directive == "/recall+persona",
+            })
+        }
+        _ => Ok(Selection::default()),
     }
-    let Some((name, question)) = rest.trim_start().split_once(char::is_whitespace) else {
-        return Err(unavailable());
-    };
-    if !valid_fact_name(name) || question.trim().is_empty() {
-        return Err(unavailable());
-    }
-    Ok(Some(name))
 }
 
 fn unavailable() -> PortError {
@@ -145,7 +147,7 @@ pub(crate) fn for_message(
     admission: &AssistantAdmission,
     message: &PersonalForegroundMessage,
 ) -> Result<Option<Request>, PortError> {
-    let Some(name) = selection(&message.text)? else {
+    let Some(name) = selection(&message.text)?.fact else {
         return Ok(None);
     };
     bind_request(
@@ -163,7 +165,7 @@ pub(crate) fn for_persona(
     admission: &AssistantAdmission,
     message: &PersonalForegroundMessage,
 ) -> Result<Option<Request>, PortError> {
-    if !asks_for_persona(&message.text)? {
+    if !selection(&message.text)?.persona {
         return Ok(None);
     }
     bind_request(
@@ -505,17 +507,32 @@ mod tests {
 
     #[test]
     fn recall_only_selects_one_exact_foreground_directive() {
-        assert_eq!(
-            selection("/recall coffee-1\nWhat should I order?").ok(),
-            Some(Some("coffee-1"))
-        );
+        for (text, fact, persona) in [
+            (
+                "/recall coffee-1\nWhat should I order?",
+                Some("coffee-1"),
+                false,
+            ),
+            ("/recall tea /persona is quoted", Some("tea"), false),
+            ("/persona /recall tea is quoted", None, true),
+            (
+                "/recall+persona tea What should I order?",
+                Some("tea"),
+                true,
+            ),
+        ] {
+            assert!(selection(text).is_ok_and(|s| s.fact == fact && s.persona == persona));
+        }
         for ordinary in [
             "tell me more",
             "quoting /recall tea here",
             "/recalling coffee",
             " /recall coffee hi",
+            "quoting /recall+persona tea here",
+            "/recall+personality tea here",
+            " /recall+persona tea here",
         ] {
-            assert_eq!(selection(ordinary).ok(), Some(None));
+            assert!(selection(ordinary).is_ok_and(|s| s.fact.is_none() && !s.persona));
         }
         for invalid in [
             "/recall",
@@ -524,6 +541,11 @@ mod tests {
             "/recall A question",
             "/recall /recall coffee hi",
             "/recall a.b what",
+            "/persona",
+            "/recall+persona",
+            "/recall+persona tea \n",
+            "/recall+persona ../other secret",
+            "/recall+persona persona/definition secret",
         ] {
             assert!(selection(invalid).is_err());
         }
