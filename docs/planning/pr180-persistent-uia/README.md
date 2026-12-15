@@ -1,6 +1,6 @@
 # PR 180 — Runtime, transport, Android and the persistent personal UIA
 
-**Draft integration, 2026-12-13.** All three selected source heads are ancestors of the reviewed PR snapshot `0338a78e`. The branch still targets `dev`. Source integration, functional acceptance and release are tracked separately.
+**Draft integration, 2026-12-15.** All three selected source heads are ancestors of the reviewed PR snapshot `0338a78e`. The branch still targets `dev`. Source integration, functional acceptance and release are tracked separately.
 
 Start with [the outstanding work for #177–#179](04-source-closeout.md), [the conflict decisions](01a-merge-decisions.md) and [the delivery ledger](20-unified-delivery-ledger.md). The [29 acceptance chains](20a-acceptance.md) require evidence on the integrated revision. [The first working-assistant milestone](v0-walkthrough.md) is a normal conversation with explicitly authorized recall, one independently approved background job, conversation during execution, restart recovery and review of the same result from two authorized clients.
 
@@ -8,7 +8,7 @@ The [hosted gate history](01-integration.md#integrated-checkpoint-9ef55019) and 
 
 The goal is one or more independently persistent, user-defined personal UIAs visible by selected name in the APK, configurable in Settings, capable of long-horizon thinking, authorized cross-server and cross-session monitoring, delegation and durable execution. Preserve private local/cloud/shared rooms as distinct trust boundaries.
 
-[Beta 75](04c-dod-android-evidence.md#signed-beta-75-and-ota-delivery) shipped from `3c0ab06f` on 2026-12-13. Its release evidence includes 620 Android JVM tests, 365 Linux mobile-core tests, a separate live Tor approval replay and a complete public download. [Device and server UIA discovery](04c-dod-android-evidence.md#uia-directory-after-beta-75) first appears in later source. [Physical upgrade and handset checks](android-walkthrough.md) remain open.
+[Beta 75](04c-dod-android-evidence.md#signed-beta-75-and-ota-delivery) shipped from `3c0ab06f` on 2026-12-13. Its release evidence includes 620 Android JVM tests, 365 Linux mobile-core tests, a separate live Tor approval replay and a complete public download. [Device and server UIA discovery](04c-dod-android-evidence.md#uia-directory-after-beta-75) passed both [mobile-core Tor fixtures](04c-dod-android-evidence.md#mobile-directory-tests-on-1d854b55) on a later source revision. [Physical upgrade and handset checks](android-walkthrough.md) remain open.
 
 ## Source pins rechecked on 2026-12-13
 | Ref | exact inspected head | role |

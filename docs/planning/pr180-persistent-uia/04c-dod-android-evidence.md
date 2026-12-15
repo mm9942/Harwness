@@ -110,6 +110,16 @@ The [ordinary local chat route](../../../mobile/rust/src/local.rs) omitted all t
 
 The picker never needs an instance file. [The walkthrough](v0-walkthrough.md#diagnose-a-missing-server-choice) distinguishes local definitions, granted instances and unsupported servers. A saved visit can still be reverified against a compatible older gateway. The explicit work reference export and job reference import remain separate actions for a selected UIA. Their presence does not authorize an assistant or new work.
 
+### Mobile directory tests on 1d854b55
+
+On 2026-12-15 the mobile core was built from clean Linux checkout `1d854b553418109946add175c74d0f76f050b0ff`, tree `b0b56486648b1805980f8fbc8d62776245db7d9d`. The two terminal-page assertions that failed to compile on `388464f2` now propagate the page validation result. The host command was `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo test --offline --locked --manifest-path mobile/rust/Cargo.toml --features local-host,live-onion-approvals --lib --no-run -j2`. Each execution used the same resulting Rust test binary with a disposable unprivileged user, synthetic enrollment, separate temporary home and `--test-threads=1`.
+
+| Run | Evidence | Limits |
+| --- | --- | --- |
+| Private loopback | 377 passed, zero failed, two live cases ignored, 24.54 s. Includes provider normalization, simultaneous settings changes and duplicate UIA identities past the first 64 rows. | Local provider fixtures. No live xAI request. |
+| [Directory](../../../mobile/rust/src/tests/personal_uia_discovery.rs) over Tor | `--ignored --exact tests::personal_uia_discovery::live_onion_mobile_discovers_selects_and_reopens_a_personal_uia_without_import` passed in 78.885 s. Two assistants shared their name. The chosen row required fresh review, reconnected visits rejected stale choices and withdrawal removed only that instance. Zero model turns. | Test authority and presentation over real Onion transport. Production catalog mounting, phone UI and device storage need separate checks. |
+| Pending requests over Tor | `--ignored --exact tests::live_onion_waiting_chat_replays_request_without_reconnecting_other_chat` passed in 135.901 s. The separate chat stayed attached through request replay. | The [physical walkthrough](android-walkthrough.md) still covers activity recreation, controls, navigation and installation. |
+
 ## Beta 74 and inherited Android device acceptance
 
 The [handset procedure](android-walkthrough.md) pins the published source and the two upgrade paths. The earlier **native** ARM64 build with local UIA, VPN, Fleet Hub publisher and the local model engine completed on `e0402ca5b08a43978dbc8658e1d0ba111c2d0c45` (tree `106f509adede1b4c1e5eec748da57414aea57d6e`). This stage generated the UniFFI bindings. Later changes `de4c86d7` and `757c894e` address an empty terminal stream and local failure visibility across restarts. The rebuild and preflight for these changes are recorded above. The device run remains open.

@@ -114,6 +114,14 @@ cargo check --offline --locked --keep-going -j1 --tests \
   --features harw-cli/linux-product,harw-cli/onion-agent-tools,harw-cli/onion-child-info-broker,harw-node-listener/live-onion-terminal-rollover,harw-node-listener/live-onion-internal
 ```
 
+### Directory and source review on 1d854b55
+
+On 2026-12-15, the GitHub pull request and local Git objects agreed on `1d854b553418109946add175c74d0f76f050b0ff`, tree `b0b56486648b1805980f8fbc8d62776245db7d9d`. Git verified that each selected source head and the pinned `dev` were ancestors. All three source pull requests were still open. No source head or base had changed. The clean inventory run covered 1,059 unique paths, 66 overlaps, 185 conflicts, 67 clean automatic merges and 20 merge decisions. The checklist still has 29 acceptance chains.
+
+The offline local `xtask gates` executable passed on that checkout with 3,782 dependency edges, seven privilege checks, 55 Warden dependencies, 3,156 architecture checks, 2,465 spawn checks and 186 operator decisions. The Warden native-build check retained its documented exceptions. All 67 Python tests passed across release (25), mocked notification delivery (3), Owner profile setup (15) and mobile tooling (24). Parsing covered 132 resource XML files and 391 local planning links. These checks do not measure runtime coverage. The [directory and pending approval tests](04c-dod-android-evidence.md#mobile-directory-tests-on-1d854b55) ran separately.
+
+[SonarCloud passed](https://github.com/mm9942/Harwness/runs/152941811232) with zero open bugs, vulnerabilities or new hotspots. It reported 323 maintainability issues (216 critical, 59 major, 48 minor), 0.6% duplication and 0.0% measured coverage on new code. The Actions runs API returned zero workflows for this SHA. GitHub accepted the review-branch push under an existing exception and reported a protected ref, a PR-only rule, absent `copilot` deployment, pending code scanning and 16 unsigned commits since `388464f2`. Local signature inspection returned `N` for all 16. The [landing review](04-source-closeout.md#integration-exit-criteria) still applies.
+
 ### Automatic merge review
 
 On `f5993e8a9b9e3af7daec937feb2cd473429cc97b` (tree `a5cb8b2e43e96f1fece90109fbedf38428fb2f9d`), compare the [inventory](integration-paths.tsv) with the pinned bases, both parents, merge `e4ad06ee` and initial review `3d5200d1`. The 67 automatically merged paths include 59 plain merges and eight with recorded adjustments. In the merge, 42 combined both parents, 17 matched the second parent and eight matched the first. On this checkpoint 41 remained identical to the merge and 26 had since changed. All 67 were compared at the source level using entries, declarations and lines added by the parents. The separate [conflict decisions](01a-merge-decisions.md) cover the 185 conflicts.
