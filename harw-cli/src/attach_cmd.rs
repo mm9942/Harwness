@@ -748,10 +748,10 @@ pub(crate) async fn fenced_owner_status(
     let client = OnionClient::launch(&OnionClientConfig::new(state, cache))
         .map_err(|_| "Fenced owner status: Onion client unavailable")?;
     let timeout = Duration::from_secs(120);
-    let (owner_io, hub_io) = tokio::try_join!(
-        client.dial(&owner_locator, timeout),
-        client.dial(&hub_locator, timeout),
-    ).map_err(|_| "Fenced owner status: a pinned Onion link could not be reached; no fallback")?;
+    let dial_error =
+        |_| "Fenced owner status: a pinned Onion link could not be reached. No fallback.";
+    let auth_error =
+        |_| "Fenced owner status: a pinned peer could not be authenticated or refused Observe";
     let transport = ClientOptions {
         handshake_timeout: Duration::from_secs(30),
         ..ClientOptions::default()
@@ -759,10 +759,29 @@ pub(crate) async fn fenced_owner_status(
     let mut options = ConnectOptions::new("harw gateway control fenced-owner-status");
     options.limits.hello_timeout = options.limits.hello_timeout.max(Duration::from_secs(60));
     let (mut owner_link, mut hub_link) = tokio::try_join!(
-        device.connect_owner_over(owner_io, &owner_node, &owner_verifier, options, &transport),
-        device.connect_hub_over(hub_io, &hub_node, &hub_verifier, &transport),
-    ).map_err(|_| "Fenced owner status: a pinned peer could not be authenticated or refused Observe")?;
+        async {
+            let io = client
+                .dial_owner_status(&owner_locator, timeout)
+                .await
+                .map_err(dial_error)?;
+            device
+                .connect_owner_over(io, &owner_node, &owner_verifier, options, &transport)
+                .await
+                .map_err(auth_error)
+        },
+        async {
+            let io = client
+                .dial_owner_status(&hub_locator, timeout)
+                .await
+                .map_err(dial_error)?;
+            device
+                .connect_hub_over(io, &hub_node, &hub_verifier, &transport)
+                .await
+                .map_err(auth_error)
+        },
+    )?;
     ensure_same_profile()?;
+    hub_link.require_live().map_err(auth_error)?;
 
     // Arm both authenticated Onion links before starting the short owner
     // reservation. Never auto-repeat an ambiguous reservation or fall back to V1.

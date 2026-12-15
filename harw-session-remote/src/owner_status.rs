@@ -426,7 +426,12 @@ impl OwnerStatusHubLink {
         Ok(response)
     }
 
-    pub(crate) fn require_live(&self) -> Result<(), PortError> {
+    /// Confirm the original Hub channel is still bound before reserving
+    /// a status read on a separately established Owner link.
+    ///
+    /// # Errors
+    /// Returns a transport error if the channel ended or its binding changed.
+    pub fn require_live(&self) -> Result<(), PortError> {
         let current = self.client.owner_process_channel_binding().ok_or_else(transport_error)?;
         if !self.channel.same_live_channel(&current) {
             return Err(transport_error());

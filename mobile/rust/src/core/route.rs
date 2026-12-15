@@ -131,6 +131,37 @@ pub(super) type DodChannelLease = Option<UniqueChannelLease<RemoteConnection>>;
 #[cfg(not(feature = "onion"))]
 pub(super) type DodChannelLease = ();
 
+/// One platform selection for both isolated Owner status dials. Each stream
+/// must enter authentication immediately, even when the other dial is cold.
+#[cfg(feature = "onion")]
+pub(super) enum StatusClient {
+    Embedded(Arc<harw_onion::OnionClient>),
+    #[cfg(all(feature = "android-vpn", unix))]
+    Protected(Arc<harw_onion::ProtectedOnionClient>),
+}
+
+#[cfg(feature = "onion")]
+fn status_unreachable() -> MobileError {
+    MobileError::Connect {
+        detail: "Could not reach both pinned Onion services for owner status".into(),
+    }
+}
+
+#[cfg(feature = "onion")]
+impl StatusClient {
+    pub(super) async fn dial(
+        &self,
+        locator: &harw_onion::OnionLocator,
+    ) -> Result<harw_onion::OnionStream, MobileError> {
+        match self {
+            Self::Embedded(client) => client.dial_owner_status(locator, ONION_DIAL_TIMEOUT).await,
+            #[cfg(all(feature = "android-vpn", unix))]
+            Self::Protected(client) => client.dial_owner_status(locator, ONION_DIAL_TIMEOUT).await,
+        }
+        .map_err(|_| status_unreachable())
+    }
+}
+
 /// Dials the selected route; owns the lazily started embedded Tor client.
 #[derive(Clone, Default)]
 pub(crate) struct Dialer {
@@ -853,31 +884,20 @@ impl Dialer {
     /// Prepare both pinned status destinations using only the selected Tor
     /// runtime. Neither status circuit shares the ordinary Chat group.
     #[cfg(feature = "onion")]
-    pub(super) async fn dial_owner_status_pair(
+    pub(super) fn owner_status_client(
         &self,
         route: &OptionalOnionRoute,
-        owner: &harw_onion::OnionLocator,
-        hub: &harw_onion::OnionLocator,
-    ) -> Result<(harw_onion::OnionStream, harw_onion::OnionStream), MobileError> {
+    ) -> Result<StatusClient, MobileError> {
         if route.lifetime.is_retired() {
             return Err(MobileError::Disconnected);
         }
-        let unavailable = || MobileError::Connect {
-            detail: "Could not reach both pinned Onion services for owner status".into(),
-        };
         #[cfg(all(feature = "android-vpn", unix))]
         if let Some(client) = route.protected.as_ref() {
-            return tokio::try_join!(
-                client.dial_owner_status(owner, ONION_DIAL_TIMEOUT),
-                client.dial_owner_status(hub, ONION_DIAL_TIMEOUT),
-            )
-            .map_err(|_| unavailable());
+            return Ok(StatusClient::Protected(Arc::clone(client)));
         }
-        let client = self.tor_client().map_err(|_| unavailable())?;
-        tokio::try_join!(
-            client.dial_owner_status(owner, ONION_DIAL_TIMEOUT),
-            client.dial_owner_status(hub, ONION_DIAL_TIMEOUT),
-        ).map_err(|_| unavailable())
+        self.tor_client()
+            .map(StatusClient::Embedded)
+            .map_err(|_| status_unreachable())
     }
 
     /// Without Tor support there is no stream; the placeholder type is never produced.
@@ -1030,7 +1050,10 @@ mod tests {
                     &cancel,
                 ),
                 dialer.connect_file_source(&profile, &profile, &device, files_options, 1, &cancel,),
-                dialer.dial_owner_status_pair(&status_route, owner_locator, hub_locator),
+                async {
+                    let client = dialer.owner_status_client(&status_route)?;
+                    tokio::try_join!(client.dial(owner_locator), client.dial(hub_locator))
+                },
             )
         };
         let (chat, assistant, files, status) = tokio::select! {

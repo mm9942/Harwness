@@ -178,38 +178,50 @@ impl MobileCore {
                             let device =
                                 harw_session_remote::OwnerStatusDevice::from_enrolled_node(&local)
                                     .map_err(|_| unavailable())?;
-                            let (owner_io, hub_io) = task_shared
-                                .dialer
-                                .dial_owner_status_pair(status_route, &owner, &hub.onion)
-                                .await?;
-                            let owner_io = harw_onion::scope_onion_stream(owner_io, &task_visit);
-                            let hub_io = harw_onion::scope_onion_stream(hub_io, &task_visit);
-                            if !worker_current() {
-                                return Err(MobileError::Disconnected);
-                            }
+                            let client = task_shared.dialer.owner_status_client(status_route)?;
                             let transport = route::onion_transport_options();
                             let mut options = ConnectOptions::new("Harw Android owner status");
                             options.limits.hello_timeout =
                                 options.limits.hello_timeout.max(route::ONION_HELLO_TIMEOUT);
+                            // Each accepting service starts its own handshake clock. A slow
+                            // circuit must not park the other service's connected stream.
                             let (mut owner_link, mut hub_link) = tokio::try_join!(
-                                device.connect_owner_over(
-                                    owner_io,
-                                    &task_profile.expected_node,
-                                    &task_profile.verifier,
-                                    options,
-                                    &transport,
-                                ),
-                                device.connect_hub_over(
-                                    hub_io,
-                                    &hub.node,
-                                    &hub.verifier,
-                                    &transport
-                                ),
-                            )
-                            .map_err(|_| unavailable())?;
+                                async {
+                                    let stream = client.dial(&owner).await?;
+                                    if !worker_current() {
+                                        return Err(MobileError::Disconnected);
+                                    }
+                                    device
+                                        .connect_owner_over(
+                                            harw_onion::scope_onion_stream(stream, &task_visit),
+                                            &task_profile.expected_node,
+                                            &task_profile.verifier,
+                                            options,
+                                            &transport,
+                                        )
+                                        .await
+                                        .map_err(|_| unavailable())
+                                },
+                                async {
+                                    let stream = client.dial(&hub.onion).await?;
+                                    if !worker_current() {
+                                        return Err(MobileError::Disconnected);
+                                    }
+                                    device
+                                        .connect_hub_over(
+                                            harw_onion::scope_onion_stream(stream, &task_visit),
+                                            &hub.node,
+                                            &hub.verifier,
+                                            &transport,
+                                        )
+                                        .await
+                                        .map_err(|_| unavailable())
+                                },
+                            )?;
                             if !worker_current() {
                                 return Err(MobileError::Disconnected);
                             }
+                            hub_link.require_live().map_err(|_| unavailable())?;
                             let reservation = owner_link
                                 .reserve(task_session)
                                 .await
