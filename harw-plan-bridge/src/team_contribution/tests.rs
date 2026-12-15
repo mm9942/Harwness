@@ -493,6 +493,39 @@ fn cancellation_and_reservation_are_serialized_and_zero_is_only_for_cancellation
 }
 
 #[test]
+fn team_publish_rechecks_the_owner_deadline_at_commit_and_before_reply() -> TestResult {
+    let (mut authority, grant, _) = fixture()?;
+    let directory = tempfile::tempdir()?;
+    let store = TeamContributionStore::open(directory.path())?;
+    store.replace_grant(&authority, None, &grant)?;
+    for fresh in 0..=3 {
+        authority.expire_after(fresh, grant.expires_at);
+        let mut published = false;
+        let result =
+            store.with_approved_artifact_checked(&authority, &grant, |artifact, current| {
+                assert_eq!(artifact.digest, grant.artifact.digest);
+                if !current() {
+                    return Err(TeamError::Denied);
+                }
+                published = true;
+                Ok(())
+            });
+        assert_eq!(published, fresh >= 2);
+        if fresh < 3 {
+            assert!(matches!(result, Err(TeamError::Denied)));
+        } else {
+            result?;
+        }
+    }
+    authority.expire_after(1, grant.expires_at);
+    assert!(matches!(
+        store.with_approved_artifact(&authority, &grant, |_| Ok(())),
+        Err(TeamError::Denied)
+    ));
+    Ok(())
+}
+
+#[test]
 fn team_grant_deadline_fences_the_commit_but_allows_late_revocation() -> TestResult {
     let (mut authority, mut grant, request) = fixture()?;
     let directory = tempfile::tempdir()?;

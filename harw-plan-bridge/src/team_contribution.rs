@@ -251,23 +251,40 @@ impl TeamContributionStore {
         })
     }
 
-    /// Publish only the evidence named by an already committed owner grant.
-    /// Holds the same lock as grant replacement until publication finishes.
+    /// Read the exact approved descriptor while holding the grant lock.
+    /// For an external commit, use [`Self::with_approved_artifact_checked`]
+    /// to recheck the same deadline at the point of publication.
     pub fn with_approved_artifact<T>(
         &self,
         authority: &impl TeamAuthority,
         grant: &PeerReadGrant,
         publish: impl FnOnce(&ApprovedArtifact) -> TeamResult<T>,
     ) -> TeamResult<T> {
+        self.with_approved_artifact_checked(authority, grant, |artifact, _| publish(artifact))
+    }
+
+    /// The grant lock excludes concurrent replacement. Time can still pass
+    /// while preparing the artifact, so check the supplied predicate again
+    /// immediately before publishing it. A late reply is withheld too.
+    pub fn with_approved_artifact_checked<T>(
+        &self,
+        authority: &impl TeamAuthority,
+        grant: &PeerReadGrant,
+        publish: impl FnOnce(&ApprovedArtifact, &dyn Fn() -> bool) -> TeamResult<T>,
+    ) -> TeamResult<T> {
         check_grant(grant)?;
         let selector = ledger_selector(&grant.issuer.instance.key.scope, &grant.team_id)?;
         authority.with_current_owner(grant, |clock| {
             let _lock = self.store.lock(&selector)?;
             let ledger = self.read_ledger(&selector)?.ok_or(TeamError::Denied)?;
-            if !ledger.grants.contains(grant) || grant.revoked || grant.expires_at <= clock.now() {
+            if !ledger.grants.contains(grant) || grant.revoked {
                 return Err(TeamError::Denied);
             }
-            publish(&grant.artifact)
+            let current = || clock.now() < grant.expires_at;
+            check_deadline(clock, grant.expires_at)?;
+            let result = publish(&grant.artifact, &current)?;
+            check_deadline(clock, grant.expires_at)?;
+            Ok(result)
         })
     }
 

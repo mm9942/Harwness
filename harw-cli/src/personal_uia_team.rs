@@ -12,7 +12,7 @@ use std::{
 use clap::{Args, Subcommand};
 use harw_fsutil::{
     AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory,
-    ensure_private_regular, open_beneath, open_nofollow, write_atomic_at_with_outcome,
+    atomic::write_atomic_at_checked, ensure_private_regular, open_beneath, open_nofollow,
 };
 use harw_plan::{FilePlanStore, Plan, PlanId, PlanNodeKind, PlanNodeStatus, RevisionId, TaskId};
 use harw_plan_bridge::team_contribution::{
@@ -431,9 +431,9 @@ fn run(
             .replace_grant(authority, expected, &grant)
             .map(|()| json!({"revision": grant.revision, "revoked": grant.revoked})),
         TeamOperation::Publish(grant, from) => {
-            store.with_approved_artifact(authority, &grant, |artifact| {
+            store.with_approved_artifact_checked(authority, &grant, |artifact, current| {
                 reader
-                    .publish(artifact, &from)
+                    .publish(artifact, &from, current)
                     .and_then(|read| serde_json::to_value(read).map_err(TeamError::from))
             })
         }
@@ -461,17 +461,35 @@ impl<'a> EvidenceDirectory<'a> {
         Ok(Self(directory))
     }
 
-    fn publish(&self, evidence: &ApprovedArtifact, from: &Path) -> TeamResult<ArtifactRead> {
+    fn publish(
+        &self,
+        evidence: &ApprovedArtifact,
+        from: &Path,
+        current: impl Fn() -> bool,
+    ) -> TeamResult<ArtifactRead> {
         let input = open_nofollow(from, OpenMode::read_only()).map_err(|_| TeamError::Evidence)?;
         let (bytes, read) = checked_bytes(input, evidence)?;
+        if !current() {
+            return Err(TeamError::Denied);
+        }
         let name = evidence.digest.to_string();
-        let outcome = write_atomic_at_with_outcome(
+        let outcome = write_atomic_at_checked(
             self.0.as_fd(),
             OsStr::new(&name),
             &bytes,
             AtomicWriteOptions::private(),
+            || {
+                if current() {
+                    Ok(())
+                } else {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                }
+            },
         )
-        .map_err(|_| TeamError::Evidence)?;
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::PermissionDenied => TeamError::Denied,
+            _ => TeamError::Evidence,
+        })?;
         if matches!(outcome, AtomicWriteOutcome::DurabilityUncertain(_)) {
             return Err(TeamError::Evidence);
         }
@@ -612,7 +630,14 @@ mod tests {
             max_bytes: NonZeroU32::new(32).ok_or("test limit")?,
         };
         assert!(directory.verify(&evidence).is_err());
-        let published = directory.publish(&evidence, &source)?;
+        // The source is valid when read. Expire during the temporary write.
+        let checked = std::cell::Cell::new(false);
+        assert!(matches!(
+            directory.publish(&evidence, &source, || !checked.replace(true)),
+            Err(TeamError::Denied)
+        ));
+        assert_eq!(fs::read_dir(&evidence_root)?.count(), 0);
+        let published = directory.publish(&evidence, &source, || true)?;
         assert_eq!(published.digest, evidence.digest);
         assert_eq!(published.bytes, u32::try_from(bytes.len())?);
         let seen = directory.verify(&evidence)?;
@@ -620,7 +645,7 @@ mod tests {
         assert_eq!(seen.bytes, published.bytes);
 
         fs::write(&source, b"different bytes")?;
-        assert!(directory.publish(&evidence, &source).is_err());
+        assert!(directory.publish(&evidence, &source, || true).is_err());
         let published_path = evidence_root.join(evidence.digest.to_string());
         assert_eq!(fs::read(&published_path)?.as_slice(), bytes.as_slice());
         fs::remove_file(&published_path)?;

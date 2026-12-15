@@ -184,7 +184,31 @@ pub fn write_atomic_at_with_outcome(
     bytes: &[u8],
     opts: AtomicWriteOptions,
 ) -> io::Result<AtomicWriteOutcome> {
-    write_atomic_file_at_with_outcome(dir, name, opts, |file| file.write_all(bytes))
+    write_atomic_at_checked(dir, name, bytes, opts, || Ok(()))
+}
+
+/// Recheck a deadline or other already-held authority after the temporary
+/// file is synced and before publishing it. The check must be quick and
+/// must not change the directory. All writes use the same parent descriptor.
+///
+/// # Errors
+/// A failed check leaves the previous target unchanged. Other errors and
+/// sync warnings follow [`write_atomic_at_with_outcome`].
+pub fn write_atomic_at_checked(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    bytes: &[u8],
+    opts: AtomicWriteOptions,
+    commit_ok: impl FnOnce() -> io::Result<()>,
+) -> io::Result<AtomicWriteOutcome> {
+    write_atomic_at_with_sync(
+        dir,
+        name,
+        opts,
+        sync_parent,
+        |file| file.write_all(bytes),
+        commit_ok,
+    )
 }
 
 /// Streams a validated file into an exclusive temporary entry in the open
@@ -195,11 +219,7 @@ pub fn write_atomic_file_at_with_outcome(
     opts: AtomicWriteOptions,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<AtomicWriteOutcome> {
-    let mut parts = Path::new(name).components();
-    if parts.next() != Some(Component::Normal(name)) || parts.next().is_some() {
-        return Err(invalid_input("write_atomic_at: expected one file name"));
-    }
-    write_atomic_at_with_sync(dir, name, opts, sync_parent, write)
+    write_atomic_at_with_sync(dir, name, opts, sync_parent, write, || Ok(()))
 }
 
 fn write_atomic_with_sync(
@@ -218,7 +238,14 @@ fn write_atomic_with_sync(
     };
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let dir = retry_on_intr(|| rustix::fs::openat(CWD, parent, dir_flags, Mode::empty()))?;
-    write_atomic_at_with_sync(dir.as_fd(), name, opts, sync, |file| file.write_all(bytes))
+    write_atomic_at_with_sync(
+        dir.as_fd(),
+        name,
+        opts,
+        sync,
+        |file| file.write_all(bytes),
+        || Ok(()),
+    )
 }
 
 fn write_atomic_at_with_sync(
@@ -227,7 +254,12 @@ fn write_atomic_at_with_sync(
     opts: AtomicWriteOptions,
     sync: impl FnOnce(BorrowedFd<'_>) -> io::Result<()>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
+    commit_ok: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<AtomicWriteOutcome> {
+    let mut parts = Path::new(name).components();
+    if parts.next() != Some(Component::Normal(name)) || parts.next().is_some() {
+        return Err(invalid_input("write_atomic_at: expected one file name"));
+    }
     ensure_not_shared_writable(dir)?;
 
     let (temp_name, file) = create_temp(dir, name)?;
@@ -252,6 +284,10 @@ fn write_atomic_at_with_sync(
             ));
         }
         Err(errno) => return Err(errno.into()),
+    }
+    if let Err(error) = commit_ok() {
+        remove_temp(dir, &temp_name);
+        return Err(error);
     }
     if let Err(errno) = retry_on_intr(|| rustix::fs::renameat(dir, &temp_name, dir, name)) {
         remove_temp(dir, &temp_name);
@@ -390,6 +426,32 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&path)?, b"new");
         assert_eq!(dir_names(tmp.path())?, vec![OsString::from("config.toml")]);
+        Ok(())
+    }
+
+    #[test]
+    fn refused_publication_keeps_prior_bytes_and_removes_the_synced_temporary_file() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("artifact");
+        std::fs::write(&path, b"prior")?;
+        let directory = crate::open_dir_nofollow(tmp.path())?;
+        let mut checked = false;
+        let result = write_atomic_at_checked(
+            directory.as_fd(),
+            OsStr::new("artifact"),
+            b"new",
+            AtomicWriteOptions::private(),
+            || {
+                assert_eq!(std::fs::read(&path)?, b"prior");
+                assert_eq!(std::fs::read_dir(tmp.path())?.count(), 2);
+                checked = true;
+                Err(io::ErrorKind::PermissionDenied.into())
+            },
+        );
+        assert!(checked);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+        assert_eq!(std::fs::read(path)?, b"prior");
+        assert_eq!(dir_names(tmp.path())?, vec![OsString::from("artifact")]);
         Ok(())
     }
 
