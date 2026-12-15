@@ -21,6 +21,21 @@ The [#178 description](https://github.com/mm9942/Harwness/pull/178) still lists 
 
 The same PR reports a separate pair of live static-pin tests at `a5dac080`. After a rendezvous and reporting timeout the next run preserved an existing Chat through Status Hub outage and restart at the pinned locator and separately returned authorized Idle. Managed floor advancement and physical Android acceptance remain open.
 
+### Personal gateway runs on 15 December
+
+The [Linux CLI checkpoint](04-source-closeout.md#repeated-on-15-december) at `1ff2e21a` ran individual ignored tests over Tor with fresh synthetic identities, temporary stores and controlled HTTP providers. Use the same CLI for the detached cases via `HARW_DETACHED_TEST_BIN`. These elapsed times include Tor bootstrap and service publication.
+
+| Ignored test | Seconds | Result at this checkpoint |
+| --- | ---: | --- |
+| `live_onion_follow_profile_rebinds_history_and_refuses_changed_destination` | 54.478 | Passed. The selected profile route changed, and a return to the original setting could not revive the interrupted turn. |
+| `live_onion_personal_submit_only_discloses_the_exact_approved_recall` | 123.979 | Passed. Two independent phones saw the authorized history. The fixture changed grants and the fact, restarted the gateway and checked receipt and recall scope. |
+| `real_goal_worker_continues_through_parallel_personal_onion_chat` | 90.913 | Passed. An actual detached Goal worker overlapped a normal personal reply. The later explicit result-discussion extension requires a fresh run. |
+| `real_detached_cycle_retains_its_lease_through_signed_client_cutover` | 95.586 | Passed. A signed Client successor retained the worker, token and first lease epoch. The independent Internal plane remains a separate test. |
+| `real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_restart` | 61.256 | Failed in the result discussion. The fixture looked for the question in the final data block. `a5075945` checks the question and reviewed projection separately. |
+| `live_managed_owner_status_checks_signed_floors_without_reconnecting_chat` | 208.835 and 157.527 | Failed first on a pending successor proof and then during Owner authentication. Six renewed reports did not establish a successful status read. |
+
+In `1605473f` and `2829e87c`, each independent circuit begins authentication when its own dial finishes. The device checks the Hub binding again before reserving a session on the Owner link. `85081e43` allows the fixture to resume a pending verified proof within the original time limit. A new successful run must also demonstrate refusal of an obsolete client and a withdrawn observer. Never count a dial error as proof of refusal.
+
 ## Transport and channel acceptance
 
 | ID | Disposition and implemented evidence | What remains for closeout |

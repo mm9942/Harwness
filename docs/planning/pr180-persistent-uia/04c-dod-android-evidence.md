@@ -120,6 +120,15 @@ On 2026-12-15 the mobile core was built from clean Linux checkout `1d854b5534181
 | [Directory](../../../mobile/rust/src/tests/personal_uia_discovery.rs) over Tor | `--ignored --exact tests::personal_uia_discovery::live_onion_mobile_discovers_selects_and_reopens_a_personal_uia_without_import` passed in 78.885 s. Two assistants shared their name. The chosen row required fresh review, reconnected visits rejected stale choices and withdrawal removed only that instance. Zero model turns. | Test authority and presentation over real Onion transport. Production catalog mounting, phone UI and device storage need separate checks. |
 | Pending requests over Tor | `--ignored --exact tests::live_onion_waiting_chat_replays_request_without_reconnecting_other_chat` passed in 135.901 s. The separate chat stayed attached through request replay. | The [physical walkthrough](android-walkthrough.md) still covers activity recreation, controls, navigation and installation. |
 
+### Mobile candidate on 2829e87c
+
+The Linux host tests for `mobile/rust` at commit `2829e87cd6f78aeee10e226a67e6c32bb22f88a5` (tree `b3d0db5182ab74aa6450ed5f87d291e1f03a3bd8`) used the locked mobile graph with `local-host,live-onion-approvals`. All 385 ordinary tests passed in 22.563 s. The two ignored tests ran separately over real Tor with isolated test identities.
+
+- `live_onion_mobile_discovers_selects_and_reopens_a_personal_uia_without_import` passed in 30.903 s. Selection, withdrawal and reopening used the enrolled connection without importing a UIA file.
+- `live_onion_waiting_chat_replays_request_without_reconnecting_other_chat` passed in 52.408 s. Replaying a pending request preserved the concurrent chat.
+
+The [handset procedure](../../../mobile/PHONE-TEST.md#beta-76-handover-checks) covers the Android UI, actual installed upgrade, direct xAI requests and optional Hub setup. Both network fixtures ran on Linux. An independent status read and a physical handset run each need their own evidence.
+
 ## Beta 74 and inherited Android device acceptance
 
 The [handset procedure](android-walkthrough.md) pins the published source and the two upgrade paths. The earlier **native** ARM64 build with local UIA, VPN, Fleet Hub publisher and the local model engine completed on `e0402ca5b08a43978dbc8658e1d0ba111c2d0c45` (tree `106f509adede1b4c1e5eec748da57414aea57d6e`). This stage generated the UniFFI bindings. Later changes `de4c86d7` and `757c894e` address an empty terminal stream and local failure visibility across restarts. The rebuild and preflight for these changes are recorded above. The device run remains open.

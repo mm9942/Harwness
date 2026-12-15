@@ -111,6 +111,20 @@ python3 -IB scripts/verify-work-driver-pty.py --binary "${CARGO_TARGET_DIR:-targ
 
 These cases leave the separate Onion conversation, stop/cancel races, publication policy and physical clients to their own acceptance tests.
 
+### Repeated on 15 December
+
+At commit `1ff2e21a2016e03ca494c42e503c4701447d70e2` (tree `5da98d33a9a518ff598e46746f8f88a8827fbd1a`), the locked Linux CLI and library tests used `linux-product,onion-agent-tools,onion-child-info-broker`. The library run passed 1,349 tests with 12 ignored in 122.608 s. A separate process run passed the submitter-exit, detached Goal and killed-cycle recovery tests in 4.942 s. The last case checked that a killed attempt was not silently run again.
+
+The checked-in PTY runner used `--stream-foreground`, with driver SHA-256 `db91b2d798746f63bc3ee03ebff20be655eb7d9a0e5b9619da69233195676cc8` and CLI SHA-256 `0f58b5b8839ec7eb42973f776d5dd1790fa0fcfb664273b363ae6c7904700dff`.
+
+| Fixture | Seconds | Observed |
+| --- | ---: | --- |
+| Decline | 28.770 | Reopening suppressed the declined revision. Editing the Goal offered a distinct proposal. |
+| Goal | 58.457 | Streaming chat finished during the same live lease across both terminal sizes. The worker survived exit, reopened and remained visible across a second TUI. |
+| Plan | 57.550 | Keeping the planning state launched no job. Explicit acceptance started one worker. Chat, resize and reopening retained its lease through candidate review. |
+
+The [personal Goal and signed cutover runs](04b-gateway-evidence.md#personal-gateway-runs-on-15-december) add live network evidence. The blocked-job stop, late approval and legacy restart changes after this checkpoint need their own results.
+
 ## #178 — Dual-plane Onion, Status Hub, migration and encrypted channels
 
 Use [channel admission](../onion-dual-plane/02-channels.md), [internal work](../onion-dual-plane/03-agent-internal.md), [embedded profiles](../onion-dual-plane/04-embedded-profiles.md), [rotation and VM fixtures](../onion-dual-plane/09-rotation-integration.md), and [E2EE gates](../onion-dual-plane/14-e2ee-delivery-gates.md). The [gateway evidence matrix](04b-gateway-evidence.md) tracks each transport, live and encryption gate.

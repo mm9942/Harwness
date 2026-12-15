@@ -10,6 +10,8 @@ The goal is one or more independently persistent, user-defined personal UIAs vis
 
 [Beta 75](04c-dod-android-evidence.md#signed-beta-75-and-ota-delivery) shipped from `3c0ab06f` on 2026-12-13. Its release evidence includes 620 Android JVM tests, 365 Linux mobile-core tests, a separate live Tor approval replay and a complete public download. [Device and server UIA discovery](04c-dod-android-evidence.md#uia-directory-after-beta-75) passed both [mobile-core Tor fixtures](04c-dod-android-evidence.md#mobile-directory-tests-on-1d854b55) on a later source revision. [Physical upgrade and handset checks](android-walkthrough.md) remain open.
 
+The [15 December CLI run](04-source-closeout.md#repeated-on-15-december) exercised three PTYs. [Live Tor runs](04b-gateway-evidence.md#personal-gateway-runs-on-15-december) covered profile changes, recall, Goal overlap and signed Client cutover. The [mobile candidate](04c-dod-android-evidence.md#mobile-candidate-on-2829e87c) passed both Tor fixtures and [SonarCloud](https://github.com/mm9942/Harwness/runs/153011051563). Managed status, physical installs and privileged VM tests remain separate gates.
+
 ## Source pins rechecked on 2026-12-13
 | Ref | exact inspected head | role |
 | --- | --- | --- |
