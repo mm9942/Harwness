@@ -36,6 +36,8 @@ const MAX_ASSIGNMENT_BYTES: u64 = 8 * 1024 * 1024;
 // Each Compose picker can instantiate a fresh store. Serialize shared
 // read-modify-write transactions across those instances.
 static ASSIGNMENT_LOCK: Mutex<()> = Mutex::new(());
+// Separate settings and picker handles mutate the same definitions.
+static DEFINITION_LOCK: Mutex<()> = Mutex::new(());
 
 /// Standardtext der Persoenlichkeit (wie im alten Kit).
 const DEFAULT_PERSONALITY: &str = "Sei klar, respektvoll und transparent. Erkläre Unsicherheit und Risiken offen; behaupte keine ausgeführte Aktion ohne überprüfbare Evidenz. Frage nur nach, wenn die Antwort die Entscheidung wesentlich verändert.";
@@ -70,7 +72,6 @@ pub struct UiaSetup {
 #[derive(uniffi::Object)]
 pub struct UiaStore {
     home: AppHome,
-    lock: Mutex<()>,
 }
 
 #[uniffi::export]
@@ -79,17 +80,14 @@ impl UiaStore {
     #[uniffi::constructor]
     pub fn new(files_dir: String) -> Result<Arc<Self>, MobileError> {
         let home = AppHome::open(std::path::Path::new(&files_dir))?;
-        Ok(Arc::new(Self {
-            home,
-            lock: Mutex::new(()),
-        }))
+        Ok(Arc::new(Self { home }))
     }
 
     /// Alle UIAs des Profils, die aktive zuerst, sonst nach Name.
     pub fn list_uias(&self) -> Result<Vec<UiaProfile>, MobileError> {
         let active = self.home.info()?.active_uia;
         let mut profiles: Vec<UiaProfile> = self
-            .scan()
+            .scan_catalog(false)?
             .into_iter()
             .map(|(_, id, name)| UiaProfile {
                 active: active.as_deref() == Some(id.as_str()),
@@ -114,11 +112,10 @@ impl UiaStore {
     /// Legt eine UIA an und aktiviert sie.
     pub fn create_uia(&self, setup: UiaSetup) -> Result<UiaProfile, MobileError> {
         let clean = clean_setup(&setup)?;
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let existing = self.scan();
-        if existing.len() >= MAX_PROFILES {
-            return Err(rejected("Es gibt bereits zu viele Agenten-Profile."));
-        }
+        let _guard = DEFINITION_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = self.scan_catalog(true)?;
         // A later assistant with the same name must not inherit the deleted
         // assistant's chats, project defaults or unsent picker selections.
         // Existing human-readable IDs on disk remain valid.
@@ -202,7 +199,9 @@ impl UiaStore {
 
     /// Macht eine vorhandene UIA zur aktiven.
     pub fn activate_uia(&self, id: String) -> Result<(), MobileError> {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = DEFINITION_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !self.scan().iter().any(|(_, existing, _)| *existing == id) {
             return Err(rejected("Dieses Agenten-Profil gibt es nicht."));
         }
@@ -212,7 +211,9 @@ impl UiaStore {
     /// Loescht eine selbst angelegte UIA. Die eingebaute Telefon-UIA bleibt.
     /// War die geloeschte aktiv, wird die eingebaute aktiv.
     pub fn delete_uia(&self, id: String) -> Result<(), MobileError> {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = DEFINITION_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if id == PHONE_UIA_ID {
             return Err(rejected("Die eingebaute UIA kann nicht gelöscht werden."));
         }
@@ -258,15 +259,26 @@ impl UiaStore {
 
     /// `(Ordner, Id, Name)` aller UIA-Definitionen des Profils.
     fn scan(&self) -> Vec<(PathBuf, String, String)> {
-        let Ok(entries) = std::fs::read_dir(self.agents_dir()) else {
-            return Vec::new();
-        };
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .take(MAX_PROFILES * 2)
-            .collect();
+        self.scan_catalog(false).unwrap_or_default()
+    }
+
+    fn scan_catalog(&self, creating: bool) -> Result<Vec<(PathBuf, String, String)>, MobileError> {
+        let unreadable = |_| rejected("Agenten-Profile konnten nicht gelesen werden.");
+        let full = || rejected("Es gibt bereits zu viele Agenten-Profile.");
+        let mut dirs = Vec::new();
+        for entry in std::fs::read_dir(self.agents_dir()).map_err(unreadable)? {
+            let path = entry.map_err(unreadable)?.path();
+            if path.is_dir() {
+                // A partial scan cannot establish that an ID is unique.
+                if dirs.len() >= MAX_PROFILES * 2 {
+                    return Err(full());
+                }
+                dirs.push(path);
+            }
+        }
+        if creating && dirs.len() >= MAX_PROFILES * 2 {
+            return Err(full());
+        }
         dirs.sort();
         let mut found = Vec::new();
         for dir in dirs {
@@ -296,8 +308,8 @@ impl UiaStore {
                 .and_then(|name| clean_name(name).ok())
                 .unwrap_or_default();
             found.push((dir.clone(), id.to_owned(), name));
-            if found.len() >= MAX_PROFILES {
-                break;
+            if creating && found.len() >= MAX_PROFILES {
+                return Err(full());
             }
         }
         // An imported backup can contain more than one directory with the
@@ -307,7 +319,8 @@ impl UiaStore {
             *counts.entry(id.clone()).or_insert(0_u32) += 1;
         }
         found.retain(|(_, id, _)| !id.trim().is_empty() && counts.get(id) == Some(&1));
-        found
+        found.truncate(MAX_PROFILES);
+        Ok(found)
     }
 }
 
@@ -491,6 +504,56 @@ fn full_uia_map_rejects_new_bindings_without_evicting_any_chat()
 
 #[cfg(all(test, feature = "local-host"))]
 #[test]
+fn duplicate_beyond_picker_limit_cannot_rebind_an_existing_chat()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let dir = tempfile::tempdir()?;
+    let files = dir.path().to_string_lossy().into_owned();
+    let first = UiaStore::new(files.clone())?;
+    let second = UiaStore::new(files)?;
+    let choice = first.create_uia(UiaSetup {
+        name: "Quinn".into(),
+        identity: String::new(),
+        personality: String::new(),
+        user_name: String::new(),
+        user_context: String::new(),
+    })?;
+    first.set_session_uia("bound".into(), Some(choice.id.clone()))?;
+    let expected = effective_session_persona(&second.home, Some("bound"))?;
+    assert!(expected.is_some());
+    for i in first.scan().len()..MAX_PROFILES {
+        let agent = first.agents_dir().join(format!("uia-z-{i}"));
+        std::fs::create_dir(&agent)?;
+        std::fs::write(
+            agent.join("definition.toml"),
+            render_definition(&format!("harwness.agent.uia-z-{i}@1"), "Extra")?,
+        )?;
+    }
+    assert_eq!(second.list_uias()?.len(), MAX_PROFILES);
+    let alias = first.agents_dir().join("zz-copy");
+    std::fs::create_dir(&alias)?;
+    std::fs::write(
+        alias.join("definition.toml"),
+        render_definition(&choice.id, "Copy")?,
+    )?;
+    std::fs::write(alias.join("system.md"), "Other identity")?;
+    assert!(!second.list_uias()?.iter().any(|row| row.id == choice.id));
+    assert!(second.uia_for_session("bound".into()).is_err());
+    assert!(effective_session_persona(&second.home, Some("bound")).is_err());
+    std::fs::remove_dir_all(alias)?;
+    assert_eq!(
+        effective_session_persona(&second.home, Some("bound"))?,
+        expected
+    );
+    for i in 0..=MAX_PROFILES {
+        std::fs::create_dir(first.agents_dir().join(format!("aux-{i}")))?;
+    }
+    assert!(second.list_uias().is_err());
+    assert!(effective_session_persona(&second.home, Some("bound")).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, feature = "local-host"))]
+#[test]
 fn missing_explicit_uia_blocks_only_that_chat_and_can_be_restored_or_reselected()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let dir = tempfile::tempdir()?;
@@ -571,8 +634,13 @@ pub(crate) fn effective_session_persona(
         Some(id) => read_assign_checked(home)?.sessions.get(id).cloned(),
         None => None,
     };
-    let store = UiaStore { home: home.clone(), lock: Mutex::new(()) };
-    let found = store.scan();
+    let store = UiaStore { home: home.clone() };
+    // Keep host startup available for local repair. A real turn must never
+    // proceed on the basis of an incomplete directory.
+    let found = match session_id {
+        None => store.scan(),
+        Some(_) => store.scan_catalog(false)?,
+    };
     let read = |id: &str| -> Option<String> {
         let (directory, _, _) = found.iter().find(|(_, existing, _)| existing == id)?;
         let path = directory.join("system.md");

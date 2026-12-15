@@ -1245,11 +1245,22 @@ pub(crate) struct ChatRoute {
 
 #[cfg(feature = "local-host")]
 fn provider_sized_replies(id: &str, api: &str, base_url: &str) -> bool {
-    let endpoint = base_url.trim_end_matches('/');
-    matches!(api, API_OPENAI_CHAT | API_OPENAI_RESPONSES)
-        && (id.eq_ignore_ascii_case("xai")
-            || endpoint.eq_ignore_ascii_case("https://api.x.ai/v1")
-            || endpoint.eq_ignore_ascii_case("https://api.x.ai:443/v1"))
+    if !matches!(api, API_OPENAI_CHAT | API_OPENAI_RESPONSES) {
+        return false;
+    }
+    // Use the same URL normalization as the HTTP adapter. A user-named
+    // route can reach the official endpoint through a dot segment or :0443.
+    id.eq_ignore_ascii_case("xai")
+        || reqwest::Url::parse(base_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && matches!(url.host_str(), Some("api.x.ai" | "api.x.ai."))
+                && url.port_or_known_default() == Some(443)
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.path().trim_end_matches('/').eq_ignore_ascii_case("/v1")
+        })
 }
 
 /// Build against an in-memory route selection, never by rewriting config.toml.
@@ -1330,11 +1341,24 @@ fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
             api,
             "https://api.x.ai:443/v1/"
         ));
-        assert!(!provider_sized_replies(
-            "personal",
-            api,
-            "https://api.x.ai:8443/v1"
-        ));
+        for url in [
+            "https://api.x.ai/./v1",
+            "https://api.x.ai:0443/v1",
+            "https://api.x.ai./v1",
+        ] {
+            assert!(check_base_url(url, ProviderKind::OpenAiCompatible).is_ok());
+            assert!(harw_provider_http::validate_endpoint(url).is_ok());
+            assert!(provider_sized_replies("personal", api, url));
+        }
+        for url in [
+            "https://api.x.ai:8443/v1",
+            "https://api.x.ai/v2",
+            "https://api.x.ai/v1?query",
+            "https://user@api.x.ai/v1",
+            "http://api.x.ai/v1",
+        ] {
+            assert!(!provider_sized_replies("personal", api, url));
+        }
         assert!(!provider_sized_replies(
             "personal",
             api,

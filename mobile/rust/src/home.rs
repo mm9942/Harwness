@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use crate::types::{AppHomeInfo, MobileError};
 
@@ -16,6 +17,9 @@ const PHONE_UIA_SYSTEM: &str = include_str!("../assets/agents/phone-uia/system.m
 
 const CONFIG_HEADER: &str = "# Harw phone profile (managed by the Harw app).\n";
 const CONFIG_FILE: &str = "config.toml";
+// Provider and UIA handles share both the table and its atomic replacement.
+// Serialize the full read/modify/write, including first-open scaffolding.
+static CONFIG_WRITES: Mutex<()> = Mutex::new(());
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const KEY_UIA: &str = "active_uia_definition";
 const KEY_PROVIDER: &str = "default_provider";
@@ -66,6 +70,7 @@ impl AppHome {
             home,
             profile_dir,
         };
+        let _guard = CONFIG_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         app.scaffold()?;
         crate::uia::upgrade_personas(app.profile_dir());
         Ok(app)
@@ -220,6 +225,7 @@ impl AppHome {
                 return Err(internal(format!("invalid active route {what}")));
             }
         }
+        let _guard = CONFIG_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let mut table = self.read_config()?;
         table.insert(KEY_PROVIDER.into(), toml::Value::String(provider.into()));
         table.insert(KEY_MODEL.into(), toml::Value::String(model.into()));
@@ -231,6 +237,7 @@ impl AppHome {
         if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(internal("invalid UIA definition id"));
         }
+        let _guard = CONFIG_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let mut table = self.read_config()?;
         table.insert(KEY_UIA.into(), toml::Value::String(id.into()));
         self.write_config(&table)
@@ -293,6 +300,7 @@ impl AppHome {
     }
 
     pub(crate) fn clear_active_route_if(&self, provider: &str) -> Result<(), MobileError> {
+        let _guard = CONFIG_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let mut table = self.read_config()?;
         if table.get(KEY_PROVIDER).and_then(toml::Value::as_str) == Some(provider) {
             table.remove(KEY_PROVIDER);
@@ -443,6 +451,34 @@ mod tests {
         assert_eq!(
             table.get(KEY_UIA).and_then(toml::Value::as_str),
             Some(PHONE_UIA_ID)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn independent_handles_keep_both_route_and_uia_updates() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let a = AppHome::open(dir.path())?;
+        let b = AppHome::open(dir.path())?;
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> TestResult {
+            let update = scope.spawn(|| {
+                start.wait();
+                a.set_active_route("xai", "grok-4.6")
+            });
+            start.wait();
+            b.set_active_uia("harwness.agent.uia-test@1")?;
+            update
+                .join()
+                .map_err(|_| std::io::Error::other("route update panicked"))??;
+            Ok(())
+        })?;
+        let info = AppHome::open(dir.path())?.info()?;
+        assert_eq!(info.active_provider.as_deref(), Some("xai"));
+        assert_eq!(info.active_model.as_deref(), Some("grok-4.6"));
+        assert_eq!(
+            info.active_uia.as_deref(),
+            Some("harwness.agent.uia-test@1")
         );
         Ok(())
     }
