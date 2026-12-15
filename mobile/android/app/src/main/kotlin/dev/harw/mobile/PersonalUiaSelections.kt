@@ -6,6 +6,19 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaSelection
 
 internal const val MaxPersonalUiaSelections = 16
 
+/** A reopened chat starts on the saved slot. Only its own verified replacement may take over. */
+internal class PersonalUiaReopenSlot(private val original: Any) {
+    private var accepted: Any? = null
+
+    fun matches(slot: Any): Boolean = slot === (accepted ?: original)
+
+    fun bind(previous: Any?, next: Any): Boolean {
+        if (previous !== original || accepted != null) return false
+        accepted = next
+        return true
+    }
+}
+
 internal class PersonalUiaEntry(
     val scope: PersonalUiaReceiptScope,
     val reference: MobilePersonalUiaSelection,

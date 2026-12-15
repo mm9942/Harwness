@@ -44,6 +44,30 @@ class StatusHubQrTest {
     }
 
     @Test
+    fun readsTheDenseCodeInAnyOrientationAndRejectsAnAmbiguousFrame() {
+        val text = StatusHubQr(owner, hash, chat, hub, key.hex(), address).encode()
+        val size = 960
+        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
+        val width = size + 320
+        repeat(4) {
+            val luma = ByteArray(width * size) { index ->
+                val x = index % width - 160
+                if (x in 0 until size && matrix[x, index / width]) 0 else (-1).toByte()
+            }
+            assertEquals(StatusHubQr.decode(text), readStatusHubFrame(luma, width, size, width))
+            matrix.rotate90()
+        }
+
+        val other = QRCodeWriter().encode("HARW:PROFILE:2:DIFFERENT", BarcodeFormat.QR_CODE, size, size)
+        val both = ByteArray(2 * size * size) { index ->
+            val x = index % (size * 2)
+            val code = if (x < size) matrix else other
+            if (code[x % size, index / (size * 2)]) 0 else (-1).toByte()
+        }
+        assertNull(readStatusHubFrame(both, size * 2, size, size * 2))
+    }
+
+    @Test
     fun rejectsOtherPurposesNonCanonicalGroupsAndTrailingBytes() {
         val text = StatusHubQr("owner", hash, chat, "hub1", key.hex(), address).encode()
         val payload = text.removePrefix(prefix)

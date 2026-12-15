@@ -37,10 +37,11 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.ReaderException
 import com.google.zxing.common.HybridBinarizer
-import com.google.zxing.qrcode.QRCodeReader
+import com.google.zxing.multi.qrcode.QRCodeMultiReader
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -154,5 +155,11 @@ internal fun readStatusHubFrame(data: ByteArray, width: Int, height: Int, stride
     require(width in 1..4096 && height in 1..4096 && stride in width..8192)
     require(data.size >= (height - 1) * stride + width)
     val pixels = PlanarYUVLuminanceSource(data, stride, height, 0, 0, width, height, false)
-    return StatusHubQr.decode(QRCodeReader().decode(BinaryBitmap(HybridBinarizer(pixels))).text)
+    // A dense public key can contain an extra finder-like pattern. Verify all
+    // candidate triples instead of stopping at the first one. Never choose
+    // between different codes in the camera view.
+    val frame = BinaryBitmap(HybridBinarizer(pixels))
+    val code = QRCodeMultiReader().decodeMultiple(frame, mapOf(DecodeHintType.TRY_HARDER to true))
+        .singleOrNull() ?: return null
+    return StatusHubQr.decode(code.text)
 }

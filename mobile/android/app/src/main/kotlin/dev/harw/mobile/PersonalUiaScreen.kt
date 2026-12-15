@@ -71,6 +71,7 @@ internal class PersonalUiaAccess(
     private val current: () -> Boolean,
     val recoveredReceipt: MobilePersonalUiaReceipt? = null,
     val recoveryTicket: Long? = null,
+    val reopenedSlot: PersonalUiaReopenSlot? = null,
 ) {
     fun presentation() = if (current()) visit.presentation() else null
 
