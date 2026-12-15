@@ -44,6 +44,18 @@ pub enum UiaAction {
         #[arg(long, value_name = "WORK_ID")]
         export_activity: Option<String>,
     },
+    /// Zeigt den gespeicherten Status bekannter Aufträge einer persönlichen UIA.
+    /// Im ursprünglichen Arbeitsverzeichnis mit dem Ursprungsgerät ausführen.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Workbench {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        instance: String,
+        /// Eine bis acht verschiedene Auftrags-IDs. Pro ID einmal angeben.
+        #[arg(long, required = true, value_name = "WORK_ID")]
+        work_id: Vec<String>,
+    },
     /// Verwaltet explizite, zeitlich begrenzte Freigaben einzelner Erinnerungen.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     Memory(crate::personal_uia_memory::MemoryArgs),
@@ -139,6 +151,7 @@ impl UiaAction {
             | Self::ProvisionPersonal { .. }
             | Self::Capabilities { .. }
             | Self::Work { .. }
+            | Self::Workbench { .. }
             | Self::Memory(_)
             | Self::Persona(_)
             | Self::CyclePersonal(_)

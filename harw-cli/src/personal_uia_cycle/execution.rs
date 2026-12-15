@@ -602,6 +602,63 @@ impl ModelProvider for ResponseAdmission {
     }
 }
 
+/// Resolve the original one-shot trigger from its immutable launch binding.
+/// The caller holds the current owner, catalog, epoch and activity grant.
+/// Observation cannot use or renew the original execution grant.
+pub(crate) fn workbench_status(
+    home: &Path,
+    cwd: &Path,
+    target: &Target,
+    epoch: NonZeroU64,
+    work: &WorkId,
+) -> Result<super::TriggerJobStatus, HostError> {
+    let profile = harw_home::profile_dir(home, target.profile_name()).map_err(as_host_error)?;
+    let jobs = JobStore::new(&profile);
+    let prepared = Prepared::read(&jobs, work)?;
+    let binding = &prepared.binding;
+    let member = target.member();
+    if !same_coordinator(binding, target.record(), epoch)?
+        || binding.config_revision != target.record().config_revision
+        || binding.profile != target.profile_name()
+        || binding.home_directory != directory_identity(home)?
+        || binding.profile_directory != directory_identity(&profile)?
+        || binding.device != member.device
+        || binding.member_node != member.node
+        || binding.member_pin != member.key_fingerprint
+        || binding.member_revision != member.issued_revision
+    {
+        return Err(HostError::Revoked);
+    }
+    let schedule = &prepared.schedule;
+    let workspace = resolve_workspace(home, &schedule.key.tenant, cwd)?;
+    revalidate_workspace(
+        home,
+        &workspace,
+        &binding.workspace_digest,
+        binding.workspace_directory,
+    )?;
+    let input = super::IntentCycleJobInput::from_job(&jobs.get(work)?)?;
+    if input.personal_execution != Some(schedule.source)
+        || input.workspace_root.as_deref() != Some(workspace.canonical_root())
+        || input.learning_root.is_some()
+    {
+        return Err(HostError::Revoked);
+    }
+    let directory = target.instance_dir();
+    let approvals = super::ApprovalStore::new(&directory);
+    let triggers = TriggerAdmissionStore::new(&directory);
+    let cycles = super::PersonalTriggerCycles::new(&approvals, &triggers, &jobs);
+    let authority = super::OwnerObservation {
+        schedule,
+        workspace: &workspace,
+        principal: &super::local_owner(),
+    };
+    cycles
+        .status(&authority, &schedule.key, work)
+        .map_err(as_host_error)?
+        .ok_or(HostError::NotFound)
+}
+
 fn directory_identity(path: &Path) -> Result<(u64, u64), HostError> {
     let directory = std::fs::File::from(harw_fsutil::open_dir_nofollow(path)?);
     harw_fsutil::ensure_owned_directory(&directory)?;

@@ -1405,6 +1405,14 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 }
             }
             #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Workbench {
+                device,
+                instance,
+                work_id,
+            } => personal_uia_capabilities::activity::workbench::run(
+                &global, &device, &instance, &work_id,
+            ),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Memory(args) => personal_uia_memory::run(&global, args),
             #[cfg(all(target_os = "linux", feature = "onion"))]
             cli::UiaAction::Persona(args) => personal_uia_memory::run_persona(&global, args),

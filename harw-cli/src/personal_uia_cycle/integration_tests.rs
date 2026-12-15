@@ -555,6 +555,120 @@ fn exact_owner_cycle_is_admitted_once_and_reattaches_after_epoch_restart() -> Te
     Ok(())
 }
 
+#[test]
+fn workbench_reads_known_jobs_after_restart_only_under_exact_observation_grant() -> TestResult {
+    use crate::personal_uia_capabilities::activity::{complete_fixture, workbench};
+    use harw_protocol::uia::AssistantCapability::{
+        Discover, ObserveActivity, ReadConversation, SendMessage,
+    };
+
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home,
+        profile,
+        remote,
+        authhub,
+        registry,
+        record,
+        ..
+    } = owner_fixture(root.path())?;
+    let state = remote.join(STORE);
+    let host = RecordStore::new(&remote.join("host"));
+    let epoch = NonZeroU64::new(host.next_epoch()?).ok_or("missing fixture epoch")?;
+    let origin = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
+    let second = registry.owner_provisioning_membership(&DeviceId::try_from_str(OTHER_DEVICE)?)?;
+    let target = authhub.block_on(Target::open(&home, &origin.device, Some(INSTANCE)))?;
+    let now = Timestamp::now();
+    let expiry = now.checked_add(SignedDuration::from_secs(3600))?;
+    let send = target.apply_fixture_grant(expiry, &[Discover, ReadConversation, SendMessage])?;
+    let selector = instance(&record, epoch);
+    let grants = PersonalUiaGrantStore::from_directory(
+        open_private(&state.join("grants"))?,
+        selector.clone(),
+        registry.clone(),
+    )?;
+    let workspace = root.path().join("project");
+    fs::create_dir(&workspace)?;
+    fs::write(workspace.join("README.md"), "# Fixture\n\n## Usage\n")?;
+    harw_home::trust::trust_project(&home, &workspace)?;
+    let source = write_completed_turn(&state, &record, selector, &origin)?;
+    let document = root.path().join("turn.json");
+    let spec = root.path().join("cycle.json");
+    fs::write(&document, source.encode_document()?)?;
+    fs::write(
+        &spec,
+        serde_json::to_vec(&cycle_spec(&workspace, now, expiry)?)?,
+    )?;
+    let mut submit = vec![
+        "submit",
+        "--source",
+        document.to_str().ok_or("source")?,
+        "--spec",
+        spec.to_str().ok_or("spec")?,
+    ];
+    let review = invoke(&home, ORIGIN, &submit)?;
+    submit.extend([
+        "--confirm",
+        review["confirmation"].as_str().ok_or("preview")?,
+    ]);
+    let admission = invoke(&home, ORIGIN, &submit)?;
+    let cycle = WorkId::try_from_str(admission["activity"]["work_id"].as_str().ok_or("job")?)?;
+    let driver = complete_fixture(&home, &workspace, &target)?;
+    let jobs = JobStore::new(&profile);
+    let ready = jobs.get(&cycle)?;
+    let completed = jobs.get(&driver)?;
+    let ids = [driver.as_str().to_owned(), cycle.as_str().to_owned()];
+    let global = crate::cli::GlobalArgs {
+        home: Some(home.clone()),
+        json: true,
+        ..Default::default()
+    };
+    let inspect = |device: &str, id: &str, work: &[String], cwd: &Path| {
+        workbench::snapshot(&global, device, id, work, cwd)
+    };
+    assert!(inspect(ORIGIN, INSTANCE, &ids, &workspace).is_err());
+    let observe = grants.grant(&origin, Some(send), expiry, &[Discover, ObserveActivity])?;
+    grants.grant(&second, None, expiry, &[Discover, ObserveActivity])?;
+    // The same device can observe a second, separately pinned personal UIA.
+    let other = add_instance_with_grant(&remote, &record, &origin, epoch, expiry)?;
+    let alternate = authhub.block_on(Target::open(&home, &origin.device, Some(other.as_str())))?;
+    let alternate_grants = PersonalUiaGrantStore::from_directory(
+        open_private(&alternate.instance_dir().join("grants"))?,
+        instance(alternate.record(), epoch),
+        registry,
+    )?;
+    alternate_grants.grant(
+        &origin,
+        Some(NonZeroU64::MIN),
+        expiry,
+        &[Discover, ObserveActivity],
+    )?;
+    let expected = json!({"version": 1, "activities": [
+        {"kind": "work_driver", "state": "completed", "revision": completed.revision,
+         "updated_at": completed.job.updated_at},
+        {"kind": "intent_cycle", "state": "ready", "revision": ready.revision,
+         "updated_at": ready.job.updated_at},
+    ]});
+    assert_eq!(inspect(ORIGIN, INSTANCE, &ids, &workspace)?, expected);
+    assert!(host.next_epoch()? > epoch.get());
+    assert_eq!(inspect(ORIGIN, INSTANCE, &ids, &workspace)?, expected);
+    for one in &ids {
+        let single = std::slice::from_ref(one);
+        assert!(inspect(OTHER_DEVICE, INSTANCE, single, &workspace).is_err());
+        assert!(inspect(ORIGIN, other.as_str(), single, &workspace).is_err());
+        assert!(inspect(ORIGIN, INSTANCE, single, root.path()).is_err());
+    }
+    let missing = format!("trigger-{}", ContentDigest::of(b"unadmitted"));
+    let mixed = [driver.as_str().to_owned(), missing.clone()];
+    let error = inspect(ORIGIN, INSTANCE, &mixed, &workspace);
+    assert!(error.is_err_and(|e| !e.contains(&missing) && !e.contains(driver.as_str())));
+    grants.revoke(&origin.device, observe)?;
+    assert!(inspect(ORIGIN, INSTANCE, &ids, &workspace).is_err());
+    assert_eq!(jobs.get(&cycle)?, ready);
+    assert_eq!(jobs.get(&driver)?, completed);
+    Ok(())
+}
+
 fn cycle_spec(workspace: &Path, now: Timestamp, expiry: Timestamp) -> TestResult<Value> {
     Ok(json!({
         "trigger_id": TRIGGER,

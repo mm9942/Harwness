@@ -19,6 +19,8 @@ use jiff::Timestamp;
 use super::{DetachedOrigin, open_target, origin, owner_fingerprint};
 use crate::{cli::GlobalArgs, output::Printer};
 
+pub(crate) mod workbench;
+
 const ATTEMPT_EPOCH: u64 = 1;
 const RETIRED_FIRST_ATTEMPT_FENCE: u64 = ATTEMPT_EPOCH + 1;
 

@@ -21,6 +21,19 @@ harw --home "$STAGE_HOME" --json uia work --device "$PHONE_A" \
 
 The export verifies the durable Owner epoch, original work session, recorded approval context, workspace, original device membership and exact JobStore entry. It does not enqueue work. The bounded document contains an opaque admission commitment and identifiers. Handle it as private metadata.
 
+## Check known activities on the Owner
+
+From the same trusted workspace, select one instance and the originating device with a current `observe_activity` grant. Use a known WorkDriver ID or a confirmed `uia cycle-personal submit` response's `activity.work_id`. For two jobs with the same origin, keep both IDs private and pass them in the order you want to read them.
+
+```bash
+harw --home "$STAGE_HOME" --json uia workbench --device "$PHONE_A" \
+    --instance "$INSTANCE" --work-id "$WORK_ID" --work-id "$CYCLE_WORK_ID"
+```
+
+Supply one to eight distinct IDs. The owner command resolves each original launch or trigger binding and reads its durable job status again after restart. Each entry in `activities` contains only `kind`, `state`, `revision` and `updated_at`, in argument order. The rows are successive observations. If any selection or authorization fails, the command withholds the entire list.
+
+`outcome_unknown` leaves the attempt unresolved. `completed` describes job execution and grants no approval or publication. This read starts no work, creates no reminders and copies no result into memory.
+
 ## Read on a device
 
 1. Give each intended reader a current membership and a separately reviewed `ObserveActivity` grant for this exact instance. Use the existing `grant-personal` preview flow with `--observe-activity`. Preserve the other intended permissions in each reviewed grant. A read-only second device does not need SendMessage.

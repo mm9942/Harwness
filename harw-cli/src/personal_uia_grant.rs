@@ -553,6 +553,38 @@ impl Target {
         output.ok_or(HostError::Revoked)
     }
 
+    /// Read a bounded set of known jobs under the live activity grant.
+    /// The caller already holds membership, catalog and coordinator guards.
+    pub(crate) fn with_current_activity_grant<T>(
+        &self,
+        epoch: NonZeroU64,
+        read: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let grant = self
+            .store
+            .administrative_state(&self.member.device)?
+            .ok_or(HostError::Revoked)?;
+        let (instance, store) = self.store_at_epoch(epoch)?;
+        let mut read = Some(read);
+        let mut output = None;
+        store.with_current_delivery(
+            &instance,
+            &self.member,
+            grant.revision,
+            grant.expires_at,
+            AssistantCapability::ObserveActivity,
+            &mut || {
+                let snapshot = read.take().ok_or(HostError::Revoked)?()?;
+                if Timestamp::now() >= grant.expires_at {
+                    return Err(HostError::Revoked);
+                }
+                output = Some(snapshot);
+                Ok(())
+            },
+        )?;
+        output.ok_or(HostError::Revoked)
+    }
+
     #[cfg(test)]
     pub(crate) fn apply_fixture_grant(
         &self,
