@@ -1,14 +1,16 @@
 //! A cloud UIA model review belongs to one negotiated link. It never grants generic step-up.
 
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use harw_protocol::session_wire::{
-    CommandEffect, CommandRunParams, CommandRunResult, StepUpCancelParams, StepUpConfirmParams,
+    CommandEffect, CommandRunParams, CommandRunResult, StepUpCancelParams, StepUpChallenge,
+    StepUpConfirmParams,
 };
 
 use super::{Link, MobileCore, MobileError, ServerProfile, auto_title::profile_matches};
-use crate::manage::{check_client_msg_id, check_line, run_result};
-use crate::{ManageEffect, ManageRunResult, ManageStepUp};
+use crate::manage::{STEPUP_MAX_VALID_MS, check_client_msg_id, check_line, run_result};
+use crate::{ManageRunResult, ManageStepUp};
 
 #[derive(uniffi::Object)]
 pub struct MobileUiaModelAccess {
@@ -21,6 +23,28 @@ struct Review {
     provider: String,
     model: String,
     challenge: ManageStepUp,
+    expiry: ReviewExpiry,
+}
+
+#[derive(Clone, Copy)]
+struct ReviewExpiry {
+    expires_at: jiff::Timestamp,
+    deadline: Instant,
+}
+
+impl ReviewExpiry {
+    fn check(self, now: jiff::Timestamp, monotonic: Instant) -> Result<(), MobileError> {
+        if now >= self.expires_at || monotonic >= self.deadline {
+            return Err(expired());
+        }
+        Ok(())
+    }
+}
+
+fn expired() -> MobileError {
+    MobileError::Denied {
+        detail: "Die UIA-Bestätigung ist abgelaufen oder die Uhrzeit weicht ab.".into(),
+    }
 }
 
 fn invalid() -> MobileError {
@@ -38,12 +62,73 @@ fn valid_target(provider: &str, model: &str) -> bool {
 
 const SCOPE: &str = "Freigegebene UIAs folgen der Wahl ab der nächsten Nachricht. Für andere Sitzungen gilt sie ab dem nächsten Start.";
 
-fn matches_review(challenge: &ManageStepUp, provider: &str, model: &str) -> bool {
+fn matches_review(challenge: &StepUpChallenge, provider: &str, model: &str) -> bool {
+    // The exact suffix and two ASCII targets allow only the single prescribed line break.
+    if challenge.action != "models.set"
+        || challenge.target != "uia"
+        || challenge.text.len() > 4096
+        || !valid_target(provider, model)
+    {
+        return false;
+    }
     let Some(old) = challenge.text.strip_prefix("models.set uia: ").and_then(|line| {
         line.strip_suffix(&format!(" -> {provider}/{model}\n{SCOPE}"))
     }) else { return false };
-    challenge.action == "models.set" && challenge.target == "uia"
-        && (old == "-" || old.split_once('/').is_some_and(|(p, m)| valid_target(p, m)))
+    old == "-" || old.split_once('/').is_some_and(|(p, m)| valid_target(p, m))
+}
+
+/// Check the wire deadline before the generic converter can substitute a clock-skew fallback.
+/// Conversion verifies the exact lowercase ID, nonce and domain-separated text hash.
+fn read_review(
+    wire: CommandRunResult,
+    provider: String,
+    model: String,
+    now: jiff::Timestamp,
+    received: Instant,
+) -> Result<(ManageRunResult, Option<Review>), MobileError> {
+    let Some(raw) = &wire.stepup else {
+        return if !wire.ok && wire.effect == CommandEffect::Refused {
+            Ok((run_result(wire, now)?, None))
+        } else {
+            Err(invalid())
+        };
+    };
+    if !wire.ok
+        || wire.effect != CommandEffect::StepupRequired
+        || !matches_review(raw, &provider, &model)
+    {
+        return Err(invalid());
+    }
+    let expires_at = raw.expires_at;
+    // Also reject 60 s plus a fraction of a millisecond before flooring for the phone timer.
+    let latest = now
+        .checked_add(jiff::SignedDuration::from_secs(60))
+        .map_err(|_| expired())?;
+    let remaining = expires_at
+        .as_millisecond()
+        .saturating_sub(now.as_millisecond());
+    let ms = u64::try_from(remaining).map_err(|_| expired())?;
+    if expires_at > latest || !(1..=STEPUP_MAX_VALID_MS).contains(&ms) {
+        return Err(expired());
+    }
+    let deadline = received
+        .checked_add(Duration::from_millis(ms))
+        .ok_or_else(expired)?;
+    let result = run_result(wire, now)?;
+    let challenge = result.stepup.clone().ok_or_else(invalid)?;
+    let expiry = ReviewExpiry {
+        expires_at,
+        deadline,
+    };
+    Ok((
+        result,
+        Some(Review {
+            provider,
+            model,
+            challenge,
+            expiry,
+        }),
+    ))
 }
 
 impl MobileUiaModelAccess {
@@ -99,18 +184,19 @@ impl MobileCore {
         let params = CommandRunParams { session_id: None, line, client_msg_id };
         let link = self.uia_model_link(&access)?;
         let wire = self.run(async move { link.request(link.backend.port().command_run(params)).await })?;
-        let result = run_result(wire, jiff::Timestamp::now())?;
+        let received = Instant::now();
+        let (result, review) =
+            read_review(wire, provider, model, jiff::Timestamp::now(), received)?;
         self.uia_model_link(&access)?;
-        match (&result.stepup, result.effect, result.ok) {
-            (None, ManageEffect::Refused, false) => {}
-            (Some(challenge), ManageEffect::StepupRequired, true) if matches_review(challenge, &provider, &model) => {
-                let mut pending = access.pending.lock().map_err(|_| invalid())?;
-                if pending.is_some() {
-                    return Err(invalid());
-                }
-                *pending = Some(Review { provider, model, challenge: challenge.clone() });
+        if let Some(review) = review {
+            let mut pending = access.pending.lock().map_err(|_| invalid())?;
+            if pending.is_some() {
+                return Err(invalid());
             }
-            _ => return Err(invalid()),
+            review
+                .expiry
+                .check(jiff::Timestamp::now(), Instant::now())?;
+            *pending = Some(review);
         }
         Ok(result)
     }
@@ -124,7 +210,13 @@ impl MobileCore {
         let review = access.take(&challenge)?;
         let link = self.uia_model_link(&access)?;
         let params = StepUpConfirmParams { stepup_id: challenge.stepup_id, hash: challenge.hash };
-        let result = self.run(async move { link.request(link.backend.port().stepup_confirm(params)).await })?;
+        let expiry = review.expiry;
+        let result = self.run(async move {
+            // Authentication and scheduling consume the original server deadline.
+            expiry.check(jiff::Timestamp::now(), Instant::now())?;
+            link.request(link.backend.port().stepup_confirm(params))
+                .await
+        })?;
         self.uia_model_link(&access)?;
         if !valid_receipt(&result, &review) {
             return Err(invalid());
@@ -161,27 +253,103 @@ fn valid_receipt(result: &CommandRunResult, review: &Review) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manage::{stepup_from_wire, stepup_hash};
-    use harw_protocol::session_wire::StepUpChallenge;
+    use crate::manage::stepup_hash;
 
-    fn review() -> Result<Review, MobileError> {
-        let now = jiff::Timestamp::now();
+    fn timestamp(seconds: i64) -> Result<jiff::Timestamp, MobileError> {
+        jiff::Timestamp::from_second(seconds).map_err(|_| invalid())
+    }
+
+    fn wire() -> Result<StepUpChallenge, MobileError> {
         let text = "models.set uia: old/m -> p/org/new:1\nFreigegebene UIAs folgen der Wahl ab der nächsten Nachricht. Für andere Sitzungen gilt sie ab dem nächsten Start.";
         let nonce = "00".repeat(32);
-        let wire = StepUpChallenge {
+        Ok(StepUpChallenge {
             stepup_id: "ab".repeat(16),
             action: "models.set".into(),
             target: "uia".into(),
             text: text.into(),
             hash: stepup_hash(&nonce, text).ok_or_else(invalid)?,
             nonce,
-            expires_at: now,
-        };
-        Ok(Review {
-            provider: "p".into(),
-            model: "org/new:1".into(),
-            challenge: stepup_from_wire(wire, now)?,
+            expires_at: timestamp(1_030)?,
         })
+    }
+
+    fn read(challenge: StepUpChallenge, received: Instant) -> Result<Review, MobileError> {
+        let reply = CommandRunResult {
+            ok: true,
+            text: String::new(),
+            data: None,
+            effect: CommandEffect::StepupRequired,
+            reason_code: None,
+            stepup: Some(challenge),
+        };
+        let (_, review) = read_review(
+            reply,
+            "p".into(),
+            "org/new:1".into(),
+            timestamp(1_000)?,
+            received,
+        )?;
+        review.ok_or_else(invalid)
+    }
+
+    fn review() -> Result<Review, MobileError> {
+        read(wire()?, Instant::now())
+    }
+
+    #[test]
+    fn expired_or_overlong_reviews_never_receive_the_generic_fallback() -> Result<(), MobileError> {
+        let received = Instant::now();
+        for seconds in [999, 1_000, 1_061] {
+            let mut challenge = wire()?;
+            challenge.expires_at = timestamp(seconds)?;
+            assert!(read(challenge, received).is_err());
+        }
+        for (seconds, lifetime) in [(1_001, 1_000), (1_055, 55_000), (1_060, 60_000)] {
+            let mut challenge = wire()?;
+            challenge.expires_at = timestamp(seconds)?;
+            let review = read(challenge, received)?;
+            assert_eq!(review.challenge.valid_for_ms, lifetime);
+        }
+        let expiry = read(wire()?, received)?.expiry;
+        expiry.check(timestamp(1_029)?, received + Duration::from_secs(29))?;
+        assert!(expiry.check(timestamp(1_030)?, received).is_err());
+        assert!(
+            expiry
+                .check(timestamp(990)?, received + Duration::from_secs(30))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_malformed_identifiers_hash_and_noncanonical_hashed_text() -> Result<(), MobileError> {
+        let now = Instant::now();
+        let mut bad = wire()?;
+        bad.stepup_id.make_ascii_uppercase();
+        assert!(read(bad, now).is_err());
+        let mut bad = wire()?;
+        bad.nonce.truncate(63);
+        assert!(read(bad, now).is_err());
+        let mut bad = wire()?;
+        bad.hash = "00".repeat(32);
+        assert!(read(bad, now).is_err());
+        let mut bad = wire()?;
+        bad.action = "models.reset".into();
+        assert!(read(bad, now).is_err());
+        let oversized = "x".repeat(4097);
+        for old in [
+            "other\t/m",
+            "a\u{202e}/m",
+            "a\r/m",
+            "a\n/m",
+            oversized.as_str(),
+        ] {
+            let mut bad = wire()?;
+            bad.text = bad.text.replace("old/m", old);
+            bad.hash = stepup_hash(&bad.nonce, &bad.text).ok_or_else(invalid)?;
+            assert!(read(bad, now).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -192,12 +360,14 @@ mod tests {
         for bad in ["", "m high", "/m", "m/", "org/../m", "org//m", "org/./m"] {
             assert!(!valid_target("p", bad));
         }
-        assert!(matches_review(&challenge, "p", "org/new:1"));
-        assert!(!matches_review(&challenge, "other", "org/new:1"));
-        assert!(!matches_review(&challenge, "p", "other"));
+        let mut raw = wire()?;
+        assert!(matches_review(&raw, "p", "org/new:1"));
+        assert!(!matches_review(&raw, "other", "org/new:1"));
+        assert!(!matches_review(&raw, "p", "other"));
+        raw.target = "worker".into();
+        assert!(!matches_review(&raw, "p", "org/new:1"));
         let mut other = challenge.clone();
         other.target = "worker".into();
-        assert!(!matches_review(&other, "p", "org/new:1"));
         let access = MobileUiaModelAccess {
             link: Weak::new(),
             profile_epoch: 0,
