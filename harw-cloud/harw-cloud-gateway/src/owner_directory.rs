@@ -116,6 +116,11 @@ pub struct OwnerDirectory {
     lock: File,
 }
 
+enum LockMode {
+    Shared,
+    Exclusive,
+}
+
 impl OwnerDirectory {
     /// Explicitly provision a previously nonexistent absolute directory under
     /// an operator-controlled parent. Never replaces an existing directory.
@@ -131,7 +136,7 @@ impl OwnerDirectory {
         DirBuilder::new().mode(0o700).create(root)?;
         let store = Self::open_handles(root, true)?;
         {
-            let _locked = store.lock()?;
+            let _locked = store.lock(LockMode::Exclusive)?;
             store.lock.sync_all()?;
             store.persist(&Document {
                 version: VERSION,
@@ -146,7 +151,7 @@ impl OwnerDirectory {
     pub fn open(root: &Path) -> Result<Self> {
         let store = Self::open_handles(root, false)?;
         {
-            let _locked = store.lock()?;
+            let _locked = store.lock(LockMode::Shared)?;
             store.load()?;
         }
         Ok(store)
@@ -158,7 +163,7 @@ impl OwnerDirectory {
         if !valid_id(tenant) || !valid_id(session_id) {
             return Err(DirectoryError::InvalidState);
         }
-        let _locked = self.lock()?;
+        let _locked = self.lock(LockMode::Shared)?;
         Ok(self.load()?.owners.into_iter().find_map(|Entry(fence)| {
             (fence.tenant == tenant && fence.session_id == session_id).then_some(fence)
         }))
@@ -196,7 +201,7 @@ impl OwnerDirectory {
         if !valid_fence(&candidate) {
             return Err(DirectoryError::InvalidState);
         }
-        let _locked = self.lock()?;
+        let _locked = self.lock(LockMode::Exclusive)?;
         let mut data = self.load()?;
         if data
             .owners
@@ -226,7 +231,7 @@ impl OwnerDirectory {
         if !valid_fence(expected) || !valid_id(next_instance) {
             return Err(DirectoryError::InvalidState);
         }
-        let _locked = self.lock()?;
+        let _locked = self.lock(LockMode::Exclusive)?;
         let mut data = self.load()?;
         let current = data
             .owners
@@ -278,13 +283,19 @@ impl OwnerDirectory {
         })
     }
 
-    fn lock(&self) -> Result<File> {
+    fn lock(&self, mode: LockMode) -> Result<File> {
         self.ensure_root_current()?;
         // A new open file description is essential: reusing the pinned
         // handle can make a same-process lock request appear already held.
         let lock = open_beneath(self.dir.as_fd(), Path::new(LOCK), OpenMode::read_write())?;
         check_file(&lock)?;
-        lock.try_lock().map_err(|error| match error {
+        // Reports and status checks may read different sessions concurrently.
+        // Every mutation still excludes all readers through this same inode.
+        match mode {
+            LockMode::Shared => lock.try_lock_shared(),
+            LockMode::Exclusive => lock.try_lock(),
+        }
+        .map_err(|error| match error {
             fs::TryLockError::WouldBlock => DirectoryError::Busy,
             fs::TryLockError::Error(error) => DirectoryError::Io(error),
         })?;
@@ -383,4 +394,130 @@ fn valid_fence(fence: &OwnerFence) -> bool {
 
 fn same_scope(a: &OwnerFence, b: &OwnerFence) -> bool {
     a.tenant == b.tenant && a.session_id == b.session_id
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(case: &str) -> io::Result<Self> {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("harw-owner-directory-{case}-{nonce}"));
+            DirBuilder::new().mode(0o700).create(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn initial(session_id: &str) -> InitialOwner<'_> {
+        InitialOwner {
+            tenant: "tenant",
+            session_id,
+            node_id: "owner",
+            host_instance: "instance",
+            owner_epoch: 7,
+        }
+    }
+
+    #[test]
+    fn four_session_readers_share_the_directory_and_exclude_writers() -> Result<()> {
+        let scratch = Scratch::new("readers")?;
+        let root = scratch.0.join("owners");
+        let store = OwnerDirectory::provision(&root)?;
+        let sessions = ["one", "two", "three", "four"];
+        let mut rows = Vec::new();
+        for session in sessions {
+            rows.push(store.assign_initial(initial(session))?);
+        }
+
+        // Hold four independent open file descriptions across the lookups.
+        // Lock overlap is deterministic even on a single-threaded test runner.
+        let mut readers = Vec::new();
+        for row in &rows {
+            readers.push(store.lock(LockMode::Shared)?);
+            assert_eq!(
+                store.current("tenant", &row.session_id)?.as_ref(),
+                Some(row)
+            );
+        }
+        let other = OwnerDirectory::open(&root)?;
+        let first = rows.first().ok_or(DirectoryError::InvalidState)?;
+        assert!(matches!(
+            other.assign_initial(initial("extra")),
+            Err(DirectoryError::Busy)
+        ));
+        assert!(matches!(
+            other.refresh_same_node(first, "instance", 8),
+            Err(DirectoryError::Busy)
+        ));
+        drop(readers);
+        assert!(other.current("tenant", "extra")?.is_none());
+        let next = other.refresh_same_node(first, "instance", 8)?;
+        assert_eq!(next.generation.get(), 2);
+        assert_eq!(store.current("tenant", "one")?, Some(next));
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_writer_refuses_readers_and_another_writer() -> Result<()> {
+        let scratch = Scratch::new("writer")?;
+        let root = scratch.0.join("owners");
+        let store = OwnerDirectory::provision(&root)?;
+        let first = store.assign_initial(initial("chat"))?;
+        let other = OwnerDirectory::open(&root)?;
+        let writer = store.lock(LockMode::Exclusive)?;
+        assert!(matches!(
+            OwnerDirectory::open(&root),
+            Err(DirectoryError::Busy)
+        ));
+        assert!(matches!(
+            other.current("tenant", "chat"),
+            Err(DirectoryError::Busy)
+        ));
+        assert!(matches!(
+            other.refresh_same_node(&first, "instance", 8),
+            Err(DirectoryError::Busy)
+        ));
+        drop(writer);
+        assert_eq!(other.current("tenant", "chat")?, Some(first));
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_lock_inode_invalidates_shared_and_exclusive_access() -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let scratch = Scratch::new("replacement")?;
+        let root = scratch.0.join("owners");
+        let store = OwnerDirectory::provision(&root)?;
+        let first = store.assign_initial(initial("chat"))?;
+        fs::rename(root.join(LOCK), root.join("old-lock"))?;
+        let _replacement = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join(LOCK))?;
+        assert!(matches!(
+            store.current("tenant", "chat"),
+            Err(DirectoryError::InvalidState)
+        ));
+        assert!(matches!(
+            store.refresh_same_node(&first, "instance", 8),
+            Err(DirectoryError::InvalidState)
+        ));
+        Ok(())
+    }
 }
