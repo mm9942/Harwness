@@ -1374,17 +1374,23 @@ async fn start_remote_composed(
     // Bind the authority to the exact mounted ingress, not a mutable active selector.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     let mut personal_uia_submit = None;
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let mut personal_uia_follow = None;
     match crate::admin::membership::Registry::open(remote_dir.clone()) {
         Ok(resolver) => {
             let resolver = Arc::new(resolver);
             host.install_user_memberships(resolver.clone())
                 .map_err(|error| format!("remote membership composition: {error}"))?;
             #[cfg(all(target_os = "linux", feature = "onion"))]
-            match personal_uia::mount_presentation(
+            match personal_uia::mount_services(
                 &host, &remote_dir, &config.home, &authenticated_local_node,
                 server.local_public_key(), resolver,
             ) {
-                Ok(submit) => personal_uia_submit = submit,
+                Ok(Some(mount)) => {
+                    personal_uia_submit = mount.submit;
+                    personal_uia_follow = mount.follow;
+                }
+                Ok(None) => {}
                 Err(_) => tracing::warn!("Personal UIA presentation could not be mounted"),
             }
         }
@@ -1513,6 +1519,10 @@ async fn start_remote_composed(
         }
     });
     let mut guards: Vec<Box<dyn std::any::Any + Send + Sync>> = Vec::new();
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    if let Some(follow) = personal_uia_follow {
+        guards.push(follow.start(Arc::clone(&host), shutdown.subscribe(), task.abort_handle()));
+    }
     #[cfg(all(unix, feature = "onion-agent-tools"))]
     if let Some(publication) = agent_publication {
         guards.push(Box::new(publication));

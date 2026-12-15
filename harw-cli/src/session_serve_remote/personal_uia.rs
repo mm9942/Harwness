@@ -4,6 +4,7 @@ mod activity;
 mod work_driver_activity;
 mod profile;
 mod submission;
+mod follow;
 
 pub(crate) use profile::{FLEET_FILE, StoreSlot, load_profile};
 
@@ -60,6 +61,7 @@ pub(crate) struct Config {
     pub(crate) instance: AssistantInstanceId,
 }
 
+#[derive(Clone)]
 pub(super) struct MountedInstance {
     pub(super) instance: AssistantInstanceRef,
     pub(super) record: PersonalUiaRecord,
@@ -67,20 +69,9 @@ pub(super) struct MountedInstance {
     instance_state: Arc<File>,
 }
 
-pub(super) fn mount_presentation(
-    host: &SessionHost,
-    remote_dir: &Path,
-    home: &Path,
-    node: &NodeId,
-    public_key: &[u8],
-    membership: Arc<Registry>,
-) -> Result<Option<Arc<dyn PersonalUiaSubmitPort>>, HostError> {
-    let mounted = mount_services(host, remote_dir, home, node, public_key, membership)?;
-    Ok(mounted.and_then(|services| services.submit))
-}
-
 pub(super) struct MountedServices {
-    submit: Option<Arc<dyn PersonalUiaSubmitPort>>,
+    pub(super) submit: Option<Arc<dyn PersonalUiaSubmitPort>>,
+    pub(super) follow: Option<follow::ProfileWatch>,
     // The local fixture observes the exact services installed on this host.
     #[cfg(test)]
     pub(super) grants: Arc<dyn AssistantGrantAuthority>,
@@ -214,9 +205,18 @@ pub(super) fn mount_services(
         tracing::warn!("Personal UIA WorkDriver activity could not be mounted");
     }
 
-    let mut submissions = HashMap::new();
-    if history_available {
-        for mounted in &instances {
+    let submissions = Arc::new(FleetSubmissions::new(&instances, history_available));
+    let follow = if history_available {
+        let routes = Arc::downgrade(&submissions);
+        catalog.install_profile_route_guard(move |record| {
+            routes
+                .upgrade()
+                .is_some_and(|routes| routes.current(record))
+        })?;
+        for mounted in instances
+            .iter()
+            .filter(|entry| entry.record.profile_policy.is_none())
+        {
             match submission::Submission::open(
                 home,
                 &profile,
@@ -224,24 +224,27 @@ pub(super) fn mount_services(
                 Arc::clone(&catalog),
                 &mounted.instance,
                 &mounted.record,
-                crate::personal_uia_memory::RecallDirectory::new(
-                    mounted.directory.clone(),
-                    Arc::clone(&mounted.instance_state),
-                ),
+                mounted.recall_directory(),
+                None,
             ) {
-                Ok(Some(submission)) => {
-                    submissions.insert(mounted.instance.clone(), submission);
-                }
-                Ok(None) => {}
+                Ok(submission) => submissions.replace(&mounted.instance, submission)?,
                 Err(_) => tracing::warn!("Personal UIA approved model route could not be mounted"),
             }
         }
-    }
-    let available: HashMap<_, _> = instances
-        .iter()
-        .filter(|mounted| submissions.contains_key(&mounted.instance))
-        .map(|mounted| (mounted.instance.clone(), mounted.record.config_revision))
-        .collect();
+        follow::ProfileWatch::mount(
+            host,
+            home,
+            &profile,
+            remote_dir,
+            remote,
+            &instances,
+            Arc::clone(&catalog),
+            Arc::clone(&submissions),
+        )
+    } else {
+        None
+    };
+    let available = Arc::clone(&submissions);
     let directories: HashMap<_, _> = instances.iter().map(|mounted| (
         mounted.instance.clone(),
         crate::personal_uia_memory::RecallDirectory::new(mounted.directory.clone(), Arc::clone(&mounted.instance_state)),
@@ -251,7 +254,10 @@ pub(super) fn mount_services(
             catalog,
             definitions,
             Arc::new(move |current, current_revision| {
-                if available.get(current) == Some(&current_revision) {
+                if available
+                    .get(current)
+                    .is_some_and(|slot| slot.ready(current_revision))
+                {
                     AssistantAvailability::Available
                 } else {
                     AssistantAvailability::Offline
@@ -266,7 +272,8 @@ pub(super) fn mount_services(
     );
     host.install_persistent_uia_presentation(presentation.clone())?;
     Ok(Some(MountedServices {
-        submit: (!submissions.is_empty()).then(|| Arc::new(FleetSubmissions(submissions)) as _),
+        submit: (follow.is_some() || submissions.has_active()).then_some(submissions as _),
+        follow,
         #[cfg(test)]
         grants,
         #[cfg(test)]
@@ -326,7 +333,64 @@ impl AssistantGrantAuthority for FleetGrants {
     }
 }
 
-struct FleetSubmissions(HashMap<AssistantInstanceRef, submission::Submission>);
+impl MountedInstance {
+    fn recall_directory(&self) -> crate::personal_uia_memory::RecallDirectory {
+        crate::personal_uia_memory::RecallDirectory::new(
+            self.directory.clone(),
+            Arc::clone(&self.instance_state),
+        )
+    }
+}
+
+type Slot = std::sync::RwLock<Option<Arc<submission::Submission>>>;
+
+struct FleetSubmissions(HashMap<AssistantInstanceRef, Slot>);
+
+impl FleetSubmissions {
+    fn new(instances: &[MountedInstance], history: bool) -> Self {
+        Self(
+            instances
+                .iter()
+                .filter(|_| history)
+                .map(|entry| (entry.instance.clone(), Slot::default()))
+                .collect(),
+        )
+    }
+
+    fn has_active(&self) -> bool {
+        self.0
+            .values()
+            .any(|slot| slot.read().is_ok_and(|value| value.is_some()))
+    }
+
+    fn get(&self, instance: &AssistantInstanceRef) -> Option<Arc<submission::Submission>> {
+        self.0.get(instance)?.read().ok()?.clone()
+    }
+
+    // Only the coordinator writes the slots. Never hold a slot lock while
+    // opening a model, doing catalog I/O or running a conversation.
+    fn replace(
+        &self,
+        instance: &AssistantInstanceRef,
+        next: Option<submission::Submission>,
+    ) -> Result<(), HostError> {
+        let slot = self.0.get(instance).ok_or(HostError::Revoked)?;
+        let previous = std::mem::replace(
+            &mut *slot.write().map_err(|_| HostError::Revoked)?,
+            next.map(Arc::new),
+        );
+        drop(previous);
+        Ok(())
+    }
+
+    fn current(&self, record: &PersonalUiaRecord) -> bool {
+        self.0
+            .keys()
+            .find(|instance| instance.key == record.instance)
+            .and_then(|instance| self.get(instance))
+            .is_some_and(|slot| slot.current(record))
+    }
+}
 
 impl PersonalUiaSubmitPort for FleetSubmissions {
     fn submit(
@@ -338,10 +402,13 @@ impl PersonalUiaSubmitPort for FleetSubmissions {
         if horizon.instance().key.instance_id != request.instance_id {
             return Box::pin(async { Err(PortError::Revoked) });
         }
-        match self.0.get(horizon.instance()) {
-            Some(submission) => submission.submit(connection, horizon, request),
-            None => Box::pin(async { Err(PortError::Revoked) }),
-        }
+        let slot = self.get(horizon.instance());
+        Box::pin(async move {
+            let Some(submission) = slot else {
+                return Ok(AssistantSubmitOutcome::RefreshRequired);
+            };
+            submission.submit(connection, horizon, request).await
+        })
     }
 }
 

@@ -160,6 +160,17 @@ impl PersonalUiaCatalog {
         })
     }
 
+    /// Compare a freshly opened private directory with this mounted catalog.
+    ///
+    /// # Errors
+    /// Invalid permissions, ownership or unreadable directory identity.
+    pub fn same_directory(&self, current: &File) -> Result<bool, HostError> {
+        ensure_owned_directory(current)?;
+        let pinned = self.directory.metadata()?;
+        let info = current.metadata()?;
+        Ok(info.mode() & 0o077 == 0 && (pinned.dev(), pinned.ino()) == (info.dev(), info.ino()))
+    }
+
     /// Install the gateway's local profile check for writes following a role.
     /// The callback runs under a catalog read lock and must not re-enter the
     /// catalog or perform network I/O. Fixed routes do not need this check.

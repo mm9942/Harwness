@@ -33,9 +33,31 @@ pub(super) struct Submission {
     record: PersonalUiaRecord,
     recall_directory: RecallDirectory,
     processor: Arc<ProcessorRoutePolicy>,
+    follow: Option<super::follow::RouteGuard>,
 }
 
 impl Submission {
+    pub(super) fn ready(&self, revision: NonZeroU64) -> bool {
+        self.record.config_revision == revision
+            && self.follow.as_ref().is_none_or(|guard| guard.current(&self.record))
+    }
+
+    pub(super) fn current(&self, record: &PersonalUiaRecord) -> bool {
+        &self.record == record && self.ready(record.config_revision)
+    }
+
+    pub(super) fn still_mounted(&self) -> bool {
+        self.ready(self.record.config_revision)
+            && self.catalog.read(&self.record.instance).is_ok_and(|record| record.as_ref() == Some(&self.record))
+    }
+
+    pub(super) fn destination_current(&self) -> bool {
+        self.follow.as_ref().is_none_or(|guard| {
+            self.processor.load().is_ok_and(|config| guard.matches(&self.record, &config))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
         home: &Path,
         profile: &Path,
@@ -44,7 +66,11 @@ impl Submission {
         instance: &AssistantInstanceRef,
         record: &PersonalUiaRecord,
         recall_directory: RecallDirectory,
+        follow: Option<super::follow::RouteGuard>,
     ) -> Result<Option<Self>, String> {
+        if record.profile_policy.is_some() != follow.is_some() {
+            return Err("Personal UIA profile binding is unavailable".into());
+        }
         let Some(route) = &record.model_route else {
             return Ok(None);
         };
@@ -62,6 +88,7 @@ impl Submission {
             record: record.clone(),
             recall_directory,
             processor,
+            follow,
         }))
     }
 }
@@ -77,6 +104,9 @@ impl PersonalUiaSubmitPort for Submission {
             let admission = connection
                 .admit_persistent_uia(request.instance_id, AssistantCapability::SendMessage)
                 .await?;
+            if self.follow.is_some() && !self.ready(request.config_revision) {
+                return Ok(AssistantSubmitOutcome::RefreshRequired);
+            }
             let expected_head = connection
                 .resolve_persistent_uia_submit_horizon(&horizon)
                 .await?;
@@ -132,7 +162,7 @@ impl PersonalUiaSubmitPort for Submission {
                 }
                 None => None,
             };
-            let result = compose_personal_message_with_horizon_and_disclosure(
+            let turn = compose_personal_message_with_horizon_and_disclosure(
                 &mut composer,
                 Arc::clone(&connection),
                 horizon,
@@ -140,8 +170,17 @@ impl PersonalUiaSubmitPort for Submission {
                 HISTORY_BYTES,
                 CancelToken::new(),
                 PersonalForegroundDisclosure { recall, persona },
-            )
-            .await;
+            );
+            let result = if let Some(guard) = self.follow.clone() {
+                let processor = Arc::clone(&self.processor);
+                let record = self.record.clone();
+                harw_provider_http::ExactRequestAdmission::with_scope(
+                    move || processor.load().is_ok_and(|config| guard.matches(&record, &config)),
+                    turn,
+                ).await
+            } else {
+                turn.await
+            };
             let catalog = Arc::clone(&self.catalog);
             let instance = admission.instance().clone();
             let current =

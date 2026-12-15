@@ -1,6 +1,7 @@
 //! Product-path recall test. Only synthetic facts and a loopback model are used.
 
 mod device_setup;
+mod follow;
 mod local;
 
 use std::{
