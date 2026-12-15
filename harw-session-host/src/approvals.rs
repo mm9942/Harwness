@@ -42,6 +42,16 @@ pub trait ApprovalBackend: Send + Sync {
         })
     }
 
+    /// Separate legacy records that have no wire request from a partial replay.
+    /// Only the host holding the slot and epoch can check whether an ID still
+    /// belongs to a live turn or gateway waiter. Other backends stay strict.
+    fn pending_with_unbound_ids(
+        &self,
+        session: &SessionId,
+    ) -> Result<(ApprovalReplay, Vec<ApprovalId>), HostError> {
+        Ok((self.pending_for_attachment(session)?, Vec::new()))
+    }
+
     /// Session a request belongs to, if the request exists.
     fn session_of(&self, request: &ApprovalId) -> Result<Option<SessionId>, HostError>;
 

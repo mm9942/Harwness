@@ -863,10 +863,14 @@ impl ToolHost {
     }
 
     /// An issued gateway tool approval with a call still awaiting its answer.
-    pub(crate) fn is_approval_waiting(&self, request: &ApprovalId) -> bool {
-        self.waiters.lock().is_ok_and(|waiters| {
-            waiters.get(request).is_some_and(|sender| !sender.is_closed())
-        })
+    pub(crate) fn is_approval_waiting(&self, request: &ApprovalId) -> Result<bool, HostError> {
+        let waiters = self
+            .waiters
+            .lock()
+            .map_err(|_| HostError::Storage("approval table unavailable".into()))?;
+        Ok(waiters
+            .get(request)
+            .is_some_and(|sender| !sender.is_closed()))
     }
 
     /// Deliver a resolved decision to a waiting tool call. Returns `true`

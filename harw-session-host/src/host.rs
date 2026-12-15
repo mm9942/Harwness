@@ -76,7 +76,7 @@ use harw_protocol::cloud_library::{
 };
 use crate::cloud_library::{self, CloudLibrary};
 use crate::agents::{AgentRegistry, rights_of};
-use crate::approvals::{ApprovalBackend, ApprovalReplay, ResolveOutcome, same_approval};
+use crate::approvals::{ApprovalBackend, ResolveOutcome, same_approval};
 use crate::arbiter::{Arbiter, ArbiterLimits};
 use crate::driver::{
     DriverEvent, EventSink, MAX_NOTICE_CHARS, Setting, TurnDriver, TurnInput, TurnOutcome,
@@ -1911,6 +1911,9 @@ const INTERRUPTED_NOTICE: &str = "session was interrupted by a host restart; the
 /// Reason of a submit refused because the session is `Interrupted`.
 const INTERRUPTED_DENIED: &str = "session interrupted by a host restart; session.resume first";
 
+/// Informational only. No request or decision can be recovered from IDs alone.
+const UNBOUND_APPROVAL_NOTICE: &str = "An earlier approval record has no request details. It remains unchanged and cannot be answered here.";
+
 /// Apply a turn outcome. Returns `true` when the pump should continue with
 /// the next queued input.
 fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> bool {
@@ -3087,11 +3090,21 @@ impl HostConnection {
         } else {
             // Pending approvals come from the approval store, never from the
             // transcript (PL-65 §3.4 step 3).
-            let (pending, incomplete) = match self.host.with_approval_epoch(|| {
-                let mut replay = self.host.approvals.pending_for_attachment(&slot.id).unwrap_or_else(|error| {
-                    tracing::debug!(session = %slot.id, %error, "approval store could not be replayed");
-                    ApprovalReplay { incomplete: true, ..ApprovalReplay::default() }
-                });
+            let (pending, incomplete, unbound_notice) = match self.host.with_approval_epoch(|| {
+                let (mut replay, unbound) = self.host.approvals.pending_with_unbound_ids(&slot.id)?;
+                let mut unbound_notice = false;
+                // The driver can issue a pending row before the bridge marks
+                // it and publishes its identity to the slot.
+                let active_turn = state.parked || state.arbiter.is_running();
+                for id in unbound {
+                    if state.driver_approval.as_ref().map_or(active_turn, |active| active.id == id)
+                        || self.host.tools.is_approval_waiting(&id)?
+                    {
+                        replay.incomplete = true;
+                    } else {
+                        unbound_notice = true;
+                    }
+                }
                 let mut pending = Vec::new();
                 for request in replay.requests {
                     let driver_request = state
@@ -3102,7 +3115,7 @@ impl HostConnection {
                         continue;
                     }
                     if (state.parked && driver_request)
-                        || self.host.tools.is_approval_waiting(&request.id)
+                        || self.host.tools.is_approval_waiting(&request.id)?
                     {
                         pending.push(control(SessionFrame::ApprovalRequested(request)));
                     } else if !state.arbiter.is_running() {
@@ -3116,12 +3129,12 @@ impl HostConnection {
                         }
                     }
                 }
-                Ok((pending, replay.incomplete))
+                Ok((pending, replay.incomplete, unbound_notice))
             }) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     tracing::debug!(session = %slot.id, %error, "approval authority could not be replayed");
-                    (Vec::new(), true)
+                    (Vec::new(), true, false)
                 }
             };
             let replay_frames = queue.len();
@@ -3165,6 +3178,13 @@ impl HostConnection {
                 }
             }
             let mut trailing = Vec::new();
+            if unbound_notice {
+                trailing.push(control(SessionFrame::Session(SessionEvent::SessionError {
+                    session_id: slot.id.clone(),
+                    message: UNBOUND_APPROVAL_NOTICE.to_owned(),
+                    retryable: false,
+                })));
+            }
             if state.record.state == HostedState::Interrupted {
                 trailing.push(control(SessionFrame::Session(SessionEvent::SessionError {
                     session_id: slot.id.clone(),

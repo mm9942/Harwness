@@ -149,17 +149,24 @@ impl DurableApprovals {
         session: &SessionId,
         id: &ItemId,
     ) -> Result<(ApprovalRequest, serde_json::Value), HostError> {
-        let payload = self
-            .store
-            .payload(session, id)
-            .map_err(storage)?
-            .ok_or_else(|| HostError::Storage(format!("approval {id} has no payload")))?;
+        self.read_payload(session, id)?
+            .ok_or_else(|| HostError::Storage(format!("approval {id} has no payload")))
+    }
+
+    fn read_payload(
+        &self,
+        session: &SessionId,
+        id: &ItemId,
+    ) -> Result<Option<(ApprovalRequest, serde_json::Value)>, HostError> {
+        let Some(payload) = self.store.payload(session, id).map_err(storage)? else {
+            return Ok(None);
+        };
         let request = ApprovalRequest::deserialize(&payload)
             .map_err(|error| HostError::Storage(format!("approval {id} payload corrupt: {error}")))?;
         if request.id.as_str() != id.as_str() {
             return Err(HostError::Storage(format!("approval {id} payload is keyed to another id")));
         }
-        Ok((request, payload))
+        Ok(Some((request, payload)))
     }
 
     /// `AlreadyResolved` from the persisted resolution, fail-closed.
@@ -243,7 +250,7 @@ impl DurableApprovals {
         &self,
         session: &SessionId,
         allow_incomplete: bool,
-    ) -> Result<ApprovalReplay, HostError> {
+    ) -> Result<(ApprovalReplay, Vec<ApprovalId>), HostError> {
         let now = jiff::Timestamp::now();
         let records = self
             .store
@@ -253,10 +260,27 @@ impl DurableApprovals {
             requests: Vec::with_capacity(records.len()),
             incomplete: false,
         };
+        let mut unbound = Vec::new();
         for record in records {
-            match self.load_request(session, &record.request) {
-                Ok(request) if !request.is_expired(now) => replay.requests.push(request),
-                Ok(_) => {}
+            let id = &record.request;
+            match self.read_payload(session, id) {
+                Ok(Some((request, _))) if !request.is_expired(now) => replay.requests.push(request),
+                Ok(Some(_)) => {}
+                // The core can issue a pending row before the bridge marks
+                // the turn and binds its wire request. Only an absent payload
+                // on an unmarked, unambiguous row is a candidate. Never
+                // reconstruct a request or acknowledge the record here.
+                Ok(None) if allow_incomplete => {
+                    if matches!(self.store.is_hosted_turn(session, id), Ok(false))
+                        && matches!(self.store.find_session(id), Ok(Some(owner)) if &owner == session)
+                        && let Ok(request) = ApprovalId::try_from_str(id.as_str())
+                    {
+                        unbound.push(request);
+                    } else {
+                        replay.incomplete = true;
+                    }
+                }
+                Ok(None) => return Err(HostError::Storage(format!("approval {id} has no payload"))),
                 Err(HostError::Storage(_)) if allow_incomplete => {
                     replay.incomplete = true;
                 }
@@ -268,16 +292,25 @@ impl DurableApprovals {
                 .cmp(&right.requested_at)
                 .then_with(|| left.id.as_str().cmp(right.id.as_str()))
         });
-        Ok(replay)
+        Ok((replay, unbound))
     }
 }
 
 impl ApprovalBackend for DurableApprovals {
     fn pending(&self, session: &SessionId) -> Result<Vec<ApprovalRequest>, HostError> {
-        Ok(self.read_pending(session, false)?.requests)
+        Ok(self.read_pending(session, false)?.0.requests)
     }
 
     fn pending_for_attachment(&self, session: &SessionId) -> Result<ApprovalReplay, HostError> {
+        let (mut replay, unbound) = self.read_pending(session, true)?;
+        replay.incomplete |= !unbound.is_empty();
+        Ok(replay)
+    }
+
+    fn pending_with_unbound_ids(
+        &self,
+        session: &SessionId,
+    ) -> Result<(ApprovalReplay, Vec<ApprovalId>), HostError> {
         self.read_pending(session, true)
     }
 

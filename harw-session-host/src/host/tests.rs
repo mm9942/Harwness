@@ -1,6 +1,7 @@
 //! Host integration tests against the W00 test matrix (§9): identity,
 //! tenancy, approvals, arbitration, replay, restart and revocation.
 
+mod legacy_approvals;
 mod personal_uia_discovery;
 mod personal_uia_restart;
 
