@@ -184,6 +184,12 @@ pub struct CancelRequest {
     pub reason: String,
 }
 
+enum CancelTarget {
+    Active,
+    Blocked,
+    ActiveOrBlocked,
+}
+
 /// Atomic cancellation result, including the old worker lease that an outer
 /// supervisor should signal after the durable fence has been persisted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -846,32 +852,22 @@ impl JobStore {
         work_id: &WorkId,
         request: &CancelRequest,
     ) -> SessionStoreResult<CancellationTransition> {
-        if request.reason.trim().is_empty() {
-            return Err(SessionStoreError::InvalidJobCancellationReason);
-        }
-        let transition = self.with_locked(work_id, |record| {
-            let cancelled = mechanics::cancel(
-                record,
-                JobCancellation {
-                    cancelled_at: request.cancelled_at,
-                    cancelled_by: request.cancelled_by.clone(),
-                    reason: request.reason.clone(),
-                },
-            )?;
-            Ok(CancellationTransition {
-                work_id: work_id.clone(),
-                previous_state: cancelled.previous_state,
-                prior_lease: cancelled.prior_lease,
-                completion: cancelled.completion,
-                revision: record.revision,
-            })
-        })?;
-        self.publish(JobLifecycleEvent {
-            work_id: transition.work_id.clone(),
-            state: JobState::Cancelled,
-            revision: transition.revision,
-        });
-        Ok(transition)
+        self.cancel_selected(work_id, request, CancelTarget::Active)
+    }
+
+    /// Stop a job even if its worker has just parked it for input. The caller
+    /// must be authorized to cancel active work and deny blocked work. Select
+    /// the transition under the same record lock that persists the stop.
+    ///
+    /// # Errors
+    /// As for [`Self::cancel`] and [`Self::deny_blocked`]. Final outcomes
+    /// cannot be replaced.
+    pub fn cancel_or_deny_blocked(
+        &self,
+        work_id: &WorkId,
+        request: &CancelRequest,
+    ) -> SessionStoreResult<CancellationTransition> {
+        self.cancel_selected(work_id, request, CancelTarget::ActiveOrBlocked)
     }
 
     /// Returns a `Blocked` job (e.g. paused for an approval) to `Ready`,
@@ -1014,16 +1010,45 @@ impl JobStore {
         work_id: &WorkId,
         request: &CancelRequest,
     ) -> SessionStoreResult<CancellationTransition> {
+        self.cancel_selected(work_id, request, CancelTarget::Blocked)
+    }
+
+    fn cancel_selected(
+        &self,
+        work_id: &WorkId,
+        request: &CancelRequest,
+        target: CancelTarget,
+    ) -> SessionStoreResult<CancellationTransition> {
         if request.reason.trim().is_empty() {
             return Err(SessionStoreError::InvalidJobCancellationReason);
         }
         let transition = self.with_locked(work_id, |record| {
             let previous_state = record.job.state;
-            if previous_state != JobState::Blocked {
-                return Err(SessionStoreError::JobNotDeniable {
-                    work_id: work_id.clone(),
-                    state: previous_state,
-                });
+            match (target, previous_state) {
+                (CancelTarget::Blocked | CancelTarget::ActiveOrBlocked, JobState::Blocked) => {}
+                (CancelTarget::Blocked, state) => {
+                    return Err(SessionStoreError::JobNotDeniable {
+                        work_id: work_id.clone(),
+                        state,
+                    });
+                }
+                _ => {
+                    let cancelled = mechanics::cancel(
+                        record,
+                        JobCancellation {
+                            cancelled_at: request.cancelled_at,
+                            cancelled_by: request.cancelled_by.clone(),
+                            reason: request.reason.clone(),
+                        },
+                    )?;
+                    return Ok(CancellationTransition {
+                        work_id: work_id.clone(),
+                        previous_state: cancelled.previous_state,
+                        prior_lease: cancelled.prior_lease,
+                        completion: cancelled.completion,
+                        revision: record.revision,
+                    });
+                }
             }
 
             let prior_lease = record.lease.take();
@@ -2196,16 +2221,21 @@ mod tests {
         let work_id = WorkId::from_str("work-deny-blocked");
         store.admit(&blocked_record(work_id.as_str())?)?;
 
-        let transition = store.deny_blocked(
-            &work_id,
-            &CancelRequest {
-                cancelled_at: Timestamp::now(),
-                cancelled_by: ApprovalActor::Operator {
-                    id: "operator-a".to_owned(),
-                },
-                reason: "not safe to proceed".to_owned(),
+        let request = CancelRequest {
+            cancelled_at: Timestamp::now(),
+            cancelled_by: ApprovalActor::Operator {
+                id: "operator-a".to_owned(),
             },
-        )?;
+            reason: "not safe to proceed".to_owned(),
+        };
+        assert!(matches!(
+            store.cancel(&work_id, &request),
+            Err(SessionStoreError::JobNotCancellable {
+                state: JobState::Blocked,
+                ..
+            })
+        ));
+        let transition = store.deny_blocked(&work_id, &request)?;
 
         assert_eq!(transition.previous_state, JobState::Blocked);
         let persisted = store.get(&work_id)?;

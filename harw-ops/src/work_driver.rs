@@ -2905,9 +2905,9 @@ fn verification_label(state: &VerificationState) -> String {
     }
 }
 
-/// Stops a WorkDriver job through the durable job cancel path
-/// ([`JobStore::cancel`]); a running driver's lease is fenced, so it cannot
-/// renew or complete afterwards.
+/// Stops a WorkDriver job through [`JobStore::cancel_or_deny_blocked`].
+/// A running driver loses its lease. A driver already waiting for input
+/// cannot be resumed by a delayed approval.
 ///
 /// # Errors
 /// - [`OpError::NotAvailable`]: no job store.
@@ -2936,7 +2936,7 @@ async fn work_driver_stop(ctx: &OpContext, args: WorkDriverStopArgs) -> Result<O
         .filter(|reason| !reason.is_empty())
         .unwrap_or(DEFAULT_STOP_REASON);
     let transition = jobs
-        .cancel(
+        .cancel_or_deny_blocked(
             &record.job.id,
             &CancelRequest {
                 cancelled_at: Timestamp::now(),
@@ -4468,9 +4468,13 @@ judge_role = "critic"
         let data = after.data.ok_or(TestError::Missing("status"))?;
         assert_eq!(data["workers"][0]["worker_id"], "w-1");
         assert_eq!(data["lifecycle"]["lease_state"], "unexpired");
+        // Publishing the checkpoint renewed the original lease. Status must
+        // report that persisted deadline without renewing the lease again.
+        let lease = stored.lease.as_ref().ok_or(TestError::Missing("lease"))?;
+        assert!(lease.matches_token(&claim.token));
         assert_eq!(
             data["lifecycle"]["lease_expires_at"],
-            serde_json::json!(claim.lease.expires_at)
+            serde_json::json!(lease.expires_at)
         );
         assert_eq!(data["lifecycle"]["attempts"], 0);
         assert_eq!(data["lifecycle"]["current_attempt"], 1);
@@ -4524,6 +4528,46 @@ judge_role = "critic"
         assert!(!data.to_string().contains("private stop note"));
         assert!(!status.text.contains("private stop note"));
 
+        // A detached worker can miss any in-process cancellation signal.
+        // Its old token must remain fenced even after reopening the store.
+        let root = fx
+            .jobs
+            .root()
+            .parent()
+            .ok_or(TestError::Missing("store root"))?;
+        let reopened = JobStore::new(root);
+        assert!(matches!(
+            reopened.renew(&harw_session_store::RenewalRequest {
+                token: claim.token.clone(),
+                now: Timestamp::now(),
+            }),
+            Err(SessionStoreError::LeaseTokenMismatch { .. })
+        ));
+        let mut late = state.clone();
+        late.iteration += 1;
+        assert!(write_state_sidecar(&reopened, &claim.token, &late).is_err());
+        assert_eq!(
+            read_state_sidecar(&reopened, &work_id).map_err(ctx("retained checkpoint"))?,
+            Some(state)
+        );
+        assert!(matches!(
+            reopened.complete(
+                &work_id,
+                &harw_session_store::CompleteRequest {
+                    token: claim.token,
+                    completed_at: Timestamp::now(),
+                    outcome: JobOutcome::Blocked {
+                        reason: "late question".into(),
+                    },
+                },
+            ),
+            Err(SessionStoreError::JobAlreadyTerminal { .. })
+        ));
+        assert_eq!(
+            reopened.get(&work_id).map_err(ctx("after late worker"))?,
+            record
+        );
+
         // Once stopped, a new run on the same goal may start.
         run_model(
             &WorkDriverEnqueueOperation,
@@ -4532,6 +4576,71 @@ judge_role = "critic"
         )
         .await
         .map_err(ctx("enqueue after stop"))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_after_worker_escalation_fences_a_delayed_approval() -> TestResult {
+        let fx = fixture(true, GoalStatus::Active)?;
+        let admitted = run_model(
+            &WorkDriverEnqueueOperation,
+            &fx.ctx,
+            serde_json::json!({ "goal_id": GOAL }),
+        )
+        .await
+        .map_err(ctx("enqueue"))?;
+        let id = job_id_of(&admitted)?;
+        let claim = fx
+            .jobs
+            .claim(
+                &id,
+                &harw_session_store::ClaimRequest {
+                    worker_id: "driver".into(),
+                    now: Timestamp::now(),
+                    lease_ttl: SignedDuration::from_secs(60),
+                },
+            )
+            .map_err(ctx("claim"))?;
+        fx.jobs
+            .complete(
+                &id,
+                &harw_session_store::CompleteRequest {
+                    token: claim.token,
+                    completed_at: Timestamp::now(),
+                    outcome: JobOutcome::Blocked {
+                        reason: "operator input".into(),
+                    },
+                },
+            )
+            .map_err(ctx("park"))?;
+        let blocked = fx.jobs.get(&id).map_err(ctx("blocked"))?;
+        let query = serde_json::json!({ "job_id": id.as_str() });
+        let result = run_model(&WorkDriverStopOperation, &fx.ctx, query.clone())
+            .await
+            .map_err(ctx("stop parked driver"))?;
+        let data = result.data.ok_or(TestError::Missing("stop result"))?;
+        assert_eq!(data["previous_state"], serde_json::json!(JobState::Blocked));
+        let stopped = fx.jobs.get(&id).map_err(ctx("stopped"))?;
+        assert_eq!(stopped.revision, blocked.revision + 1);
+        assert_eq!(stopped.job.state, JobState::Cancelled);
+        assert_eq!(terminal_reason(&stopped), Some("stopped"));
+        assert!(matches!(
+            fx.jobs.unblock(
+                &id,
+                Timestamp::now(),
+                stopped.scope.submitter().clone(),
+                None
+            ),
+            Err(SessionStoreError::JobNotBlocked { .. })
+        ));
+        assert!(matches!(
+            run_model(&WorkDriverStopOperation, &fx.ctx, query).await,
+            Err(OpError::Execution(_))
+        ));
+        assert_eq!(
+            fx.jobs.get(&id).map_err(ctx("after delayed approval"))?,
+            stopped
+        );
         Ok(())
     }
 
