@@ -2316,6 +2316,13 @@ internal class HarwConnection(private val context: Context, private val localBac
             restored?.purge()
             return false
         }
+        // A newer configuration or coordinator epoch requires a fresh slot. Bind only
+        // this verified visit after the receipt and recovery checks have succeeded.
+        val reopened = access.reopenedSlot
+        if (reopened != null && (personalUiaSelections.value !== selections || !reopened.bind(previous?.slot, entry.slot))) {
+            restored?.purge()
+            return false
+        }
         if (previous != null && exact == null) {
             receipts[previous.slot]?.let { forgetPersonalUiaReceipt(it, persistSelection = false) }
             previous.completedReceipt?.handle?.purge()
@@ -2637,9 +2644,10 @@ internal class HarwConnection(private val context: Context, private val localBac
         activityOnly: Boolean = false,
     ): PersonalUiaAccess? {
         val native = core ?: return null
+        val slot = PersonalUiaReopenSlot(entry.slot)
         fun current() = core === native && personalUiaSourceCurrent(expected) &&
             state.value.personalUiaReceiptScope() == entry.scope &&
-            personalUiaSelections.value.entries.any { it.slot === entry.slot }
+            personalUiaSelections.value.entries.any { slot.matches(it.slot) }
         if (!current()) return null
         val visit = if (activityOnly) native.reopenPersonalUiaActivityVisit(expected.profile, entry.reference)
         else native.reopenPersonalUiaVisit(expected.profile, entry.reference)
@@ -2657,7 +2665,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             visit.retire()
             return null
         }
-        return PersonalUiaAccess(visit, ::current, historical)
+        return PersonalUiaAccess(visit, ::current, historical, reopenedSlot = slot.takeUnless { activityOnly })
     }
 
     /** Snapshot one explicit status read without changing the ordinary route or profile identity. */
