@@ -36,6 +36,7 @@ use harw_protocol::channel::{
 };
 use harw_protocol::e2ee::{
     MAX_SEALED_CONTROL_FRAME_BYTES, SealedControlFrame, SealedControlPlane,
+    child_info::CHILD_INFO_MAX_LIFETIME_MS,
     credential::MESSAGE_PUBLIC_KEY_BYTES,
     receipt::{SEALED_CHILD_INFO_RECEIPT_BYTES, SignedChildInfoReceipt},
 };
@@ -971,6 +972,7 @@ impl ChildInfoBrokerQueue {
             || header.context_commitment != self.scope.context
             || header.sender_credential != self.scope.sender
             || header.recipient_credential != self.scope.recipient
+            || header.expires_at_ms.saturating_sub(header.issued_at_ms) > CHILD_INFO_MAX_LIFETIME_MS
             || header.expires_at_ms > self.scope.valid_until_ms
             || !(header.issued_at_ms..header.expires_at_ms).contains(&now_ms)
         {
@@ -1123,22 +1125,132 @@ mod tests {
 
     use super::*;
 
+    fn broker_scope(
+        sender: &PqdsaKeyPair,
+        recipient: &PqdsaKeyPair,
+        valid_until_ms: u64,
+    ) -> Result<ChildInfoBrokerScope, std::array::TryFromSliceError> {
+        Ok(ChildInfoBrokerScope {
+            route: [3; 32],
+            context: [4; 32],
+            sender: [5; 32],
+            recipient: [6; 32],
+            sender_signing_key: sender.public_key().as_ref().try_into()?,
+            recipient_signing_key: recipient.public_key().as_ref().try_into()?,
+            valid_until_ms,
+        })
+    }
+
+    fn signed_frame(
+        sender: &PqdsaKeyPair,
+        header: &SealedControlHeader,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let transcript =
+            sealed_control_signature_transcript(header, ciphertext).map_err(|_| Error::Refused)?;
+        let mut signature = [0; SEALED_CONTROL_SIGNATURE_BYTES];
+        assert_eq!(sender.sign(&transcript, &mut signature)?, signature.len());
+        Ok(SealedControlFrame::encode(header, ciphertext, &signature)
+            .map_err(|_| Error::Refused)?)
+    }
+
+    #[test]
+    fn broker_bounds_signed_child_info_lifetime_across_retries_and_receipt_grace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sender = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[1; 32])?;
+        let recipient = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[2; 32])?;
+        let issued = 100;
+        let expiry = issued + 600_000;
+        let cleanup = expiry + RECEIPT_GRACE_MS;
+        let scope = || broker_scope(&sender, &recipient, cleanup + 1);
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let key = [7; 32];
+        let mailbox = ChildInfoBrokerQueue::provision(dir.path(), scope()?, &key)?;
+        let ciphertext = b"opaque broker payload";
+        let mut header = SealedControlHeader {
+            plane: SealedControlPlane::AgentInternal,
+            context_commitment: [4; 32],
+            sender_credential: [5; 32],
+            recipient_credential: [6; 32],
+            message_id: [8; 16],
+            sequence: 0,
+            issued_at_ms: issued,
+            expires_at_ms: expiry + 1,
+            envelope_len: u32::try_from(ciphertext.len())?,
+        };
+        // Less than ten minutes remain on arrival. The signed lifetime still exceeds the cap.
+        let over = signed_frame(&sender, &header, ciphertext)?;
+        assert_eq!(
+            mailbox.deposit(&over, issued + 2, || true),
+            Err(Error::Refused)
+        );
+        assert!(mailbox.load()?.slots.is_empty());
+
+        header.expires_at_ms = expiry;
+        let frame = signed_frame(&sender, &header, ciphertext)?;
+        assert_eq!(
+            mailbox.deposit(&frame, issued + 2, || true)?,
+            BrokerDeposit::Queued
+        );
+        drop(mailbox);
+        let mailbox = ChildInfoBrokerQueue::open(dir.path(), scope()?, &key)?;
+        header.expires_at_ms = expiry - 1;
+        let changed = signed_frame(&sender, &header, ciphertext)?;
+        assert_eq!(
+            mailbox.deposit(&changed, expiry - 2, || true),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            mailbox.deposit(&over, expiry - 1, || true),
+            Err(Error::Refused)
+        );
+        assert_eq!(
+            mailbox.deposit(&frame, expiry - 1, || true)?,
+            BrokerDeposit::AlreadyRecorded
+        );
+        assert_eq!(mailbox.load()?.slots.len(), 1);
+        assert_eq!(
+            mailbox.fetch(expiry - 1, || true)?,
+            Some(BrokerFetch::Delivery(frame.clone()))
+        );
+        assert_eq!(
+            mailbox.deposit(&frame, expiry, || true),
+            Err(Error::Refused)
+        );
+        for time in [expiry, cleanup - 1] {
+            assert_eq!(
+                mailbox.fetch(time, || true)?,
+                Some(BrokerFetch::ReceiptOnly(frame.clone()))
+            );
+        }
+        assert!(mailbox.fetch(cleanup, || true)?.is_none());
+        assert!(mailbox.load()?.slots.is_empty());
+        // Pruning records a durable time floor, so clock rollback cannot reopen the slot.
+        drop(mailbox);
+        let mailbox = ChildInfoBrokerQueue::open(dir.path(), scope()?, &key)?;
+        assert_eq!(
+            mailbox.deposit(&frame, expiry - 1, || true),
+            Err(Error::Refused)
+        );
+
+        // A shorter route grant still wins over an otherwise valid lifetime.
+        header.issued_at_ms = cleanup;
+        header.expires_at_ms = cleanup + 2;
+        let beyond_grant = signed_frame(&sender, &header, ciphertext)?;
+        assert_eq!(
+            mailbox.deposit(&beyond_grant, cleanup, || true),
+            Err(Error::Refused)
+        );
+        Ok(())
+    }
+
     #[test]
     fn broker_reopens_exact_ciphertext_and_only_the_recipient_can_settle_it()
     -> Result<(), Box<dyn std::error::Error>> {
         let sender = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[1; 32])?;
         let recipient = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[2; 32])?;
-        let scope = || -> Result<_, std::array::TryFromSliceError> {
-            Ok(ChildInfoBrokerScope {
-                route: [3; 32],
-                context: [4; 32],
-                sender: [5; 32],
-                recipient: [6; 32],
-                sender_signing_key: sender.public_key().as_ref().try_into()?,
-                recipient_signing_key: recipient.public_key().as_ref().try_into()?,
-                valid_until_ms: 10_000,
-            })
-        };
+        let scope = || broker_scope(&sender, &recipient, 10_000);
         let dir = tempfile::tempdir()?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let key = [7; 32];
@@ -1161,12 +1273,7 @@ mod tests {
             expires_at_ms: 100,
             envelope_len: u32::try_from(ciphertext.len())?,
         };
-        let transcript =
-            sealed_control_signature_transcript(&header, ciphertext).map_err(|_| Error::Refused)?;
-        let mut signature = [0; SEALED_CONTROL_SIGNATURE_BYTES];
-        assert_eq!(sender.sign(&transcript, &mut signature)?, signature.len());
-        let frame = SealedControlFrame::encode(&header, ciphertext, &signature)
-            .map_err(|_| Error::Refused)?;
+        let frame = signed_frame(&sender, &header, ciphertext)?;
         let digest = *ContentDigest::of(&frame).as_bytes();
         assert_eq!(mailbox.deposit(&frame, 20, || false), Err(Error::Refused));
         assert_eq!(mailbox.deposit(&frame, 20, || true)?, BrokerDeposit::Queued);
@@ -1185,6 +1292,7 @@ mod tests {
 
         assert!(ChildInfoBrokerQueue::open(dir.path(), scope()?, &[8; 32]).is_err());
         let mailbox = ChildInfoBrokerQueue::open(dir.path(), scope()?, &key)?;
+        let mut signature = [0; SEALED_CONTROL_SIGNATURE_BYTES];
         let early_receipt =
             ChildInfoReceipt::from_frame(&frame, SealedChildInfoOutcome::Consumed, 21)
                 .map_err(|_| Error::Refused)?;
@@ -1248,11 +1356,7 @@ mod tests {
         next.message_id[0] ^= 1;
         next.issued_at_ms = 110;
         next.expires_at_ms = 200;
-        let transcript =
-            sealed_control_signature_transcript(&next, ciphertext).map_err(|_| Error::Refused)?;
-        assert_eq!(sender.sign(&transcript, &mut signature)?, signature.len());
-        let not_offered = SealedControlFrame::encode(&next, ciphertext, &signature)
-            .map_err(|_| Error::Refused)?;
+        let not_offered = signed_frame(&sender, &next, ciphertext)?;
         mailbox.deposit(&not_offered, 120, || true)?;
         let refused_receipt =
             ChildInfoReceipt::from_frame(&not_offered, SealedChildInfoOutcome::Consumed, 200)

@@ -5,7 +5,10 @@ use core::num::NonZeroU32;
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use harw_protocol::e2ee::{
     SEALED_CONTROL_SIGNATURE_BYTES, SealedControlHeader, SealedControlPlane,
-    child_info::{SEALED_CHILD_INFO_CHANNEL, SEALED_CHILD_INFO_OPERATION, SealedChildInfo},
+    child_info::{
+        CHILD_INFO_MAX_LIFETIME_MS, SEALED_CHILD_INFO_CHANNEL, SEALED_CHILD_INFO_OPERATION,
+        SealedChildInfo,
+    },
     context::SealedControlContext,
 };
 use harw_types::{NodeId, SessionId};
@@ -15,8 +18,6 @@ use super::{
     AuthenticatedSealedControl, EndpointCredentialError, EndpointRole, EndpointUse,
     VerifiedEndpointCredential, prepare_sealed_control, sealed::authenticate_parsed_sealed_control,
 };
-
-const CHILD_INFO_MAX_LIFETIME_MS: u64 = 10 * 60 * 1000;
 
 /// Endpoint-owned signing material for one credential key version.
 pub struct SealedMessageSigner {

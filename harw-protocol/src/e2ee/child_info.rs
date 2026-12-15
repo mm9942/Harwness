@@ -5,6 +5,8 @@ use harw_types::{ContentDigest, ItemId, SessionId};
 pub const SEALED_CHILD_INFO_OPERATION: &str = "parent.message.info";
 pub const SEALED_CHILD_INFO_CHANNEL: &str = "agent-messages";
 pub const CHILD_INFO_MAX_TEXT_BYTES: usize = 4 * 1024;
+/// Maximum signed lifetime from issuance to expiry, independent of receipt retention.
+pub const CHILD_INFO_MAX_LIFETIME_MS: u64 = 10 * 60 * 1000;
 const MAGIC: &[u8; 4] = b"HCI1";
 const ID_DOMAIN: &[u8] = b"harw:sealed-child-info:operation:v1\0";
 

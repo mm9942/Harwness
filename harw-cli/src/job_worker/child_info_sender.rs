@@ -26,8 +26,8 @@ use harw_onion::{
 use harw_protocol::e2ee::{
     SealedControlPlane,
     child_info::{
-        CHILD_INFO_MAX_TEXT_BYTES, SEALED_CHILD_INFO_CHANNEL, SEALED_CHILD_INFO_OPERATION,
-        SealedChildInfo,
+        CHILD_INFO_MAX_LIFETIME_MS, CHILD_INFO_MAX_TEXT_BYTES, SEALED_CHILD_INFO_CHANNEL,
+        SEALED_CHILD_INFO_OPERATION, SealedChildInfo,
     },
     context::{ControlFence, SealedControlContext},
     credential::{EndpointRole, MESSAGE_PUBLIC_KEY_BYTES},
@@ -58,7 +58,6 @@ const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const FINAL_SEND_WINDOW: Duration = Duration::from_secs(2);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_FRAME_LIFETIME_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -751,7 +750,7 @@ impl Sender {
                 };
                 let info = SealedChildInfo::new(self.operation, text).ok()?;
                 let expires = now
-                    .saturating_add(MAX_FRAME_LIFETIME_MS)
+                    .saturating_add(CHILD_INFO_MAX_LIFETIME_MS)
                     .min(sender.valid_until_ms())
                     .min(recipient.valid_until_ms())
                     .min(grant.valid_until_ms.get());
