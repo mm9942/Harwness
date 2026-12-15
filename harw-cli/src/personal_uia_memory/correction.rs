@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::{
     ConfirmationEffect, FACT_DESCRIPTION, MAX_STDIN_BYTES, MemoryAction, MemoryRecord, confirmation_token,
-    current_processor, fact_text_projection_digest, read_fact_body, storage, valid_fact_name,
+    fact_text_projection_digest, observation_processor, read_fact_body, storage, valid_fact_name,
 };
 #[cfg(test)]
 use super::{GrantInput, ObservationArgs, SignedDuration};
@@ -282,17 +282,39 @@ fn review(
     let current =
         storage::load_at(directory, &member.device, &input.fact)?.ok_or(HostError::NotFound)?;
     let send = target.current_send_grant()?;
-    let route = current_processor(home, target, record)?;
-    if !current.permits(
-        record,
-        member,
-        send.revision,
-        send.expires_at,
-        &route,
-        Timestamp::now(),
-    ) {
-        return Err(HostError::Revoked);
-    }
+    target.with_current_recall_grant(&send, || {
+        let route = observation_processor(home, target, record)?;
+        if !current.permits(
+            record,
+            member,
+            send.revision,
+            send.expires_at,
+            &route,
+            Timestamp::now(),
+        ) {
+            return Err(HostError::Revoked);
+        }
+        review_current(
+            target,
+            directory,
+            record,
+            current,
+            input,
+            observation,
+            confirmation,
+        )
+    })
+}
+
+fn review_current(
+    target: &Target,
+    directory: &File,
+    record: &PersonalUiaRecord,
+    current: MemoryRecord,
+    input: &ObservationInput,
+    observation: Observation,
+    confirmation: Option<&str>,
+) -> Result<Value, HostError> {
     let (next, effect) = match &input.change {
         Change::Correction(body) => {
             let digest = fact_text_projection_digest(FACT_DESCRIPTION, body)
@@ -310,9 +332,7 @@ fn review(
     // A replay or feedback preview must still refer to readable, approved
     // bytes. Publication verifies them under the exclusive lock below.
     if next.is_none() || (matches!(&input.change, Change::Feedback(..)) && confirmation.is_none()) {
-        target.with_current_recall_grant(&send, || {
-            storage::verify_current_fact(directory, &target.instance_dir(), &current)
-        })?;
+        storage::verify_current_fact(directory, &target.instance_dir(), &current)?;
     }
     if let Some(next) = &next {
         let token = confirmation_token(
@@ -326,7 +346,7 @@ fn review(
         let (state, confirm) = match confirmation {
             None => ("preview", Some(token)),
             Some(confirmed) if confirmed == token => {
-                target.with_current_recall_grant(&send, || match &input.change {
+                match &input.change {
                     Change::Correction(body) => storage::publish_correction(
                         directory,
                         &target.instance_dir(),
@@ -340,7 +360,7 @@ fn review(
                         &current,
                         next,
                     ),
-                })?;
+                }?;
                 let state = if next.revision == current.revision {
                     "observed"
                 } else {

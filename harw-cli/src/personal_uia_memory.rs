@@ -423,7 +423,7 @@ fn review(
         let send = target.current_send_grant()?;
         check_expiry(Timestamp::now(), grant.expires_at, send.expires_at)?;
         let processor_route = if followed_result {
-            followed_result_processor(home, target, catalog)?
+            followed_processor(home, target, catalog)?
         } else if let Some(processor) = &grant.processor_route {
             processor.clone()
         } else {
@@ -475,7 +475,7 @@ fn review(
                     // Profile files can change while the grant lock is acquired.
                     // Check the exact processor that the owner just reviewed.
                     if followed_result {
-                        let processor = followed_result_processor(home, target, catalog)?;
+                        let processor = followed_processor(home, target, catalog)?;
                         if !next.permits(
                             catalog,
                             member,
@@ -638,10 +638,23 @@ fn confirmation_token(
     Ok(digest.to_string())
 }
 
-// Both result kinds use the current authorized conversation destination.
+// Feedback, corrections and their inspection must agree with the live
+// conversation even while the catalog still names an installed former model.
+fn observation_processor(
+    home: &Path,
+    target: &Target,
+    catalog: &PersonalUiaRecord,
+) -> Result<String, HostError> {
+    if catalog.profile_policy.is_some() {
+        followed_processor(home, target, catalog)
+    } else {
+        current_processor(home, target, catalog)
+    }
+}
+
 // A successful job and a still-installed old model do not imply that the
 // profile signer, gateway selection or runtime configuration are current.
-fn followed_result_processor(
+fn followed_processor(
     home: &Path,
     target: &Target,
     catalog: &PersonalUiaRecord,

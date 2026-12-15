@@ -313,21 +313,35 @@ fn incremental_correction_tracks_completed_turns_across_restart_and_forget() -> 
 
 #[test]
 fn reviewed_fact_feedback_tracks_one_exact_revision_and_never_rewrites_it() -> TestResult {
+    check_reviewed_feedback(false)
+}
+
+#[test]
+fn followed_fact_feedback_requires_the_current_profile_before_reconciliation() -> TestResult {
+    check_reviewed_feedback(true)
+}
+
+fn check_reviewed_feedback(follow: bool) -> TestResult {
     let root = tempfile::tempdir()?;
     let OwnerFixture {
         home,
         remote,
         authhub,
         registry,
-        record,
+        profile,
         ..
     } = owner_fixture(root.path())?;
+    if follow {
+        enable_profile_follow(&home)?;
+    }
     let host = remote.join("host");
     let epoch = NonZeroU64::new(RecordStore::new(&host).next_epoch()?).ok_or("initial epoch")?;
     let member = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
     let now = Timestamp::now();
     let ttl = now.checked_add(SignedDuration::from_secs(3600))?;
     let owner = authhub.block_on(Target::open(&home, &member.device, Some(INSTANCE)))?;
+    let record = owner.record().clone();
+    assert_eq!(record.profile_policy.is_some(), follow);
     let send_revision = owner.apply_fixture_grant(ttl, SEND)?;
     let directory = owner.instance_dir();
     drop(owner);
@@ -446,6 +460,28 @@ fn reviewed_fact_feedback_tracks_one_exact_revision_and_never_rewrites_it() -> T
     assert_eq!(retry["state"], "already_observed");
     assert_eq!(retry["source"], observed["source"]);
     let replacement = feedback(&later, &no, None)?;
+    if follow {
+        // Profile selection changed before gateway reconciliation. The original
+        // model is still installed and the catalog, fact and send grant are unchanged.
+        let profile_file = profile.join("config.toml");
+        let defaults = fs::read_to_string(&profile_file)?;
+        fs::write(
+            &profile_file,
+            format!(
+                "{defaults}uia_provider = {PERSONAL_PROVIDER:?}\nuia_model = {PERSONAL_MODEL:?}\n"
+            ),
+        )?;
+        let before = read()?;
+        assert!(feedback(&selected, &yes, Some(token(&proposed)?)).is_err());
+        assert!(feedback(&later, &no, None).is_err());
+        assert!(feedback(&later, &no, Some(token(&replacement)?)).is_err());
+        assert!(read()? == before);
+        let blocked = inspect()?;
+        assert_eq!(blocked["authorization"], "blocked");
+        assert!(blocked.get("feedback").is_none());
+        fs::write(&profile_file, defaults)?;
+        assert_eq!(inspect()?["feedback"], "useful");
+    }
     let replaced = feedback(&later, &no, Some(token(&replacement)?))?;
     assert_eq!(replaced["state"], "observed");
     assert_eq!(inspect()?["feedback"], "unhelpful");

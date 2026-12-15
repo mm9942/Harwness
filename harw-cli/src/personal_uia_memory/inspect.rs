@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use super::{
-    RecallDirectory, Target, correction::Feedback, current_processor, storage, valid_fact_name,
+    RecallDirectory, Target, correction::Feedback, observation_processor, storage, valid_fact_name,
 };
 
 #[derive(Serialize)]
@@ -61,12 +61,18 @@ pub(super) fn read(home: &Path, target: &Target, fact: &str) -> Result<Inspectio
             }
             Err(error) => return Err(error),
         };
-        let route = match current_processor(home, target, catalog) {
-            Ok(route) => Some(route),
-            Err(HostError::Denied(_)) => None,
-            Err(error) => return Err(error),
-        };
         target.with_current_recall_grant(&send, || {
+            let route = match observation_processor(home, target, catalog) {
+                Ok(route) => Some(route),
+                Err(HostError::Denied(_)) => None,
+                Err(HostError::Revoked)
+                    if catalog.profile_policy.is_some()
+                        && harw_home::active_profile_name(home) == target.profile_name() =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
             let binding = route
                 .as_deref()
                 .map(|route| (send.revision, send.expires_at, route));
