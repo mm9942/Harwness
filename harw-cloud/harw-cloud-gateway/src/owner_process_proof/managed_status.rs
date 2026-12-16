@@ -337,7 +337,7 @@ fn managed_transcript(
 }
 
 #[cfg(test)]
-pub(crate) use tests::signed_status_fixture;
+pub(crate) use tests::{signed_status_fixture, signed_status_for_keys};
 
 #[cfg(test)]
 mod tests {
@@ -364,12 +364,19 @@ mod tests {
     }
 
     pub(crate) fn signed_status_fixture() -> Result<SignedStatusFixture, ProcessProofError> {
+        signed_status_for_keys([4; ML_DSA_65_PUBLIC_KEY_LEN], [5; 32], [6; 32])
+    }
+
+    pub(crate) fn signed_status_for_keys(
+        node_key: [u8; ML_DSA_65_PUBLIC_KEY_LEN],
+        hub_transport_key: Digest,
+        recipient_fingerprint: Digest,
+    ) -> Result<SignedStatusFixture, ProcessProofError> {
         let scope_error = |_| ProcessProofError::Scope;
         let process_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[7; 32])
             .map_err(|_| ProcessProofError::Unavailable)?;
         let observer_key = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &[8; 32])
             .map_err(|_| ProcessProofError::Unavailable)?;
-        let node_key = [4; ML_DSA_65_PUBLIC_KEY_LEN];
         let pin = DestinationProcessKeyPin::new(
             "owner",
             "instance",
@@ -386,7 +393,7 @@ mod tests {
                 .ok_or(ProcessProofError::Scope)?,
             tenant: "tenant".into(),
             recipient_node: "phone".into(),
-            recipient_fingerprint: [6; 32],
+            recipient_fingerprint,
             enrollment_revision: 1,
             policy_revision: 1,
             authority_id: "client".into(),
@@ -401,7 +408,7 @@ mod tests {
             owner_process_key: node_key_fingerprint(process_key.public_key().as_ref())
                 .ok_or(ProcessProofError::Scope)?,
             hub_node: "hub".into(),
-            hub_transport_key: [5; 32],
+            hub_transport_key,
             hub_onion: "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443".into(),
             observer_authority_id: "observer".into(),
             observer_authority_version: 1,

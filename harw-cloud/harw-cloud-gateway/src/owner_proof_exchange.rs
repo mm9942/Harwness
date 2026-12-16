@@ -595,6 +595,16 @@ impl ReservedObserveSigner for PinnedReservedObserveSigner {
 }
 
 #[cfg(all(test, feature = "hub-owner-onion"))]
+pub(crate) fn test_proof_link(
+    client: NodeTransportClient,
+) -> Result<Box<dyn OwnerPlacementProofLink>, HubIngressError> {
+    let channel = client
+        .owner_process_channel_binding()
+        .ok_or(HubIngressError::Unauthenticated)?;
+    Ok(Box::new(FixedProofLink { client, channel }))
+}
+
+#[cfg(all(test, feature = "hub-owner-onion"))]
 mod tests {
     use super::*;
 

@@ -583,7 +583,9 @@ fn host_placement(current: OwnerPlacementLookup) -> Result<harw_session_host::Cu
 }
 
 #[cfg(all(test, feature = "hub-owner-onion"))]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
@@ -610,7 +612,7 @@ mod tests {
         }
     }
 
-    fn node(name: &str, seed: u8) -> TestResult<LocalNode> {
+    pub(crate) fn node(name: &str, seed: u8) -> TestResult<LocalNode> {
         let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[seed; 32])
             .map_err(|_| "test key failed")?;
         let identity = NodeIdentity {
@@ -624,10 +626,16 @@ mod tests {
         ))
     }
 
-    #[derive(Clone)]
-    struct Hub;
+    #[derive(Clone, Default)]
+    pub(crate) struct RequestCounter(Arc<AtomicUsize>);
 
-    impl<B> tower_service::Service<Request<B>> for Hub {
+    impl RequestCounter {
+        pub(crate) fn count(&self) -> usize {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    impl<B> tower_service::Service<Request<B>> for RequestCounter {
         type Response = http::Response<NodeBody>;
         type Error = std::convert::Infallible;
         type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
@@ -640,6 +648,7 @@ mod tests {
         }
 
         fn call(&mut self, _: Request<B>) -> Self::Future {
+            self.0.fetch_add(1, Ordering::AcqRel);
             std::future::ready(Ok(http::Response::new(empty_body())))
         }
     }
@@ -661,29 +670,46 @@ mod tests {
         Ok(())
     }
 
+    pub(crate) async fn test_channel<F>(
+        caller: &LocalNode,
+        target: &LocalNode,
+        serve: impl FnOnce(NodeTransportServer, tokio::io::DuplexStream) -> F,
+    ) -> TestResult<NodeTransportClient>
+    where
+        F: std::future::Future<Output = Result<(), harw_node_transport::TransportError>>
+            + Send
+            + 'static,
+    {
+        let mut callers = PinnedPeers::new();
+        callers.pin_identity(&caller.identity)?;
+        let mut targets = PinnedPeers::new();
+        targets.pin_identity(&target.identity)?;
+        let server = NodeTransportServer::new(
+            target.clone(),
+            Arc::new(TranscriptWrappedVerifier::new(callers)),
+            Default::default(),
+        )?;
+        let (dialer, listener) = tokio::io::duplex(64 * 1024);
+        let _server = tokio::spawn(serve(server, listener));
+        Ok(NodeTransportClient::connect_over(
+            dialer,
+            caller,
+            target.node_id(),
+            &TranscriptWrappedVerifier::new(targets),
+            &Default::default(),
+        )
+        .await?)
+    }
+
     // Exercise authenticated HTTP/1 reuse entirely over in-memory streams.
     async fn channel() -> TestResult<(NodeTransportClient, [u8; 32])> {
         let owner = node("owner", 1)?;
         let hub = node("hub", 2)?;
-        let mut owners = PinnedPeers::new();
-        owners.pin_identity(&owner.identity)?;
-        let mut hubs = PinnedPeers::new();
-        hubs.pin_identity(&hub.identity)?;
-        let server = NodeTransportServer::new(
-            hub.clone(),
-            Arc::new(TranscriptWrappedVerifier::new(owners)),
-            Default::default(),
-        )?;
-        let (dialer, listener) = tokio::io::duplex(64 * 1024);
-        let _server =
-            tokio::spawn(async move { server.serve_io(listener, Hub, CLIENT_DEADLINE).await });
-        let mut client = NodeTransportClient::connect_over(
-            dialer,
-            &owner,
-            hub.node_id(),
-            &TranscriptWrappedVerifier::new(hubs),
-            &Default::default(),
-        )
+        let mut client = test_channel(&owner, &hub, |server, io| async move {
+            server
+                .serve_io(io, RequestCounter::default(), CLIENT_DEADLINE)
+                .await
+        })
         .await?;
         exchange(&mut client).await?;
         Ok((

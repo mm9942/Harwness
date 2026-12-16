@@ -424,6 +424,8 @@ mod tests {
 
     use super::*;
 
+    mod withdrawal;
+
     struct PrivateTestDir(PathBuf);
 
     impl PrivateTestDir {

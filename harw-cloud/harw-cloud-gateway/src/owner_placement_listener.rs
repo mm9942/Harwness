@@ -330,6 +330,28 @@ pub(crate) fn refusal() -> Response<NodeBody> {
 }
 
 #[cfg(all(test, feature = "hub-owner-onion"))]
+pub(crate) async fn serve_test_placements<L, A>(
+    server: NodeTransportServer,
+    io: tokio::io::DuplexStream,
+    ingress: Arc<HubTransportIngress<L, A>>,
+    exchange: Arc<dyn OwnerPlacementProofExchange>,
+) -> Result<(), TransportError>
+where
+    L: ActiveOwnerLifecycle + 'static,
+    A: HubSessionGrants + 'static,
+{
+    let service = OwnerPlacementService {
+        ingress,
+        exchange: Some(exchange),
+        live: Arc::new(AtomicBool::new(true)),
+        managed_onion: true,
+    };
+    server
+        .serve_io(io, service, crate::owner_report::BODY_TIMEOUT)
+        .await
+}
+
+#[cfg(all(test, feature = "hub-owner-onion"))]
 mod tests {
     use super::owner_publisher_ended;
     use harw_onion::{OnionError, OnionPublisherStatus, OnionStage};
