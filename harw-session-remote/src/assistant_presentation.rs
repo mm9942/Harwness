@@ -8,8 +8,8 @@ use std::time::Duration;
 use harw_protocol::PortError;
 use harw_protocol::channel::{
     ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE, ASSISTANT_HISTORICAL_RECEIPT_FEATURE,
-    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PRESENTATION_FEATURE,
-    ASSISTANT_SUBMIT_FEATURE,
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE,
+    ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_SUBMIT_STATUS_FEATURE, ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
     AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
@@ -319,6 +319,7 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
             if feature == ASSISTANT_PRESENTATION_FEATURE
                 || feature == ASSISTANT_ACTIVITY_FEATURE
                 || feature == ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE
+                || feature == ASSISTANT_PERSONA_REVISION_FEATURE
                 || feature == ASSISTANT_HISTORY_FEATURE
                 || feature == ASSISTANT_SUBMIT_STATUS_FEATURE =>
         {
@@ -427,6 +428,7 @@ fn validate_reply(
 #[cfg(test)]
 mod tests {
     mod discovery;
+    mod persona_revision;
 
     use futures_util::{SinkExt, StreamExt};
     use harw_protocol::session_wire::{HelloParams, SESSION_WIRE_MINOR};

@@ -145,6 +145,8 @@ pub use assistant_history::{
 #[cfg(feature = "onion")]
 pub use assistant_presentation::AssistantPresentationClient;
 #[cfg(feature = "onion")]
+pub use harw_protocol::uia::AssistantPersonaRevisionReply;
+#[cfg(feature = "onion")]
 pub use assistant_submit_receipt::{AssistantSubmitIntent, AssistantSubmitReceipt, AssistantSubmitStatus};
 pub use harw_protocol::uia::{
     AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,

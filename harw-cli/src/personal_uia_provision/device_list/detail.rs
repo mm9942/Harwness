@@ -80,6 +80,13 @@ impl GrantDetails {
         {
             permissions.push(AssistantCapability::DelegateTasks);
         }
+        if permissions.contains(&Discover)
+            && row
+                .capabilities
+                .contains(&AssistantCapability::ReadPersonaRevision)
+        {
+            permissions.push(AssistantCapability::ReadPersonaRevision);
+        }
         Some(Self {
             revision: row.revision,
             expires_at: row.expires_at,

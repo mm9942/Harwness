@@ -42,7 +42,7 @@ impl sdk::NodeSigner for PhoneKey {
     }
 }
 
-fn phone_client(
+pub(super) fn phone_client(
     root: &Path,
     server: &sdk::ConnectionProfile,
     phone: &TestNode,

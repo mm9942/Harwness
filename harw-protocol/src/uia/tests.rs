@@ -422,3 +422,142 @@ fn cycle_preview_binds_the_original_turn_and_the_full_approval_on_a_dedicated_ca
     }
     Ok(())
 }
+
+fn persona_read() -> TestResult<(
+    AssistantPersonaRevisionRequest,
+    AssistantPersonaRevisionReply,
+)> {
+    let selected = presentation()?;
+    let request = AssistantPersonaRevisionRequest {
+        instance: selected.instance.clone(),
+        config_revision: selected.config_revision,
+        definition: selected.definition.clone(),
+    };
+    let reply = AssistantPersonaRevisionReply {
+        instance: selected.instance,
+        config_revision: selected.config_revision,
+        definition: selected.definition,
+        display_name: selected.display_name,
+        persona_revision: 0,
+    };
+    Ok((request, reply))
+}
+
+#[test]
+fn persona_revision_wire_carries_only_the_exact_selection_name_and_revision() -> TestResult {
+    use crate::channel::MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+    use serde_json::json;
+
+    let (request, mut reply) = persona_read()?;
+    let query = serde_json::to_value(&request).map_err(ctx("encode persona request"))?;
+    assert_eq!(
+        query,
+        json!({
+            "instance": request.instance,
+            "config_revision": request.config_revision,
+            "definition": request.definition,
+        })
+    );
+    let decoded: AssistantPersonaRevisionRequest =
+        serde_json::from_value(query.clone()).map_err(ctx("decode persona request"))?;
+    assert!(decoded == request);
+    assert_eq!(decoded.validate(), Ok(()));
+    for field in ["version", "display_name", "persona_revision", "owner"] {
+        let mut extra = query.clone();
+        extra[field] = json!(1);
+        assert!(serde_json::from_value::<AssistantPersonaRevisionRequest>(extra).is_err());
+    }
+    let mut invalid = query.clone();
+    invalid["config_revision"] = json!(0);
+    assert!(serde_json::from_value::<AssistantPersonaRevisionRequest>(invalid).is_err());
+
+    for revision in [0, 7, u64::MAX] {
+        reply.persona_revision = revision;
+        let mut expected = query.clone();
+        expected["display_name"] = json!("Míra");
+        expected["persona_revision"] = json!(revision);
+        let wire = serde_json::to_value(&reply).map_err(ctx("encode persona reply"))?;
+        assert_eq!(wire, expected);
+        let decoded: AssistantPersonaRevisionReply =
+            serde_json::from_value(wire).map_err(ctx("decode persona reply"))?;
+        assert!(decoded == reply);
+        assert_eq!(decoded.validate_for(&request), Ok(()));
+        expected["instructions"] = json!("private");
+        assert!(serde_json::from_value::<AssistantPersonaRevisionReply>(expected).is_err());
+    }
+    reply.display_name = "🦊".repeat(MAX_DISPLAY_NAME_CHARS);
+    assert_eq!(reply.validate_for(&request), Ok(()));
+    let bytes = serde_json::to_vec(&reply).map_err(ctx("encode bounded persona reply"))?;
+    assert!(bytes.len() <= MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES);
+    Ok(())
+}
+
+#[test]
+fn persona_revision_rejects_rebinding_and_unsafe_names() -> TestResult {
+    use crate::test_support::missing;
+    use serde_json::json;
+
+    let (mut request, mut reply) = persona_read()?;
+    for (field, replacement) in [
+        ("/instance/key/instance_id", json!("uia_76")),
+        ("/instance/key/scope/user_id", json!("other")),
+        ("/instance/key/scope/tenant", json!("other-tenant")),
+        (
+            "/instance/key/scope/issuer_key_fingerprint",
+            json!(vec![3; 32]),
+        ),
+        ("/instance/coordinator/epoch", json!(2)),
+        ("/instance/coordinator/key_fingerprint", json!(vec![4; 32])),
+        ("/config_revision", json!(2)),
+        ("/definition/id", json!("other")),
+        ("/definition/revision", json!(2)),
+        ("/definition/digest", json!(ContentDigest::of(b"changed"))),
+        ("/display_name", json!("\u{200d}")),
+        ("/display_name", json!("Míra\u{202e}")),
+        (
+            "/display_name",
+            json!("界".repeat(MAX_DISPLAY_NAME_CHARS + 1)),
+        ),
+    ] {
+        let mut wire = serde_json::to_value(&reply).map_err(ctx("encode persona reply"))?;
+        *wire.pointer_mut(field).ok_or_else(missing(field))? = replacement;
+        let changed: AssistantPersonaRevisionReply =
+            serde_json::from_value(wire).map_err(ctx("decode changed persona reply"))?;
+        assert!(changed.validate_for(&request).is_err(), "{field}");
+    }
+
+    // Equality alone cannot validate a malformed request echoed by the peer.
+    request.instance.coordinator.key_fingerprint = [0; 32];
+    reply.instance = request.instance.clone();
+    assert_eq!(
+        reply.validate_for(&request),
+        Err(UiaProtocolError::Coordinator)
+    );
+    request.instance = presentation()?.instance;
+    request.definition.id.clear();
+    assert_eq!(request.validate(), Err(UiaProtocolError::Presentation));
+    Ok(())
+}
+
+#[test]
+fn persona_revision_is_a_separate_grant_from_presentation() -> TestResult {
+    use serde_json::json;
+
+    let capability = AssistantCapability::ReadPersonaRevision;
+    assert_eq!(
+        serde_json::to_value(capability).map_err(ctx("encode persona permission"))?,
+        json!("read_persona_revision")
+    );
+    let selected = presentation()?;
+    let wire = serde_json::to_value(&selected).map_err(ctx("encode legacy presentation"))?;
+    assert_eq!(
+        wire["capabilities"],
+        json!(["discover", "read_conversation"])
+    );
+    assert!(wire.get("persona_revision").is_none());
+    let restored: AssistantPresentationSnapshot =
+        serde_json::from_value(wire).map_err(ctx("decode legacy presentation"))?;
+    assert!(!restored.capabilities.contains(&capability));
+    assert_eq!(restored.validate(), Ok(()));
+    Ok(())
+}

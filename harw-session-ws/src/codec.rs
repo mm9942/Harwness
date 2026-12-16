@@ -8,10 +8,12 @@
 
 use bytes::Bytes;
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
-use harw_protocol::channel::MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
+use harw_protocol::channel::{
+    ASSISTANT_PERSONA_REVISION_FEATURE, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+};
 use harw_protocol::methods::{
     METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START, METHOD_ASSISTANT_DISCOVERY,
-    NOTIF_EVENT_FRAME,
+    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME,
 };
 use harw_protocol::{
     FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope, WireError,
@@ -211,11 +213,30 @@ impl std::fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
+fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
+    match request.method.as_str() {
+        METHOD_ASSISTANT_DISCOVERY
+        | METHOD_ASSISTANT_PERSONA_REVISION
+        | METHOD_ASSISTANT_CYCLE_PREVIEW
+        | METHOD_ASSISTANT_CYCLE_START => true,
+        METHOD_SESSION_HELLO => request
+            .params
+            .get("features")
+            .and_then(Value::as_array)
+            .is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name.as_str() == Some(ASSISTANT_PERSONA_REVISION_FEATURE))
+            }),
+        _ => false,
+    }
+}
+
 /// Decodes one inbound WebSocket message.
 ///
 /// # Errors
 /// [`CodecError::Binary`] for binary messages, [`CodecError::TooBig`] for
-/// text above [`WsLimits::max_message_bytes`] or the discovery request limit,
+/// text above [`WsLimits::max_message_bytes`] or a narrower Assistant method limit,
 /// [`CodecError::Malformed`] for
 /// anything that is not exactly one [`WireMessage`] and for raw frames.
 pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError> {
@@ -230,12 +251,8 @@ pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError
                 // A submission-capable listener can have a larger generic limit.
                 // Count the original request, including JSON whitespace.
                 WireMessage::Request(request)
-                    if matches!(
-                        request.method.as_str(),
-                        METHOD_ASSISTANT_DISCOVERY
-                            | METHOD_ASSISTANT_CYCLE_PREVIEW
-                            | METHOD_ASSISTANT_CYCLE_START
-                    ) && text.len() > MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES =>
+                    if text.len() > MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES
+                        && bounded_assistant_request(&request) =>
                 {
                     return Err(CodecError::TooBig);
                 }

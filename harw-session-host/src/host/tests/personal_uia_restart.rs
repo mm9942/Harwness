@@ -4,6 +4,7 @@ mod activity;
 mod cycle;
 mod history_bound;
 mod history_parts;
+mod persona_revision;
 
 use std::{
     fs::DirBuilder,

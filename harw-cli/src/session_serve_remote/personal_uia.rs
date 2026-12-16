@@ -267,9 +267,10 @@ pub(super) fn mount_services(
             }),
         )
         .with_history(history_available)
-        .with_owner_display_name(move |instance, record| {
+        .with_owner_persona(move |instance, record| {
             let directory = directories.get(instance).ok_or(HostError::NotFound)?;
-            Ok(directory.current_persona(record)?.fields.name().map(str::to_owned))
+            let snapshot = directory.current_persona(record)?;
+            Ok((snapshot.fields.name().map(str::to_owned), snapshot.revision))
         }),
     );
     host.install_persistent_uia_presentation(presentation.clone())?;

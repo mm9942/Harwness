@@ -1426,6 +1426,7 @@ async fn driver_drop_fences_queued_effects_without_shutdown_signal() -> TestResu
 
 mod assistant_cycle;
 mod assistant_discovery;
+mod assistant_persona_revision;
 mod legacy_background;
 
 #[tokio::test]

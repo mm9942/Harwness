@@ -694,6 +694,22 @@ impl MountedRollover {
         .map(crate::AssistantWorkDriverConnection::new)
     }
 
+    /// Open a unique OBSERVE-only visit for one Persona revision read
+    /// on the current publication of this signed Client enrollment.
+    pub async fn connect_assistant_persona_revision(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantPersonaRevisionConnection> {
+        self.connect_assistant(
+            crate::assistant_persona_revision::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantPersonaRevisionConnection::new)
+    }
+
     async fn connect_assistant(
         self: &Arc<Self>,
         options: ConnectOptions,

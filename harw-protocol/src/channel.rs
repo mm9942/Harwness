@@ -64,6 +64,8 @@ pub const ASSISTANT_HISTORICAL_RECEIPT_FEATURE: &str = "assistant.historical-rec
 pub const ASSISTANT_CYCLE_START_FEATURE: &str = "assistant.cycle-start.v1";
 pub const ASSISTANT_ACTIVITY_FEATURE: &str = "assistant.activity-status.v1";
 pub const ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE: &str = "assistant.work-driver-activity.v1";
+/// A dedicated read of one independently authorized persona revision.
+pub const ASSISTANT_PERSONA_REVISION_FEATURE: &str = "assistant.persona-revision.v1";
 pub const MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES: usize = 8 * 1024;
 
 /// Presentation lookup selects one instance. Owner and tenant come from the
@@ -103,6 +105,7 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
                     | crate::methods::METHOD_ASSISTANT_JOB_STATUS
                     | crate::methods::METHOD_ASSISTANT_WORK_DRIVER_STATUS
+                    | crate::methods::METHOD_ASSISTANT_PERSONA_REVISION
                     | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
                     | crate::methods::METHOD_ASSISTANT_CYCLE_START
             ),
@@ -119,6 +122,7 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
                     | crate::methods::METHOD_ASSISTANT_JOB_STATUS
                     | crate::methods::METHOD_ASSISTANT_WORK_DRIVER_STATUS
+                    | crate::methods::METHOD_ASSISTANT_PERSONA_REVISION
                     | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
                     | crate::methods::METHOD_ASSISTANT_CYCLE_START
             ),
@@ -231,6 +235,26 @@ mod tests {
         assert!(serde_json::from_value::<AssistantPresentationRequest>(instance).is_ok());
         let forged_owner = serde_json::json!({"instance_id": "assistant-1", "owner": "other"});
         assert!(serde_json::from_value::<AssistantPresentationRequest>(forged_owner).is_err());
+    }
+
+    #[test]
+    fn persona_revision_is_exclusive_to_the_assistant_channel() {
+        assert_eq!(
+            ASSISTANT_PERSONA_REVISION_FEATURE,
+            "assistant.persona-revision.v1"
+        );
+        assert_eq!(
+            METHOD_ASSISTANT_PERSONA_REVISION,
+            "assistant.persona-revision.get"
+        );
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_PERSONA_REVISION));
+        for other in [
+            ClientChannel::Session,
+            ClientChannel::Files,
+            ClientChannel::Dod,
+        ] {
+            assert!(!other.session_method_allowed(METHOD_ASSISTANT_PERSONA_REVISION));
+        }
     }
 
     #[test]

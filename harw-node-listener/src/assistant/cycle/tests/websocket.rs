@@ -541,3 +541,90 @@ async fn cycle_websocket_rechecks_the_device_grant_after_preview() -> TestResult
     assert_eq!(fixture.committed.load(Ordering::Acquire), 0);
     client.disconnect().await
 }
+
+#[tokio::test]
+async fn persona_revision_requires_onion_ingress_even_with_an_exact_grant_and_socket() -> TestResult
+{
+    use harw_protocol::{
+        channel::ASSISTANT_PERSONA_REVISION_FEATURE,
+        methods::METHOD_ASSISTANT_PERSONA_REVISION,
+        uia::{
+            AssistantCapability::ReadPersonaRevision, AssistantPersonaRevisionReply,
+            AssistantPersonaRevisionRequest,
+        },
+    };
+    use harw_session_host::AssistantPresentationProvider;
+
+    struct Provider(AtomicUsize);
+
+    impl AssistantPresentationProvider for Provider {
+        fn read_presentation(
+            &self,
+            _: &AssistantInstanceRef,
+            _: &VerifiedUserMembership,
+            _: bool,
+        ) -> Result<Option<AssistantPresentationSnapshot>, HostError> {
+            panic!("must not fall back to presentation")
+        }
+
+        fn persona_revision_available(&self) -> bool {
+            true
+        }
+
+        fn read_persona_revision(
+            &self,
+            request: &AssistantPersonaRevisionRequest,
+            _: &PersonalUiaRecord,
+            _: &VerifiedUserMembership,
+        ) -> Result<Option<AssistantPersonaRevisionReply>, HostError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(AssistantPersonaRevisionReply {
+                instance: request.instance.clone(),
+                config_revision: request.config_revision,
+                definition: request.definition.clone(),
+                display_name: "Fixture".into(),
+                persona_revision: 1,
+            }))
+        }
+    }
+
+    let fixture = Fixture::new()?;
+    let grant = &fixture.grant;
+    fixture.grants.grant(
+        &grant.member,
+        Some(grant.revision),
+        grant.expires_at,
+        &[Discover, ReadPersonaRevision],
+    )?;
+    let provider = Arc::new(Provider(AtomicUsize::new(0)));
+    fixture
+        .host
+        .install_persistent_uia_presentation(provider.clone())?;
+    assert!(fixture.host.persistent_uia_persona_revision_available());
+    let mut client = Client::open(&fixture, Endpoint::UnboundReader).await?;
+    let hello = client
+        .hello(ClientCaps::OBSERVE, &[ASSISTANT_PERSONA_REVISION_FEATURE])
+        .await?;
+    let ack: HelloAck = serde_json::from_value(hello.result.ok_or("no hello ack")?)?;
+    assert_eq!(
+        ack.features.as_slice(),
+        [ASSISTANT_PERSONA_REVISION_FEATURE]
+    );
+    assert_eq!(ack.granted, ClientCaps::OBSERVE);
+    let request = AssistantPersonaRevisionRequest {
+        instance: grant.instance.clone(),
+        config_revision: fixture.approved.source.config_revision,
+        definition: DefinitionRef {
+            id: "fixture".into(),
+            revision: NonZeroU64::MIN,
+            digest: ContentDigest::of(b"fixture"),
+        },
+    };
+    request.validate()?;
+    let result = client
+        .rpc("2", METHOD_ASSISTANT_PERSONA_REVISION, json!(request))
+        .await?;
+    assert!(result.error.is_some() && result.result.is_none());
+    assert_eq!(provider.0.load(Ordering::Relaxed), 0);
+    client.disconnect().await
+}

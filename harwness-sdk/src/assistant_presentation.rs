@@ -1,5 +1,7 @@
 //! Pinned presentation refresh for the explicitly selected personal assistant.
 
+mod persona_revision;
+
 use std::sync::Arc;
 use std::time::Duration;
 

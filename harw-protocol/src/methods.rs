@@ -15,6 +15,7 @@ pub const METHOD_ASSISTANT_CYCLE_PREVIEW: &str = "assistant.cycle.preview";
 pub const METHOD_ASSISTANT_CYCLE_START: &str = "assistant.cycle.start";
 pub const METHOD_ASSISTANT_JOB_STATUS: &str = "assistant.activity.status";
 pub const METHOD_ASSISTANT_WORK_DRIVER_STATUS: &str = "assistant.activity.work-driver.status";
+pub const METHOD_ASSISTANT_PERSONA_REVISION: &str = "assistant.persona-revision.get";
 pub const METHOD_SESSION_LIST: &str = "session.list";
 pub const METHOD_SESSION_CREATE: &str = "session.create";
 pub const METHOD_SESSION_ATTACH: &str = "session.attach";

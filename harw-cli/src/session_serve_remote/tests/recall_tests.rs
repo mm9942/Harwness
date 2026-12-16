@@ -60,6 +60,7 @@ use crate::{
 
 mod correction;
 mod persona;
+mod persona_revision;
 mod shared_profile;
 mod stale_coordinator;
 
@@ -81,13 +82,13 @@ const TOR_STEP: Duration = Duration::from_secs(60);
 async fn live_onion_personal_submit_only_discloses_the_exact_approved_recall() -> TestResult {
     // The complete ceremony includes several multi-device joins. Keep their
     // state off the test thread stack in debug builds.
-    let fixture = run_fixture(FixtureCarrier::Onion);
+    let fixture = run_fixture(FixtureScenario::Recall);
     tokio::time::timeout(Duration::from_secs(720), Box::pin(fixture)).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_continue_mounts_isolated_personal_history_on_the_same_gateway() -> TestResult {
-    let fixture = run_fixture(FixtureCarrier::Loopback);
+    let fixture = run_fixture(FixtureScenario::SharedProfile);
     tokio::time::timeout(Duration::from_secs(30), Box::pin(fixture)).await?
 }
 
@@ -97,7 +98,18 @@ enum FixtureCarrier {
     Onion,
 }
 
-async fn run_fixture(carrier: FixtureCarrier) -> TestResult {
+#[derive(Clone, Copy)]
+enum FixtureScenario {
+    SharedProfile,
+    Recall,
+    PersonaRevision,
+}
+
+async fn run_fixture(scenario: FixtureScenario) -> TestResult {
+    let carrier = match scenario {
+        FixtureScenario::SharedProfile => FixtureCarrier::Loopback,
+        FixtureScenario::Recall | FixtureScenario::PersonaRevision => FixtureCarrier::Onion,
+    };
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let profile_name = harw_home::active_profile_name(&home);
@@ -176,9 +188,9 @@ async fn run_fixture(carrier: FixtureCarrier) -> TestResult {
         .await?)
     };
     let dispatch = owner_recall::Dispatch::default();
-    let mut ingress = Some(match carrier {
-        FixtureCarrier::Onion => Box::pin(dispatch.mount(start())).await?,
-        FixtureCarrier::Loopback => Box::pin(start()).await?,
+    let mut ingress = Some(match scenario {
+        FixtureScenario::Recall => Box::pin(dispatch.mount(start())).await?,
+        FixtureScenario::SharedProfile | FixtureScenario::PersonaRevision => Box::pin(start()).await?,
     });
     let result = async {
         let epoch = RecordStore::new(&remote.join("host")).durable_epoch()?;
@@ -202,6 +214,21 @@ async fn run_fixture(carrier: FixtureCarrier) -> TestResult {
                 epoch,
             },
         };
+        if matches!(scenario, FixtureScenario::PersonaRevision) {
+            let fixture = persona_revision::Fixture {
+                root: root.path(),
+                remote: &remote,
+                gateway: &gateway,
+                phone: &phone,
+                peer: &second_phone,
+                instance,
+                record: &record,
+            };
+            Box::pin(fixture.exercise(&mut ingress, start)).await?;
+            let mut requests = mock.requests;
+            assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            return Ok(());
+        }
         let registry = Arc::new(Registry::open(remote.clone())?);
         let grants = PersonalUiaGrantStore::from_directory(
             open_private(&state.join("grants"))?,

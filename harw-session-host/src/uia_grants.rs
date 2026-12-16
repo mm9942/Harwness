@@ -96,6 +96,9 @@ impl GrantRow {
                             .contains(&AssistantCapability::SendMessage)
                 }
                 AssistantCapability::DelegateTasks => permits_personal_cycle(&self.capabilities),
+                AssistantCapability::ReadPersonaRevision => {
+                    permits_persona_revision(&self.capabilities)
+                }
                 AssistantCapability::ReadConversation | AssistantCapability::ObserveActivity => {
                     self.capabilities.contains(&capability)
                 }
@@ -551,10 +554,14 @@ fn next_revision(previous: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> 
     }
 }
 
-/// An explicit delegation is only valid as part of this entire closed set.
-/// The four ordinary permissions together never imply task delegation.
-pub(crate) fn permits_personal_cycle(capabilities: &[AssistantCapability]) -> bool {
-    use AssistantCapability::{DelegateTasks, Discover, ObserveActivity, ReadConversation, SendMessage};
+/// Check the exact delegation bundle shared by the host and local operator.
+/// An independent persona revision read cannot replace any required right.
+#[must_use]
+pub fn permits_personal_cycle(capabilities: &[AssistantCapability]) -> bool {
+    use AssistantCapability::{
+        DelegateTasks, Discover, ObserveActivity, ReadConversation, ReadPersonaRevision,
+        SendMessage,
+    };
 
     let required = [
         Discover,
@@ -563,23 +570,37 @@ pub(crate) fn permits_personal_cycle(capabilities: &[AssistantCapability]) -> bo
         ObserveActivity,
         DelegateTasks,
     ];
-    capabilities.len() == required.len() && required.iter().all(|cap| capabilities.contains(cap))
+    let optional = usize::from(capabilities.contains(&ReadPersonaRevision));
+    capabilities.len() == required.len() + optional
+        && required.iter().all(|cap| capabilities.contains(cap))
+}
+
+pub(crate) fn permits_persona_revision(capabilities: &[AssistantCapability]) -> bool {
+    capabilities.contains(&AssistantCapability::ReadPersonaRevision)
+        && valid_capabilities(capabilities)
 }
 
 fn valid_capabilities(capabilities: &[AssistantCapability]) -> bool {
-    if capabilities.contains(&AssistantCapability::DelegateTasks) {
+    use AssistantCapability::{
+        DelegateTasks, Discover, ObserveActivity, ReadConversation, ReadPersonaRevision,
+        SendMessage,
+    };
+
+    if capabilities.contains(&DelegateTasks) {
         return permits_personal_cycle(capabilities);
     }
+    let allowed = [
+        Discover,
+        ReadConversation,
+        SendMessage,
+        ObserveActivity,
+        ReadPersonaRevision,
+    ];
     !capabilities.is_empty()
-        && capabilities.len() <= 4
+        && capabilities.len() <= allowed.len()
+        && (!capabilities.contains(&ReadPersonaRevision) || capabilities.contains(&Discover))
         && capabilities.iter().enumerate().all(|(index, capability)| {
-            matches!(
-                capability,
-                AssistantCapability::Discover
-                    | AssistantCapability::ReadConversation
-                    | AssistantCapability::SendMessage
-                    | AssistantCapability::ObserveActivity
-            ) && !capabilities[..index].contains(capability)
+            allowed.contains(capability) && !capabilities[..index].contains(capability)
         })
 }
 
@@ -719,6 +740,124 @@ mod tests {
         store.revoke(&member.device, approved)?;
         assert!(deliver(approved, expiry).is_err());
         assert_eq!(effects, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn persona_revision_requires_discovery_and_the_exact_live_device_grant() -> TestResult {
+        use AssistantCapability::{
+            Configure, DelegateTasks, Discover, ObserveActivity, ReadConversation,
+            ReadPersonaRevision, SendMessage,
+        };
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store =
+            PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let expiry = Timestamp::MAX;
+        for invalid in [
+            &[ReadPersonaRevision][..],
+            &[
+                ReadConversation,
+                SendMessage,
+                ObserveActivity,
+                ReadPersonaRevision,
+            ],
+            &[Discover, ReadPersonaRevision, ReadPersonaRevision],
+            &[Discover, ReadPersonaRevision, Configure],
+        ] {
+            assert!(store.grant(&member, None, expiry, invalid).is_err());
+        }
+        let prior = store.grant(&member, None, expiry, &[Discover, ObserveActivity])?;
+        let mut delivered = 0;
+        let mut check = |revision, deadline, capability| {
+            store.with_current_delivery(
+                &instance,
+                &member,
+                revision,
+                deadline,
+                capability,
+                &mut || {
+                    assert!(roster.0.try_lock().is_err());
+                    delivered += 1;
+                    Ok(())
+                },
+            )
+        };
+        assert!(check(prior, expiry, ReadPersonaRevision).is_err());
+        let approved = store.try_publish_coordinator_grant(
+            &member,
+            Some(prior),
+            expiry,
+            &[Discover, ReadPersonaRevision],
+        )?;
+        assert!(check(prior, expiry, ReadPersonaRevision).is_err());
+        assert!(check(approved, Timestamp::UNIX_EPOCH, ReadPersonaRevision).is_err());
+        for other in [
+            ReadConversation,
+            SendMessage,
+            ObserveActivity,
+            DelegateTasks,
+            Configure,
+        ] {
+            assert!(check(approved, expiry, other).is_err());
+        }
+        let mut changed = member.clone();
+        changed.issued_revision += 1;
+        *roster.0.lock().map_err(|_| HostError::Revoked)? = Some(changed);
+        assert!(check(approved, expiry, ReadPersonaRevision).is_err());
+        *roster.0.lock().map_err(|_| HostError::Revoked)? = Some(member.clone());
+        check(approved, expiry, ReadPersonaRevision)?;
+        store.revoke(&member.device, approved)?;
+        assert!(check(approved, expiry, ReadPersonaRevision).is_err());
+        assert_eq!(delivered, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn persona_revision_never_substitutes_for_a_cycle_permission() -> TestResult {
+        use AssistantCapability::{
+            Configure, DelegateTasks, Discover, ObserveActivity, ReadConversation,
+            ReadPersonaRevision, SendMessage,
+        };
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let expiry = Timestamp::MAX;
+        let mut capabilities = vec![
+            Discover,
+            ReadConversation,
+            SendMessage,
+            ObserveActivity,
+            DelegateTasks,
+        ];
+        assert!(!permits_persona_revision(&capabilities));
+        capabilities.push(ReadPersonaRevision);
+        for missing in 0..4 {
+            let mut partial = capabilities.clone();
+            partial.remove(missing);
+            assert!(store.grant(&member, None, expiry, &partial).is_err());
+        }
+        for extra in [ReadPersonaRevision, DelegateTasks, Configure] {
+            let mut invalid = capabilities.clone();
+            invalid.push(extra);
+            assert!(store.grant(&member, None, expiry, &invalid).is_err());
+        }
+        let revision = store.grant(&member, None, expiry, &capabilities)?;
+        let mut delivered = Vec::new();
+        for capability in [ReadPersonaRevision, DelegateTasks] {
+            store.with_current_delivery(
+                &instance,
+                &member,
+                revision,
+                expiry,
+                capability,
+                &mut || {
+                    delivered.push(capability);
+                    Ok(())
+                },
+            )?;
+        }
+        assert_eq!(delivered, [ReadPersonaRevision, DelegateTasks]);
         Ok(())
     }
 
@@ -993,6 +1132,9 @@ mod tests {
         assert!(std::fs::read_dir(directory.path())?.next().is_none());
         let expiry = Timestamp::MAX;
         assert!(maintenance.grant(&member, None, expiry, &[Discover, ReadConversation]).is_err());
+        assert!(maintenance
+            .grant(&member, None, expiry, &[Discover, AssistantCapability::ReadPersonaRevision])
+            .is_err());
         let added = maintenance.grant(&member, None, expiry, &[Discover])?;
         assert!(maintenance.current_grant(&instance, &member)?.is_none());
         let mut sent = false;

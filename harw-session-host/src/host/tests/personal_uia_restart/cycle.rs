@@ -106,7 +106,7 @@ async fn cycle_admission_requires_an_opted_in_owner_on_the_authoring_carrier() -
         &FULL[..4],
     )?;
     assert!(client.admit_personal_cycle(&source).await.is_err());
-    grants.grant(author, Some(ordinary), Timestamp::MAX, &FULL)?;
+    let delegated = grants.grant(author, Some(ordinary), Timestamp::MAX, &FULL)?;
     assert!(
         client
             .admit_persistent_uia(record.instance.instance_id.clone(), DelegateTasks)
@@ -176,6 +176,14 @@ async fn cycle_admission_requires_an_opted_in_owner_on_the_authoring_carrier() -
             guard.release(&mut || Ok(()))?;
         }
     }
+
+    // The independent persona read must not disable a complete delegation.
+    let mut extended = FULL.to_vec();
+    extended.push(AssistantCapability::ReadPersonaRevision);
+    grants.grant(author, Some(delegated), Timestamp::MAX, &extended)?;
+    let (admission, guard) = client.admit_personal_cycle(&source).await?;
+    client.with_current_personal_cycle(&admission, &source, || Ok(()))?;
+    guard.release(&mut || Ok(()))?;
     assert_eq!(fx.driver.turns.load(Ordering::Acquire), 0);
     Ok(())
 }

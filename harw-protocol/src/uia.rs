@@ -22,6 +22,7 @@ pub use work_driver_activity::{
     MAX_ASSISTANT_WORK_DRIVER_REFERENCE_BYTES,
 };
 mod history_wire;
+mod persona_revision;
 mod receipt_wire;
 mod submit_wire;
 mod work_reference;
@@ -34,6 +35,7 @@ pub use history_wire::{
     AssistantHistoryToken, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
     MAX_ASSISTANT_HISTORY_TEXT_BYTES,
 };
+pub use persona_revision::{AssistantPersonaRevisionReply, AssistantPersonaRevisionRequest};
 pub use receipt_wire::{
     AssistantHistoricalReceiptWitness, AssistantSubmitStatus, AssistantSubmitStatusReply,
     AssistantSubmitStatusRequest,
@@ -191,6 +193,8 @@ pub enum AssistantCapability {
     ManageMemory,
     ManageDevices,
     ManageTriggers,
+    /// Separate permission for an explicitly negotiated persona revision read.
+    ReadPersonaRevision,
 }
 
 /// Last verified presentation and effective actions for one visible instance.

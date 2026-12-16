@@ -105,6 +105,10 @@ pub enum UiaAction {
         /// rein lesender Intent Cycles.
         #[arg(long, requires_all = ["read_conversation", "send_messages", "observe_activity"])]
         delegate_tasks: bool,
+        /// Erlaubt diesem Gerät, den Anzeigenamen und die Persona-Revisionsnummer
+        /// abzurufen. Die Freigabe der Persona für das Modell erfolgt getrennt.
+        #[arg(long)]
+        read_persona_revision: bool,
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -238,6 +242,43 @@ mod tests {
                     }
                 }) if delegate_tasks == enabled
             ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn personal_uia_persona_revision_is_an_explicit_read_only_option() -> TestResult {
+        let base = [
+            "harw",
+            "uia",
+            "grant-personal",
+            "--device",
+            "test-device",
+            "--expires-at",
+            "2027-01-01T10:00:00Z",
+        ];
+        for enabled in [false, true] {
+            let args = base
+                .into_iter()
+                .chain(enabled.then_some("--read-persona-revision"));
+            let cli = Cli::try_parse_from(args).map_err(ctx("parse persona revision grant"))?;
+            assert!(matches!(
+                cli.command,
+                Some(crate::cli::Command::Uia {
+                    action: super::UiaAction::GrantPersonal {
+                        read_conversation: false,
+                        send_messages: false,
+                        observe_activity: false,
+                        delegate_tasks: false,
+                        read_persona_revision,
+                        ..
+                    }
+                }) if read_persona_revision == enabled
+            ));
+        }
+        for flag in ["--send-messages", "--delegate-tasks"] {
+            let args = base.into_iter().chain(["--read-persona-revision", flag]);
+            assert!(Cli::try_parse_from(args).is_err());
         }
         Ok(())
     }

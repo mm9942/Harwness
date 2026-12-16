@@ -24,7 +24,9 @@ use harw_protocol::{
     ClientCaps,
     uia::{
         AssistantCapability, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
-        AssistantOwnerWorkReference, AssistantPresentationSnapshot, AssistantScope, CoordinatorRef,
+        AssistantOwnerWorkReference, AssistantPersonaRevisionReply,
+        AssistantPersonaRevisionRequest, AssistantPresentationSnapshot, AssistantScope,
+        CoordinatorRef,
     },
 };
 use harw_types::{AuthStrength, IngressSurface, NodeId, PrincipalKind, TrustZone};
@@ -64,8 +66,15 @@ impl AssistantDeviceGrant {
             && &self.member == member
             && now < self.expires_at
             && self.capabilities.contains(&capability)
-            && (capability != AssistantCapability::DelegateTasks
-                || crate::uia_grants::permits_personal_cycle(&self.capabilities))
+            && match capability {
+                AssistantCapability::DelegateTasks => {
+                    crate::uia_grants::permits_personal_cycle(&self.capabilities)
+                }
+                AssistantCapability::ReadPersonaRevision => {
+                    crate::uia_grants::permits_persona_revision(&self.capabilities)
+                }
+                _ => true,
+            }
     }
 }
 
@@ -105,7 +114,8 @@ pub trait AssistantGrantAuthority: Send + Sync {
     /// Hold current membership and the exact device grant while admitting a
     /// short outbound transport poll. History requires ReadConversation.
     /// Confirmation also requires SendMessage. Activity uses its independent
-    /// ObserveActivity grant. DelegateTasks requires the full explicit cycle
+    /// ObserveActivity grant. Persona revision needs both Discover and
+    /// ReadPersonaRevision. DelegateTasks requires the full explicit cycle
     /// grant for both admission commit and delivery. No blocking lock acquisition.
     fn with_current_delivery(
         &self,
@@ -130,6 +140,23 @@ pub trait AssistantPresentationProvider: Send + Sync {
         viewer: &VerifiedUserMembership,
         include_unread: bool,
     ) -> Result<Option<AssistantPresentationSnapshot>, HostError>;
+
+    /// Opt in to the separate persona reader. Must be nonblocking and local.
+    fn persona_revision_available(&self) -> bool {
+        false
+    }
+
+    /// The host holds the exact catalog record, coordinator and device
+    /// authority here. Use the supplied record without reopening the catalog.
+    /// Read the effective name and revision together from one snapshot.
+    fn read_persona_revision(
+        &self,
+        _request: &AssistantPersonaRevisionRequest,
+        _record: &crate::uia_catalog::PersonalUiaRecord,
+        _viewer: &VerifiedUserMembership,
+    ) -> Result<Option<AssistantPersonaRevisionReply>, HostError> {
+        Ok(None)
+    }
 }
 
 pub(super) struct MountedAssistantAuthority {
@@ -212,6 +239,7 @@ fn permits_client_capability(caps: ClientCaps, capability: AssistantCapability) 
             AssistantCapability::Discover
             | AssistantCapability::ReadConversation
             | AssistantCapability::ObserveActivity => true,
+            AssistantCapability::ReadPersonaRevision => caps == ClientCaps::OBSERVE,
             AssistantCapability::SendMessage => caps.steer,
             _ => false,
         }
@@ -366,6 +394,16 @@ impl HostConnection {
             return Err(unavailable());
         }
         let authority = self.host.persistent_uia.get().ok_or_else(unavailable)?;
+        if capability == AssistantCapability::ReadPersonaRevision
+            && (self.persistent_uia_delivery.is_none()
+                || authority.writer.get().is_none()
+                || !authority
+                    .presentation
+                    .get()
+                    .is_some_and(|provider| provider.persona_revision_available()))
+        {
+            return Err(HostError::NotFound);
+        }
         if self.host.is_draining()
             || self.transport_admission.is_none()
             || !self
@@ -439,6 +477,8 @@ impl HostConnection {
             member,
             capability,
             cycle: None,
+            // The base presentation remains compatible with existing readers.
+            // Separate persona and delegation rights never enter its snapshot.
             effective_capabilities: [
                 AssistantCapability::Discover,
                 AssistantCapability::ReadConversation,

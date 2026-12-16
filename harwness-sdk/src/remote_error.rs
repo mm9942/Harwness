@@ -170,6 +170,8 @@ pub enum RemoteCallErrorKind {
     AuthorityRevoked,
     /// The selected Assistant's authenticated coordinator epoch has changed.
     AssistantCoordinatorChanged,
+    /// Fetch a fresh presentation and explicitly select the renamed Assistant.
+    AssistantNameChanged,
     /// The host did not find the requested session or approval.
     NotFound,
     /// The session or service was busy.

@@ -16,6 +16,7 @@ use harw_protocol::uia::{
 };
 use harw_session_host::membership::{UserMembershipResolver as _, VerifiedUserMembership};
 use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
+pub(crate) use harw_session_host::uia_grants::permits_personal_cycle as exact_delegate_capabilities;
 use harw_session_host::uia_grants::{
     AssistantMembershipGate, PersonalUiaGrantState, PersonalUiaGrantStore,
 };
@@ -58,21 +59,16 @@ const DELEGATE_TASKS: &[AssistantCapability] = &[
 const DELEGATION_SCOPE: &str =
     "Start vorab freigegebener, rein lesender Intent Cycles (nur für Owner-Geräte mit approve)";
 
-pub(crate) fn exact_delegate_capabilities(capabilities: &[AssistantCapability]) -> bool {
-    capabilities.len() == DELEGATE_TASKS.len()
-        && DELEGATE_TASKS.iter().all(|cap| capabilities.contains(cap))
-}
-
 #[derive(Clone, Copy)]
-enum Action {
+enum Action<'a> {
     Grant {
         expires_at: Timestamp,
-        capabilities: &'static [AssistantCapability],
+        capabilities: &'a [AssistantCapability],
     },
     Revoke,
 }
 
-impl Action {
+impl<'a> Action<'a> {
     fn label(self) -> &'static str {
         match self {
             Self::Grant { .. } => "grant",
@@ -87,7 +83,7 @@ impl Action {
         }
     }
 
-    fn capabilities(self) -> &'static [AssistantCapability] {
+    fn capabilities(self) -> &'a [AssistantCapability] {
         match self {
             Self::Grant { capabilities, .. } => capabilities,
             Self::Revoke => &[],
@@ -111,10 +107,21 @@ pub(crate) struct GrantPermissions {
     pub(crate) send_messages: bool,
     pub(crate) observe_activity: bool,
     pub(crate) delegate_tasks: bool,
+    pub(crate) read_persona_revision: bool,
 }
 
 impl GrantPermissions {
-    fn capabilities(self) -> Result<&'static [AssistantCapability], String> {
+    fn capabilities(self) -> Result<Vec<AssistantCapability>, String> {
+        // Keep the existing order in the confirmation digest. The new read is
+        // independent and appears last only when explicitly requested.
+        let mut capabilities = self.base_capabilities()?.to_vec();
+        if self.read_persona_revision {
+            capabilities.push(AssistantCapability::ReadPersonaRevision);
+        }
+        Ok(capabilities)
+    }
+
+    fn base_capabilities(self) -> Result<&'static [AssistantCapability], String> {
         use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
 
         if self.delegate_tasks {
@@ -159,7 +166,7 @@ pub(crate) fn grant(
         instance,
         Action::Grant {
             expires_at,
-            capabilities,
+            capabilities: &capabilities,
         },
         confirm,
     )
@@ -242,7 +249,7 @@ fn run(
     global: &GlobalArgs,
     device: &str,
     instance: Option<&str>,
-    action: Action,
+    action: Action<'_>,
     confirm: Option<&str>,
 ) -> Result<(), String> {
     if confirm.is_some_and(|token| {
@@ -685,7 +692,7 @@ impl Target {
 
     fn confirmation(
         &self,
-        action: Action,
+        action: Action<'_>,
         current: Option<&PersonalUiaGrantState>,
     ) -> Result<String, String> {
         if action.delegation_scope().is_some() {
@@ -747,7 +754,11 @@ impl Target {
         Ok(catalog)
     }
 
-    fn apply(&self, action: Action, expected: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> {
+    fn apply(
+        &self,
+        action: Action<'_>,
+        expected: Option<NonZeroU64>,
+    ) -> Result<NonZeroU64, HostError> {
         let _policy =
             lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
         let catalog = self.verify_layout()?;
@@ -832,7 +843,7 @@ pub(crate) fn require_delegate_owner(
 
 fn review_token(
     payload: &[u8],
-    action: Action,
+    action: Action<'_>,
     catalog: &PersonalUiaRecord,
 ) -> Result<ContentDigest, String> {
     let review = ContentDigest::of(payload);
@@ -908,6 +919,10 @@ pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String 
         (SendMessage, "Nachrichtenversand"),
         (ObserveActivity, "Lesen des Auftragsstatus"),
         (AssistantCapability::DelegateTasks, DELEGATION_SCOPE),
+        (
+            AssistantCapability::ReadPersonaRevision,
+            "Abruf des Anzeigenamens und der Persona-Revisionsnummer",
+        ),
     ]
     .into_iter()
     .filter_map(|(capability, label)| capabilities.contains(&capability).then_some(label))
@@ -1017,6 +1032,12 @@ mod tests {
         assert!(preview(&[Discover, ReadConversation, SendMessage, ObserveActivity])
             .contains("Lesen des Auftragsstatus"));
         assert!(!preview(SEND_MESSAGES).contains("Auftragsstatus"));
+        let revision = preview(&[Discover, AssistantCapability::ReadPersonaRevision]);
+        assert!(revision.contains("Abruf des Anzeigenamens und der Persona-Revisionsnummer"));
+        assert!(!revision.contains("Gesprächsverlauf"));
+        assert!(!revision.contains("Nachrichtenversand"));
+        assert!(!revision.contains("Auftragsstatus"));
+        assert!(!revision.contains(DELEGATION_SCOPE));
     }
 
     fn review_catalog() -> TestResult<PersonalUiaRecord> {
@@ -1092,6 +1113,41 @@ mod tests {
     }
 
     #[test]
+    fn persona_revision_is_independent_of_every_other_grant_option() -> TestResult {
+        use AssistantCapability::ReadPersonaRevision;
+
+        for bits in 0..16 {
+            let legacy = GrantPermissions {
+                read_conversation: bits & 1 != 0,
+                send_messages: bits & 2 != 0,
+                observe_activity: bits & 4 != 0,
+                delegate_tasks: bits & 8 != 0,
+                ..GrantPermissions::default()
+            };
+            let opted_in = GrantPermissions {
+                read_persona_revision: true,
+                ..legacy
+            };
+            let Ok(mut expected) = legacy.capabilities() else {
+                assert!(opted_in.capabilities().is_err());
+                continue;
+            };
+            assert!(!expected.contains(&ReadPersonaRevision));
+            expected.push(ReadPersonaRevision);
+            let actual = opted_in.capabilities().map_err(ctx("revision grant"))?;
+            assert_eq!(actual, expected);
+            assert_eq!(exact_delegate_capabilities(&actual), legacy.delegate_tasks);
+            let grant = Action::Grant {
+                capabilities: &actual,
+                expires_at: Timestamp::MAX,
+            };
+            assert!(grant.requires_catalog_review());
+            assert_eq!(grant.delegation_scope().is_some(), legacy.delegate_tasks);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn typed_delegation_is_explicit_and_needs_the_entire_grant() -> TestResult {
         use AssistantCapability::{
             DelegateTasks, Discover, ObserveActivity, ReadConversation, SendMessage,
@@ -1117,11 +1173,11 @@ mod tests {
             }
             let granted = delegated.capabilities().map_err(ctx("delegate grant"))?;
             assert_eq!(
-                granted,
+                granted.as_slice(),
                 &[Discover, ReadConversation, SendMessage, ObserveActivity, DelegateTasks],
             );
-            assert!(exact_delegate_capabilities(granted));
-            let mut extra = granted.to_vec();
+            assert!(exact_delegate_capabilities(&granted));
+            let mut extra = granted;
             extra.push(AssistantCapability::SteerTasks);
             assert!(!exact_delegate_capabilities(&extra));
         }

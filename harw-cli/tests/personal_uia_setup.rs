@@ -727,3 +727,116 @@ async fn personal_task_delegation_needs_approval_and_rejects_replay_after_revoke
     socket.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn persona_revision_grant_is_device_specific_and_requires_its_own_review() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = &temp.path().join("home");
+    let profile = harw_home::profile_dir(home, "default")?;
+    let remote = profile.join("session-host/remote");
+    enroll(&remote, &[(PHONE, true), (DESK, false)])?;
+    install(&profile)?;
+    let socket = coordinator(home, "")?;
+    let host = RecordStore::new(&remote.join("host"));
+    let epoch = host.next_epoch()?;
+    membership(home, "issue", PHONE, None).await?;
+    let provisioned = provision(home, PHONE, STUDIO).await?;
+    let instance = provisioned["instance_id"].as_str().ok_or("instance")?;
+    let owner = provisioned["owner_user_id"].as_str().ok_or("owner")?;
+    membership(home, "issue", DESK, Some(owner)).await?;
+    let expiry = Timestamp::now()
+        .checked_add(SignedDuration::from_secs(3600))?
+        .to_string();
+    let grant = |device: &'static str| {
+        [
+            "grant-personal",
+            "--device",
+            device,
+            "--instance",
+            instance,
+            "--expires-at",
+            expiry.as_str(),
+        ]
+    };
+
+    // No model, conversation grant or approval opt-in is needed for this read.
+    let desk = grant(DESK);
+    let read = [&desk[..], &["--read-persona-revision"]].concat();
+    let plain = uia(home, &desk).await?;
+    let review = uia(home, &read).await?;
+    let token = review["confirmation"].as_str().ok_or("revision review")?;
+    let old = plain["confirmation"].as_str().ok_or("selection review")?;
+    assert_ne!(token, old);
+    assert_eq!(plain["capabilities"], json!(["discover"]));
+    let expected = json!(["discover", "read_persona_revision"]);
+    assert_eq!(review["capabilities"], expected);
+    assert!(review.get("delegation_scope").is_none());
+    let wrong = [&read[..], &["--confirm", old]].concat();
+    refused(home, &wrong, "Bestätigung ungültig").await?;
+    let other = [
+        &grant(PHONE)[..],
+        &["--read-persona-revision", "--confirm", token],
+    ]
+    .concat();
+    refused(home, &other, "Bestätigung ungültig").await?;
+    assert_eq!(details(home, PHONE, instance).await?["grant"], Value::Null);
+    let apply = [&read[..], &["--confirm", token]].concat();
+    assert_eq!(uia(home, &apply).await?["grant_revision"], 1);
+    let active = details(home, DESK, instance).await?;
+    assert_eq!(active["model_binding"], "unconfigured");
+    assert_eq!(active["device_grant"], "selection");
+    assert_eq!(active["grant"]["permissions"], expected);
+    let replacement = confirmed(home, &desk).await?;
+    assert_eq!(replacement["capabilities"], json!(["discover"]));
+    refused(home, &apply, "Bestätigung ungültig").await?;
+    assert_eq!(
+        details(home, DESK, instance).await?["grant"]["permissions"],
+        json!(["discover"])
+    );
+
+    let all = [
+        "--read-conversation",
+        "--send-messages",
+        "--observe-activity",
+        "--delegate-tasks",
+        "--read-persona-revision",
+    ];
+    let unapproved = [&desk[..], &all].concat();
+    refused(home, &unapproved, "Owner-Gerät mit approve").await?;
+    let combined = [&grant(PHONE)[..], &all].concat();
+    let issued = confirmed(home, &combined).await?;
+    let permissions = json!([
+        "discover",
+        "read_conversation",
+        "send_message",
+        "observe_activity",
+        "delegate_tasks",
+        "read_persona_revision"
+    ]);
+    assert_eq!(issued["capabilities"], permissions);
+    assert!(issued["delegation_scope"].is_string());
+    assert_eq!(
+        details(home, PHONE, instance).await?["grant"]["permissions"],
+        permissions
+    );
+    let registry = DeviceRegistry::new(&remote);
+    let phone = DeviceId::try_from_str(PHONE)?;
+    assert!(
+        registry
+            .set_tier(&phone, PermissionTier::Maintainer)?
+            .written
+    );
+    assert_eq!(
+        details(home, PHONE, instance).await?["grant"]["permissions"],
+        json!([
+            "discover",
+            "read_conversation",
+            "send_message",
+            "observe_activity",
+            "read_persona_revision"
+        ])
+    );
+    assert_eq!(host.durable_epoch()?.get(), epoch);
+    socket.abort();
+    Ok(())
+}

@@ -72,7 +72,7 @@ use harw_protocol::{
 };
 use harw_protocol::channel::{
     ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_CYCLE_START_FEATURE, ASSISTANT_HISTORY_FEATURE,
-    ASSISTANT_HISTORY_PART_FEATURE,
+    ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PERSONA_REVISION_FEATURE,
     ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
     ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE,
@@ -81,7 +81,7 @@ use harw_protocol::channel::{
 use harw_protocol::methods::{
     METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START,
     METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART, METHOD_ASSISTANT_JOB_STATUS,
-    METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
+    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
     METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS, METHOD_ASSISTANT_DISCOVERY,
 };
 use harw_protocol::uia::{
@@ -89,6 +89,7 @@ use harw_protocol::uia::{
     AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartRequest,
     AssistantHistoryRequest, AssistantInstanceId,
     AssistantJobStatusReply, AssistantJobStatusRequest,
+    AssistantPersonaRevisionReply, AssistantPersonaRevisionRequest,
     AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
     AssistantPresentationSnapshot, AssistantSubmitOutcome, AssistantSubmitReply, AssistantSubmitRequest,
     AssistantSubmitStatusReply, AssistantSubmitStatusRequest, DiscoveryPage, DiscoveryRequest,
@@ -102,6 +103,7 @@ use crate::codec::{error_response, ok_response};
 use crate::response_guard::{PrivateResponse, PrivateResponseGuard};
 
 mod cycle;
+mod persona_revision;
 
 /// Outcome of one dispatched request.
 pub enum Dispatched {
@@ -226,6 +228,18 @@ pub trait AssistantPresentationPort: Send + Sync {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
+    /// One guarded read of an exact personal UIA on a dedicated carrier.
+    fn persona_revision_available(&self) -> bool {
+        false
+    }
+
+    fn persona_revision(
+        &self,
+        _request: AssistantPersonaRevisionRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantPersonaRevisionReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
     fn work_driver_status_available(&self) -> bool {
         false
     }
@@ -271,6 +285,7 @@ pub struct AssistantCarrier {
     reader: Arc<dyn AssistantPresentationPort>,
     features: std::sync::OnceLock<AssistantFeatures>,
     cycle: cycle::Visit,
+    persona_read: std::sync::OnceLock<()>,
     bind_gate: Option<Arc<CarrierBinder>>,
 }
 
@@ -284,6 +299,7 @@ struct AssistantFeatures {
     historical_receipt: bool,
     job_status: bool,
     work_driver_status: bool,
+    persona_revision: bool,
     cycle_start: bool,
     submit: bool,
 }
@@ -385,6 +401,7 @@ impl Ports {
                 reader: presentation,
                 features: std::sync::OnceLock::new(),
                 cycle: cycle::Visit::default(),
+                persona_read: std::sync::OnceLock::new(),
                 bind_gate,
             })),
             ..Self::session_only(session)
@@ -528,6 +545,9 @@ async fn dispatch_assistant(
         METHOD_SESSION_HELLO => {
             Dispatched::Response(decoded_call(id, params, |mut params: HelloParams| async move {
                 let requested = |feature| params.features.iter().any(|offered| offered == feature);
+                if requested(ASSISTANT_PERSONA_REVISION_FEATURE) {
+                    return persona_revision::hello(session, carrier, params).await;
+                }
                 if requested(ASSISTANT_CYCLE_START_FEATURE) {
                     return cycle::hello(session, carrier, params).await;
                 }
@@ -568,6 +588,7 @@ async fn dispatch_assistant(
                         && carrier.reader.job_status_available(),
                     work_driver_status,
                     cycle_start: false,
+                    persona_revision: false,
                     historical_receipt: false,
                     submit: false,
                 };
@@ -611,6 +632,11 @@ async fn dispatch_assistant(
                 ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
                 Ok(ack)
             }).await)
+        }
+        METHOD_ASSISTANT_PERSONA_REVISION
+            if negotiated.persona_revision && granted == ClientCaps::OBSERVE =>
+        {
+            persona_revision::read(carrier, id, params).await
         }
         METHOD_ASSISTANT_CYCLE_PREVIEW | METHOD_ASSISTANT_CYCLE_START
             if negotiated.cycle_start && granted == ASSISTANT_SUBMIT_CAPS =>
@@ -851,6 +877,7 @@ async fn dispatch_assistant(
             }
         }
         METHOD_ASSISTANT_CYCLE_PREVIEW | METHOD_ASSISTANT_CYCLE_START
+        | METHOD_ASSISTANT_PERSONA_REVISION
         | METHOD_ASSISTANT_DISCOVERY | METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY
         | METHOD_ASSISTANT_HISTORY_PART | METHOD_ASSISTANT_SUBMIT
         | METHOD_ASSISTANT_SUBMIT_STATUS | METHOD_ASSISTANT_JOB_STATUS | METHOD_ASSISTANT_WORK_DRIVER_STATUS => {
@@ -913,6 +940,7 @@ async fn dispatch_agent_tools(
     if method == METHOD_SESSION_HELLO {
         return match decode::<HelloParams>(&id, params) {
             Ok(params) if cycle::offered(&params) => cycle::unavailable(id),
+            Ok(params) if persona_revision::offered(&params) => persona_revision::unavailable(id),
             Ok(params) => encode(id, port.hello_agent_tools(params).await),
             Err(response) => *response,
         };
@@ -1058,6 +1086,7 @@ async fn dispatch_with_background_results(
         METHOD_SESSION_HELLO => {
             match decode::<HelloParams>(&id, params) {
                 Ok(params) if cycle::offered(&params) => cycle::unavailable(id),
+                Ok(params) if persona_revision::offered(&params) => persona_revision::unavailable(id),
                 Ok(params) => encode(id, port.hello(params).await),
                 Err(response) => *response,
             }

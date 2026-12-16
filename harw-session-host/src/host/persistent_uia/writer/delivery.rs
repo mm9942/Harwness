@@ -22,6 +22,7 @@ pub enum AssistantDeliveryScope {
     History,
     TurnConfirmation,
     Activity,
+    PersonaRevision,
 }
 
 impl AssistantDeliveryScope {
@@ -30,6 +31,7 @@ impl AssistantDeliveryScope {
             Self::History => AssistantCapability::ReadConversation,
             Self::TurnConfirmation => AssistantCapability::SendMessage,
             Self::Activity => AssistantCapability::ObserveActivity,
+            Self::PersonaRevision => AssistantCapability::ReadPersonaRevision,
         }
     }
 }
@@ -98,7 +100,9 @@ impl HostConnection {
         scope: AssistantDeliveryScope,
     ) -> Result<AssistantDeliveryGuard, HostError> {
         let admission_capability = match scope {
-            AssistantDeliveryScope::Activity => AssistantCapability::ObserveActivity,
+            AssistantDeliveryScope::Activity | AssistantDeliveryScope::PersonaRevision => {
+                scope.capability()
+            }
             AssistantDeliveryScope::History | AssistantDeliveryScope::TurnConfirmation => {
                 AssistantCapability::ReadConversation
             }

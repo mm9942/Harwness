@@ -14,6 +14,7 @@ use harw_protocol::{
         AssistantHistoryPart, AssistantHistoryPartRequest,
         AssistantHistoryToken, AssistantInstanceId, AssistantPresentationSnapshot,
         AssistantJobStatusReply, AssistantJobStatusRequest,
+        AssistantPersonaRevisionReply, AssistantPersonaRevisionRequest,
         AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
         AssistantSubmitOutcome, AssistantSubmitRequest, AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
     },
@@ -124,6 +125,32 @@ impl AssistantPresentationPort for Reader {
                 .ok_or(PortError::Revoked)?;
             let (value, held) = mount.port.cycle_start(self.connection.clone(), offer).await?;
             value.validate_for(&preview).map_err(|_| PortError::Revoked)?;
+            Ok(PrivateResponse {
+                value,
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
+            })
+        })
+    }
+
+    fn persona_revision_available(&self) -> bool {
+        self.host.persistent_uia_persona_revision_available()
+            && self.delivery.as_ref().is_some_and(|gate| gate.get().is_some())
+            && self.connection.identity_is_current()
+    }
+
+    fn persona_revision(
+        &self,
+        request: AssistantPersonaRevisionRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantPersonaRevisionReply>> {
+        Box::pin(async move {
+            if !self.persona_revision_available() {
+                return Err(PortError::Revoked);
+            }
+            let (value, held) = self
+                .connection
+                .read_persistent_uia_persona_revision(request)
+                .await
+                .map_err(read_error)?;
             Ok(PrivateResponse {
                 value,
                 guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),

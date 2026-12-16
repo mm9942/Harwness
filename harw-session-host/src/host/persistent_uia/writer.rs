@@ -1,6 +1,7 @@
 //! An exclusive personal transcript writer with ordered per-append authority.
 
 mod activity;
+mod persona_revision;
 mod work_driver_activity;
 pub use work_driver_activity::{AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider};
 mod delivery;

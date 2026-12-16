@@ -52,8 +52,9 @@ use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
 #[cfg(feature = "onion-files")]
 use crate::{
     AssistantActivityConnection, AssistantWorkDriverConnection, AssistantConversationConnection, AssistantHistoryConnection, AssistantPresentationConnection,
-    AssistantCycleStartConnection, AssistantSubmitStatusConnection, assistant_conversation,
-    assistant_cycle_start, assistant_history, assistant_presentation,
+    AssistantCycleStartConnection, AssistantPersonaRevisionConnection,
+    AssistantSubmitStatusConnection, assistant_conversation, assistant_cycle_start,
+    assistant_history, assistant_persona_revision, assistant_presentation,
     assistant_activity, assistant_submit_receipt::{self, AssistantReceiptSource},
 };
 
@@ -557,6 +558,21 @@ impl OnionConnector {
         )
         .await
         .map(AssistantWorkDriverConnection::new)
+    }
+
+    /// Open a dedicated OBSERVE-only visit for one selected Persona revision.
+    pub async fn connect_assistant_persona_revision(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantPersonaRevisionConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            assistant_persona_revision::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantPersonaRevisionConnection::new)
     }
 
     async fn connect_assistant(
@@ -1299,6 +1315,31 @@ pub async fn connect_assistant_work_driver_over(
     )
     .await
     .map(AssistantWorkDriverConnection::new)
+}
+
+/// Authenticate a platform's sealed stream for one Persona revision read.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_persona_revision_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantPersonaRevisionConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        assistant_persona_revision::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantPersonaRevisionConnection::new)
 }
 
 #[cfg(feature = "onion-files")]

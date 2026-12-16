@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use harw_protocol::uia::AssistantCapability::ObserveActivity;
 use tokio::{
     sync::SemaphorePermit,
     task::spawn_blocking,
@@ -18,7 +17,7 @@ use tokio::{
 use super::{
     AssistantAdmission, AssistantDeliveryGuard, AssistantDeliveryScope, HostConnection, unavailable,
 };
-use crate::HostError;
+use crate::{HostError, uia_catalog::PersonalUiaRecord};
 
 const READ_WAIT: Duration = Duration::from_secs(1);
 const INITIAL_DELAY: Duration = Duration::from_millis(2);
@@ -47,7 +46,7 @@ struct StatusRead<F> {
 impl<F> StatusRead<F> {
     fn attempt<T>(mut self, deadline: Instant) -> Result<(Self, Poll<T>), HostError>
     where
-        F: FnOnce(&AssistantAdmission) -> Result<T, HostError>,
+        F: FnOnce(&AssistantAdmission, &PersonalUiaRecord) -> Result<T, HostError>,
     {
         check_wait(&self.request, deadline)?;
         let outcome = self.guard.try_with_bound_authority(|| {
@@ -55,7 +54,7 @@ impl<F> StatusRead<F> {
             // even on the first attempt before any contention is reported.
             check_wait(&self.request, deadline)?;
             let read = self.read.take().ok_or(HostError::Revoked)?;
-            read(&self.guard.admission)
+            read(&self.guard.admission, &self.guard.binding)
         })?;
         Ok((self, outcome))
     }
@@ -69,8 +68,34 @@ impl HostConnection {
         permit: SemaphorePermit<'static>,
         read: impl FnOnce(&AssistantAdmission) -> Result<T, HostError> + Send + 'static,
     ) -> Result<(T, AssistantDeliveryGuard), HostError> {
+        self.read_status_with_authority(
+            admission,
+            revision,
+            AssistantDeliveryScope::Activity,
+            permit,
+            move |bound, _| read(bound),
+        )
+        .await
+    }
+
+    pub(in super::super) async fn read_status_with_authority<T: Send + 'static>(
+        self: &Arc<Self>,
+        admission: AssistantAdmission,
+        revision: NonZeroU64,
+        scope: AssistantDeliveryScope,
+        permit: SemaphorePermit<'static>,
+        read: impl FnOnce(&AssistantAdmission, &PersonalUiaRecord) -> Result<T, HostError>
+        + Send
+        + 'static,
+    ) -> Result<(T, AssistantDeliveryGuard), HostError> {
+        if !matches!(
+            scope,
+            AssistantDeliveryScope::Activity | AssistantDeliveryScope::PersonaRevision
+        ) {
+            return Err(HostError::Revoked);
+        }
         let mount = self
-            .persistent_uia_authority(ObserveActivity)?
+            .persistent_uia_authority(scope.capability())?
             .writer_for(&admission.instance)
             .cloned()
             .ok_or(HostError::NotFound)?;
@@ -86,8 +111,7 @@ impl HostConnection {
                 .read_for_coordinator(&admission.instance)?
                 .filter(|binding| binding.config_revision == revision)
                 .ok_or(HostError::NotFound)?;
-            let guard =
-                connection.delivery_guard(admission, binding, AssistantDeliveryScope::Activity)?;
+            let guard = connection.delivery_guard(admission, binding, scope)?;
             StatusRead {
                 guard,
                 read: Some(read),

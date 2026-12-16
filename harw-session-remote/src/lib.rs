@@ -28,6 +28,8 @@ mod assistant_cycle_start;
 #[cfg(feature = "onion-files")]
 mod assistant_history;
 #[cfg(feature = "onion-files")]
+mod assistant_persona_revision;
+#[cfg(feature = "onion-files")]
 mod assistant_presentation;
 #[cfg(feature = "onion-files")]
 mod assistant_submit_receipt;
@@ -84,6 +86,8 @@ pub use assistant_history::{
     AssistantHistoryPartCursor, AssistantHistoryRole,
 };
 #[cfg(feature = "onion-files")]
+pub use assistant_persona_revision::AssistantPersonaRevisionConnection;
+#[cfg(feature = "onion-files")]
 pub use assistant_presentation::AssistantPresentationConnection;
 #[cfg(feature = "onion-files")]
 pub use assistant_submit_receipt::{
@@ -95,7 +99,7 @@ pub use connector::{
     IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_activity_over, connect_assistant_work_driver_over,
     connect_assistant_conversation_over, connect_assistant_cycle_start_over,
     connect_assistant_history_over,
-    connect_assistant_presentation_over,
+    connect_assistant_persona_revision_over, connect_assistant_presentation_over,
     connect_assistant_submit_status_over,
     connect_onion_channel_over,
 };
