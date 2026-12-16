@@ -182,6 +182,10 @@ pub enum SessionStoreError {
     #[msg("job '{work_id}' cannot be unblocked from state {state:?}")]
     JobNotBlocked { work_id: WorkId, state: JobState },
 
+    /// The caller did not select this exact personal WorkDriver pause.
+    #[msg("job '{work_id}' requires the current ApprovalId from jobs show or /review")]
+    JobApprovalMismatch { work_id: WorkId },
+
     /// `JobStore::deny_blocked` on a job that is not `Blocked`. `/deny` falls
     /// back to `JobStore::cancel` for every other source state; this variant
     /// only fires for the dedicated Blocked-capable transition.

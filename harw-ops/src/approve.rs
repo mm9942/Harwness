@@ -2,39 +2,27 @@
 //!
 //! # Verantwortungsbereich
 //! Implementiert die `approve`-Operation aus dem Interaktionsvertrag §2.3/§4.
-//! Exponiert **nur** einen Command `/approve <WorkId> [note]` mit
+//! Eine persönliche WorkDriver-Pause erfordert die genaue `ApprovalId` aus
+//! `/review`. Gewöhnliche Jobs behalten ihre bisherige `WorkId`.
+//! Exponiert **nur** einen Command `/approve <WorkId|ApprovalId> [note]` mit
 //! `channel_parity`-Sichtbarkeit — **kein** `ModelTool`. Das laufende Modell
 //! darf eine Genehmigungsentscheidung nicht selbst treffen, aus demselben
 //! Grund, aus dem `/mode` kein `ModelTool` bekommt (siehe dessen Moduldoku):
 //! ein Modell, das seine eigene gesperrte Aktion freigeben könnte, hätte eine
 //! Bitte statt einer Grenze vor sich.
 //!
-//! # Welcher Zustand hier tatsächlich erreichbar ist
-//! Der Interaktionsvertrag (§4.1) beschreibt eine `ApprovalRequest`, die einer
-//! `WorkId` zugeordnet ist. In dieser Laufzeit gibt es dafür genau eine
-//! erreichbare, WorkId-adressierte Transition:
-//! [`harw_session_store::JobStore::unblock`] — sie führt einen
-//! [`harw_job_runtime::JobState::Blocked`]-Job (laut dessen Moduldoku: "z. B.
-//! pausiert für eine Freigabe") zurück nach `Ready`. Diese Operation ist
-//! deshalb ein dünner Wrapper über genau diese Transition, im selben Stil wie
-//! `crate::stop` über `JobStore::cancel`.
-//!
-//! # `note` wird dauerhaft gespeichert
-//! `JobStore::unblock` nimmt seit dieser Änderung Akteur und optionalen
-//! Freitext entgegen und persistiert beide als
-//! [`harw_session_store::JobApproval`]-Sidecar unter derselben `WorkId` (das
-//! `StoredJob`-Schema selbst liegt in `harw-job-runtime`, außerhalb dieser
-//! Crate, und wird deshalb nicht erweitert — siehe `JobStore::unblock`s
-//! Moduldoku für die Begründung). Der Akteur ist aktuell fest
-//! `ApprovalActor::Operator { id: "local-command" }`, wie bei
-//! `crate::deny`/`crate::cancel`, weil `OpContext` keine authentifizierte
-//! Bediener-Identität transportiert.
+//! # Freigabe und Notiz
+//! [`harw_session_store::JobStore::unblock_reviewed`] prüft den pausierten
+//! Schritt beim Übergang von `Blocked` zu `Ready`. Der persönliche Pfad prüft
+//! zuvor die Identität des lokalen Operators und den ursprünglichen Workspace.
+//! Das [`harw_session_store::JobApproval`]-Sidecar behält seine bestehende
+//! Kennung `local-command` sowie die optionale Freitextnotiz.
 //!
 //! # Freitext statt `--note`-Flag
 //! Das `#[derive(FromRawArgs)]`-Makro (`harw-macros`) kennt keine
 //! `--flag=value`-Syntax — nur `first`/`nth`/`join`/`join_from`/`required`
 //! auf dem Token-Slice. `note` ist deshalb der gesamte Rest der Zeile nach der
-//! `WorkId` (`#[raw(join_from = 1)]`), keine literale `--note`-Flagge.
+//! `WorkId` oder `ApprovalId` (`#[raw(join_from = 1)]`).
 
 use harw_macros::operation;
 use harw_operations::{OpContext, OpError, OpOutput};
@@ -45,7 +33,7 @@ use std::sync::Arc;
 /// Eingabe-Argumente für die `approve`-Operation.
 #[derive(Default, serde::Deserialize, harw_macros::FromRawArgs)]
 pub struct ApproveArgs {
-    /// Die zu genehmigende `WorkId`.
+    /// `WorkId` oder die vollständige `ApprovalId` der persönlichen Pause.
     #[serde(default)]
     #[raw(first)]
     pub work_id: Option<String>,
@@ -57,7 +45,7 @@ pub struct ApproveArgs {
 
 #[operation(
     name = "approve",
-    summary = "Genehmigt einen wegen einer Freigabe blockierten Job (WorkId) — führt ihn zurück nach Ready.",
+    summary = "Gibt einen blockierten Job mit WorkId oder persönlicher ApprovalId aus /review frei.",
     domain = "execution",
     permission = "operator",
     command(path = "/approve", visibility = "channel_parity", busy = "immediate")
@@ -78,12 +66,47 @@ async fn approve(ctx: &OpContext, args: ApproveArgs) -> Result<OpOutput, OpError
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .map(str::to_owned);
+    // '@' is outside the store's WorkId alphabet. Never reinterpret free text
+    // as a selector, or use the latest pause to fill a missing identifier.
+    let (work_id, approval_id) = match work_id.split_once('@') {
+        Some((id, _)) => (id, Some(work_id)),
+        None => (work_id, None),
+    };
     let work_id_typed = WorkId::from_str(work_id);
     // H12: ein fremder Job wird wie ein unbekannter behandelt.
     let event = crate::job_tenant::ensure_job_visible(ctx, store, &work_id_typed)
         .and_then(|()| {
-            store.unblock(
+            if let Some(expected) = approval_id {
+                let record = store.get(&work_id_typed)?;
+                if !crate::review::owned_pause(ctx, store, &record)?
+                    .is_some_and(|pause| pause.approval_id == expected)
+                {
+                    return Err(harw_session_store::SessionStoreError::JobApprovalMismatch {
+                        work_id: work_id_typed.clone(),
+                    });
+                }
+            } else if work_id
+                .strip_prefix("work-driver-")
+                .is_some_and(|suffix| suffix.parse::<harw_types::ContentDigest>().is_ok())
+            {
+                // A direct Goal or Plan has no launch pin. Validate its typed
+                // input and checkpoint before the store checks the absence
+                // of all personal markers again under the mutation lock.
+                let record = store.get(&work_id_typed)?;
+                if crate::work_driver::is_work_driver_job(&record)
+                    && !crate::work_driver::has_admitted_launch(&record)
+                    && !store.has_work_driver_launch_metadata(&work_id_typed)?
+                    && (crate::work_driver::WorkDriverRunInput::from_job(&record).is_err()
+                        || crate::work_driver::read_state_sidecar(store, &work_id_typed).is_err())
+                {
+                    return Err(harw_session_store::SessionStoreError::JobApprovalMismatch {
+                        work_id: work_id_typed.clone(),
+                    });
+                }
+            }
+            store.unblock_reviewed(
                 &work_id_typed,
+                approval_id,
                 jiff::Timestamp::now(),
                 ApprovalActor::Operator {
                     id: "local-command".to_owned(),
@@ -260,6 +283,22 @@ mod tests {
         store
             .admit(&blocked_job(work_id.as_str()))
             .map_err(crate::test_support::ctx("admit blocked job"))?;
+
+        let wrong = approve(
+            &ctx,
+            ApproveArgs {
+                work_id: Some(format!("{work_id}@wrong")),
+                note: None,
+            },
+        )
+        .await;
+        assert!(wrong.is_err());
+        assert!(
+            store
+                .get_approval(&work_id)
+                .map_err(crate::test_support::ctx("ordinary job remains blocked"))?
+                .is_none()
+        );
 
         let output = approve(
             &ctx,

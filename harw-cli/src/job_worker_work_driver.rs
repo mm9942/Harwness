@@ -186,7 +186,7 @@ const DRIVER_ACTOR: &str = "runtime:work-driver";
 pub(super) const BLOCK_REASON_PREFIX: &str = "work_driver:";
 
 /// Höchstlänge eines `Blocked`/`Failed`-Grunds in Zeichen.
-const MAX_OUTCOME_REASON_CHARS: usize = 600;
+const MAX_OUTCOME_REASON_CHARS: usize = harw_session_store::job_store::WorkDriverPause::SUMMARY_CHARS;
 
 /// Höchstlänge einer Worker-Antwort in der Zusammenfassung.
 const WORKER_TEXT_CLIP_CHARS: usize = 2_000;
@@ -962,6 +962,7 @@ fn new_state(work_id: &WorkId, now: Timestamp) -> WorkDriverState {
         workers: Vec::new(),
         plan_progress: None,
         paused_lease_epoch: None,
+        paused_question: None,
         verification: VerificationState::NotRun,
         usage: WorkDriverUsage::default(),
         last_judge: None,
@@ -1101,16 +1102,24 @@ async fn run_target_rounds(
         if max_rounds.is_some_and(|limit| rounds >= limit) {
             return RoundsEnd::Yielded;
         }
-        let end = match target {
+        let mut end = match target {
             ClaimTarget::Goal(input) => drive_round(input, &mut state, memory, ports, Timestamp::now()).await,
             ClaimTarget::Plan(input) => {
                 plan_only::drive_round(input, &mut state, memory, ports, Timestamp::now()).await
             }
         };
         state.updated_at = Timestamp::now();
-        state.paused_lease_epoch = (memory.personal
-            && matches!(&end, RoundEnd::Finish(JobOutcome::Blocked { .. })))
-        .then_some(token.epoch);
+        // Preserve the exact request before the public completion is clipped.
+        // Include non-worker questions such as failed central verification.
+        state.paused_question = match &mut end {
+            RoundEnd::Finish(JobOutcome::Blocked { reason }) => {
+                let summary = harw_session_store::job_store::WorkDriverPause::summary(reason);
+                let full = std::mem::replace(reason, summary);
+                memory.personal.then_some(full)
+            }
+            _ => None,
+        };
+        state.paused_lease_epoch = state.paused_question.as_ref().map(|_| token.epoch);
         let store = Arc::clone(job_store);
         let write_token = token.clone();
         let checkpoint = state.clone();
@@ -2109,8 +2118,15 @@ fn give_up_label(reason: GiveUpReason) -> &'static str {
     }
 }
 
-/// `Blocked`-Ausgang „Eingabe nötig" mit der Frage.
+/// Keep the full question until this round commits its checkpoint.
 fn needs_input(question: &str) -> JobOutcome {
+    JobOutcome::Blocked {
+        reason: format!("{BLOCK_REASON_PREFIX}NeedsInput: {question}"),
+    }
+}
+
+/// Early setup failures have no round checkpoint and cannot be resumed.
+fn blocked_before_round(question: &str) -> JobOutcome {
     JobOutcome::Blocked {
         reason: clip(
             &format!("{BLOCK_REASON_PREFIX}NeedsInput: {question}"),
@@ -2570,7 +2586,7 @@ pub(super) async fn execute_work_driver_claim(
         WorkDriverRunInput::Plan(input) => {
             let goals = match project_goals_directory(&runtime_root.cwd) {
                 Ok(directory) => GoalStoreSource::PlanOnly(directory.join(crate::DEFAULT_GOAL_SPACE)),
-                Err(reason) => return needs_input(&reason),
+                Err(reason) => return blocked_before_round(&reason),
             };
             (ClaimTarget::Plan(input), goals, input.tenant.clone())
         }
@@ -2630,7 +2646,7 @@ pub(super) async fn execute_work_driver_claim(
         driver_model_route,
     ) {
         Ok(config) => config,
-        Err(reason) => return needs_input(reason),
+        Err(reason) => return blocked_before_round(reason),
     };
     let mut memory = RunMemory::new(target.spec(), config.provider_cap, record.submitted_at);
     memory.personal = driver_model_route == WorkDriverModelRoute::PersonalCatalog;
@@ -2661,10 +2677,10 @@ pub(super) async fn execute_work_driver_claim(
     let collection_ceiling = match collection_mode {
         Ok(true) => match plan_services.as_ref() {
             Some(services) => Some(services.sandbox().clone()),
-            None => return needs_input("the admitted target requires an inherited plan sandbox"),
+            None => return blocked_before_round("the admitted target requires an inherited plan sandbox"),
         },
         Ok(false) => None,
-        Err(reason) => return needs_input(&reason),
+        Err(reason) => return blocked_before_round(&reason),
     };
     let goal_access = StoreGoalAccess { goals, plan: plan_services, tenant, parent: None }
         .with_parent_claim(
@@ -6343,6 +6359,48 @@ mod tests {
         assert!(calls[1].continuation);
         assert_eq!(calls[0].worker_id, calls[1].worker_id);
         assert!(calls[1].text.contains("## Operator answer\nUnicode 15"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_pause_keeps_the_complete_question_behind_the_short_completion() -> TestResult {
+        let question = format!("{}\nWhich version…", "長".repeat(900));
+        for personal in [false, true] {
+            let harness = harness()?;
+            let mut fakes = Fakes::new(goal(vec![command_criterion("fixture", "verify")]));
+            fakes.spawner = FakeSpawner::with_replies(vec![blocked_reply(&question)]);
+            let input = input(10);
+            let mut memory = memory_for(&input, None);
+            memory.personal = personal;
+            let outcome = outcome_of(
+                run_rounds(
+                    &harness.store,
+                    &work_id(),
+                    &input,
+                    &fakes.ports(),
+                    &mut memory,
+                    None,
+                    &not_cancelled,
+                )
+                .await,
+            )?;
+            let JobOutcome::Blocked { reason } = outcome else {
+                return Err(TestError::Unexpected("missing blocked completion".into()));
+            };
+            assert_eq!(reason.chars().count(), MAX_OUTCOME_REASON_CHARS);
+            assert!(!reason.contains("Which version"));
+            let state = state_of(&harness)?;
+            assert_eq!(state.paused_lease_epoch, personal.then_some(1));
+            if personal {
+                let full = state
+                    .paused_question
+                    .ok_or_else(|| TestError::Unexpected("missing full question".into()))?;
+                assert!(full.contains(&question));
+                assert_eq!(clip(&full, MAX_OUTCOME_REASON_CHARS), reason);
+            } else {
+                assert!(state.paused_question.is_none());
+            }
+        }
         Ok(())
     }
 

@@ -825,6 +825,14 @@ mod tests {
         let mut now = now;
         for pause in 1..=pauses {
             now = now.checked_add(pause_step)?;
+            let checkpoint = serde_json::from_value(serde_json::json!({
+                "schema_version": harw_ops::work_driver::WORK_DRIVER_STATE_SCHEMA_VERSION,
+                "work_id": work_id,
+                "iteration": pause,
+                "updated_at": now,
+                "paused_lease_epoch": claim.token.epoch,
+            }))?;
+            harw_ops::work_driver::write_state_sidecar(&jobs, &claim.token, &checkpoint)?;
             jobs.complete(
                 &work_id,
                 &CompleteRequest {
@@ -850,8 +858,12 @@ mod tests {
             let pending = if stop == Some(JobState::Blocked) {
                 blocked
             } else {
-                reopened.unblock(
+                let pause = reopened
+                    .work_driver_pause(&reopened.get(&work_id)?)?
+                    .ok_or("missing parked question")?;
+                reopened.unblock_reviewed(
                     &work_id,
+                    Some(&pause.approval_id),
                     start.now,
                     ApprovalActor::Operator {
                         id: "local-command".into(),

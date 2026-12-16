@@ -152,11 +152,23 @@ pub(super) fn run(
             goal_worker::recoverable_goals(&JobStore::new(profile), workspace, &admission.filter)
         };
         assert!(recoverable()?.is_empty());
-        let approve = |note: &str| -> TestResult<bool> {
+        let show = isolated_process(binary, home)
+            .current_dir(workspace)
+            .args(["--json", "jobs", "show", work.as_str()])
+            .output()?;
+        assert!(show.status.success());
+        let review: Value = serde_json::from_slice(&show.stdout)?;
+        assert!(
+            review["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(goal_worker::APPROVAL_QUESTION))
+        );
+        let selected = review["approval_id"].as_str().ok_or("missing ApprovalId")?;
+        let approve = |selector: &str, note: &str| -> TestResult<bool> {
             // Discard the response text. Recovery must use the durable release.
             let child = isolated_process(binary, home)
                 .current_dir(workspace)
-                .args(["jobs", "approve", work.as_str(), "--note", note])
+                .args(["jobs", "approve", selector, "--note", note])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()?;
@@ -164,7 +176,10 @@ pub(super) fn run(
                 .map_err(|error| error.to_string())?
                 .success())
         };
-        assert!(approve(ANSWER)?);
+        assert!(!approve(work.as_str(), ANSWER)?);
+        assert_eq!(reopened.get(work)?, blocked);
+        assert!(reopened.get_approval(work)?.is_none());
+        assert!(approve(selected, ANSWER)?);
         let approval = reopened
             .get_approval(work)?
             .ok_or("missing durable approval")?;
@@ -185,7 +200,7 @@ pub(super) fn run(
             gateway = Some(open()?);
             assert!(records.durable_epoch()? > approved_epoch);
             let restored = JobStore::new(profile);
-            assert!(!approve(ANSWER)?);
+            assert!(!approve(selected, ANSWER)?);
             assert_eq!(restored.get(work)?, ready);
             assert_eq!(restored.get_approval(work)?.as_ref(), Some(&approval));
             assert_eq!(
@@ -254,7 +269,7 @@ pub(super) fn run(
         assert_eq!(model.probe.first_requests.load(Ordering::SeqCst), 2);
         if restart_worker {
             let completed_requests = model.probe.requests.load(Ordering::SeqCst);
-            assert!(!approve("late answer")?);
+            assert!(!approve(selected, "late answer")?);
             assert!(recoverable()?.is_empty());
             let final_store = JobStore::new(profile);
             assert_eq!(final_store.get(work)?, finished);
@@ -331,9 +346,14 @@ pub(super) fn check_release(
     drop(original);
     assert!(recoverable()?.is_empty());
 
+    let reviewing = reopen();
+    let selected = reviewing
+        .work_driver_pause(&reviewing.get(work)?)?
+        .ok_or("missing personal pause")?;
     let approve = |jobs: &JobStore| {
-        jobs.unblock(
+        jobs.unblock_reviewed(
             work,
+            Some(&selected.approval_id),
             Timestamp::now(),
             ApprovalActor::Operator {
                 id: "fixture-owner".into(),

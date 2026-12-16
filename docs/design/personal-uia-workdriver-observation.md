@@ -34,19 +34,26 @@ Supply one to eight distinct IDs. The owner command resolves each original launc
 
 ## Recover a parked Goal on the Owner
 
-In the original trusted workspace, inspect the current request privately. The local review may include lease and completion details. Keep its output off the observing device.
+Use the same local operator account, staging profile and canonical workspace that launched the Goal. Inspect the current request privately. Keep this output off the observing device.
 
 ```bash
 harw --home "$STAGE_HOME" jobs show "$WORK_ID"
 ```
 
-Check the exact Goal and the question in the blocking completion. A parked job has state `Blocked`, no active lease and a durable checkpoint for its last lease epoch. The waiting process releases the profile worker lane. If you choose to approve, answer the current question once. The note is stored and may be sent to the approved model.
+Check the Work ID, `Blocked` state, inactive lease and the entire question. The completion is a short summary. Read the full quoted `Question` line, including any escaped newlines. Older checkpoints can supply separate worker questions instead. For a Goal, a single note goes to the blocked workers in that step. A standalone Plan or a verification pause without a blocked worker resumes by rechecking its prerequisites. No worker receives the note in those cases. A legacy summary that may have been shortened needs a complete question or stored worker blockers before review can issue an ID. If any question is unclear or incomplete, stop. The waiting process releases the profile worker lane.
+
+After reviewing the request, copy the complete final `ApprovalId` for this pause. The ID includes the Work ID and a digest over the launch binding, blocked job and checkpoint. The note is stored and may be sent to the approved model.
 
 ```bash
-harw --home "$STAGE_HOME" jobs approve "$WORK_ID" --note "$REVIEWED_ANSWER"
+read -r -p 'Reviewed ApprovalId ' APPROVAL_ID
+read -r -p 'Answer for this step ' REVIEWED_ANSWER
+harw --home "$STAGE_HOME" jobs approve "$APPROVAL_ID" --note "$REVIEWED_ANSWER"
+unset APPROVAL_ID REVIEWED_ANSWER
 ```
 
-If the reply is lost, inspect the job again before taking any action. Approval addresses the Work ID and the current blocked state. It has no client-supplied revision or acknowledgment token. A repeat fails while the job is `Ready`, running or completed. Another pause of that same job needs a fresh review because a delayed command could answer its new question.
+The same local workflow supports `--json jobs show "$WORK_ID"` with `text` and `approval_id`, or `/review <WorkId>` and `/approve <ApprovalId> <answer>` in the TUI. Ordinary jobs still accept their Work ID. Use the updated binary for every approver on the profile. Older binaries lack this check.
+
+If the reply is lost, inspect the job again before acting. A bare Work ID, a stale ID or a duplicate cannot release a personal pause. A second pause needs fresh review and its own ID even if the question repeats. The store checks the identifier under the job lock before releasing the step. The identifier confers no additional device permission.
 
 A surviving waiter can continue after a gateway restart. If it died while parked, approval can leave the job `Ready`. Reopen the original personal work session after approval to run its recovery scan.
 

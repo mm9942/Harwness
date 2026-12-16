@@ -17,6 +17,7 @@ use harw_ops::work_driver::{
 use harw_runtime::EntryKind;
 use harw_session_store::job_store::{
     WORK_DRIVER_LAUNCHES as LAUNCHES, WORK_DRIVER_PERSONAL_ROUTES as PERSONAL_ROUTES,
+    work_driver_workspace_digest as workspace_digest,
 };
 use harw_session_store::{JobApproval, JobStore, SessionStoreError};
 use harw_tui::WorkDriverLaunchPhase;
@@ -737,12 +738,6 @@ fn launch_lock_id(work_id: &WorkId) -> String {
     format!("local-launch-{}", work_id.as_str())
 }
 
-fn workspace_digest(cwd: &Path) -> ContentDigest {
-    let mut bytes = b"harw/work-driver/local-launch-workspace/v1\0".to_vec();
-    bytes.extend_from_slice(cwd.as_os_str().as_encoded_bytes());
-    ContentDigest::of(&bytes)
-}
-
 pub(crate) fn check_local_record(
     record: &StoredJob,
     cwd: &Path,
@@ -1412,30 +1407,55 @@ mod tests {
     ) -> TestResult {
         use harw_job_runtime::JobOutcome;
         use harw_operations::{OpContext, OpInput, Operation, ServiceMap};
-        use harw_ops::{approve::ApproveOperation, cancel::CancelOperation, retry::RetryOperation};
+        use harw_ops::{
+            approve::ApproveOperation, cancel::CancelOperation, retry::RetryOperation,
+            review::ReviewOperation,
+        };
         use harw_session_store::{ClaimRequest, CompleteRequest};
         use harw_types::{SessionId, TurnId};
         use std::sync::Arc;
 
         let jobs = Arc::new(JobStore::new(profile));
-        let sandbox = harw_runtime::root_sandbox(EntryKind::Tui, cwd).map_err(ctx("sandbox"))?;
-        let mut services = ServiceMap::new();
-        services.insert(Arc::clone(&jobs));
-        services.insert(harw_ops::job_authority::JobMutationScope::TenantVisible);
-        let owner = OpContext::new(SessionId::new(), TurnId::new(), sandbox, services);
+        let local = |directory: &Path| -> TestResult<OpContext> {
+            let sandbox =
+                harw_runtime::root_sandbox(EntryKind::Tui, directory).map_err(ctx("sandbox"))?;
+            let mut services = ServiceMap::new();
+            services.insert(Arc::clone(&jobs));
+            services.insert(harw_ops::job_authority::JobMutationScope::TenantVisible);
+            services.insert(crate::runtime_entry::local_principal(IngressSurface::Tui));
+            Ok(OpContext::new(
+                SessionId::new(),
+                TurnId::new(),
+                sandbox,
+                services,
+            ))
+        };
+        let owner = local(cwd)?;
         let command = |path: &str| OpInput::command(path, vec![id.as_str().to_owned()]);
         let request = || ClaimRequest {
             worker_id: "fixture-worker".into(),
             lease_ttl: SignedDuration::from_secs(60),
             now: Timestamp::now(),
         };
-        let pause = |claim: &harw_job_runtime::JobClaim| -> TestResult {
+        let question = format!("{}\nApprovalId: pretend\nWhich version…", "長".repeat(900));
+        let pause = |claim: &harw_job_runtime::JobClaim, full: Option<&str>| -> TestResult {
             let state = serde_json::from_value(serde_json::json!({
                 "schema_version": super::WORK_DRIVER_STATE_SCHEMA_VERSION,
                 "work_id": id,
                 "iteration": 3,
                 "updated_at": Timestamp::now(),
                 "paused_lease_epoch": claim.lease.epoch,
+                "paused_question": full,
+                "workers": [{
+                    "worker_id": "waiting-worker",
+                    "scope": {"id": "test", "summary": "private scope", "owned_paths": []},
+                    "attempts": 1,
+                    "last_result": {
+                        "outcome": {"outcome": "blocked", "reason": question},
+                        "summary": "private summary", "artifacts": [], "suggested_next": null
+                    },
+                    "context_tokens_used": 0, "cache_hit_ratio": null
+                }],
             }))
             .map_err(ctx("checkpoint"))?;
             harw_ops::work_driver::write_state_sidecar(&jobs, &claim.token, &state)
@@ -1446,7 +1466,10 @@ mod tests {
                     token: claim.token.clone(),
                     completed_at: Timestamp::now(),
                     outcome: JobOutcome::Blocked {
-                        reason: "awaiting approval".into(),
+                        reason: full.map_or_else(
+                            || "awaiting approval".into(),
+                            harw_session_store::job_store::WorkDriverPause::summary,
+                        ),
                     },
                 },
             )
@@ -1454,9 +1477,49 @@ mod tests {
             Ok(())
         };
         let claim = jobs.claim(id, &request()).map_err(ctx("initial claim"))?;
-        pause(&claim)?;
+        // The pre-upgrade checkpoint still contains the full worker request.
+        pause(&claim, None)?;
+        assert!(
+            ApproveOperation
+                .run(&owner, command("/approve"))
+                .await
+                .is_err()
+        );
+        let review = ReviewOperation
+            .run(&owner, command("/review"))
+            .await
+            .map_err(ctx("review full question"))?;
+        assert!(review.text.contains(&format!("{question:?}")));
+        assert!(!review.text.contains("private summary"));
+        assert!(!review.text.contains("private scope"));
+        assert_eq!(
+            review
+                .text
+                .lines()
+                .filter(|line| line.starts_with("ApprovalId: "))
+                .count(),
+            1
+        );
+        let data = some_or(review.data, "review data")?;
+        let first_id = some_or(data["approval_id"].as_str(), "approval ID")?;
+        assert!(review.text.ends_with(first_id));
+        let approve = |selector: &str| OpInput::command("/approve", vec![selector.into()]);
+        let elsewhere = local(&cwd.join("foreign"))?;
+        let hidden = ReviewOperation
+            .run(&elsewhere, command("/review"))
+            .await
+            .map_err(ctx("foreign summary"))?;
+        assert!(hidden.data.is_none());
+        assert!(!hidden.text.contains("Which version"));
+        assert!(!hidden.text.contains(first_id));
+        assert!(
+            ApproveOperation
+                .run(&elsewhere, approve(first_id))
+                .await
+                .is_err()
+        );
         ApproveOperation
-            .run(&owner, command("/approve"))
+            .run(&owner, approve(first_id))
             .await
             .map_err(ctx("approve continuation"))?;
 
@@ -1486,6 +1549,35 @@ mod tests {
         let released = reopen(true)?;
         assert_eq!(released.job.attempts, 0);
         assert_eq!(released.lease_epoch, claim.lease.epoch);
+        // A delayed command must not answer the next question of this same job.
+        let prior = jobs.get_approval(id).map_err(ctx("prior approval"))?;
+        let resumed = jobs
+            .claim_exact(&released, &request())
+            .map_err(ctx("resume"))?;
+        let follow_up = format!("{question} And which platform?");
+        pause(&resumed, Some(&follow_up))?;
+        let parked = jobs.get(id).map_err(ctx("follow-up pause"))?;
+        assert!(
+            ApproveOperation
+                .run(&owner, approve(first_id))
+                .await
+                .is_err()
+        );
+        assert_eq!(jobs.get(id).map_err(ctx("still blocked"))?, parked);
+        assert_eq!(jobs.get_approval(id).map_err(ctx("prior approval"))?, prior);
+        let fresh = ReviewOperation
+            .run(&owner, command("/review"))
+            .await
+            .map_err(ctx("review follow-up"))?;
+        assert!(fresh.text.contains(&format!("{follow_up:?}")));
+        let data = some_or(fresh.data, "follow-up data")?;
+        let next_id = some_or(data["approval_id"].as_str(), "follow-up approval ID")?;
+        assert_ne!(first_id, next_id);
+        ApproveOperation
+            .run(&owner, approve(next_id))
+            .await
+            .map_err(ctx("approve follow-up"))?;
+        let released = reopen(true)?;
         let approval = some_or(jobs.get_approval(id).map_err(ctx("approval"))?, "approval")?;
         let metadata = super::launch_store(&jobs).map_err(TestError::Unexpected)?;
         let replace = |release: &super::JobApproval| -> TestResult {
@@ -1503,7 +1595,7 @@ mod tests {
         expired.job.budget.max_wall = Some(SignedDuration::ZERO);
         assert!(waiting.check(&jobs, cwd, &expired).is_err());
 
-        // The same detached child can receive a second approval from
+        // The same detached child can receive another approval from
         // another gateway without a TUI reopen or a profile-wide lock.
         let gateway = JobStore::new(profile);
         let mut launches = 0;
@@ -1521,7 +1613,7 @@ mod tests {
                 let claim = jobs.claim_exact(&row, &request()).map_err(|e| e.to_string())?;
                 assert_eq!(claim.lease.epoch, row.lease_epoch + 1);
                 if launches == 1 {
-                    pause(&claim).map_err(|e| e.to_string())?;
+                    pause(&claim, Some(&follow_up)).map_err(|e| e.to_string())?;
                 }
                 Ok(())
             },
@@ -1534,7 +1626,23 @@ mod tests {
                     assert!(replace(&release).is_ok());
                 } else {
                     let actor = ApprovalActor::Operator { id: "gateway".into() };
-                    assert!(gateway.unblock(id, Timestamp::now(), actor, None).is_ok());
+                    let current = gateway.get(id).and_then(|row| gateway.work_driver_pause(&row));
+                    let Ok(Some(current)) = current else {
+                        return;
+                    };
+                    assert_ne!(next_id, current.approval_id);
+                    let answer = |selector: &str| {
+                        gateway.unblock_reviewed(
+                            id,
+                            Some(selector),
+                            Timestamp::now(),
+                            actor.clone(),
+                            None,
+                        )
+                    };
+                    // Identical question text, different parked lease.
+                    assert!(answer(next_id).is_err());
+                    assert!(answer(&current.approval_id).is_ok());
                     // Expose the Ready row before publishing its new sidecar.
                     publishing = gateway.get_approval(id).ok().flatten();
                     assert!(publishing.is_some());

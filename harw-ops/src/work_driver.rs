@@ -1003,6 +1003,10 @@ pub struct WorkDriverState {
     /// snapshot alone cannot authorize continuation of a personal launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_lease_epoch: Option<u64>,
+    /// Full private question for the operator. The completion can be clipped.
+    /// Old checkpoints only retain the workers' individual blockers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_question: Option<String>,
     /// When the worker last wrote this state.
     pub updated_at: Timestamp,
 }
@@ -3428,6 +3432,153 @@ judge_role = "critic"
         Ok(())
     }
 
+    async fn direct_pause(
+        fx: &Fixture,
+        work: &WorkId,
+        checkpoint: Option<&[u8]>,
+        allowed: bool,
+    ) -> TestResult {
+        use harw_session_store::{ClaimRequest, CompleteRequest};
+
+        let jobs = &fx.jobs;
+        let admitted = jobs.get(work).map_err(ctx("direct job"))?;
+        assert!(work.as_str().starts_with("work-driver-"));
+        assert!(!has_admitted_launch(&admitted));
+        assert!(
+            !jobs
+                .has_work_driver_launch_metadata(work)
+                .map_err(ctx("metadata"))?
+        );
+        let claim = jobs
+            .claim(
+                work,
+                &ClaimRequest {
+                    worker_id: "direct-worker".into(),
+                    lease_ttl: SignedDuration::from_secs(60),
+                    now: Timestamp::now(),
+                },
+            )
+            .map_err(ctx("direct claim"))?;
+        if let Some(bytes) = checkpoint {
+            jobs.write_work_driver_state(&claim.token, bytes)
+                .map_err(ctx("driver state"))?;
+        }
+        jobs.complete(
+            work,
+            &CompleteRequest {
+                token: claim.token,
+                completed_at: Timestamp::now(),
+                outcome: JobOutcome::Blocked {
+                    reason: "Which version?".into(),
+                },
+            },
+        )
+        .map_err(ctx("direct pause"))?;
+        let blocked = jobs.get(work).map_err(ctx("blocked job"))?;
+        // The generic profile listing still withholds ambiguous proposal IDs.
+        assert!(
+            !jobs
+                .is_ordinary_profile_job(&blocked)
+                .map_err(ctx("visibility"))?
+        );
+        if allowed {
+            assert!(matches!(jobs.work_driver_pause(&blocked), Ok(None)));
+            // Losing both launch files cannot turn a pinned job into a direct
+            // job. The presence of either marker is sufficient, even if null.
+            for field in [ADMITTED_LAUNCH, "personal_execution"] {
+                let mut marked = blocked.clone();
+                marked.input[field] = serde_json::Value::Null;
+                assert!(jobs.work_driver_pause(&marked).is_err());
+            }
+            let mut lost = blocked.clone();
+            lost.input[ADMITTED_LAUNCH] = serde_json::json!(ContentDigest::of(b"lost launch"));
+            assert!(jobs.work_driver_pause(&lost).is_err());
+        } else {
+            assert!(jobs.work_driver_pause(&blocked).is_err());
+        }
+        let mut services = ServiceMap::new();
+        services.insert(Arc::clone(jobs));
+        services.insert(crate::job_authority::JobMutationScope::TenantVisible);
+        services.insert(Principal::trusted_ingress(
+            PrincipalKind::Human,
+            "human:owner",
+            IngressSurface::Cli,
+            PermissionTier::Operator,
+        ));
+        let owner = OpContext::new(
+            SessionId::new(),
+            TurnId::new(),
+            fx.ctx.sandbox().clone(),
+            services,
+        );
+        let answer = crate::approve::ApproveOperation
+            .run(
+                &owner,
+                OpInput::command(
+                    "/approve",
+                    vec![work.as_str().to_owned(), "Version 15".into()],
+                ),
+            )
+            .await;
+        let after = jobs.get(work).map_err(ctx("read decision"))?;
+        let approval = jobs.get_approval(work).map_err(ctx("read release"))?;
+        if allowed {
+            answer.map_err(ctx("approve bare direct Work ID"))?;
+            assert_eq!(after.job.state, JobState::Ready);
+            assert_eq!(approval.and_then(|a| a.note).as_deref(), Some("Version 15"));
+        } else {
+            assert!(answer.is_err());
+            assert_eq!(after, blocked);
+            assert!(approval.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_goal_proposal_accepts_bare_approval_only_for_unmarked_state() -> TestResult {
+        for case in [
+            "setup", "round", "epoch", "question", "foreign", "bad", "damaged",
+        ] {
+            let fx = fixture(true, GoalStatus::Active)?;
+            let revision = fx
+                .ctx
+                .goal_store()
+                .ok_or(TestError::Missing("goals"))?
+                .current()
+                .map_err(ctx("goal revision"))?
+                .revision;
+            let output = run_model(
+                &WorkDriverEnqueueOperation,
+                &fx.ctx,
+                serde_json::json!({ "goal_id": GOAL, "expected_goal_revision": revision }),
+            )
+            .await
+            .map_err(ctx("direct enqueue"))?;
+            let work = job_id_of(&output)?;
+            let mut state = serde_json::json!({
+                "schema_version": WORK_DRIVER_STATE_SCHEMA_VERSION,
+                "work_id": work,
+                "iteration": 1,
+                "updated_at": Timestamp::now(),
+            });
+            match case {
+                "epoch" => state["paused_lease_epoch"] = serde_json::json!(1),
+                "question" => state["paused_question"] = serde_json::json!("private"),
+                "foreign" => state["work_id"] = serde_json::json!("another-work"),
+                "bad" => state["workers"] = serde_json::json!("invalid"),
+                _ => {}
+            }
+            let bytes = serde_json::to_vec(&state).map_err(ctx("checkpoint"))?;
+            let checkpoint = match case {
+                "setup" => None,
+                "damaged" => Some(b"{".as_slice()),
+                _ => Some(bytes.as_slice()),
+            };
+            direct_pause(&fx, &work, checkpoint, matches!(case, "setup" | "round")).await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn enqueue_captures_fresh_plan_baseline_not_advisory_revision() -> TestResult {
         use harw_plan::{FilePlanStore, PlanAction, PlanId};
@@ -3771,6 +3922,9 @@ judge_role = "critic"
         assert!(!frozen_start_is_current(&owner, &work, &args));
         let job = fx.jobs.get(&work).map_err(ctx("job"))?;
         assert!(!job.input.to_string().contains("private objective"));
+        // This is a genuine standalone plan admission with a deterministic
+        // proposal ID but no detached launch. Setup may pause before round one.
+        direct_pause(&fx, &work, None, true).await?;
         plans.archive_plan(&id, "test").map_err(ctx("archive"))?;
         assert!(owned_frozen_plan_for_review(&owner, &work, |_| false).is_none());
         let other = context("human:other", &plans);
@@ -4459,6 +4613,7 @@ judge_role = "critic"
             last_rationale: Vec::new(),
             plan_progress: None,
             paused_lease_epoch: None,
+            paused_question: None,
             updated_at: Timestamp::now(),
         };
         write_state_sidecar(&fx.jobs, &claim.token, &state).map_err(ctx("write sidecar"))?;
@@ -4730,6 +4885,7 @@ judge_role = "critic"
             last_rationale: Vec::new(),
             plan_progress: None,
             paused_lease_epoch: None,
+            paused_question: None,
             updated_at: Timestamp::now(),
         };
         let mut value = serde_json::to_value(&full).map_err(ctx("serialize"))?;
@@ -4744,6 +4900,7 @@ judge_role = "critic"
         assert_eq!(decoded.work_id, full.work_id);
         assert_eq!(decoded.iteration, 1);
         assert_eq!(decoded.paused_lease_epoch, None);
+        assert_eq!(decoded.paused_question, None);
         assert_eq!(
             decoded.effective_parallel, None,
             "old sidecars have no cap on record"

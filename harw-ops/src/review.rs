@@ -19,12 +19,13 @@
 //! Grundlage, aus der ein künftiges Panel einen Diff/Plan rendern würde, aber
 //! selbst noch keine Diff-/Plan-Darstellung.
 
-use harw_job_runtime::StoredJob;
+use harw_job_runtime::{JobOutcome, StoredJob};
 use harw_macros::operation;
 use harw_operations::{OpContext, OpError, OpOutput};
-use harw_session_store::JobStore;
+use harw_plan_bridge::WorkerOutcome;
+use harw_session_store::{JobStore, SessionStoreResult, job_store::WorkDriverPause};
 use harw_session_store::error::SessionStoreError;
-use harw_types::WorkId;
+use harw_types::{ApprovalActor, IngressSurface, PermissionTier, Principal, PrincipalKind, WorkId};
 use std::sync::Arc;
 
 /// Eingabe-Argumente für die `review`-Operation.
@@ -57,7 +58,85 @@ async fn review(ctx: &OpContext, args: ReviewArgs) -> Result<OpOutput, OpError> 
     let record = crate::job_tenant::get_visible_job(ctx, store, &WorkId::from_str(work_id))
         .map_err(|error| map_get_error(work_id, error))?;
 
-    Ok(OpOutput::from(render_review(&record)))
+    let mut output = OpOutput::from(render_review(&record));
+    if let Ok(Some(pause)) = owned_pause(ctx, store, &record) {
+        // The outcome summary may be clipped. Include every blocked worker's
+        // actual question from the checkpoint committed by this identifier.
+        // Debug string escaping keeps worker text distinct from control lines.
+        let state = pause.state;
+        if let Some(question) = state.paused_question {
+            output.text.push_str(&format!("\nQuestion: {question:?}"));
+        } else {
+            // Recover complete worker questions in pre-upgrade checkpoints.
+            for worker in state.workers {
+                if let Some(WorkerOutcome::Blocked { reason }) =
+                    worker.last_result.map(|result| result.outcome)
+                {
+                    output
+                        .text
+                        .push_str(&format!("\nWorker {:?} asks {reason:?}", worker.worker_id));
+                }
+            }
+        }
+        output
+            .text
+            .push_str(&format!("\nApprovalId: {}", pause.approval_id));
+        output.data = Some(serde_json::json!({
+            "text": output.text,
+            "approval_id": pause.approval_id,
+        }));
+    }
+    Ok(output)
+}
+
+pub(crate) struct ReviewedPause {
+    pub(crate) approval_id: String,
+    state: crate::work_driver::WorkDriverState,
+}
+
+// The old completion format has no truncation flag. An exactly full summary
+// ending in the clipping marker can only be reviewed with independent detail.
+fn needs_private_question(summary: &str) -> bool {
+    summary.chars().count() == WorkDriverPause::SUMMARY_CHARS && summary.ends_with('…')
+}
+
+/// Additional personal questions stay with the human who admitted the job
+/// in this workspace. The ordinary tenant visibility check runs first.
+pub(crate) fn owned_pause(
+    ctx: &OpContext,
+    store: &JobStore,
+    record: &StoredJob,
+) -> SessionStoreResult<Option<ReviewedPause>> {
+    let Some(pause) = store.work_driver_pause(record)? else {
+        return Ok(None);
+    };
+    if ctx.service::<Principal>().is_some_and(|principal| {
+        principal.kind() == PrincipalKind::Human
+            && principal.tier() >= PermissionTier::Operator
+            && matches!(principal.surface(), IngressSurface::Cli | IngressSurface::Tui)
+            && matches!(record.scope.submitter(), ApprovalActor::Operator { id } if id == principal.id())
+    }) && pause.in_workspace(ctx.sandbox().workspace().canonical_root())
+    {
+        let state: crate::work_driver::WorkDriverState =
+            serde_json::from_slice(&pause.checkpoint).map_err(|_| SessionStoreError::JobApprovalMismatch {
+                work_id: record.job.id.clone(),
+            })?;
+        let missing_question = state.paused_question.is_none()
+            && matches!(record.completion.as_ref().map(|done| &done.outcome),
+                Some(JobOutcome::Blocked { reason }) if needs_private_question(reason))
+            && !state.workers.iter().any(|worker| matches!(
+                worker.last_result.as_ref().map(|result| &result.outcome),
+                Some(WorkerOutcome::Blocked { reason }) if !reason.trim().is_empty()
+            ));
+        if missing_question {
+            return Err(SessionStoreError::JobApprovalMismatch { work_id: record.job.id.clone() });
+        }
+        Ok(Some(ReviewedPause { approval_id: pause.approval_id, state }))
+    } else {
+        Err(SessionStoreError::JobNotFound {
+            work_id: record.job.id.clone(),
+        })
+    }
 }
 
 /// Übersetzt einen `JobStore::get`-Fehler in einen `OpError`.
@@ -114,6 +193,18 @@ fn render_review(record: &StoredJob) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ReviewArgs, review};
+
+    #[test]
+    fn only_a_full_legacy_summary_with_the_clipping_marker_needs_recovery() {
+        let long = "界".repeat(super::WorkDriverPause::SUMMARY_CHARS + 10);
+        assert!(super::needs_private_question(
+            &super::WorkDriverPause::summary(&long)
+        ));
+        assert!(!super::needs_private_question("Continue…"));
+        assert!(!super::needs_private_question(
+            &"x".repeat(super::WorkDriverPause::SUMMARY_CHARS)
+        ));
+    }
     use crate::test_support::{TestError, TestResult, ctx};
     use crate::testutil::toks;
     use harw_authority::{
