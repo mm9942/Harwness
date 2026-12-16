@@ -893,6 +893,9 @@ impl MobilePersonalUiaVisit {
             {
                 return Err(unavailable());
             }
+            reference
+                .activity
+                .check_binding(|| self.activity_binding())?;
             self.reader
                 .run_on(PersonalUiaLane::Activity, Duration::from_secs(45), move |reader, deadline, cancellation| async move {
                     reference.activity.read(&reader, deadline, &cancellation).await

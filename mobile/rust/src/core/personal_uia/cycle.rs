@@ -10,7 +10,7 @@ use super::{
 
 #[cfg(feature = "onion")]
 use std::sync::{
-    Weak,
+    Mutex, Weak,
     atomic::{AtomicBool, Ordering},
 };
 #[cfg(feature = "onion")]
@@ -129,13 +129,14 @@ impl MobilePersonalUiaVisit {
             {
                 return Err(MobileError::Disconnected);
             }
+            let binding = self.activity_binding()?;
             let request = ActivityDocument::decode(
                 &activity_document,
-                self.activity_binding()?,
+                binding,
                 &self.reader.expected,
                 self.config_revision,
             )?;
-            Ok(self.cycle_activity(request))
+            Ok(self.cycle_activity(request, binding))
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -203,6 +204,43 @@ impl<R, P> Slot<R, P> {
         let (_, held) = self.held.take().ok_or_else(unavailable)?;
         let receipt = std::mem::take(&mut self.latest).upgrade().ok_or_else(unavailable)?;
         Ok((receipt, held))
+    }
+}
+
+// Own the exact attempt before the reader checks its foreground lane. A busy
+// or retired reader may drop the closure without ever polling the operation.
+// In that case the proof must not remain callable on a later visit to the lane.
+#[cfg(feature = "onion")]
+struct Confirmation<R, P> {
+    state: Arc<Mutex<Slot<R, P>>>,
+    id: Option<String>,
+}
+
+#[cfg(feature = "onion")]
+impl<R, P> Confirmation<R, P> {
+    fn new(state: &Arc<Mutex<Slot<R, P>>>, id: String) -> Self {
+        Self {
+            state: Arc::clone(state),
+            id: Some(id),
+        }
+    }
+
+    fn consume(mut self) -> Result<(Arc<R>, P), MobileError> {
+        let id = self.id.take().ok_or_else(unavailable)?;
+        let mut slot = self.state.lock().map_err(|_| unavailable())?;
+        slot.consume(&id)
+    }
+}
+
+#[cfg(feature = "onion")]
+impl<R, P> Drop for Confirmation<R, P> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.as_deref()
+            && let Ok(mut slot) = self.state.lock()
+        {
+            // consume checks the ID before touching a newer receipt or preview.
+            drop(slot.consume(id));
+        }
     }
 }
 
@@ -315,7 +353,7 @@ impl ActivityDocument {
 
 #[cfg(feature = "onion")]
 impl MobilePersonalUiaVisit {
-    fn activity_binding(&self) -> Result<ContentDigest, MobileError> {
+    pub(super) fn activity_binding(&self) -> Result<ContentDigest, MobileError> {
         let bytes = serde_json::to_vec(&(
             "harw.mobile.cycle-activity/v1",
             recovery::profile_digest(&self.reader.profile.profile)?,
@@ -326,10 +364,14 @@ impl MobilePersonalUiaVisit {
         Ok(ContentDigest::of(&bytes))
     }
 
-    fn cycle_activity(&self, request: AssistantJobStatusRequest) -> Arc<MobilePersonalUiaActivityReference> {
+    fn cycle_activity(
+        &self,
+        request: AssistantJobStatusRequest,
+        binding: ContentDigest,
+    ) -> Arc<MobilePersonalUiaActivityReference> {
         Arc::new(MobilePersonalUiaActivityReference {
             profile: self.reader.profile.profile.clone(),
-            activity: ScopedActivity::IntentCycle { request, last: Arc::default() },
+            activity: ScopedActivity::prepared_cycle(request, binding),
         })
     }
 
@@ -383,10 +425,11 @@ impl MobilePersonalUiaVisit {
 
         let offer = &preview.offer;
         let id = SessionId::new().as_str().to_owned();
+        let binding = self.activity_binding()?;
         let projection = MobilePersonalUiaCyclePreview {
             preview_id: id.clone(),
-            activity: self.cycle_activity(offer.activity.clone()),
-            activity_document: ActivityDocument::encode(self.activity_binding()?, &offer.activity)?,
+            activity: self.cycle_activity(offer.activity.clone(), binding),
+            activity_document: ActivityDocument::encode(binding, &offer.activity)?,
             approval_digest: offer.approval_digest.to_string(),
             due_at: offer.due_at.to_string(),
             expires_at: offer.expires_at.to_string(),
@@ -439,11 +482,11 @@ impl MobilePersonalUiaVisit {
     ) -> Result<MobilePersonalUiaCycleStartResult, MobileError> {
         use MobilePersonalUiaCycleStartResult as ResultState;
 
-        let state = Arc::clone(&self.cycle);
+        let confirmation = Confirmation::new(&self.cycle, id);
         let attempted = Arc::new(AtomicBool::new(false));
         let dispatched = Arc::clone(&attempted);
         let result = self.reader.run(move |reader, _, cancellation| async move {
-            let (receipt, pending) = state.lock().map_err(|_| unavailable())?.consume(&id)?;
+            let (receipt, pending) = confirmation.consume()?;
             let Pending { channel, preview, expiry, _timer } = pending;
             let source = receipt.handle.export_owner_work_reference().map_err(|_| unavailable())?;
             preview.offer.validate_for(&source).map_err(|_| unavailable())?;

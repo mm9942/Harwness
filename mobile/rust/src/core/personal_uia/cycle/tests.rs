@@ -102,6 +102,65 @@ fn cycle_preview_cancel_and_lost_receipt_release_the_carrier() -> TestResult {
 }
 
 #[test]
+fn busy_or_abandoned_confirmation_burns_only_the_selected_preview() -> TestResult {
+    let shared = super::super::Shared::default();
+    let occupied = PersonalUiaLane::Conversation.acquire(&shared)?;
+    let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+    let state = Arc::new(Mutex::new(Slot::default()));
+    let receipt = Arc::new(());
+    let publish = |id: &str| -> TestResult {
+        let mut slot = state.lock().map_err(|_| unavailable())?;
+        slot.replace(&receipt);
+        slot.publish(
+            &receipt,
+            id.into(),
+            Arc::clone(&capacity).try_acquire_owned()?,
+        )?;
+        Ok(())
+    };
+
+    publish("busy")?;
+    let confirmation = Confirmation::new(&state, "busy".into());
+    let dispatch = || {
+        let _lane = PersonalUiaLane::Conversation.acquire(&shared)?;
+        confirmation.consume()
+    };
+    let result = dispatch();
+    assert!(matches!(result, Err(MobileError::Busy { .. })));
+    drop(occupied);
+    let _lane = PersonalUiaLane::Conversation.acquire(&shared)?;
+    assert_eq!(capacity.available_permits(), 1);
+    assert!(!state.lock().map_err(|_| unavailable())?.matches(&receipt));
+    assert!(Confirmation::new(&state, "busy".into()).consume().is_err());
+
+    publish("cancelled")?;
+    let abandoned = Confirmation::new(&state, "cancelled".into());
+    drop(async move { abandoned.consume() });
+    assert_eq!(capacity.available_permits(), 1);
+    assert!(
+        Confirmation::new(&state, "cancelled".into())
+            .consume()
+            .is_err()
+    );
+
+    publish("original")?;
+    let late = Confirmation::new(&state, "original".into());
+    publish("replacement")?;
+    drop(late);
+    assert_eq!(capacity.available_permits(), 0);
+    let (active, carrier) = Confirmation::new(&state, "replacement".into()).consume()?;
+    assert!(Arc::ptr_eq(&active, &receipt));
+    assert!(
+        Confirmation::new(&state, "replacement".into())
+            .consume()
+            .is_err()
+    );
+    drop(carrier);
+    assert_eq!(capacity.available_permits(), 1);
+    Ok(())
+}
+
+#[test]
 fn cycle_preview_checks_offer_expiry_and_monotonic_deadline() -> TestResult {
     let wall: Timestamp = "2026-03-01T10:00:00Z".parse()?;
     let at = |n| wall.checked_add(SignedDuration::from_secs(n));
@@ -188,6 +247,65 @@ fn cycle_recovery_preserves_only_the_exact_read_selector() -> TestResult {
     assert!(restore(&serde_json::to_vec(&extra)?, binding, current, revision).is_err());
     let oversized = vec![b' '; ActivityDocument::MAX_BYTES + 1];
     assert!(restore(&oversized, binding, current, revision).is_err());
+    Ok(())
+}
+
+#[test]
+fn recovered_cycle_accepts_only_the_original_job_on_the_reverified_epoch() -> TestResult {
+    use harw_protocol::uia::{AssistantJobState, AssistantJobStatusReply};
+
+    let original = request()?;
+    let binding = ContentDigest::of(b"profile-device-source-definition");
+    let checkpoint = ActivityDocument::encode(binding, &original)?;
+    let current = refresh_personal_instance(&original.instance, 4)?;
+    let restored =
+        ActivityDocument::decode(&checkpoint, binding, &current, original.config_revision)?;
+    let mut reply = AssistantJobStatusReply {
+        instance: current,
+        config_revision: original.config_revision,
+        trigger_id: original.trigger_id.clone(),
+        work_id: original.work_id.clone(),
+        job_revision: 3,
+        state: AssistantJobState::Running,
+        updated_at: "2026-03-01T10:00:00Z".parse()?,
+        result: None,
+    };
+    let device = ContentDigest::of(b"phone");
+    let foreign = ContentDigest::of(b"other-device-or-route");
+    let activity = ScopedActivity::prepared_cycle(restored, binding);
+    activity.check_binding(|| Ok(binding))?;
+    assert!(activity.check_binding(|| Ok(foreign)).is_err());
+    assert!(activity.check_binding(|| Err(unavailable())).is_err());
+    let observed = activity.observe_cycle(reply.clone(), device)?;
+    assert!(matches!(
+        observed.state,
+        super::super::MobilePersonalUiaActivityState::Running
+    ));
+    assert!(observed.completion_notice_id.is_none());
+    reply.instance = original.instance;
+    assert!(activity.observe_cycle(reply.clone(), device).is_err());
+    reply.instance = activity.instance().clone();
+    reply.work_id = original.trigger_id.clone();
+    assert!(activity.observe_cycle(reply.clone(), device).is_err());
+    reply.work_id = original.work_id;
+    reply.trigger_id = reply.work_id.clone();
+    assert!(activity.observe_cycle(reply.clone(), device).is_err());
+
+    let next = refresh_personal_instance(activity.instance(), 5)?;
+    let rebound = activity.with_instance(next.clone())?;
+    rebound.check_binding(|| Ok(binding))?;
+    assert!(rebound.check_binding(|| Ok(foreign)).is_err());
+    reply.instance = next;
+    reply.trigger_id = original.trigger_id;
+    reply.job_revision -= 1;
+    assert!(rebound.observe_cycle(reply.clone(), device).is_err());
+    reply.job_revision = 4;
+    reply.state = AssistantJobState::Completed;
+    let completed = rebound.observe_cycle(reply, device)?;
+    assert!(matches!(
+        completed.state,
+        super::super::MobilePersonalUiaActivityState::Completed
+    ));
     Ok(())
 }
 

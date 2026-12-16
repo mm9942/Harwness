@@ -16,6 +16,9 @@ use super::{
 pub(super) enum ScopedActivity {
     IntentCycle {
         request: AssistantJobStatusRequest,
+        // A cycle prepared on this device retains its issuing visit's binding.
+        // Operator-imported references still have only the normal job scope.
+        binding: Option<ContentDigest>,
         last: Arc<Mutex<Option<AssistantJobStatusReply>>>,
     },
     WorkDriver {
@@ -34,6 +37,7 @@ impl ScopedActivity {
         if let Ok(request) = parse_activity_reference(bytes) {
             return Ok(Self::IntentCycle {
                 request,
+                binding: None,
                 last: Arc::default(),
             });
         }
@@ -43,6 +47,32 @@ impl ScopedActivity {
             request,
             last: Arc::default(),
         })
+    }
+
+    pub(super) fn prepared_cycle(
+        request: AssistantJobStatusRequest,
+        binding: ContentDigest,
+    ) -> Self {
+        Self::IntentCycle {
+            request,
+            binding: Some(binding),
+            last: Arc::default(),
+        }
+    }
+
+    pub(super) fn check_binding(
+        &self,
+        current: impl FnOnce() -> Result<ContentDigest, MobileError>,
+    ) -> Result<(), MobileError> {
+        if let Self::IntentCycle {
+            binding: Some(saved),
+            ..
+        } = self
+            && *saved != current()?
+        {
+            return Err(unavailable());
+        }
+        Ok(())
     }
 
     pub(super) fn instance(&self) -> &AssistantInstanceRef {
@@ -68,7 +98,12 @@ impl ScopedActivity {
             return Err(unavailable());
         }
         Ok(match self {
-            Self::IntentCycle { request, last } => Self::IntentCycle {
+            Self::IntentCycle {
+                request,
+                binding,
+                last,
+            } => Self::IntentCycle {
+                binding: *binding,
                 request: AssistantJobStatusRequest {
                     instance,
                     ..request.clone()
@@ -85,6 +120,19 @@ impl ScopedActivity {
         })
     }
 
+    pub(super) fn observe_cycle(
+        &self,
+        reply: AssistantJobStatusReply,
+        device: ContentDigest,
+    ) -> Result<Status, MobileError> {
+        let Self::IntentCycle { request, last, .. } = self else {
+            return Err(unavailable());
+        };
+        let status = project_cycle(request, &reply, device)?;
+        remember(last, reply, activity_status_progresses)?;
+        Ok(status)
+    }
+
     pub(super) async fn read(
         &self,
         reader: &PersonalUiaReader,
@@ -93,7 +141,7 @@ impl ScopedActivity {
     ) -> Result<Status, MobileError> {
         let dialer = &reader.shared.dialer;
         match self {
-            Self::IntentCycle { request, last } => {
+            Self::IntentCycle { request, .. } => {
                 let connection = reader
                     .carrier(dialer.connect_assistant_activity(
                         &reader.route,
@@ -109,9 +157,7 @@ impl ScopedActivity {
                     .await
                     .map_err(MobileError::from)?;
                 let device = super::recovery::device_digest(&reader.local);
-                let status = project_cycle(request, &reply, device)?;
-                remember(last, reply, activity_status_progresses)?;
-                Ok(status)
+                self.observe_cycle(reply, device)
             }
             Self::WorkDriver { request, last } => {
                 let connection = reader
