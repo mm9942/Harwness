@@ -54,10 +54,23 @@ pub(super) fn run(
         let admitted = jobs.get(work)?;
         assert_eq!(admitted.job.state, JobState::Ready);
         assert_eq!(admitted.lease_epoch, 0);
+        // The script may accept the second report only after the actual
+        // persisted release of this parked claim, on the same worker's next lease.
+        let release_jobs = JobStore::new(profile);
+        let release_work = admission.work.clone();
         model
             .probe
             .approval_note
-            .set(ANSWER)
+            .set(Box::new(move || {
+                let row = release_jobs.get(&release_work).ok()?;
+                if row.job.state != JobState::Running || row.lease_epoch != 2 {
+                    return None;
+                }
+                let checkpoint = read_state_sidecar(&release_jobs, &release_work).ok()??;
+                let release =
+                    crate::chat_work_driver::released_pause(&release_jobs, &row, &checkpoint)?;
+                (release.note.as_deref() == Some(ANSWER)).then_some(ANSWER)
+            }))
             .map_err(|_| "duplicate approval script")?;
         let mut command = isolated_process(binary, home);
         command
@@ -85,7 +98,13 @@ pub(super) fn run(
             if !matches!(row.job.state, JobState::Running | JobState::Blocked)
                 || Instant::now() >= deadline
             {
-                return Err("worker failed to park and release the profile lane".into());
+                return Err(format!(
+                    "expected parked worker and free profile lane, got {:?}, lease {}, model requests {}, worker turns {}",
+                    row.job.state,
+                    row.lease_epoch,
+                    model.probe.requests.load(Ordering::SeqCst),
+                    model.probe.first_requests.load(Ordering::SeqCst),
+                ).into());
             }
             std::thread::sleep(Duration::from_millis(20));
         };

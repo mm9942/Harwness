@@ -400,7 +400,7 @@ pub(crate) struct ModelProbe {
     pub(crate) first_requests: AtomicUsize,
     pub(crate) requests: AtomicUsize,
     pub(crate) after_work: OnceLock<ReviewedReply>,
-    pub(crate) approval_note: OnceLock<&'static str>,
+    pub(crate) approval_note: OnceLock<Box<dyn Fn() -> Option<&'static str> + Send + Sync>>,
 }
 
 #[derive(Clone, Copy)]
@@ -453,6 +453,48 @@ pub(crate) fn serve_model(
     })
 }
 
+const PAUSE_CALL: &str = "fixture-pause";
+const REPORT_CALL: &str = "fixture-report";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerRound<'a> {
+    Initial,
+    ReportRecorded,
+    Continuation(&'a str),
+}
+
+// Chat Completions appends a separate context block as a user message.
+// Match this fixture's own tool IDs and the driver's actual continuation.
+// A resumed turn can still contain the previous turn's pause report.
+fn worker_round(messages: &[Value], approval: bool) -> WorkerRound<'_> {
+    for message in messages.iter().rev() {
+        if message["role"] == "tool"
+            && (!approval
+                || matches!(
+                    message["tool_call_id"].as_str(),
+                    Some(PAUSE_CALL | REPORT_CALL)
+                ))
+        {
+            return WorkerRound::ReportRecorded;
+        }
+        if approval
+            && message["role"] == "user"
+            && let Some(prompt) = message["content"].as_str()
+            && prompt.starts_with("## Driver feedback\n")
+        {
+            return WorkerRound::Continuation(prompt);
+        }
+    }
+    WorkerRound::Initial
+}
+
+fn has_approved_answer(round: WorkerRound<'_>, approved: Option<&str>) -> bool {
+    let (WorkerRound::Continuation(prompt), Some(note)) = (round, approved) else {
+        return false;
+    };
+    prompt.contains(&format!("\n\n## Operator answer\n{note}\n\n"))
+}
+
 async fn model_response(
     request: Request<Incoming>,
     gate: &tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -477,14 +519,9 @@ async fn model_response(
     assert_eq!(body["model"], script.model);
     let stream = body["stream"] == true;
 
-    // A resumed worker may still carry the preceding turn's tool result.
-    let approval = probe.approval_note.get().copied();
+    let approval = probe.approval_note.get();
     let messages = body["messages"].as_array().ok_or("missing messages")?;
-    let has_tool_result = messages
-        .iter()
-        .rev()
-        .take_while(|message| approval.is_none() || message["role"] != "user")
-        .any(|message| message["role"] == "tool");
+    let round = worker_round(messages, approval.is_some());
     let foreground = body["messages"].as_array().is_some_and(|messages| {
         messages.iter().any(|message| {
             message["role"] == "user" && message["content"].to_string().contains(script.foreground)
@@ -504,7 +541,7 @@ async fn model_response(
             json!({"role": "assistant", "content": script.reply}),
             "stop",
         )
-    } else if has_tool_result {
+    } else if round == WorkerRound::ReportRecorded {
         (
             json!({"role": "assistant", "content": "Fixture report recorded."}),
             "stop",
@@ -525,24 +562,12 @@ async fn model_response(
             let release = gate.lock().await.take().ok_or("missing worker gate")?;
             entered.try_send(())?;
             tokio::time::timeout(script.barrier_timeout, release).await??;
-        } else {
-            let note = approval.ok_or("unexpected second worker")?;
-            let current = messages
-                .iter()
-                .rfind(|message| message["role"] == "user")
-                .ok_or("missing worker continuation")?["content"]
-                .to_string();
-            if index != 1
-                || !current.contains("## Driver feedback")
-                || !current.contains("## Operator answer")
-                || !current.contains(note)
-            {
-                return Err("expected the exact approved continuation".into());
-            }
+        } else if index != 1 || !has_approved_answer(round, approval.and_then(|read| read())) {
+            return Err("expected the exact approved continuation".into());
         }
         let (call, report) = if index == 0 && approval.is_some() {
             (
-                "fixture-pause",
+                PAUSE_CALL,
                 json!({
                     "status": "blocked", "summary": "Waiting for a fixture decision.",
                     "blockers": [APPROVAL_QUESTION]
@@ -550,7 +575,7 @@ async fn model_response(
             )
         } else {
             (
-                "fixture-report",
+                REPORT_CALL,
                 json!({
                     "status": "done", "criteria_addressed": [0], "changed_paths": [],
                     "summary": "The artifact can be checked directly."
@@ -598,4 +623,39 @@ async fn model_response(
     Ok(Response::builder()
         .header(http::header::CONTENT_TYPE, content_type)
         .body(Full::new(Bytes::from(payload)))?)
+}
+
+#[test]
+fn approval_worker_correlates_reports_across_trailing_data_and_resume() {
+    let mut messages = vec![json!({"role": "user", "content": "Initial fixture task."})];
+    assert_eq!(worker_round(&messages, true), WorkerRound::Initial);
+    let context = json!({"role": "user", "content": "DATA — project tree\nproof.txt"});
+    messages.push(json!({"role": "tool", "tool_call_id": PAUSE_CALL}));
+    messages.push(context.clone());
+    assert_eq!(worker_round(&messages, true), WorkerRound::ReportRecorded);
+
+    let continuation = "## Driver feedback\nCheck it.\n\n## Operator answer\nYes\n\nContinue.";
+    messages.push(json!({"role": "user", "content": continuation}));
+    messages.push(context.clone());
+    let round = worker_round(&messages, true);
+    assert_eq!(round, WorkerRound::Continuation(continuation));
+    assert!(has_approved_answer(round, Some("Yes")));
+    messages.push(json!({"role": "tool", "tool_call_id": REPORT_CALL}));
+    messages.push(context);
+    assert_eq!(worker_round(&messages, true), WorkerRound::ReportRecorded);
+}
+
+#[test]
+fn approval_worker_rejects_missing_release_or_an_inexact_answer() {
+    let messages = [
+        json!({"role": "tool", "tool_call_id": "unrelated"}),
+        json!({"role": "user", "content": "DATA\n## Driver feedback\n\n## Operator answer\nYes\n\n"}),
+    ];
+    assert_eq!(worker_round(&messages, true), WorkerRound::Initial);
+    let actual = WorkerRound::Continuation(
+        "## Driver feedback\nGo.\n\n## Operator answer\nYes!\n\nContinue.",
+    );
+    assert!(!has_approved_answer(actual, None));
+    assert!(!has_approved_answer(actual, Some("Yes")));
+    assert!(!has_approved_answer(WorkerRound::Initial, Some("Yes")));
 }
