@@ -19,6 +19,9 @@ internal class PersonalUiaReopenSlot(private val original: Any) {
     }
 }
 
+/** A status selector only. Native rechecks its binding when the encrypted checkpoint is opened. */
+internal class PersonalUiaSavedCycle(val reference: MobilePersonalUiaActivityReference, val document: ByteArray)
+
 internal class PersonalUiaEntry(
     val scope: PersonalUiaReceiptScope,
     val reference: MobilePersonalUiaSelection,
@@ -27,21 +30,24 @@ internal class PersonalUiaEntry(
     val verifiedName: String? = null,
     val activity: MobilePersonalUiaActivityReference? = null,
     val completedReceipt: PersonalUiaReceiptEntry? = null,
+    val cycleDocument: ByteArray? = null,
 ) {
     fun nameFor(current: PersonalUiaSource?): String? = verifiedName.takeIf { current != null && current == source }
 
-    fun withoutPresentation() = PersonalUiaEntry(scope, reference, slot, activity = activity, completedReceipt = completedReceipt)
+    fun withoutPresentation() = PersonalUiaEntry(
+        scope, reference, slot, activity = activity, completedReceipt = completedReceipt, cycleDocument = cycleDocument,
+    )
 
     fun activityAnchor(
         source: PersonalUiaSource,
         reference: MobilePersonalUiaActivityReference? = activity,
     ) = PersonalUiaActivityAnchor(source, slot, reference)
 
-    fun withActivity(value: MobilePersonalUiaActivityReference?) =
-        PersonalUiaEntry(scope, reference, slot, source, verifiedName, value, completedReceipt)
+    fun withActivity(value: MobilePersonalUiaActivityReference?, cycle: ByteArray? = null) =
+        PersonalUiaEntry(scope, reference, slot, source, verifiedName, value, completedReceipt, cycle)
 
     fun withCompletedReceipt(value: PersonalUiaReceiptEntry) =
-        PersonalUiaEntry(scope, reference, slot, source, verifiedName, activity, value)
+        PersonalUiaEntry(scope, reference, slot, source, verifiedName, activity, value, cycleDocument)
 }
 
 /** Identifies the selected Activity before a read, import or reauthorization. */

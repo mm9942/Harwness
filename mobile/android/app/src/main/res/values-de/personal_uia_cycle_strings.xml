@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_cycle_saved">Eine Zyklusreferenz ist gespeichert. Öffne „Jobstatus und Arbeitsreferenzen“, um den Status zu prüfen.</string>
+    <string name="personal_uia_cycle_preview">Vorschau für einen Lesezyklus</string>
+    <string name="personal_uia_cycle_loading">Ein vorbereiteter Zyklus wird gesucht…</string>
+    <string name="personal_uia_cycle_unavailable">Für diese Nachricht ist kein geprüfter Zyklus verfügbar. Es wurde nichts gestartet.</string>
+    <string name="personal_uia_cycle_title">Lesezyklus prüfen</string>
+    <string name="personal_uia_cycle_request">Deine ursprüngliche Nachricht</string>
+    <string name="personal_uia_cycle_scope">Der Server hat diese Prüfungen für deine Nachricht vorbereitet. Der Zyklus darf nur die freigegebenen Ziele lesen.</string>
+    <string name="personal_uia_cycle_limits">Leseziele · %1$s\nPrüfungen · %2$s\nTokenlimit · %3$s</string>
+    <string name="personal_uia_cycle_dates">Fällig · %1$s\nFreigabe endet · %2$s</string>
+    <string name="personal_uia_cycle_deadline">Bestätige bis %1$s</string>
+    <string name="personal_uia_cycle_start">Lesezyklus starten</string>
+    <string name="personal_uia_cycle_cancel">Abbrechen</string>
+    <string name="personal_uia_cycle_expired">Die Vorschau ist nicht mehr gültig. Es wurde nichts gestartet.</string>
+    <string name="personal_uia_cycle_saving">Die Jobreferenz wird auf diesem Gerät gespeichert…</string>
+    <string name="personal_uia_cycle_save_failed">Die Jobreferenz konnte nicht gespeichert werden. Es wurde nichts gestartet.</string>
+    <string name="personal_uia_cycle_starting">Der Start des Zyklus wird angefragt…</string>
+    <string name="personal_uia_cycle_admitted">Der Server hat den Zyklus angenommen. Unter „Jobstatus prüfen“ siehst du den Fortschritt.</string>
+    <string name="personal_uia_cycle_already">Der Server hatte diesen Zyklus bereits angenommen. Unter „Jobstatus prüfen“ siehst du den Fortschritt.</string>
+    <string name="personal_uia_cycle_unknown">Der Server hat den Zyklus möglicherweise angenommen. Tippe unten auf „Jobstatus prüfen“, um das zu klären.</string>
+</resources>

@@ -40,15 +40,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ConnectionRoute
-import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessage
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
 import uniffi.harw_mobile_ffi.MobilePersonalUiaPendingSend
-import uniffi.harw_mobile_ffi.MobilePersonalUiaReceipt
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceiptStatus
 import uniffi.harw_mobile_ffi.MobilePersonalUiaSubmitResult
-import uniffi.harw_mobile_ffi.MobilePersonalUiaVisit
 import uniffi.harw_mobile_ffi.ServerProfile
 
 internal data class PersonalUiaSource(
@@ -66,55 +63,6 @@ internal fun personalUiaSource(state: WorkspaceState): PersonalUiaSource? {
         state.generation ?: return null,
         state.deviceNodeId ?: return null,
     )
-}
-
-internal class PersonalUiaAccess(
-    private val visit: MobilePersonalUiaVisit,
-    private val current: () -> Boolean,
-    val recoveredReceipt: MobilePersonalUiaReceipt? = null,
-    val recoveryTicket: Long? = null,
-    val reopenedSlot: PersonalUiaReopenSlot? = null,
-) {
-    fun presentation() = if (current()) visit.presentation() else null
-
-    fun reference() = if (current()) visit.selection() else null
-
-    fun importActivity(document: ByteArray) = if (current()) visit.importActivity(document) else null
-
-    suspend fun activity(reference: MobilePersonalUiaActivityReference) =
-        if (current()) visit.readActivity(reference).takeIf { current() } else null
-
-    suspend fun history(older: Boolean, interactive: Boolean, slot: Any): PersonalUiaHistoryView? {
-        var succeeded = false
-        try {
-            if (!current()) return null
-            if (!interactive) {
-                val page = visit.history(older)
-                if (!current() || visit.presentation() == null) return null
-                succeeded = true
-                return PersonalUiaHistoryView(page, interactive, null, slot)
-            }
-            val page = visit.conversation(older)
-            if (!current() || visit.presentation() == null) return null
-            val permit = if (!older && page.canSubmit && canSubmitNow()) PersonalUiaComposerPermit() else null
-            succeeded = true
-            return PersonalUiaHistoryView(page.history, interactive, permit, slot)
-        } finally {
-            if (!succeeded) retire()
-        }
-    }
-
-    suspend fun historyPart(continuation: String, interactive: Boolean): MobilePersonalUiaMessage? {
-        if (!current()) return null
-        return visit.historyPart(continuation, interactive).takeIf { current() && visit.presentation() != null }
-    }
-
-    fun canSubmitNow(): Boolean = current() && visit.canSubmit()
-
-    fun prepareSubmit(text: String): MobilePersonalUiaPendingSend? =
-        if (canSubmitNow()) visit.prepareSubmit(text) else null
-
-    fun retire() = visit.retire()
 }
 
 private class PersonalUiaRead(val source: PersonalUiaSource, val load: suspend () -> PersonalUiaAccess?)
@@ -172,6 +120,7 @@ private class PersonalUiaScreenConversation {
     var historyRead by mutableStateOf<PersonalUiaHistoryRead?>(null)
     var history by mutableStateOf<PersonalUiaHistoryView?>(null)
     var send by mutableStateOf<PersonalUiaSend?>(null)
+    var cycle by mutableStateOf<PersonalUiaCycle?>(null)
     var submitStatus by mutableStateOf<PersonalUiaSubmitState?>(null)
 }
 
@@ -183,7 +132,8 @@ private class PersonalUiaScreenState(
     val scope: CoroutineScope,
 ) {
     fun selectionIdle(): Boolean = !requests.deleting && requests.read == null &&
-        conversation.send == null && selection.receiptRead == null && conversation.history?.opened == null
+        conversation.send == null && selection.receiptRead == null && conversation.history?.opened == null &&
+        conversation.cycle?.busy != true
 
     fun conversationIdle(): Boolean = selectionIdle() && conversation.historyRead == null
 }
@@ -285,10 +235,23 @@ internal fun PersonalUiaScreen(
             // The optional job document picker pauses the Activity. Keep its launcher alive
             // across that pause, scoped to this verified selection, outside the UIA picker.
             if (source != null && workOwner != null && (presentation != null || showWork)) {
-                TextButton(enabled = state.conversationIdle(), onClick = { showWork = !showWork }) {
+                if (workOwner.cycleDocument != null && conversation.cycle?.selected !== workOwner.activity) {
+                    Text(stringResource(R.string.personal_uia_cycle_saved))
+                }
+                TextButton(enabled = state.conversationIdle(), onClick = {
+                    if (state.conversationIdle()) showWork = !showWork
+                }) {
                     Text(stringResource(R.string.personal_uia_directory_work))
                 }
                 if (showWork) {
+                    val cycle = conversation.cycle
+                    if (selected != null && cycle != null && outstanding == null && cycle.owns(workOwner.completedReceipt)) {
+                        PersonalUiaCycleAction(
+                            connection, source, workOwner, selected, cycle, state::conversationIdle,
+                            currentVisit = { selection.access === selected && conversation.cycle === cycle },
+                            onProtect = onProtectHistory,
+                        )
+                    }
                     PersonalUiaWorkExport(connection, source, workOwner, enabled = state.conversationIdle())
                     PersonalUiaActivityPanel(
                         connection, source, workOwner,
@@ -345,6 +308,8 @@ private fun PersonalUiaVisitLifecycle(
                 state.selection.receiptRead?.check?.cancel()
                 state.selection.receiptRead = null
                 // A verified visit can arrive before Compose installs its next observer.
+                state.conversation.cycle?.close()
+                state.conversation.cycle = null
                 state.selection.access?.retire()
                 state.selection.access = null
                 state.conversation.historyRead = null
@@ -361,6 +326,7 @@ private fun PersonalUiaVisitLifecycle(
         lifecycle.addObserver(observer)
         onDispose {
             lifecycle.removeObserver(observer)
+            state.conversation.cycle?.close()
             selected?.retire()
         }
     }
@@ -728,6 +694,8 @@ private fun removeSavedPersonalUiaSelection(
             if (!connection.removePersonalUiaSelection(entry)) {
                 state.selection.unavailable = true
             } else if (entry.slot === selectedSlot) {
+                state.conversation.cycle?.close()
+                state.conversation.cycle = null
                 state.selection.access?.retire()
                 state.selection.access = null
                 state.conversation.history = null
@@ -850,7 +818,7 @@ private fun PersonalUiaConversationControls(
     state.conversation.history?.permit?.takeIf { outstanding == null }?.let { permit ->
         PersonalUiaComposer(
             permit = permit,
-            readingPart = { state.conversation.history?.opened != null },
+            readingPart = { state.conversation.history?.opened != null || state.conversation.cycle?.busy == true },
             label = stringResource(R.string.personal_uia_submit_message),
             sendLabel = stringResource(R.string.personal_uia_submit_send),
             limitLabel = stringResource(R.string.personal_uia_submit_limit),
@@ -922,6 +890,8 @@ private fun submitPersonalUiaMessage(
     onProtectHistory()
     state.selection.receiptNotice = null
     state.conversation.submitStatus = PersonalUiaSubmitState.Sending
+    state.conversation.cycle?.close()
+    state.conversation.cycle = PersonalUiaCycle(receipt, text, expected::discardCycle)
     state.conversation.send = PersonalUiaSend(expected, attempt, receipt)
 }
 

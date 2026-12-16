@@ -20,11 +20,53 @@ class PersonalUiaRecoveryTest {
     fun matchingProfileAndDeviceAreRequiredToUnwrapTheOpaquePayload() {
         val document = byteArrayOf(1, 2, 3)
         val encoded = PersonalUiaRecoveryEnvelope.encode(owner, document)
-        assertArrayEquals(document, PersonalUiaRecoveryEnvelope.decode(encoded, owner))
+        assertArrayEquals(document, PersonalUiaRecoveryEnvelope.decode(encoded, owner)?.native)
         assertNull(PersonalUiaRecoveryEnvelope.decode(encoded, owner.copy(profileId = "other-profile")))
         assertNull(PersonalUiaRecoveryEnvelope.decode(encoded, owner.copy(device = "other-device")))
         assertThrows(IllegalArgumentException::class.java) { PersonalUiaRecoveryEnvelope.decode(encoded + 0.toByte(), owner) }
         assertThrows(IllegalArgumentException::class.java) { PersonalUiaRecoveryEnvelope.encode(owner, ByteArray(8193)) }
+    }
+
+    @Test
+    fun cycleCheckpointIsBoundedAndNeverReplacesTheNativeReceipt() = runBlocking {
+        val native = byteArrayOf(1, 2)
+        val cycle = byteArrayOf(3, 4)
+        val disk = MemoryDisk()
+        val store = PersonalUiaRecoveryStore(disk, Mutex())
+        assertEquals(
+            PersonalUiaRecoveryWrite.Recorded,
+            store.replace(owner, native.copyOf(), store.next(), cycle = cycle),
+        )
+        val restarted = PersonalUiaRecoveryStore(disk, Mutex())
+        val saved = requireNotNull(restarted.read(owner, restarted.current()))
+        assertArrayEquals(native, saved.native)
+        assertArrayEquals(cycle, saved.cycle)
+        saved.clear()
+        assertArrayEquals(ByteArray(2), saved.native)
+        assertArrayEquals(ByteArray(2), saved.cycle)
+        assertNull(restarted.read(owner.copy(device = "new"), restarted.current()))
+        assertNull(restarted.read(owner.copy(profileId = "other"), restarted.current()))
+        assertFalse(restarted.canReplaceUnopened(owner, restarted.current()) { true })
+        assertEquals(
+            PersonalUiaRecoveryWrite.Unchanged,
+            restarted.replace(owner, native.copyOf(), restarted.next(), protectUnopened = true) { true },
+        )
+        val encoded = requireNotNull(disk.readPersonalUiaRecovery())
+        assertThrows(IllegalArgumentException::class.java) {
+            PersonalUiaRecoveryEnvelope.decode(encoded.copyOf(encoded.size - 1), owner)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            PersonalUiaRecoveryEnvelope.decode(encoded + 0.toByte(), owner)
+        }
+        for (invalid in listOf(ByteArray(0), ByteArray(8193))) {
+            assertThrows(IllegalArgumentException::class.java) { PersonalUiaRecoveryEnvelope.encode(owner, native, invalid) }
+        }
+        disk.failWrite = true
+        assertEquals(
+            PersonalUiaRecoveryWrite.Unchanged,
+            restarted.replace(owner, native.copyOf(), restarted.next(), cycle = byteArrayOf(9)),
+        )
+        assertArrayEquals(encoded, disk.readPersonalUiaRecovery())
     }
 
     @Test
@@ -75,7 +117,7 @@ class PersonalUiaRecoveryTest {
         val attempt = restarted.next()
         assertEquals(PersonalUiaRecoveryWrite.Unchanged, restarted.replace(owner, incoming, attempt, protectUnopened = true))
         assertArrayEquals(byteArrayOf(0), incoming)
-        assertArrayEquals(previous, restarted.read(owner, attempt))
+        assertArrayEquals(previous, restarted.read(owner, attempt)?.native)
         assertTrue(restarted.clear(restarted.next()))
         assertEquals(PersonalUiaRecoveryWrite.Recorded, restarted.replace(owner, byteArrayOf(9), restarted.next(), protectUnopened = true))
     }
@@ -101,7 +143,7 @@ class PersonalUiaRecoveryTest {
         )
         assertArrayEquals(ByteArray(2), inspected)
         assertArrayEquals(ByteArray(1), incoming)
-        assertArrayEquals(byteArrayOf(9), restarted.read(owner, ticket))
+        assertArrayEquals(byteArrayOf(9), restarted.read(owner, ticket)?.native)
     }
 
     @Test
@@ -166,7 +208,7 @@ class PersonalUiaRecoveryTest {
         val pending = byteArrayOf(3)
         assertEquals(PersonalUiaRecoveryWrite.Unchanged, store.replace(owner, pending, ticket, preserveOnFailure = true))
         assertArrayEquals(byteArrayOf(0), pending)
-        assertArrayEquals(original, store.read(owner, ticket))
+        assertArrayEquals(original, store.read(owner, ticket)?.native)
     }
 
     @Test

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_cycle_saved">A cycle reference is saved. Open Job status and work references to check its status.</string>
+    <string name="personal_uia_cycle_preview">Preview a read-only cycle</string>
+    <string name="personal_uia_cycle_loading">Checking for a prepared cycle…</string>
+    <string name="personal_uia_cycle_unavailable">No verified cycle is available for this message. Nothing was started.</string>
+    <string name="personal_uia_cycle_title">Review the read-only cycle</string>
+    <string name="personal_uia_cycle_request">Your original message</string>
+    <string name="personal_uia_cycle_scope">The server prepared these checks for your message. The cycle can only read the approved targets.</string>
+    <string name="personal_uia_cycle_limits">Read targets · %1$s\nChecks · %2$s\nToken limit · %3$s</string>
+    <string name="personal_uia_cycle_dates">Due · %1$s\nApproval expires · %2$s</string>
+    <string name="personal_uia_cycle_deadline">Confirm by %1$s</string>
+    <string name="personal_uia_cycle_start">Start read-only cycle</string>
+    <string name="personal_uia_cycle_cancel">Cancel</string>
+    <string name="personal_uia_cycle_expired">The preview is no longer valid. Nothing was started.</string>
+    <string name="personal_uia_cycle_saving">Saving the job reference on this device…</string>
+    <string name="personal_uia_cycle_save_failed">The job reference could not be saved. Nothing was started.</string>
+    <string name="personal_uia_cycle_starting">Requesting the start of this cycle…</string>
+    <string name="personal_uia_cycle_admitted">The server accepted this cycle. Check job status to follow its progress.</string>
+    <string name="personal_uia_cycle_already">The server had already accepted this cycle. Check job status for its progress.</string>
+    <string name="personal_uia_cycle_unknown">The server may have accepted the cycle. Use Check job status below to find out.</string>
+</resources>

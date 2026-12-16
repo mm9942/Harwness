@@ -2426,9 +2426,11 @@ internal class HarwConnection(private val context: Context, private val localBac
             restored?.purge()
             return false
         }
-        val activity = previous?.takeIf { it.reference.sameConfiguration(reference) }?.activity
+        val sameConfiguration = previous?.takeIf { it.reference.sameConfiguration(reference) }
         val entry = PersonalUiaEntry(
-            scope, reference, exact?.slot ?: Any(), expected, name, activity, exact?.completedReceipt,
+            scope, reference, exact?.slot ?: Any(), expected, name,
+            access.recoveredCycle?.reference ?: sameConfiguration?.activity, exact?.completedReceipt,
+            access.recoveredCycle?.document ?: sameConfiguration?.cycleDocument,
         )
         val entries = if (previous == null) selections.entries + entry else selections.entries.map {
             if (it === previous) entry else it
@@ -2498,24 +2500,34 @@ internal class HarwConnection(private val context: Context, private val localBac
         fun current() = core === native && ticket == personalUiaRecovery.current() &&
             personalUiaSourceCurrent(expected) && personalUiaSelections.value.entries.isEmpty()
         if (!current()) return null
-        val document = personalUiaRecovery.read(owner, ticket) ?: return null
-        val (visit, pending) = try {
+        val saved = personalUiaRecovery.read(owner, ticket) ?: return null
+        try {
             if (!current()) return null
             val restored = if (reauthorizeSelectionOnly) {
-                native.reauthorizePersonalUiaRecovery(expected.profile, document)
+                native.reauthorizePersonalUiaRecovery(expected.profile, saved.native)
             } else {
-                native.restorePersonalUiaRecovery(expected.profile, document)
+                native.restorePersonalUiaRecovery(expected.profile, saved.native)
             }
-            restored.visit to restored.pending
+            var accepted = false
+            try {
+                if (!current()) return null
+                val cycle = saved.cycle?.let {
+                    PersonalUiaSavedCycle(restored.visit.restoreCycleActivity(it), it.copyOf())
+                }
+                if (!current()) return null
+                return PersonalUiaAccess(
+                    restored.visit, { core === native && personalUiaSourceCurrent(expected) },
+                    restored.pending, ticket, recoveredCycle = cycle,
+                ).also { accepted = true }
+            } finally {
+                if (!accepted) {
+                    restored.pending?.purge()
+                    restored.visit.retire()
+                }
+            }
         } finally {
-            document.fill(0)
+            saved.clear()
         }
-        if (!current()) {
-            pending?.purge()
-            visit.retire()
-            return null
-        }
-        return PersonalUiaAccess(visit, { core === native && personalUiaSourceCurrent(expected) }, pending, ticket)
     }
 
     private suspend fun savePersonalUiaRecovery(
@@ -2537,9 +2549,9 @@ internal class HarwConnection(private val context: Context, private val localBac
         } catch (_: Exception) {
             null
         }
-        if (pending != null && document == null) return PersonalUiaRecoveryWrite.Unchanged
+        if ((pending != null || entry.cycleDocument != null) && document == null) return PersonalUiaRecoveryWrite.Unchanged
         return personalUiaRecovery.replace(
-            entry.scope.recoveryOwner(), document, ticket, protectUnopened, preserveOnFailure,
+            entry.scope.recoveryOwner(), document, ticket, protectUnopened, preserveOnFailure, cycle = entry.cycleDocument,
         ) { previous -> native?.personalUiaRecoveryIsSelectionOnly(expected.profile, previous) == true }
     }
 
@@ -2606,17 +2618,36 @@ internal class HarwConnection(private val context: Context, private val localBac
         personalUiaActivityCurrent(expected, entry) &&
             entry.activityAnchor(expected).matches(personalUiaSelections.value.selected?.activityAnchor(expected))
 
+    /** Commit the read selector before the first and only admission attempt. */
+    suspend fun savePersonalUiaCycle(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        activity: MobilePersonalUiaActivityReference,
+        document: ByteArray,
+    ): Boolean {
+        fun current() = personalUiaSelections.value.selected === entry && personalUiaReceipts.value.isEmpty() &&
+            personalUiaWorkExportCurrent(expected, entry)
+        if (!current()) return false
+        val next = entry.withActivity(activity, document.copyOf())
+        val ticket = personalUiaRecovery.next()
+        val written = savePersonalUiaRecovery(expected, next, null, ticket, preserveOnFailure = true)
+        currentCoroutineContext().ensureActive()
+        if (written != PersonalUiaRecoveryWrite.Recorded || ticket != personalUiaRecovery.current() || !current()) return false
+        return replacePersonalUiaActivity(expected, entry, activity, next.cycleDocument)
+    }
+
     fun replacePersonalUiaActivity(
         expected: PersonalUiaSource,
         entry: PersonalUiaEntry,
         activity: MobilePersonalUiaActivityReference,
+        cycle: ByteArray? = null,
     ): Boolean {
         if (!personalUiaActivityCurrent(expected, entry)) return false
         val current = personalUiaSelections.value
         val selected = current.selected ?: return false
         if (!entry.activityAnchor(expected).matches(selected.activityAnchor(expected))) return false
         val next = current.copy(entries = current.entries.map {
-            if (it === selected) selected.withActivity(activity) else it
+            if (it === selected) selected.withActivity(activity, cycle) else it
         })
         return mutablePersonalUiaSelections.compareAndSet(current, next)
     }
@@ -2636,7 +2667,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             return if (current()) PersonalUiaActivityObservation(entry.activityAnchor(expected), status) else null
         }
         val refreshed = native.refreshPersonalUiaActivity(expected.profile, activity)
-        if (!current() || !replacePersonalUiaActivity(expected, entry, refreshed.reference)) return null
+        if (!current() || !replacePersonalUiaActivity(expected, entry, refreshed.reference, entry.cycleDocument)) return null
         return PersonalUiaActivityObservation(entry.activityAnchor(expected, refreshed.reference), refreshed.status)
     }
 

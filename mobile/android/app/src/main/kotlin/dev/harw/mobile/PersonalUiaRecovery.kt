@@ -14,8 +14,10 @@ import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ConnectionPhase
 
 private const val MaxNativeRecoveryBytes = 8192
-internal const val MaxPersonalUiaRecoveryBytes = 9 * 1024
+private const val MaxCycleReferenceBytes = 8192
+internal const val MaxPersonalUiaRecoveryBytes = 9 * 1024 + MaxCycleReferenceBytes
 private const val RecoveryFormat = 1
+private const val RecoveryWithCycle = 2
 private const val MaxOwnerFieldBytes = 256
 
 /** Persisted Android catalog row and enrolled device. Native verifies the complete profile again. */
@@ -30,29 +32,52 @@ internal fun WorkspaceState.invalidatesPersonalUiaRecovery(next: WorkspaceState)
         profile != null && (profile != next.profile || sessionResetEpoch != next.sessionResetEpoch) ||
         deviceNodeId != null && deviceNodeId != next.deviceNodeId
 
+/** No message text, admission challenge or permission survives the visit. */
+internal class PersonalUiaCheckpoint(val native: ByteArray, val cycle: ByteArray?) {
+    fun clear() {
+        native.fill(0)
+        cycle?.fill(0)
+    }
+}
+
 /** This envelope is passed only to the enrollment-bound encrypted storage. */
 internal object PersonalUiaRecoveryEnvelope {
-    fun encode(owner: PersonalUiaRecoveryOwner, native: ByteArray): ByteArray {
+    fun encode(owner: PersonalUiaRecoveryOwner, native: ByteArray, cycle: ByteArray? = null): ByteArray {
         require(native.size in 1..MaxNativeRecoveryBytes)
+        require(cycle == null || cycle.size in 1..MaxCycleReferenceBytes)
         val profile = owner.profileId.encodeToByteArray()
         val device = owner.device.encodeToByteArray()
         require(profile.size in 1..MaxOwnerFieldBytes && device.size in 1..MaxOwnerFieldBytes)
-        return ByteBuffer.allocate(7 + profile.size + device.size + native.size)
-            .put(RecoveryFormat.toByte())
+        val extra = if (cycle == null) 0 else 2 + cycle.size
+        val buffer = ByteBuffer.allocate(7 + profile.size + device.size + native.size + extra)
+            .put((if (cycle == null) RecoveryFormat else RecoveryWithCycle).toByte())
             .putShort(profile.size.toShort()).put(profile)
             .putShort(device.size.toShort()).put(device)
             .putShort(native.size.toShort()).put(native)
-            .array()
+        if (cycle != null) buffer.putShort(cycle.size.toShort()).put(cycle)
+        return buffer.array()
     }
 
-    fun decode(encoded: ByteArray, expected: PersonalUiaRecoveryOwner): ByteArray? {
+    fun decode(encoded: ByteArray, expected: PersonalUiaRecoveryOwner): PersonalUiaCheckpoint? {
         require(encoded.size in 1..MaxPersonalUiaRecoveryBytes)
         return DataInputStream(ByteArrayInputStream(encoded)).use { input ->
-            require(input.readUnsignedByte() == RecoveryFormat)
+            val format = input.readUnsignedByte()
+            require(format == RecoveryFormat || format == RecoveryWithCycle)
             if (input.ownerField() != expected.profileId || input.ownerField() != expected.device) return null
             val size = input.readUnsignedShort()
-            require(size in 1..MaxNativeRecoveryBytes && size == input.available())
-            ByteArray(size).also(input::readFully)
+            require(size in 1..MaxNativeRecoveryBytes && size <= input.available())
+            val offset = encoded.size - input.available()
+            require(input.skipBytes(size) == size)
+            val cycle = if (format == RecoveryWithCycle) {
+                require(input.available() >= 2)
+                val length = input.readUnsignedShort()
+                require(length in 1..MaxCycleReferenceBytes && length == input.available())
+                ByteArray(length).also(input::readFully)
+            } else {
+                require(input.available() == 0)
+                null
+            }
+            PersonalUiaCheckpoint(encoded.copyOfRange(offset, offset + size), cycle)
         }
     }
 
@@ -84,7 +109,7 @@ internal class PersonalUiaRecoveryStore(private val store: PersonalUiaRecoveryDi
         withContext(Dispatchers.IO) { storage.withLock { !store.hasPendingReset() && store.hasPersonalUiaRecovery() } }
     } == true
 
-    suspend fun read(owner: PersonalUiaRecoveryOwner, ticket: Long): ByteArray? = runOrNull {
+    suspend fun read(owner: PersonalUiaRecoveryOwner, ticket: Long): PersonalUiaCheckpoint? = runOrNull {
         withContext(Dispatchers.IO) {
             storage.withLock {
                 if (ticket != current() || store.hasPendingReset()) return@withLock null
@@ -93,14 +118,14 @@ internal class PersonalUiaRecoveryStore(private val store: PersonalUiaRecoveryDi
         }
     }
 
-    private fun readLocked(owner: PersonalUiaRecoveryOwner): ByteArray? {
+    private fun readLocked(owner: PersonalUiaRecoveryOwner): PersonalUiaCheckpoint? {
         val bytes = store.readPersonalUiaRecovery() ?: return null
         return try { PersonalUiaRecoveryEnvelope.decode(bytes, owner) } finally { bytes.fill(0) }
     }
 
     private fun selectionOnlyLocked(owner: PersonalUiaRecoveryOwner, inspect: (ByteArray) -> Boolean): Boolean {
-        val native = readLocked(owner) ?: return false
-        return try { inspect(native) } finally { native.fill(0) }
+        val saved = readLocked(owner) ?: return false
+        return try { saved.cycle == null && inspect(saved.native) } finally { saved.clear() }
     }
 
     /** A hint for the picker. The actual write checks the current record again. */
@@ -124,6 +149,7 @@ internal class PersonalUiaRecoveryStore(private val store: PersonalUiaRecoveryDi
         ticket: Long,
         protectUnopened: Boolean = false,
         preserveOnFailure: Boolean = false,
+        cycle: ByteArray? = null,
         selectionOnly: ((ByteArray) -> Boolean)? = null,
     ): PersonalUiaRecoveryWrite {
         try {
@@ -142,11 +168,12 @@ internal class PersonalUiaRecoveryStore(private val store: PersonalUiaRecoveryDi
                             if (ticket != current()) return@withLock PersonalUiaRecoveryWrite.Unchanged
                         }
                         if (native == null) {
+                            if (cycle != null) return@withLock PersonalUiaRecoveryWrite.Unchanged
                             store.clearPersonalUiaRecovery()
                             return@withLock PersonalUiaRecoveryWrite.Volatile
                         }
                         try {
-                            val bytes = PersonalUiaRecoveryEnvelope.encode(owner, native)
+                            val bytes = PersonalUiaRecoveryEnvelope.encode(owner, native, cycle)
                             try { store.writePersonalUiaRecovery(bytes) } finally { bytes.fill(0) }
                             PersonalUiaRecoveryWrite.Recorded
                         } catch (cancelled: CancellationException) {
@@ -154,7 +181,7 @@ internal class PersonalUiaRecoveryStore(private val store: PersonalUiaRecoveryDi
                         } catch (_: Exception) {
                             // Resealing a pending receipt must preserve the previous
                             // encrypted lookup if the replacement cannot be committed.
-                            if (replacing || preserveOnFailure) return@withLock PersonalUiaRecoveryWrite.Unchanged
+                            if (replacing || preserveOnFailure || cycle != null) return@withLock PersonalUiaRecoveryWrite.Unchanged
                             store.clearPersonalUiaRecovery()
                             PersonalUiaRecoveryWrite.Volatile
                         }
