@@ -8,6 +8,7 @@ pub const METHOD_SESSION_HELLO: &str = "session.hello";
 pub const METHOD_ASSISTANT_PRESENTATION: &str = "assistant.presentation.get";
 pub const METHOD_ASSISTANT_DISCOVERY: &str = "assistant.discovery.list";
 pub const METHOD_ASSISTANT_HISTORY: &str = "assistant.history.get";
+pub const METHOD_ASSISTANT_HISTORY_PART: &str = "assistant.history.part";
 pub const METHOD_ASSISTANT_SUBMIT: &str = "assistant.turn.submit";
 pub const METHOD_ASSISTANT_SUBMIT_STATUS: &str = "assistant.turn.status";
 pub const METHOD_ASSISTANT_JOB_STATUS: &str = "assistant.activity.status";

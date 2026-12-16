@@ -269,3 +269,56 @@ fn discovery_page_requires_progress_with_unique_bounded_rows() -> TestResult {
     assert!(serde_json::from_value::<DiscoveryPage>(oversized).is_err());
     Ok(())
 }
+
+#[test]
+fn history_part_counts_visible_utf8_bytes_and_cannot_carry_authority() -> TestResult {
+    use harw_types::ItemId;
+
+    let first = presentation()?;
+    let request = AssistantHistoryPartRequest {
+        instance_id: first.instance.key.instance_id.clone(),
+        config_revision: first.config_revision,
+        item_id: ItemId::from_str("reply-7"),
+        role: AssistantHistoryRole::Assistant,
+        offset: 16_381,
+    };
+    request.validate().map_err(ctx("UTF-8 offset"))?;
+    let mut part = AssistantHistoryPart {
+        instance: first.instance,
+        config_revision: request.config_revision,
+        item_id: request.item_id.clone(),
+        role: request.role,
+        offset: request.offset,
+        text: "🌊".repeat(MAX_ASSISTANT_HISTORY_TEXT_BYTES / 4),
+        has_more: true,
+    };
+    part.validate().map_err(ctx("full part"))?;
+    assert!(part.matches(&request));
+    let mut selector = request.clone();
+    selector.offset += 1;
+    assert!(!part.matches(&selector));
+    selector = request.clone();
+    selector.role = AssistantHistoryRole::User;
+    assert!(!part.matches(&selector));
+    for field in ["user_id", "session_id", "sequence", "grant_revision"] {
+        let mut wire = serde_json::to_value(&request).map_err(ctx("request"))?;
+        wire[field] = serde_json::json!(1);
+        assert!(serde_json::from_value::<AssistantHistoryPartRequest>(wire).is_err());
+    }
+    let mut wire = serde_json::to_value(&part).map_err(ctx("part"))?;
+    wire["submit_proof"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<AssistantHistoryPart>(wire).is_err());
+    part.text.push('!');
+    assert!(part.validate().is_err());
+    part.text = "Ende".to_owned();
+    assert!(part.validate().is_err());
+    part.has_more = false;
+    part.validate().map_err(ctx("last fragment"))?;
+    part.text.clear();
+    assert!(part.validate().is_err());
+    for invalid in [0, 16_380, 16 * 1024 * 1024, u32::MAX] {
+        selector.offset = invalid;
+        assert!(selector.validate().is_err());
+    }
+    Ok(())
+}

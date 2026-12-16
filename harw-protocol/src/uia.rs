@@ -25,7 +25,8 @@ pub use activity_wire::{
     AssistantCycleResult, AssistantJobState, AssistantJobStatusReply, AssistantJobStatusRequest,
 };
 pub use history_wire::{
-    AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
+    AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartRequest,
+    AssistantHistoryRequest, AssistantHistoryRole,
     AssistantHistoryToken, MAX_ASSISTANT_HISTORY_MESSAGE_BYTES, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
     MAX_ASSISTANT_HISTORY_TEXT_BYTES,
 };

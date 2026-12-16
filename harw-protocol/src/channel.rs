@@ -54,6 +54,8 @@ pub const ASSISTANT_PRESENTATION_FEATURE: &str = "assistant.presentation.v1";
 /// Optional picker on a presentation-only Assistant connection.
 pub const ASSISTANT_DISCOVERY_FEATURE: &str = "assistant.discovery.v1";
 pub const ASSISTANT_HISTORY_FEATURE: &str = "assistant.history.v1";
+/// Optional read-only continuation on the same personal history carrier.
+pub const ASSISTANT_HISTORY_PART_FEATURE: &str = "assistant.history.part.v1";
 pub const ASSISTANT_SUBMIT_FEATURE: &str = "assistant.submit.v1";
 pub const ASSISTANT_SUBMIT_STATUS_FEATURE: &str = "assistant.submit-status.v1";
 /// Optional exact digest corroboration of a historical, lookup-only receipt.
@@ -94,6 +96,7 @@ impl ClientChannel {
                 crate::methods::METHOD_ASSISTANT_PRESENTATION
                     | crate::methods::METHOD_ASSISTANT_DISCOVERY
                     | crate::methods::METHOD_ASSISTANT_HISTORY
+                    | crate::methods::METHOD_ASSISTANT_HISTORY_PART
                     | crate::methods::METHOD_ASSISTANT_SUBMIT
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
                     | crate::methods::METHOD_ASSISTANT_JOB_STATUS
@@ -107,6 +110,7 @@ impl ClientChannel {
                     | crate::methods::METHOD_ASSISTANT_PRESENTATION
                     | crate::methods::METHOD_ASSISTANT_DISCOVERY
                     | crate::methods::METHOD_ASSISTANT_HISTORY
+                    | crate::methods::METHOD_ASSISTANT_HISTORY_PART
                     | crate::methods::METHOD_ASSISTANT_SUBMIT
                     | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
                     | crate::methods::METHOD_ASSISTANT_JOB_STATUS
@@ -188,6 +192,14 @@ mod tests {
             assert!(!other.session_method_allowed(METHOD_ASSISTANT_DISCOVERY));
         }
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_HISTORY));
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_HISTORY_PART));
+        for other in [
+            ClientChannel::Session,
+            ClientChannel::Files,
+            ClientChannel::Dod,
+        ] {
+            assert!(!other.session_method_allowed(METHOD_ASSISTANT_HISTORY_PART));
+        }
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT));
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT_STATUS));
         assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));

@@ -72,11 +72,7 @@ impl AssistantHistoryPage {
         let mut ids = HashSet::with_capacity(self.messages.len());
         for message in &self.messages {
             let id = message.id.as_str();
-            if id.is_empty()
-                || id.len() > 128
-                || !id.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
-                })
+            if !valid_item_id(id)
                 || message.text.is_empty()
                 || message.text.len() > MAX_ASSISTANT_HISTORY_TEXT_BYTES
                 || !ids.insert(id)
@@ -102,4 +98,93 @@ pub struct AssistantHistoryMessage {
     pub role: AssistantHistoryRole,
     pub text: String,
     pub truncated: bool,
+}
+
+fn valid_item_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+        })
+}
+
+// A maximal UTF-8 prefix can stop immediately before a four-byte scalar.
+// The wire position counts only the bytes the user can see in *one* item.
+// No selector here can be interpreted as a transcript offset or a grant.
+const MIN_NONFINAL_BYTES: usize = MAX_ASSISTANT_HISTORY_TEXT_BYTES - 3;
+const MAX_VISIBLE_BYTES: usize = 16 * 1024 * 1024;
+
+fn visible_offset(offset: u32) -> Result<usize, UiaProtocolError> {
+    let count = usize::try_from(offset).map_err(|_| UiaProtocolError::Page)?;
+    if !(MIN_NONFINAL_BYTES..MAX_VISIBLE_BYTES).contains(&count) {
+        return Err(UiaProtocolError::Page);
+    }
+    Ok(count)
+}
+
+/// Request the next UTF-8 fragment of an entry on this carrier's last page.
+/// Only the server-side cursor identifies the record, reader and snapshot.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantHistoryPartRequest {
+    pub instance_id: AssistantInstanceId,
+    pub config_revision: NonZeroU64,
+    pub item_id: ItemId,
+    pub role: AssistantHistoryRole,
+    pub offset: u32,
+}
+
+impl AssistantHistoryPartRequest {
+    /// Check wire bounds. The carrier separately verifies the exact cursor.
+    pub fn validate(&self) -> Result<(), UiaProtocolError> {
+        visible_offset(self.offset)?;
+        if !valid_item_id(self.item_id.as_str()) {
+            return Err(UiaProtocolError::Page);
+        }
+        Ok(())
+    }
+}
+
+/// One more bounded fragment under the original conversation-read grant.
+/// Reading a continuation never issues a turn submission proof.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantHistoryPart {
+    pub instance: AssistantInstanceRef,
+    pub config_revision: NonZeroU64,
+    pub item_id: ItemId,
+    pub role: AssistantHistoryRole,
+    pub offset: u32,
+    pub text: String,
+    pub has_more: bool,
+}
+
+impl AssistantHistoryPart {
+    /// Check the visible byte range and require forward progress.
+    pub fn validate(&self) -> Result<(), UiaProtocolError> {
+        self.instance.validate()?;
+        let end = visible_offset(self.offset)?
+            .checked_add(self.text.len())
+            .ok_or(UiaProtocolError::Page)?;
+        if !valid_item_id(self.item_id.as_str())
+            || self.text.is_empty()
+            || self.text.len() > MAX_ASSISTANT_HISTORY_TEXT_BYTES
+            || end > MAX_VISIBLE_BYTES
+            || (self.has_more && (self.text.len() < MIN_NONFINAL_BYTES || end == MAX_VISIBLE_BYTES))
+        {
+            return Err(UiaProtocolError::Page);
+        }
+        Ok(())
+    }
+
+    /// The client also checks the entire expected instance, including its
+    /// coordinator epoch and user scope, against the authenticated selection.
+    #[must_use]
+    pub fn matches(&self, request: &AssistantHistoryPartRequest) -> bool {
+        self.instance.key.instance_id == request.instance_id
+            && self.config_revision == request.config_revision
+            && self.item_id == request.item_id
+            && self.role == request.role
+            && self.offset == request.offset
+    }
 }
