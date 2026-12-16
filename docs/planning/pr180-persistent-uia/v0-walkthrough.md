@@ -320,6 +320,20 @@ A server without the historical receipt extension must decline the cross-epoch l
 
 ## Interrupted admission
 
+The [isolated process test](../../../harw-cli/src/personal_uia_cycle/launch/interrupted_admission_tests.rs)
+exercises the outbox and JobStore writes on a private profile. Run both ordinary
+cases before the opt-in Tor variant. The test owns its child process and uses
+neither a running gateway nor a worker from the operator profile.
+
+```sh
+cargo test --locked --offline -p harw-cli --lib --features onion restarted_gateway_ -- --test-threads=1
+cargo test --locked --offline -p harw-cli --lib --features onion live_onion_reader_distinguishes_pending_handoff_from_unacknowledged_job -- --ignored --test-threads=1
+```
+
+Record the two ordinary test names and the second reader's result separately.
+The full acceptance case also requires a production submit request, dispatch
+evidence and a stale-ticket rejection on the staging deployment.
+
 The review helper saves the Work ID, approval ID and, for phone preparation, the approval digest in the private staging directory. A prepared occurrence alone has no pending handoff. The status reference on A cannot authorize a replacement worker. If the confirmation reply is lost, first use the original Work ID from that file with `recover`. An interrupted write between the durable trigger outbox and the JobStore requires a separate read-only diagnostic.
 
 ```bash

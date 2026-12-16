@@ -173,6 +173,14 @@ The [same product CLI](01-integration.md#repeat-on-991a1075) ran temporary, isol
 | [Chat while waiting for approval](../../../harw-cli/src/personal_uia_cycle/launch/approval_process.rs) | Two failures before the overlap assertion. The first run exceeded the 60 s dial limit and the second publication failed its reachability check. The earlier success on `6c6a1508` remains separate. |
 | [Reviewed correction](../../../harw-cli/src/session_serve_remote/tests/recall_tests/correction/live.rs) | Fixture setup failed before any Tor connection. [The correction](https://github.com/mm9942/Harwness/commit/dc44845b157b5f335e722b611adfdee691a259c4) mounts the coordinator before issuing conversation grants. |
 
+### Coordinator interruption and correction
+
+The 16 December Linux build at `3503083df52fb2c4cb410fc028b2263e4f59a58b` passed two ordinary crash cases and the local coordinator setup check. The following independent runs used live Tor, isolated test identities and a synthetic model.
+
+- [Handoff](../../../harw-cli/src/personal_uia_cycle/launch/interrupted_admission_tests.rs), 77.743 s. In one run the parent killed the process holding the mounted host after the trigger outbox commit. In the other it proved cross-process contention on the live claim and killed the host after JobStore admission, before acknowledgment. After reopening at a fresh epoch the second authorized reader saw the pending state or the original job revision respectively. Reconciliation preserved zero jobs in the first case and one job in the second. The process used the production storage calls directly. No worker ran and the test did not interrupt a production submit RPC.
+- [Correction](../../../harw-cli/src/session_serve_remote/tests/recall_tests/correction/live.rs), 77.582 s. A completed device message with explicit Owner review advanced a named fact from revision 1 to 2. Repeating the observation after restart kept revision 2. Re-granting produced revision 3. The exercise applies to the selected fact and existing readership, with a second instance kept separate.
+- [Chat during an outstanding Goal decision](../../../harw-cli/src/personal_uia_cycle/launch/approval_process.rs), 114.345 s. The foreground reply completed without deciding the parked Goal. Only an explicit Owner approval allowed continuation. This succeeded after two reachability failures on the earlier build.
+
 ## Transport and channel acceptance
 
 | ID | Disposition and implemented evidence | What remains for closeout |
