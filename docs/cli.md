@@ -117,6 +117,14 @@ Client address. This offline command leaves enrollment, journals and running
 services unchanged. An enrolled Worker needs a separately coordinated
 migration before changing its control address.
 
+## Sealed ChildInfo receipts on Internal Onion
+
+To recover an uncertain direct delivery, keep the sender's original outbox
+and use the [ChildInfo recipient settings and recovery procedure](planning/onion-dual-plane/09-rotation-integration.md#recover-one-direct-childinfo-receipt).
+The optional `receipt_only` setting limits one enrolled recipient to looking
+up one sealed frame. The first lookup can update protected receipt storage.
+Review the backup and reader requirements before upgrading any recipient.
+
 ## TUI interface settings (`/settings`)
 
 In an interactive chat, `/settings` opens the keyboard settings panel. Use arrow

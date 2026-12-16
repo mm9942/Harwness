@@ -66,6 +66,73 @@ An optional private, separate `recovery_directory` receives the verified, ordere
 
 `HARW_AGENT_INTERNAL_ROLLOVER_CONFIG` can then name a separate private, signed Internal journal configuration. An optional candidate reserves a new identity before publication. A matching `commit` policy explicitly authorizes cutover after the exact ServiceHandshake proof is durably staged. The configured read-only readiness endpoint follows the committed locator. Internal and Client authorities, pins and recovery artifacts remain separately provisioned. The Internal controller writes an exact signed decision and a recovery bundle to its private exchange directory. The old Internal publication is withdrawn at its signed deadline before promotion.
 
+### Recover one direct ChildInfo receipt
+
+Use this when the sender still holds an unresolved delivery and the recipient
+still owns the same running attempt. On Linux, the session listener needs
+`onion-internal-probe`, `onion = true` and the independently enrolled
+`HARW_INTERNAL_PROBE_CONFIG`. Point `HARW_SEALED_CHILD_INFO_CONFIG` at the
+absolute path of the recipient's owner-only TOML file in its private directory.
+The [recipient](../../../harw-cli/src/session_listener_internal_probe/child_info_local.rs)
+reopens the existing grant, journal and protected checkpoint floor. Keep the
+original endpoint credentials and keys in place. Changing pinned files while
+the listener runs can withdraw admission.
+
+1. Before registration, set `receipt_only` at the top level beside `job_root`
+   and `lease_commitment`, before `[grant]`. Use a quoted, nonzero 64-digit
+   hexadecimal BLAKE3-256 digest of **all original signed, sealed frame bytes**
+   from the sender's outbox. Hashing just the payload, context or message ID
+   selects the wrong bytes. Keep the frame and enrollment material private.
+2. Omit `[broker]` for this registration. Combining the table with
+   `receipt_only` fails configuration. Omitting `receipt_only` keeps the
+   ordinary delivery policy. With the digest set, the [direct handler](../../../harw-cli/src/session_listener_internal_probe/child_info_recipient.rs)
+   refuses every delivery, including the selected frame, and refuses receipt
+   queries for all other frames. Peer, owner epoch, tenant, workspace, work
+   attempt, lease and endpoint checks still apply.
+3. Use the sender's [`DirectChildInfoSender::reconcile_pending`](../../../harw-session-remote/src/internal_probe/child_info.rs)
+   on the same outbox. It queries with the original bytes. Never resubmit or
+   reseal the message to recover a missing response. Only a verified signed
+   `Consumed` or `RejectedAfterReservation` resolves the outcome. Consumption
+   requires the exact committed transcript item and result digest on every
+   lookup. A pending, denied or unavailable response leaves the outcome open.
+
+For deliveries recorded by this recipient, receipt eligibility ends at the
+earliest of the grant deadline, either endpoint credential's expiry, or ten
+minutes after the frame's delivery deadline. Revocation or loss of the live
+attempt can end access sooner. The extra time permits lookup only. Expiry
+does not prove rejection or immediate erasure of stored bytes.
+
+#### Protect the receiver checkpoint before upgrading
+
+Direct and broker recipients both [retain the first published signature](../../../harw-session-remote/src/endpoint_credentials/replay/retained.rs)
+for an eligible outcome. A lookup can therefore write local state even in
+`receipt_only` mode. The first publication upgrades the bare `floor-v1.json`
+checkpoint to include the active slot and its digest. Older readers reject
+this format. Upgrade all readers of that floor before publication. A retry
+of an already published outcome verifies and returns its original signed
+bytes while the evidence and authorization remain current.
+
+Keep `grant.checkpoint_floor` and `grant.journal` in separate private,
+non-nested directories with absolute paths. Exclude the entire floor from
+journal backups and restores. Protect its latest consistent contents
+independently, including `floor-v1.json`, any recovery records and both
+`child-info-receipts-a-v1.json` and `child-info-receipts-b-v1.json` when present.
+Publication writes the inactive slot before switching the floor. An interrupted
+write may leave an unselected file. Never choose by timestamp, promote a slot
+manually, reset the checkpoint or restore an older floor with the journal.
+
+If the [journal and floor](../../../harw-session-remote/src/endpoint_credentials/replay.rs)
+disagree, or the selected receipt set is missing or fails its digest check,
+preserve the outbox and both receiver directories for reconciliation. Direct
+startup requires matching checkpoints. A failed receipt read gives no
+authority to sign a replacement or to start another attempt.
+
+**Acceptance status.** The [earlier live Internal check](../pr180-persistent-uia/04b-gateway-evidence.md#paired-cutover-checks-on-0223f844)
+at `0223f844` verified the running-attempt restriction. Independent node
+admission, refusal of delivery and second-frame queries, crash handling on
+both sides of the slot switch, and byte-identical replay of a published
+receipt after restart still need acceptance on the upgraded receiver.
+
 ## Opt-in desktop client-plane path
 
 The v1 rollover transcripts use an independently provisioned ML-DSA-87 locator authority. The desktop client journal binds the signed reservation and decision to the exact enrolled service, transport keys, recipient, policy and prior route record. Aborts consume the reserved generation. A returning device can import an ordered signed abort chain. The journal requires an independently retained checkpoint on reopen, caps retained history at 32 decisions, and blocks writes and channel acquisition during uncertain recovery. Reconciliation resolves the original write outcome from the verified disk image. Production provisioning still needs a trusted checkpoint owner and a history retention policy.

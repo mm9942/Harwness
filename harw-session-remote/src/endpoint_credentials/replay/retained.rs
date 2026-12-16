@@ -72,7 +72,9 @@ impl Floor {
     }
 
     pub(super) fn validated_checkpoint(
-        &self, files: &PrivateDirectory, admission_ms: Option<u64>,
+        &self,
+        files: &PrivateDirectory,
+        admission_ms: Option<u64>,
     ) -> Result<SealedDeliveryCheckpoint, Error> {
         let receipts = self.load(files, admission_ms.unwrap_or(u64::MAX))?;
         if let Some(now) = admission_ms
@@ -166,7 +168,11 @@ impl Receipts {
                     || !sequences.insert(entry.sequence)
                     || entry.retire_at_ms <= self.observed_at_ms
                     || entry.signed_hex.len() != 2 * SEALED_CHILD_INFO_RECEIPT_BYTES
-                    || !entry.signed_hex.as_bytes().iter().all(u8::is_ascii_hexdigit)
+                    || !entry
+                        .signed_hex
+                        .as_bytes()
+                        .iter()
+                        .all(u8::is_ascii_hexdigit)
             })
         {
             return Err(Error::Conflict);
@@ -189,7 +195,11 @@ impl ChildInfoEvidence {
                 // A retired recovery slot does not change the archived item.
                 let mut reference = proof.clone();
                 reference.slot = None;
-                (proof.sequence, proof.retire_at_ms, serde_json::to_vec(&("consumed-v1", reference)))
+                (
+                    proof.sequence,
+                    proof.retire_at_ms,
+                    serde_json::to_vec(&("consumed-v1", reference)),
+                )
             }
             Self::Rejected(rejection) => (
                 rejection.sequence,
@@ -213,12 +223,20 @@ impl ChildInfoEvidence {
     ) -> Result<(), Error> {
         let outcome = verify_child_info_receipt(signed, wire, destination, now_ms)
             .map_err(|_| Error::NotAdmitted)?;
-        let receipt = SignedChildInfoReceipt::decode(signed).map_err(|_| Error::Storage)?.receipt;
+        let receipt = SignedChildInfoReceipt::decode(signed)
+            .map_err(|_| Error::Storage)?
+            .receipt;
         match (self, outcome) {
             (Self::Transcript(reference), SealedChildInfoOutcome::Consumed)
-                if reference.matches_receipt(&receipt) => Ok(()),
+                if reference.matches_receipt(&receipt) =>
+            {
+                Ok(())
+            }
             (Self::Rejected(rejection), SealedChildInfoOutcome::RejectedAfterReservation)
-                if rejection.matches_receipt(&receipt, now_ms) => Ok(()),
+                if rejection.matches_receipt(&receipt, now_ms) =>
+            {
+                Ok(())
+            }
             _ => Err(Error::Conflict),
         }
     }
@@ -246,14 +264,19 @@ impl SealedDeliveryLedger {
         {
             return Err(Error::NotAdmitted);
         }
-        let current = self.child_info_evidence_locked(wire, now_ms, &state)?
+        let current = self
+            .child_info_evidence_locked(wire, now_ms, &state)?
             .ok_or(Error::NotAdmitted)?;
         let id = current.identity()?;
         if id != confirmed.identity()? {
             return Err(Error::Conflict);
         }
         let mut receipts = floor.load(&self.floor, now_ms)?;
-        if let Some(saved) = receipts.entries.iter().find(|row| row.sequence == id.sequence) {
+        if let Some(saved) = receipts
+            .entries
+            .iter()
+            .find(|row| row.sequence == id.sequence)
+        {
             if saved.evidence != id.digest || saved.retire_at_ms != id.retire_at_ms {
                 return Err(Error::Conflict);
             }
