@@ -122,6 +122,19 @@ The offline local `xtask gates` executable passed on that checkout with 3,782 de
 
 [SonarCloud passed](https://github.com/mm9942/Harwness/runs/152941811232) with zero open bugs, vulnerabilities or new hotspots. It reported 323 maintainability issues (216 critical, 59 major, 48 minor), 0.6% duplication and 0.0% measured coverage on new code. The Actions runs API returned zero workflows for this SHA. GitHub accepted the review-branch push under an existing exception and reported a protected ref, a PR-only rule, absent `copilot` deployment, pending code scanning and 16 unsigned commits since `388464f2`. Local signature inspection returned `N` for all 16. The [landing review](04-source-closeout.md#integration-exit-criteria) still applies.
 
+### Integrated checks on 16 December
+
+The Linux runs used the locked graph, debug symbols and incremental state disabled, isolated local state, and separate network-enabled [live Tor fixtures](04b-gateway-evidence.md#further-signed-cutover-and-recovery-runs). No private profile was part of the test input.
+
+| Commit and tree | Observed coverage |
+| --- | --- |
+| `90417624440840abb8ff1c58df3a7052c6d0fe33` / `81973c7031f620ee15de8f682413f89a0c8443a0` | 4,612 library tests passed, 18 ignored across CLI, Cloud Gateway, Onion, Protocol, Runtime, Session Host, Remote, Store and TUI. Cold setup, three detached processes and three PTYs passed separately. [SonarCloud passed](https://github.com/mm9942/Harwness/runs/153077330000). |
+| `89710b7da755de6cd6843b6229a8a841cf04cc13` / `49cbbb4e0d8c02ece073b9ddd6cf8c11a4ac89fb` | 3,384 library tests passed, 16 ignored across CLI, Cloud Gateway, Session Host and TUI. Cold setup, three detached processes and three PTYs passed separately. [SonarCloud passed](https://github.com/mm9942/Harwness/runs/153095269864). |
+| `fa1a30f3001ff828ca9b11237a6657cae5dc1a06` / `d0292ec628f9b9590ab81515c2519fed5617df87` | Two failures in the extended local suite. The SDK accepted a malformed work identifier. A listener test tore down a connection before its shutdown finished. `448e3124` validates the work key separately from display text. `144edade` awaits the HTTP close after the expected refusal. |
+| `0de711910f08b627a9322189e8c4b84ad2adc3fb` / `a27e77401aa83a2af304f2c2edd207ce903acfaa` | Local architecture gates passed for 3,782 edges, 7 privilege checks, 55 Warden dependencies, 3,156 architecture checks, 2,482 spawn checks and 186 operator decisions. Release, notification, owner provisioning and mobile scripts passed 70 tests. The inventory verified 185 conflict paths, 20 decisions and all 29 acceptance links. |
+
+The local counts exclude separately launched process, PTY and real network tests. A passing inventory verifies the presence and consistency of the tracked decisions. Each acceptance chain still needs its own outcome.
+
 ### Automatic merge review
 
 On `f5993e8a9b9e3af7daec937feb2cd473429cc97b` (tree `a5cb8b2e43e96f1fece90109fbedf38428fb2f9d`), compare the [inventory](integration-paths.tsv) with the pinned bases, both parents, merge `e4ad06ee` and initial review `3d5200d1`. The 67 automatically merged paths include 59 plain merges and eight with recorded adjustments. In the merge, 42 combined both parents, 17 matched the second parent and eight matched the first. On this checkpoint 41 remained identical to the merge and 26 had since changed. All 67 were compared at the source level using entries, declarations and lines added by the parents. The separate [conflict decisions](01a-merge-decisions.md) cover the 185 conflicts.

@@ -55,6 +55,25 @@ The Linux CLI build enabled `linux-product,onion-agent-tools,onion-child-info-br
 
 The [dial change](../../../harw-onion/src/client/retry.rs) at `d73f3595` separates Tor bootstrap from circuit establishment under the original operation deadline. This leaves time for an isolated retry on a warm client. It cannot establish why a specific earlier network operation timed out. Repeat the signed cutover and withdrawn-observer checks independently on the release tree.
 
+### Further signed cutover and recovery runs
+
+The [Linux matrix](01-integration.md#integrated-checks-on-16-december) identifies the builds and local failures. Each row here used fresh test state on Tor. Rows with different revisions must not be combined into one passing release.
+
+| Revision | Live test | Wall time | Finding |
+| --- | --- | ---: | --- |
+| `90417624` | `real_detached_cycle_retains_its_lease_through_signed_client_cutover` | 66.193 s | The signed Client switch completed during a detached cycle, retaining the job lease. |
+| `90417624` | `live_onion_follow_profile_rebinds_history_and_refuses_changed_destination` | 37.542 s | Following the profile refreshed the authorized history. An unreviewed destination was refused. |
+| `90417624` | `real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_restart` | 89.920 s | The cycle continued through a separate personal conversation and host restart. The two authorized observers recovered their view and an ungranted device was denied. |
+| `90417624` | `real_goal_worker_continues_through_parallel_personal_onion_chat` | 58.895 s | The Goal case passed the same overlap and recovery checks. |
+| `89710b7d` | `live_chat_and_status_hub_use_independent_onion_routes` | 45.226 s | Independent static routes passed. |
+| `89710b7d` | `live_onion_owner_hub_returns_authorized_status` | 52.335 s | The static Hub returned authorized Owner status. |
+| `fa1a30f3` | `actual_internal_signed_cutover_preserves_independent_client_chat` | 102.181 s | The signed Internal switch passed while Client chat remained independent. |
+| `fa1a30f3` | `actual_internal_receipt_requires_the_registered_running_attempt` | 300.197 s | No publication observed. The test did not reach admission. |
+| `fa1a30f3` | `desktop_chat_replays_only_unseen_transcript_after_signed_cutover` | 102.651 s | Cancelled during connection setup. The Client replay gate remains open. |
+| `fa1a30f3` | `lost_submit_ack_recovers_the_same_pair_after_reauthorization` | 0.167 s | SDK publisher exited before the visit. The installed Tor rejected a device file as its config. `4d46b927` supplies a private regular file. |
+
+Two further cases failed at all three checkpoints. The managed Owner Status fixture did not establish the entire sequence through withdrawal and restart. On `fa1a30f3` Client recovery timed out during setup. In the recall case, the receipt read after restart did not complete reliably when both devices were active. `1568d9da` distinguishes temporary contention on the host's decision or epoch mutex from denial. The socket can resume its existing write only within the original timeout and under fresh authorization. `1f315ce1` observes authenticated transport readiness before the managed phone visit. Neither change establishes the corresponding live result.
+
 ## Transport and channel acceptance
 
 | ID | Disposition and implemented evidence | What remains for closeout |

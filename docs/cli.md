@@ -255,6 +255,13 @@ Android discovers authorized instances over the pinned Client Onion connection
 without importing a file. See the [two-device walkthrough](planning/pr180-persistent-uia/v0-walkthrough.md#provision-and-grant-access)
 for the commands, picker checks and [diagnostics](planning/pr180-persistent-uia/v0-walkthrough.md#diagnose-a-missing-server-choice).
 
+On builds with [long-message support](planning/pr180-persistent-uia/android-walkthrough.md#long-message-checks-on-a-candidate-build),
+**Read more** requests the next section of a stored reply on the same visit.
+Each section contains up to 16 KiB of UTF-8. This display limit is independent of
+the model's output budget. Reading never submits another prompt. An older gateway
+may offer only an excerpt. After a lost connection, open a fresh history page
+and check the latest messages before sending.
+
 ## Provider (`harw provider`)
 
 `harw provider add NAME --api DIALECT --base-url URL` creates
