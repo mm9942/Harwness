@@ -121,9 +121,12 @@ const PREPARATION_LIFETIME: Duration = Duration::from_secs(18);
 fn keep_preparation<T>(
     age: Duration,
     same_link: bool,
+    current: bool,
     transport: &tokio::sync::oneshot::Receiver<T>,
 ) -> bool {
-    age < PREPARATION_DIAL || (same_link && age < PREPARATION_LIFETIME && !transport.is_empty())
+    current
+        && (age < PREPARATION_DIAL
+            || (same_link && age < PREPARATION_LIFETIME && !transport.is_empty()))
 }
 
 enum ProofRoute {
@@ -218,6 +221,12 @@ impl OwnerPlacementProofExchange for PinnedOwnerPlacementProofExchange {
                 keep_preparation(
                     slot.started.elapsed(),
                     Arc::ptr_eq(&slot.link, &link),
+                    slot.listener_live.load(Ordering::Acquire)
+                        && slot
+                            .ready
+                            .borrow()
+                            .as_ref()
+                            .is_none_or(OwnerProcessChannelBinding::is_live),
                     &slot.transport,
                 )
             }) {
@@ -287,13 +296,19 @@ impl OwnerPlacementProofExchange for PinnedOwnerPlacementProofExchange {
                     (ProofRoute::Onion(tor), OwnerProofEndpoint::Onion(locator)) => {
                         let prepared = self.prepared.lock().ok().and_then(|mut slots| {
                             let slot = slots.remove(plan.owner_node())?;
-                            (plan.matches_link(&slot.link) && slot.started.elapsed() < PREPARATION_LIFETIME)
+                            (plan.matches_link(&slot.link)
+                                && slot.started.elapsed() < PREPARATION_LIFETIME
+                                && slot.listener_live.load(Ordering::Acquire))
                                 .then_some(slot.transport)
                         });
                         if let Some(prepared) = prepared
                             && let Ok(client) = prepared.await
                             && client.owner_process_channel_binding().is_some_and(|binding| {
-                                binding.verified_peer_key_fingerprint() == node_key_fingerprint(&expected.public_key)
+                                binding.is_live() && binding.is_dialer()
+                                    && binding.peer().node_id == expected.node_id
+                                    && node_key_fingerprint(&expected.public_key).is_some_and(|key| {
+                                        binding.verified_peer_key_fingerprint() == Some(key)
+                                    })
                             })
                         {
                             return Ok(client);
@@ -587,13 +602,22 @@ mod tests {
     fn report_renewal_retains_only_a_ready_matching_unexpired_proof_transport() {
         let (send, mut receive) = tokio::sync::oneshot::channel();
         let renewal = Duration::from_secs(10);
-        assert!(keep_preparation(Duration::ZERO, true, &receive));
-        assert!(!keep_preparation(PREPARATION_DIAL, true, &receive));
+        assert!(keep_preparation(Duration::ZERO, true, true, &receive));
+        assert!(!keep_preparation(PREPARATION_DIAL, true, true, &receive));
         assert!(send.send(7_u8).is_ok());
-        assert!(keep_preparation(renewal, true, &receive));
-        assert!(!keep_preparation(renewal, false, &receive));
-        assert!(!keep_preparation(PREPARATION_LIFETIME, true, &receive));
+        assert!(keep_preparation(renewal, true, true, &receive));
+        assert!(!keep_preparation(renewal, false, true, &receive));
+        assert!(!keep_preparation(
+            PREPARATION_LIFETIME,
+            true,
+            true,
+            &receive
+        ));
+        // A retired witness no longer identifies a usable connection,
+        // even before the initial dial window closes.
+        assert!(!keep_preparation(Duration::ZERO, true, false, &receive));
+        assert!(!keep_preparation(renewal, true, false, &receive));
         assert_eq!(receive.try_recv(), Ok(7));
-        assert!(!keep_preparation(renewal, true, &receive));
+        assert!(!keep_preparation(renewal, true, true, &receive));
     }
 }
