@@ -1,6 +1,8 @@
 //! Observe actual file access independently of the projection. A read followed
 //! by a filter would still trip the watch on the other instance's facts.
 
+mod dispatch;
+
 use std::{
     fs::{DirBuilder, File, OpenOptions},
     io::{self, Read as _, Write as _},
@@ -43,12 +45,22 @@ const FACT: &str = "compass";
 const QUESTION: &str = "/recall compass Where is my compass?";
 const ROUTE: &str = "fixture-route";
 
+#[derive(Clone)]
 struct Fixture {
     profile: PathBuf,
     record: PersonalUiaRecord,
     member: VerifiedUserMembership,
     expires_at: Timestamp,
     file: PathBuf,
+    state: PathBuf,
+    route: String,
+}
+
+struct Policy<'a> {
+    tenant: &'a str,
+    definition: DefinitionRef,
+    session: SessionId,
+    route: &'a str,
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
@@ -62,11 +74,37 @@ fn seed(
     body: &str,
     expires_at: Timestamp,
 ) -> TestResult<Fixture> {
-    // Even the session, tenant, device and expiry deliberately collide.
     // The sibling changes only the instance, the other profile only the user.
+    seed_scoped(
+        profile,
+        owner,
+        id,
+        body,
+        expires_at,
+        Policy {
+            tenant: "fixture-tenant",
+            definition: DefinitionRef {
+                id: "fixture.personal".to_owned(),
+                revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"fixture definition"),
+            },
+            session: SessionId::try_from_str("shared-session")?,
+            route: ROUTE,
+        },
+    )
+}
+
+fn seed_scoped(
+    profile: &Path,
+    owner: &str,
+    id: &str,
+    body: &str,
+    expires_at: Timestamp,
+    policy: Policy<'_>,
+) -> TestResult<Fixture> {
     let member = VerifiedUserMembership {
         user_id: owner.to_owned(),
-        tenant: TenantId::try_from_str("fixture-tenant")?,
+        tenant: TenantId::try_from_str(policy.tenant)?,
         device: DeviceId::try_from_str("fixture-phone")?,
         node: NodeId::try_from_str("fixture-phone-node")?,
         key_fingerprint: [2; 32],
@@ -85,12 +123,8 @@ fn seed(
         },
         coordinator_node: coordinator,
         coordinator_key: [1; 32],
-        canonical_session: SessionId::try_from_str("shared-session")?,
-        definition: DefinitionRef {
-            id: "fixture.personal".to_owned(),
-            revision: NonZeroU64::MIN,
-            digest: ContentDigest::of(b"fixture definition"),
-        },
+        canonical_session: policy.session,
+        definition: policy.definition,
         config_revision: NonZeroU64::MIN,
         model_route: Some(PersonalUiaModelRoute {
             provider: ProviderId::from("fixture-provider"),
@@ -133,7 +167,7 @@ fn seed(
         ],
         revoked: false,
     };
-    let grant = publish_fixture(&path, &record, &member, &send, FACT, body, ROUTE)?;
+    let grant = publish_fixture(&path, &record, &member, &send, FACT, body, policy.route)?;
     let file = open_fact_store(&path, &grant)?.path_for(FACT)?;
     Ok(Fixture {
         profile: profile.to_owned(),
@@ -141,16 +175,15 @@ fn seed(
         member,
         expires_at,
         file,
+        state: path,
+        route: policy.route.to_owned(),
     })
 }
 
 impl Fixture {
     // Pin the sender independently of the supplied profile and slot so the
     // negative cases can exercise a stale or misdirected mount.
-    fn query(&self, mounted: &Self, text: &str) -> TestResult<Option<String>> {
-        let Some(name) = selection(text)?.fact else {
-            return Ok(None);
-        };
+    fn directory(&self, mounted: &Self) -> TestResult<RecallDirectory> {
         let index = load_profile(&open_private(&mounted.profile)?)?;
         let (key, slot) = index.select(
             &self.record.instance.scope,
@@ -158,26 +191,31 @@ impl Fixture {
         )?;
         let state = mounted.profile.join(STORE);
         let root = slot.open_root(&open_private(&state)?, key)?;
-        let directory = RecallDirectory::new(state.join(slot.relative_root(key)?), Arc::new(root));
-        let current = || {
-            directory.with_current_disclosure(&self.member.device, name, |grant| {
-                if grant.permits(
-                    &self.record,
-                    &self.member,
-                    NonZeroU64::MIN,
-                    self.expires_at,
-                    ROUTE,
-                    Timestamp::now(),
-                ) {
-                    Ok(())
-                } else {
-                    Err(HostError::Revoked)
-                }
-            })
-        };
-        let grant = current()?;
-        let store = directory.open_facts(&grant)?;
-        let binding = PersonalUiaBinding {
+        Ok(RecallDirectory::new(
+            state.join(slot.relative_root(key)?),
+            Arc::new(root),
+        ))
+    }
+
+    fn current(&self, directory: &RecallDirectory, name: &str) -> Result<MemoryRecord, HostError> {
+        directory.with_current_disclosure(&self.member.device, name, |grant| {
+            if grant.permits(
+                &self.record,
+                &self.member,
+                NonZeroU64::MIN,
+                self.expires_at,
+                &self.route,
+                Timestamp::now(),
+            ) {
+                Ok(())
+            } else {
+                Err(HostError::Revoked)
+            }
+        })
+    }
+
+    fn binding(&self) -> PersonalUiaBinding {
+        PersonalUiaBinding {
             instance: AssistantInstanceRef {
                 key: self.record.instance.clone(),
                 coordinator: CoordinatorRef {
@@ -189,7 +227,18 @@ impl Fixture {
             canonical_session: self.record.canonical_session.clone(),
             definition: self.record.definition.clone(),
             config_revision: self.record.config_revision,
+        }
+    }
+
+    fn query(&self, mounted: &Self, text: &str) -> TestResult<Option<String>> {
+        let Some(name) = selection(text)?.fact else {
+            return Ok(None);
         };
+        let directory = self.directory(mounted)?;
+        let current = || self.current(&directory, name);
+        let grant = current()?;
+        let store = directory.open_facts(&grant)?;
+        let binding = self.binding();
         let namespace = PersonalFactNamespace::from_instance(&binding.instance.key);
         let space = MemorySpaceRef {
             owner: &namespace.owner,
@@ -209,12 +258,12 @@ impl Fixture {
             purpose: PersonalTurnPurpose::Converse,
         };
         let processor = RemoteProcessor {
-            route: ROUTE,
+            route: &self.route,
             provider: turn.provider,
             model: turn.model,
         };
         let route = PersonalRecallRoute {
-            route: ROUTE,
+            route: &self.route,
             provider: turn.provider,
             model: turn.model,
             destination: ProcessorDestination::RemoteInference(processor),
@@ -243,11 +292,11 @@ impl Fixture {
 // Observe the exact allowed file for a real read, and each denied facts
 // directory for either an open (including a scan) or a read of any entry.
 // Synchronous filesystem operations enqueue these events before returning.
-fn observed(
+fn observed<T>(
     all: [&Fixture; 3],
     allowed: Option<&Fixture>,
-    query: impl FnOnce() -> TestResult<Option<String>>,
-) -> TestResult<Option<String>> {
+    query: impl FnOnce() -> TestResult<T>,
+) -> TestResult<T> {
     let events = || inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map(File::from);
     let mut reads = events()?;
     let mut excluded = events()?;
