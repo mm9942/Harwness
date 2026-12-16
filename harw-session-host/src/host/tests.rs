@@ -3080,10 +3080,10 @@ async fn persistent_uia_requires_exact_current_client_and_owner_grant() -> TestR
     let expected = client.resolve_persistent_uia_submit_horizon(&empty).await?;
     assert_eq!(expected, Cursor::default());
     let original = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let live = Arc::clone(&original);
+    let horizon_live = Arc::clone(&original);
     let restricted = empty
         .clone()
-        .restrict(move || live.load(Ordering::Acquire))
+        .restrict(move || horizon_live.load(Ordering::Acquire))
         .restrict(|| true);
     let retired = client.acquire_persistent_uia_writer_with_horizon(
         client.admit_persistent_uia(instance.clone(), send).await?,
