@@ -3294,7 +3294,17 @@ internal fun LocalModelSheet(
             if (list == null || busy) {
                 CircularProgressIndicator()
             } else if (list.isEmpty()) {
-                StatusMessage("Keine Modelle hinterlegt. Trage sie unter Einstellungen > Provider > Modelle ein.")
+                val settings = stringResource(R.string.settings_hub_title)
+                if (provider == localId) {
+                    val models = stringResource(R.string.settings_hub_local_models)
+                    StatusMessage("Lade oder importiere ein Modell unter $settings → $models.")
+                } else {
+                    val routes = stringResource(R.string.settings_hub_device_providers)
+                    StatusMessage(
+                        "Keine Modelle hinterlegt. Öffne $settings → $routes → Lokal → API " +
+                            "und tippe beim Anbieter auf „Modelle“.",
+                    )
+                }
             } else {
                 val chosen = provider
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {

@@ -1,10 +1,10 @@
 # Beta 78 auf dem Android-Handy testen
 
-Ziel ist **0.4.20-beta.17 (78)**. Verwende ein registriertes Testgerät,
-ein Testprofil und erfundene Inhalte. Halte pro Schritt **bestanden**,
-**Fehler** oder **nicht geprüft** fest. Lass Texte, Adressen, Kennungen,
-QR-Codes, Belegdateien und Bildschirmfotos aus dem Bericht. Diese Anleitung
-beschreibt die Prüfung am Gerät. Ergebnisse stehen noch aus.
+Ziel ist **0.4.20-beta.17 (78)**. Verwende erfundene Inhalte und für die
+Servertests ein registriertes Testgerät mit Testprofil. Halte pro Schritt
+**bestanden**, **Fehler** oder **nicht geprüft** fest. Lass Texte, Adressen,
+Kennungen, QR-Codes, Belegdateien und Bildschirmfotos aus dem Bericht. Diese
+Anleitung beschreibt die Prüfung am Gerät. Ergebnisse stehen noch aus.
 
 ## Von Beta 77 aktualisieren
 
@@ -58,7 +58,43 @@ beschreibt die Prüfung am Gerät. Ergebnisse stehen noch aus.
    kann eine neue Modellanfrage auslösen. Bei **Nur lesen** nach einem
    Neustart prüfe **Fortsetzen**, falls angeboten.
 
-## Persönliche UIA mit normalen Chatrechten
+## Persönliche UIA auf dem Handy mit dem eigenen Modell
+
+Für diesen Chat brauchst du weder ein Harw-Serverprofil noch eine Datei.
+**Lokal** bedeutet, dass Harw den Chat auf dem Handy führt. Bei einem
+API-Modell wie Grok sendet Harw die Anfrage samt Kontext an den Anbieter.
+Sind UIA und Modell schon eingerichtet, beginne mit Schritt 3.
+
+1. Öffne **Menü → Einstellungen → Agentenprofile auf diesem Gerät**.
+   Prüfe, ob deine UIA vorhanden ist. Falls sie fehlt, gib unter **Neuen
+   UI-Agenten anlegen** einen Namen ein. Tippe auf **Vorschau anzeigen**
+   und dann auf **Vorschau bestätigen und UI-Agent erstellen**.
+2. Öffne **Einstellungen → Anbieter auf diesem Gerät → Lokal → API**.
+   Tippe beim gespeicherten Anbieter auf **Prüfen**. Für einen neuen
+   Anbieter wähle etwa **xAI**, gib den Testschlüssel ein und tippe auf
+   **Prüfen und speichern**. Tippe in der Ergebnisliste auf das gewünschte
+   Modell, etwa Grok. Für das bereits angezeigte Standardmodell genügt
+   **Aktivieren** beim Anbieter. Prüfe die Anzeige **Aktiv** oder
+   **Im Profil aktiv** mit dem gewählten Modell. Für ein GGUF-Modell auf
+   dem Handy wähle unter **Einstellungen → Lokale Modelle** die Aktion
+   **Verwenden**.
+3. Gehe zurück zur Chatliste. Wähle **Menü → Persönliche UIA** und tippe
+   unter **Auf diesem Gerät** auf den Namen deiner UIA. Der Menüpunkt kann
+   den Namen einer Server-UIA tragen. **Assistent** öffnet den privaten Chat.
+   Zeigt Harw beim Start die Verbindungsseite, nutze dort **Persönliche UIA**,
+   falls angeboten.
+4. Bei einem neuen Entwurf sollen **Lokal**, der gewählte UIA-Name und das
+   aktive Modell erscheinen. Willst du einen vorhandenen Entwurf übernehmen,
+   tippe bei der Rückfrage auf **Entwurf prüfen** und kontrolliere vor dem
+   Senden Text, Anhänge und Modell. Eine eigene Modellwahl
+   im Entwurf bleibt erhalten. Tippe auf das Modell und dann auf
+   **Profil-Standardmodell verwenden**, um zur Wahl aus Schritt 2 zurückzukehren.
+5. Tippe bei Bedarf auf **Auf diesem Gerät starten**. Erst beim Senden der
+   ersten Testfrage soll der Chat entstehen. Prüfe die Antwort und öffne
+   den Chat erneut unter **Lokal**. Kontrolliere die UIA und das Modell in
+   den **Chat-Einstellungen**.
+
+## Persönliche UIA auf dem Server mit normalen Chatrechten
 
 1. Lass für eine Test-UIA nur **Discover**, **ReadConversation** und
    **SendMessage** freigeben. Wähle **Menü → Persönliche UIA → Auf dem Server**
@@ -66,13 +102,35 @@ beschreibt die Prüfung am Gerät. Ergebnisse stehen noch aus.
 2. Tippe auf **Gespräch zum Schreiben öffnen**, gib eine Testfrage ein und
    wähle **Nachricht senden**. Nutze bei unklarer Zustellung
    **Nachrichtenstatus prüfen**, ohne erneut zu senden. Prüfe unter
-   **Neueste Nachrichten lesen** die Antwort. Bei langen Texten führt
-   **Weiterlesen** bis **Ende der Nachricht**.
-3. Öffne **Jobstatus und Arbeitsreferenzen**. Falls **Vorschau für einen
+   **Neueste Nachrichten lesen** die Antwort. Wenn **Weiterlesen** angeboten
+   wird, folge den Abschnitten bis **Ende der Nachricht**.
+3. Wechsle bei aktivem App-Schutz zum Android-Startbildschirm und zurück.
+   Entsperre Harw und öffne bei Bedarf erneut **Menü → Persönliche UIA**.
+   Tippe bei unklarer Zustellung zuerst auf **Nachrichtenstatus prüfen**.
+   Wähle dieselbe Server-UIA oder öffne **Gespeicherte Auswahlen verwalten**.
+   Nach der Sperre kann dort etwa **Gespeicherten Assistenten 1 prüfen**
+   stehen. Öffne den Verlauf erneut und kontrolliere, dass die Frage nur
+   einmal erscheint.
+4. Öffne **Jobstatus und Arbeitsreferenzen**. Falls **Vorschau für einen
    Lesezyklus** angeboten wird, tippe darauf. Ohne zusätzliche Rechte darf
    weder eine bestätigbare Vorschau noch ein Jobstatus zugänglich sein.
    Es darf kein Auftrag entstehen. Prüfe die Lesesperre separat über
    **Job-Referenz importieren** mit einer gültigen Testreferenz derselben UIA.
+   Auch nach dem Entsperren darf Harw keinen Jobstatus anzeigen.
+
+### Wozu dienen die optionalen Dokumente?
+
+Für die UIA-Auswahl und das Schreiben brauchst du keine Datei.
+**Job-Referenz importieren** fragt den Status eines bestehenden Auftrags
+ab. Die passende Datei erhältst du vom Betreiber. **Arbeitsreferenz
+exportieren** speichert einen vertraulichen JSON-Beleg für ein bestätigtes
+Nachrichtenpaar. Er enthält Kennungen und eine Prüfsumme. Der Nachrichtentext
+bleibt außerhalb der Datei. Beide Aktionen starten keinen Auftrag.
+
+Wähle die Datei oder den Speicherort in Android. Entsperre Harw bei Bedarf.
+Bei unveränderter Verbindung und Auswahl soll Harw zu **Jobstatus und
+Arbeitsreferenzen** zurückkehren und die Aktion einmal ausführen. Prüfe
+separat, dass Harw bei Abbruch der Dateiauswahl keine Datei verarbeitet.
 
 ## Einen vorbereiteten Lesezyklus bestätigen
 
@@ -85,18 +143,19 @@ den Test als **nicht geprüft**.
 1. Öffne auf diesem Gerät die freigegebene Server-UIA zum Schreiben. Sende
    genau eine mit dem Betreiber abgestimmte Leseaufgabe. Warte auf
    **Nachricht bestätigt**. Öffne **Jobstatus und Arbeitsreferenzen →
-   Arbeitsreferenz exportieren**. Übergib nur diesen Beleg vertraulich an
-   den Betreiber. Beende Harw nicht.
+   Arbeitsreferenz exportieren**. Warte auf **Arbeitsreferenz gespeichert**.
+   Übergib nur diesen Beleg vertraulich an den Betreiber. Beende Harw nicht.
 2. Der Betreiber prüft den Originalbeleg, das wortgleiche Ziel, die erlaubten
    Leseziele, Prüfungen, Modellroute, Grenzen und Fristen. Er bestätigt für
    diesen einen Vorgang die Vorschau von `uia cycle-personal` mit dem
    Unterbefehl `prepare-for-device`. Bei `prepared_for_device` darf
    noch kein Job gestartet sein.
-3. Wähle nach dem Export dieselbe Server-UIA erneut. Nutze bei Bedarf
-   **Gespeicherte Auswahlen verwalten**. Tippe auf **Gespräch zum Schreiben
-   öffnen**. Das letzte Nachrichtenpaar muss deine unveränderte Anfrage
-   und die zugehörige Antwort sein. Sende nichts nach. Bei anderem Paar,
-   verlorenem Originalbeleg, neuem Geräteschlüssel oder neuer
+3. Tippe nach dem Export auf **UIA wechseln** und wähle dieselbe Server-UIA
+   erneut. Nutze bei Bedarf **Gespeicherte Auswahlen verwalten**.
+   Tippe auf **Gespräch zum Schreiben öffnen**. Prüfe, dass deine unveränderte
+   Anfrage und die zugehörige Antwort das letzte Nachrichtenpaar bilden.
+   Sende nichts nach. Bei einem anderen Paar, verlorenem Originalbeleg,
+   neuem Geräteschlüssel oder neuer
    Koordinator-Epoche muss der Start aus diesem Beleg gesperrt bleiben.
 4. Öffne **Jobstatus und Arbeitsreferenzen → Vorschau für einen Lesezyklus**.
    Vergleiche die ursprüngliche Nachricht, die Anzahl der Leseziele und
