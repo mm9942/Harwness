@@ -11,6 +11,7 @@ import uniffi.harw_mobile_ffi.OwnerStatusHubPin
 import uniffi.harw_mobile_ffi.RoutePreference
 import uniffi.harw_mobile_ffi.ServerProfile
 
+internal class StatusHubIdentityMissing : IllegalStateException()
 internal class StatusHubCheckpointPresent : IllegalStateException()
 internal class StatusHubLinkChanged : IllegalStateException()
 
@@ -19,6 +20,13 @@ internal fun WorkspaceState.canLinkStatusHub(): Boolean =
         phase == ConnectionPhase.DISCONNECTED && generation == null && pendingActions.isEmpty() &&
         routePreference == RoutePreference.ONION && profileCatalog.active != null &&
         profile?.onion != null && profile.ownerStatusHub == null
+
+// Importing a server profile does not enroll the phone. A restored phone can
+// already have a saved key before the native core publishes its node ID.
+internal fun WorkspaceState.checkStatusHubStorage(saved: SessionProfileCatalog, hasIdentity: Boolean) {
+    check(profileCatalog == saved)
+    if (!hasIdentity) throw StatusHubIdentityMissing()
+}
 
 // A file and a QR decode to the same small, closed document. Reject duplicate
 // names before creating the tree and accept no embedded profile or route options.

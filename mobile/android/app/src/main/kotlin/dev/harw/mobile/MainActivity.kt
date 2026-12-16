@@ -977,6 +977,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
         enrollmentQr?.let { EnrollmentQrDialog(it, onClose = { enrollmentQr = null }) }
         if (scannerOpen) {
+            SideEffect { preparePrivateWindow() }
             QrScanDialog(
                 onDismiss = { scannerOpen = false },
                 onImport = {
@@ -1370,6 +1371,8 @@ internal open class MainActivity : HarwLocaleActivity() {
                     connectingLocalFromSetup = false
                     openSettings(SettingsRoute.PersonalUia)
                 }
+                // Stored Onion addresses are visible even before the first connection.
+                if (cloudState.profile?.onion != null) SideEffect { preparePrivateWindow() }
                 ConnectionScreen(
                     state = cloudState,
                     localState = localState,

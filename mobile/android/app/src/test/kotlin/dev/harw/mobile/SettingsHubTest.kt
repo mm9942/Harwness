@@ -7,6 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.ManageSupport
+import uniffi.harw_mobile_ffi.OwnerStatusHubPin
 import uniffi.harw_mobile_ffi.ServerProfile
 
 class SettingsHubTest {
@@ -26,7 +27,8 @@ class SettingsHubTest {
             endpoint = "llm.example.test:7410",
             serverNodeId = "node-a",
             serverPublicKeyHex = "01".repeat(1952),
-            onion = null,
+            onion = "private-chat.onion:443",
+            ownerStatusHub = OwnerStatusHubPin("private-hub", "02".repeat(1952), "private-status.onion:443"),
         )
         val state = WorkspaceState(
             profile = profile,
@@ -42,6 +44,9 @@ class SettingsHubTest {
         val report = diagnosticReport(state, "1.0")
         assertFalse(report.contains("example.test"))
         assertFalse(report.contains("Mein Testprofil"))
+        assertFalse(report.contains("private-chat"))
+        assertFalse(report.contains("private-hub"))
+        assertFalse(report.contains("private-status"))
         assertTrue(report.contains("app: 1.0"))
         assertTrue(report.contains("verwalten: manage="))
     }

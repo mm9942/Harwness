@@ -19,6 +19,7 @@
     <string name="harw_link_hub_node">ID del nodo del hub</string>
     <string name="harw_link_hub_fingerprint">Huella de la clave del hub (SHA-256)</string>
     <string name="harw_link_hub_confirm">Los datos coinciden, guardar</string>
+    <string name="harw_link_hub_identity_missing">Este teléfono no tiene una clave de registro guardada. Regístralo con el administrador mediante el código QR o el archivo de registro y después añade el hub de estado.</string>
     <string name="harw_link_hub_invalid">No se pudo añadir el hub de estado. Comprueba el perfil seleccionado y solicita nuevos datos si es necesario.</string>
     <string name="harw_link_hub_checkpoint">Una UIA personal guardada o un recibo pendiente está vinculado a este perfil. Abre primero la UIA y comprueba todos los recibos antes de quitar las selecciones guardadas.</string>
     <string name="harw_route_status_hub_unverified">Configurado · sin verificación independiente</string>

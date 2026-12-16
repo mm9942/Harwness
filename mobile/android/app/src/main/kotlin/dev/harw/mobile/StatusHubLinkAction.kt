@@ -69,7 +69,7 @@ internal fun StatusHubLinkAction(
     var cameraSource by remember { mutableStateOf<WorkspaceState?>(null) }
     var review by remember { mutableStateOf<StatusHubLink?>(null) }
     var reading by remember { mutableStateOf(false) }
-    var failure by remember { mutableStateOf<Int?>(null) }
+    var failure by remember(state.profileVisit(), state.deviceNodeId) { mutableStateOf<Int?>(null) }
 
     fun read(source: WorkspaceState, document: () -> String) {
         if (reading || review != null) return
@@ -80,6 +80,8 @@ internal fun StatusHubLinkAction(
                 review = connection.reviewStatusHub(source, document)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: StatusHubIdentityMissing) {
+                failure = R.string.harw_link_hub_identity_missing
             } catch (_: StatusHubCheckpointPresent) {
                 failure = R.string.harw_link_hub_checkpoint
             } catch (_: Exception) {

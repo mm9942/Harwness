@@ -98,6 +98,19 @@ class StatusHubLinkTest {
     }
 
     @Test
+    fun firstHubSetupRequiresTheSavedPhoneKeyEvenBeforeTheFirstConnection() {
+        val offline = source.copy(deviceNodeId = null)
+        assertTrue(offline.canLinkStatusHub())
+        val missing = runCatching { offline.checkStatusHubStorage(catalog, hasIdentity = false) }.exceptionOrNull()
+        assertTrue(missing is StatusHubIdentityMissing)
+        offline.checkStatusHubStorage(catalog, hasIdentity = true)
+        for (hasIdentity in listOf(false, true)) {
+            val stale = runCatching { offline.checkStatusHubStorage(SessionProfileCatalog(), hasIdentity) }.exceptionOrNull()
+            assertTrue(stale is IllegalStateException && stale !is StatusHubIdentityMissing)
+        }
+    }
+
+    @Test
     fun fileReturnAfterUnlockRequiresTheOriginalVisitAndANewConfirmation() {
         val window = StatusHubFilePick<String>()
         assertTrue(window.begin(source))

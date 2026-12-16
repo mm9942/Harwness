@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="status_hub_scan_title">Escanear el código del hub de estado</string>
-    <string name="status_hub_scan_hint">Escanea el código privado del hub de estado que te proporcionó el administrador. Compara las direcciones y las huellas digitales con una fuente independiente antes de confirmar.</string>
+    <string name="status_hub_scan_hint">Escanea el código específico del hub de estado que te proporcionó el administrador. Verifica la dirección del hub, el ID del nodo y la huella de la clave por otro canal de confianza.</string>
     <string name="status_hub_scan_invalid">Este código QR no es válido para el hub de estado. Escanea el código específico del hub.</string>
     <string name="status_hub_scan_unavailable">La cámara no está disponible. Vuelve atrás para añadir el archivo privado del hub de estado.</string>
 </resources>

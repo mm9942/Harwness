@@ -19,6 +19,7 @@
     <string name="harw_link_hub_node">Hub-Knoten-ID</string>
     <string name="harw_link_hub_fingerprint">Fingerabdruck des Hub-Schlüssels (SHA-256)</string>
     <string name="harw_link_hub_confirm">Angaben stimmen, speichern</string>
+    <string name="harw_link_hub_identity_missing">Für dieses Telefon fehlt der Anmeldeschlüssel. Registriere es zuerst beim Betreiber mit dem Anmelde-QR oder der Anmeldedatei. Füge dann den Status-Hub hinzu.</string>
     <string name="harw_link_hub_invalid">Der Status-Hub konnte nicht hinzugefügt werden. Prüfe das gewählte Profil und fordere bei Bedarf neue Hub-Daten an.</string>
     <string name="harw_link_hub_checkpoint">Eine gespeicherte persönliche UIA oder ein offener Empfangsnachweis ist an dieses Profil gebunden. Öffne die UIA zuerst wieder. Entferne gespeicherte Auswahlen erst nach Prüfung aller Nachweise.</string>
     <string name="harw_route_status_hub_unverified">Eingerichtet · noch nicht separat geprüft</string>

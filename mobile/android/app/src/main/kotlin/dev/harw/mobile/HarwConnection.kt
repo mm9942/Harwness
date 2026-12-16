@@ -637,7 +637,8 @@ internal class HarwConnection(private val context: Context, private val localBac
         val review = withContext(Dispatchers.IO) {
             storageLock.withLock {
                 requireNoHubCheckpoint(ticket)
-                check(store.hasSavedIdentity() && !store.hasPendingReset() && store.readSessionProfiles() == source.profileCatalog)
+                check(!store.hasPendingReset())
+                source.checkStatusHubStorage(store.readSessionProfiles(), store.hasSavedIdentity())
             }
             StatusHubLink.review(source, ticket, document(), ::parseServerProfile)
         }

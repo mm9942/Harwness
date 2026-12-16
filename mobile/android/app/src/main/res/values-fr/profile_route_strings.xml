@@ -19,6 +19,7 @@
     <string name="harw_link_hub_node">Identifiant du nœud du hub</string>
     <string name="harw_link_hub_fingerprint">Empreinte de la clé du hub (SHA-256)</string>
     <string name="harw_link_hub_confirm">Les données concordent, enregistrer</string>
+    <string name="harw_link_hub_identity_missing">Aucune clé d’inscription n’est enregistrée sur ce téléphone. Inscrivez-le auprès de l’administrateur avec le QR code ou le fichier d’inscription, puis ajoutez le hub de statut.</string>
     <string name="harw_link_hub_invalid">Impossible d’ajouter le hub de statut. Vérifiez le profil et demandez de nouvelles données si nécessaire.</string>
     <string name="harw_link_hub_checkpoint">Une UIA personnelle enregistrée ou un reçu en attente dépend de ce profil. Rouvrez l’UIA et vérifiez tous les reçus avant de retirer les sélections enregistrées.</string>
     <string name="harw_route_status_hub_unverified">Configuré · vérification indépendante en attente</string>

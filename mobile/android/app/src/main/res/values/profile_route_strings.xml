@@ -19,6 +19,7 @@
     <string name="harw_link_hub_node">Hub node ID</string>
     <string name="harw_link_hub_fingerprint">Hub key fingerprint (SHA-256)</string>
     <string name="harw_link_hub_confirm">Details match, save</string>
+    <string name="harw_link_hub_identity_missing">This phone has no saved enrollment key. Register it with the server operator using the enrollment QR code or file, then add the Status Hub.</string>
     <string name="harw_link_hub_invalid">Could not add the Status Hub. Check the selected profile and request new Hub details if needed.</string>
     <string name="harw_link_hub_checkpoint">A saved personal UIA or pending receipt is tied to this profile. Resume it first. Remove saved selections only after checking all receipts.</string>
     <string name="harw_route_status_hub_unverified">Configured · not independently verified</string>
