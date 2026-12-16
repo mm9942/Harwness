@@ -1,11 +1,20 @@
-//! Stop at the two durable writes without completing the admission protocol.
+//! Kill the first mounted gateway at each durable admission write before acknowledgment.
 //! Reopen the mounted gateway on the same profile. No worker runs in this fixture.
 
+use std::{
+    io::{Read as _, Write as _},
+    os::{
+        fd::{AsFd as _, OwnedFd},
+        unix::{fs::PermissionsExt as _, net::UnixStream, process::ExitStatusExt as _},
+    },
+};
+
+use harw_job_runtime::StoredJob;
 use harw_plan_bridge::cycle_job::IntentCycleJobInput;
 use harw_protocol::uia::AssistantCapability::{
     Discover, ObserveActivity, ReadConversation, SendMessage,
 };
-use harw_session_store::{TriggerAdmissionStore, TriggerStoreError};
+use harw_session_store::{TriggerAdmissionStore, TriggerOccurrence, TriggerSchedule, TriggerStoreError};
 
 use super::*;
 use crate::personal_uia_cycle::{
@@ -36,9 +45,172 @@ fn live_onion_reader_distinguishes_pending_handoff_from_unacknowledged_job() -> 
     interrupt(Boundary::JobWrite, true)
 }
 
+const CHILD_ROOT: &str = "HARW_TEST_CYCLE_GATEWAY_ROOT";
+const CHILD_INSTANCE: &str = "HARW_TEST_CYCLE_GATEWAY_INSTANCE";
+const PREFIX: &str = "harw-cycle-crash-";
+
+type Handoff = (Value, TriggerSchedule, TriggerOccurrence, StoredJob);
+
+fn invoke_without_launch(home: &Path, args: &[&str]) -> Result<Value, String> {
+    let launched = Cell::new(false);
+    let response = invoke(home, args, |_, _, _, _, _, _| {
+        launched.set(true);
+        Ok(LaunchOutcome::NotRequested)
+    });
+    assert!(!launched.get());
+    response
+}
+
+// The parent owns the temporary profile and the separate synthetic AuthHub.
+// Only the child mounts the first gateway. Park it with any claim still held.
+fn first_gateway(root: &Path, boundary: Boundary) -> TestResult {
+    if root != std::env::current_dir()?
+        || root != root.canonicalize()?
+        || !root
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.starts_with(PREFIX))
+    {
+        return Err("expected the private cycle test directory".into());
+    }
+    let directory = fs::File::from(harw_fsutil::open_dir_nofollow(root)?);
+    harw_fsutil::ensure_owned_directory(&directory)?;
+    assert_eq!(directory.metadata()?.permissions().mode() & 0o777, 0o700);
+    let mut barrier = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    barrier.set_read_timeout(Some(PROCESS_TIMEOUT))?;
+    let mut observer = [0];
+    barrier.read_exact(&mut observer)?;
+
+    let home = &root.join("home");
+    let profile = harw_home::profile_dir(home, &harw_home::active_profile_name(home))?;
+    let remote = profile.join(STATE_DIR_NAME).join("remote");
+    let state = remote.join(STORE);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let first = runtime.block_on(FixtureHost::open(home, &profile, &remote, None))?;
+    assert!(first.ingress.host.persistent_uia_job_status_available());
+    let epoch = HostRecords::new(&remote.join("host")).durable_epoch()?;
+    let now = Timestamp::now();
+    let expiry = now.checked_add(SignedDuration::from_secs(3600))?;
+    let selected = std::env::var(CHILD_INSTANCE)?;
+    let target = |name: &str| -> TestResult<Target> {
+        Ok(runtime.block_on(Target::open(
+            home,
+            &DeviceId::try_from_str(name)?,
+            Some(&selected),
+        ))?)
+    };
+    let origin = target(ORIGIN)?;
+    let record = origin.record();
+    origin.apply_fixture_grant(expiry, &[Discover, ReadConversation, SendMessage])?;
+    if observer == [1] {
+        target(OTHER_DEVICE)?.apply_fixture_grant(expiry, &[Discover, ObserveActivity])?;
+    }
+
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace)?;
+    fs::write(workspace.join("README.md"), README)?;
+    harw_home::trust::trust_project(home, &workspace)?;
+    let source = write_completed_turn(&state, record, instance(record, epoch), origin.member())?;
+    let document = root.join("source.json");
+    let spec = root.join("cycle.json");
+    fs::write(&document, source.encode_document()?)?;
+    fs::write(
+        &spec,
+        serde_json::to_vec(&cycle_spec(&workspace, now, expiry)?)?,
+    )?;
+    let document = document.to_str().ok_or("source")?;
+    let spec = spec.to_str().ok_or("spec")?;
+    let preview = invoke_without_launch(home, &["submit", "--source", document, "--spec", spec])?;
+    let jobs = JobStore::new(&profile);
+    let (schedule, occurrence, job) =
+        commit_outbox_before_job(home, &origin, &jobs, &source, preview["review"].clone())?;
+    let _claim = if boundary == Boundary::JobWrite {
+        let claim = TriggerAdmissionStore::new(&state)
+            .claim(&schedule, &occurrence)?
+            .ok_or("missing claim")?;
+        jobs.admit(&job)?;
+        Some(claim)
+    } else {
+        None
+    };
+    // EOF on the write half delimits the evidence. Keep the read half open
+    // so a lost parent also releases this child, without polling or sleeps.
+    barrier.write_all(&serde_json::to_vec(&(preview, schedule, occurrence, job))?)?;
+    barrier.shutdown(std::net::Shutdown::Write)?;
+    barrier.read_exact(&mut observer)?;
+    Err("the admission child must be terminated at the barrier".into())
+}
+
+fn kill_at_boundary(
+    root: &Path,
+    state: &Path,
+    selected: &str,
+    boundary: Boundary,
+    publish: bool,
+) -> TestResult<Handoff> {
+    let (_, module) = module_path!()
+        .split_once("::")
+        .ok_or("missing test module")?;
+    let case = match boundary {
+        Boundary::Handoff => {
+            "restarted_gateway_reports_only_the_pending_personal_cycle_after_handoff"
+        }
+        Boundary::JobWrite => {
+            "restarted_gateway_finds_the_original_personal_cycle_before_acknowledgment"
+        }
+    };
+    let (mut barrier, child_end) = UnixStream::pair()?;
+    barrier.set_read_timeout(Some(PROCESS_TIMEOUT))?;
+    barrier.write_all(&[u8::from(publish)])?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--exact", &format!("{module}::{case}"), "--nocapture"])
+        .env_clear()
+        .current_dir(root)
+        .env("HOME", root)
+        .env(CHILD_ROOT, root)
+        .env(CHILD_INSTANCE, selected)
+        .stdin(Stdio::from(OwnedFd::from(child_end)))
+        .stdout(Stdio::null())
+        .spawn()?;
+
+    // Reap the child even on timeout, malformed evidence or a failed lock check.
+    let observed = (|| -> TestResult<Handoff> {
+        let evidence: Handoff = serde_json::from_reader(io::BufReader::new(&barrier))?;
+        let (_, schedule, occurrence, _) = &evidence;
+        if boundary == Boundary::JobWrite
+            && !matches!(
+                TriggerAdmissionStore::new(state).claim(schedule, occurrence),
+                Err(TriggerStoreError::Storage(
+                    harw_job_store::StoreError::Contended { .. }
+                ))
+            )
+        {
+            return Err("the first gateway lost its admission lock before termination".into());
+        }
+        Ok(evidence)
+    })();
+    let killed = child.kill();
+    let status = child.wait()?;
+    let evidence = observed.map_err(|error| format!("gateway child exited {status} ({error})"))?;
+    killed?;
+    assert_eq!(
+        status.signal(),
+        Some(rustix::process::Signal::KILL.as_raw())
+    );
+    Ok(evidence)
+}
+
 fn interrupt(boundary: Boundary, publish: bool) -> TestResult {
-    let root = tempfile::tempdir()?;
-    let mut fixture = owner_fixture(root.path())?;
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        return first_gateway(Path::new(&root), boundary);
+    }
+    let temp = tempfile::Builder::new().prefix(PREFIX).tempdir()?;
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
+    let root = temp.path().canonicalize()?;
+    let mut fixture = owner_fixture(&root)?;
     let home = &fixture.home;
     let profile = &fixture.profile;
     let remote = &fixture.remote;
@@ -47,67 +219,21 @@ fn interrupt(boundary: Boundary, publish: bool) -> TestResult {
     let record = &mut fixture.record;
     let profile_name = harw_home::active_profile_name(home);
     install_definition(home, profile, &profile_name, &state, record)?;
-    let open = || runtime.block_on(FixtureHost::open(home, profile, remote, None));
-    let first = open()?;
-    assert!(first.ingress.host.persistent_uia_job_status_available());
-    let epoch = HostRecords::new(&remote.join("host")).durable_epoch()?;
-    let now = Timestamp::now();
-    let expiry = now.checked_add(SignedDuration::from_secs(3600))?;
-    let target = |name: &str| -> TestResult<Target> {
-        Ok(runtime.block_on(Target::open(
-            home,
-            &DeviceId::try_from_str(name)?,
-            Some(record.instance.instance_id.as_str()),
-        ))?)
-    };
-    let origin = target(ORIGIN)?;
-    origin.apply_fixture_grant(expiry, &[Discover, ReadConversation, SendMessage])?;
-    if publish {
-        target(OTHER_DEVICE)?.apply_fixture_grant(expiry, &[Discover, ObserveActivity])?;
-    }
-
-    let workspace = root.path().join("workspace");
-    fs::create_dir(&workspace)?;
-    fs::write(workspace.join("README.md"), README)?;
-    harw_home::trust::trust_project(home, &workspace)?;
-    let source = write_completed_turn(&state, record, instance(record, epoch), origin.member())?;
-    let document = root.path().join("source.json");
-    let spec = root.path().join("cycle.json");
-    fs::write(&document, source.encode_document()?)?;
-    fs::write(
-        &spec,
-        serde_json::to_vec(&cycle_spec(&workspace, now, expiry)?)?,
+    let (preview, schedule, occurrence, job) = kill_at_boundary(
+        &root,
+        &state,
+        record.instance.instance_id.as_str(),
+        boundary,
+        publish,
     )?;
+    let epoch = HostRecords::new(&remote.join("host")).durable_epoch()?;
+    assert_eq!(epoch.get(), schedule.fence.owner_epoch);
+    let document = root.join("source.json");
+    let spec = root.join("cycle.json");
     let document = document.to_str().ok_or("source")?;
     let spec = spec.to_str().ok_or("spec")?;
-    let cli = |args: &[&str]| {
-        let launched = Cell::new(false);
-        let response = invoke(home, args, |_, _, _, _, _, _| {
-            launched.set(true);
-            Ok(LaunchOutcome::NotRequested)
-        });
-        assert!(!launched.get());
-        response
-    };
+    let cli = |args: &[&str]| invoke_without_launch(home, args);
     let submit = ["submit", "--source", document, "--spec", spec];
-    let preview = cli(&submit)?;
-    let (schedule, occurrence, job) = {
-        let jobs = JobStore::new(profile);
-        let (schedule, occurrence, job) =
-            commit_outbox_before_job(home, &origin, &jobs, &source, preview["review"].clone())?;
-        if boundary == Boundary::JobWrite {
-            let triggers = TriggerAdmissionStore::new(&state);
-            let claim = triggers
-                .claim(&schedule, &occurrence)?
-                .ok_or("missing claim")?;
-            jobs.admit(&job)?;
-            // Lose the claimant before writing the acknowledgment.
-            drop(claim);
-        }
-        (schedule, occurrence, job)
-    };
-    drop(origin);
-    runtime.block_on(first.ingress.shutdown());
 
     let work = occurrence.work_id();
     assert!(!occurrence.admitted());
@@ -221,12 +347,12 @@ fn interrupt(boundary: Boundary, publish: bool) -> TestResult {
         Ok(())
     };
     if publish {
-        let second = runtime.block_on(LiveHost::start(root.path(), home, profile, remote))?;
+        let second = runtime.block_on(LiveHost::start(&root, home, profile, remote))?;
         let result = verify(Some(&second));
         runtime.block_on(second.shutdown());
         result
     } else {
-        let second = open()?;
+        let second = runtime.block_on(FixtureHost::open(home, profile, remote, None))?;
         assert!(second.ingress.host.persistent_uia_job_status_available());
         let result = verify(None);
         runtime.block_on(second.ingress.shutdown());
