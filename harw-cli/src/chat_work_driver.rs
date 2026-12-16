@@ -4,18 +4,21 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harw_core::ModelProvider;
 use harw_job_runtime::detached::spawn_local_work_driver;
 use harw_job_runtime::{JobState, StoredJob};
 use harw_job_store::{RecordLock, RecordStore, StoreError};
-use harw_ops::work_driver::admitted_launch_matches;
+use harw_ops::work_driver::{
+    DEFAULT_WORK_DRIVER_WALL, WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverState,
+    admitted_launch_matches, read_state_sidecar,
+};
 use harw_runtime::EntryKind;
 use harw_session_store::job_store::{
     WORK_DRIVER_LAUNCHES as LAUNCHES, WORK_DRIVER_PERSONAL_ROUTES as PERSONAL_ROUTES,
 };
-use harw_session_store::{JobStore, SessionStoreError};
+use harw_session_store::{JobApproval, JobStore, SessionStoreError};
 use harw_tui::WorkDriverLaunchPhase;
 use harw_types::{ApprovalActor, ContentDigest, IngressSurface, WorkId};
 
@@ -195,6 +198,7 @@ fn recover_ready_matching(
         if let Ok(route) = require_launch_binding(&metadata, cwd, id)
             && check_local_record(&record, cwd, route.as_deref()).is_ok()
             && eligible(id, route.as_deref())
+            && (route.is_none() || personal_ready(jobs, &record))
             && let Err(error) = start(id)
         {
             tracing::warn!(%id, %error, "could not recover a local WorkDriver launch");
@@ -255,7 +259,7 @@ fn launch(
     }
     let record = jobs.get(work_id).map_err(|error| error.to_string())?;
     check_local_record(&record, cwd, route.as_deref())?;
-    if record.job.state != JobState::Ready {
+    if record.job.state != JobState::Ready || (personal && !personal_ready(jobs, &record)) {
         return Ok(());
     }
     // The child acquires the same lock for its lifetime. Skip an existing
@@ -316,25 +320,111 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
         Err(error) => return Err(error.to_string()),
     };
     let personal_route = require_launch_binding(&metadata, &cwd, &work_id)?;
-    let launch = DetachedLaunch::capture(&work_id, &cwd, personal_route.as_deref());
-    let (record, profile_owner) = loop {
-        let record = jobs.get(&work_id).map_err(|error| error.to_string())?;
-        check_local_record(&record, &cwd, personal_route.as_deref())?;
+    drive_detached(
+        &jobs,
+        &cwd,
+        &work_id,
+        personal_route.as_deref(),
+        |record, owner, launch| {
+            run_detached_claim(
+                home.clone(),
+                cwd.clone(),
+                Arc::clone(&jobs),
+                record,
+                owner,
+                launch,
+                personal_route.as_deref(),
+            )
+        },
+        std::thread::sleep,
+    )
+}
+
+fn remaining_wall(record: &StoredJob) -> Duration {
+    let wall = record.job.budget.max_wall.unwrap_or(DEFAULT_WORK_DRIVER_WALL);
+    let elapsed = jiff::Timestamp::now().duration_since(record.submitted_at);
+    Duration::try_from(wall.saturating_sub(elapsed.max(record.job.usage.wall))).unwrap_or_default()
+}
+
+/// The private child keeps only its per-job launch lock while paused. The
+/// profile permit, provider, runtime and worker resources all belong to one
+/// invocation of `run`. A separate gateway can release the same durable row.
+fn drive_detached(
+    jobs: &JobStore,
+    cwd: &Path,
+    work_id: &WorkId,
+    route: Option<&[u8]>,
+    mut run: impl FnMut(StoredJob, RecordLock, DetachedLaunch) -> Result<(), String>,
+    mut wait: impl FnMut(Duration),
+) -> Result<(), String> {
+    let mut parked = None;
+    let mut deadline = None;
+    loop {
+        let record = jobs.get(work_id).map_err(|error| error.to_string())?;
+        let mut delay = OWNER_CHECK;
+        if route.is_some() {
+            // Limit both elapsed and wall time, including clock changes and
+            // every continuation, by the original admission's wall budget.
+            let now = Instant::now();
+            let wall = remaining_wall(&record);
+            let until = deadline.get_or_insert_with(|| now.checked_add(wall).unwrap_or(now));
+            let left = until.saturating_duration_since(now).min(wall);
+            if left.is_zero() {
+                return Ok(());
+            }
+            delay = delay.min(left);
+            if let Some(fence) = parked {
+                if record.lease_epoch != fence || record.job.attempts != 0 {
+                    return Ok(());
+                }
+                // unblock publishes Ready before the approval sidecar. An
+                // older approval cannot release this wait or a later pause.
+                let publishing = record.job.state == JobState::Ready
+                    && jobs
+                        .get_approval(work_id)
+                        .map_err(|error| error.to_string())?
+                        .is_none_or(|approval| approval.revision < record.revision);
+                if record.job.state == JobState::Blocked || publishing {
+                    wait(left.min(Duration::from_secs(1)));
+                    continue;
+                }
+            }
+        }
         if record.job.state != JobState::Ready {
             return Ok(());
         }
+        check_local_record(&record, cwd, route)?;
         if record.not_before <= jiff::Timestamp::now()
-            && let Some(owner) = try_worker_owner(&jobs)?
+            && let Some(owner) = try_worker_owner(jobs)?
         {
-            // The profile can be occupied for much longer than a local
-            // configuration change. Do not mount a provider from a stale route.
-            launch.check(&jobs, &cwd, &record)?;
-            break (record, owner);
+            let launch = DetachedLaunch::capture(work_id, cwd, route);
+            launch.check(jobs, cwd, &record)?;
+            parked = record.lease_epoch.checked_add(1);
+            run(record, owner, launch)?;
+            if route.is_none() || parked.is_none() {
+                return Ok(());
+            }
+            // Only a durably parked round can wait. A setup failure before
+            // the first round has no continuation to release.
+            let state = read_state_sidecar(jobs, work_id).map_err(|error| error.to_string())?;
+            if !state.is_some_and(|s| s.work_id == *work_id && s.paused_lease_epoch == parked) {
+                return Ok(());
+            }
+        } else {
+            wait(delay);
         }
-        // Wait for this exact job without reserving or claiming anything else.
-        std::thread::sleep(OWNER_CHECK);
-    };
+    }
+}
 
+fn run_detached_claim(
+    home: PathBuf,
+    cwd: PathBuf,
+    jobs: Arc<JobStore>,
+    record: StoredJob,
+    profile_owner: RecordLock,
+    launch: DetachedLaunch,
+    personal_route: Option<&[u8]>,
+) -> Result<(), String> {
     let spec = crate::runtime_entry::runtime_spec(
         EntryKind::Tui,
         &home,
@@ -376,7 +466,7 @@ pub(crate) fn run_detached(home: Option<PathBuf>, raw_work_id: &str) -> Result<(
             &cwd,
             &record.job.id,
             &config,
-            &bytes,
+            bytes,
         )?,
         #[cfg(not(all(target_os = "linux", feature = "onion")))]
         Some(_) => return Err("This build cannot verify the WorkDriver personal origin.".into()),
@@ -576,7 +666,70 @@ impl DetachedLaunch {
         {
             return Err("WorkDriver launch changed while waiting".into());
         }
-        check_local_record(expected, cwd, route.as_deref())
+        check_local_record(expected, cwd, route.as_deref())?;
+        if route.is_some() && !personal_ready(jobs, expected) {
+            return Err("Personal WorkDriver launch is no longer ready.".into());
+        }
+        Ok(())
+    }
+}
+
+fn personal_ready(jobs: &JobStore, row: &StoredJob) -> bool {
+    if row.job.state != JobState::Ready
+        || row.lease.is_some()
+        || row.job.attempts != 0
+        || row.job.retry.max_attempts != 1
+        || row.completion.is_some()
+        || row.cancellation.is_some()
+        || remaining_wall(row).is_zero()
+    {
+        return false;
+    }
+    match read_state_sidecar(jobs, &row.job.id) {
+        Ok(None) => row.lease_epoch == 0,
+        Ok(Some(state)) => released_pause(jobs, row, &state).is_some(),
+        Err(_) => false,
+    }
+}
+
+/// Check the same release before mounting a provider and under the new
+/// live claim. Heartbeats may have advanced the revision after that claim.
+pub(crate) fn released_pause(
+    jobs: &JobStore,
+    row: &StoredJob,
+    state: &WorkDriverState,
+) -> Option<JobApproval> {
+    let fence = state.paused_lease_epoch?;
+    if fence == 0
+        || row.job.attempts != 0
+        || row.cancellation.is_some()
+        || row.completion.is_some()
+        || remaining_wall(row).is_zero()
+        || state.schema_version != WORK_DRIVER_STATE_SCHEMA_VERSION
+        || state.work_id != row.job.id
+        || state.updated_at < row.submitted_at
+    {
+        return None;
+    }
+    let release = jobs.get_approval(&row.job.id).ok()??;
+    if release.work_id != row.job.id
+        || release.unblocked_lease_epoch != Some(fence)
+        || !matches!(&release.approved_by, ApprovalActor::Operator { .. })
+        || release.approved_at < state.updated_at
+        || release.revision < fence.checked_mul(3)?
+    {
+        return None;
+    }
+    match row.job.state {
+        JobState::Ready
+            if row.lease_epoch == fence
+                && row.revision == release.revision
+                && row.job.updated_at == release.approved_at => Some(release),
+        JobState::Running
+            if row.lease_epoch == fence.checked_add(1)?
+                && row.revision > release.revision
+                && row.lease.as_ref()?.acquired_at >= release.approved_at => Some(release),
+        _ => None,
     }
 }
 
@@ -1276,18 +1429,32 @@ mod tests {
             lease_ttl: SignedDuration::from_secs(60),
             now: Timestamp::now(),
         };
-        let claim = jobs.claim(id, &request()).map_err(ctx("initial claim"))?;
-        jobs.complete(
-            id,
-            &CompleteRequest {
-                token: claim.token,
-                completed_at: Timestamp::now(),
-                outcome: JobOutcome::Blocked {
-                    reason: "awaiting approval".into(),
+        let pause = |claim: &harw_job_runtime::JobClaim| -> TestResult {
+            let state = serde_json::from_value(serde_json::json!({
+                "schema_version": super::WORK_DRIVER_STATE_SCHEMA_VERSION,
+                "work_id": id,
+                "iteration": 3,
+                "updated_at": Timestamp::now(),
+                "paused_lease_epoch": claim.lease.epoch,
+            }))
+            .map_err(ctx("checkpoint"))?;
+            harw_ops::work_driver::write_state_sidecar(&jobs, &claim.token, &state)
+                .map_err(ctx("park checkpoint"))?;
+            jobs.complete(
+                id,
+                &CompleteRequest {
+                    token: claim.token.clone(),
+                    completed_at: Timestamp::now(),
+                    outcome: JobOutcome::Blocked {
+                        reason: "awaiting approval".into(),
+                    },
                 },
-            },
-        )
-        .map_err(ctx("pause"))?;
+            )
+            .map_err(ctx("pause"))?;
+            Ok(())
+        };
+        let claim = jobs.claim(id, &request()).map_err(ctx("initial claim"))?;
+        pause(&claim)?;
         ApproveOperation
             .run(&owner, command("/approve"))
             .await
@@ -1319,12 +1486,71 @@ mod tests {
         let released = reopen(true)?;
         assert_eq!(released.job.attempts, 0);
         assert_eq!(released.lease_epoch, claim.lease.epoch);
-        jobs.claim_exact(&released, &request())
-            .map_err(ctx("claim approved continuation"))?;
+        let approval = some_or(jobs.get_approval(id).map_err(ctx("approval"))?, "approval")?;
+        let metadata = super::launch_store(&jobs).map_err(TestError::Unexpected)?;
+        let replace = |release: &super::JobApproval| -> TestResult {
+            let bytes = serde_json::to_vec(release).map_err(ctx("encode approval"))?;
+            metadata
+                .write_sidecar("approvals", id.as_str(), &bytes)
+                .map_err(ctx("replace approval"))
+        };
+        let mut stale = approval.clone();
+        stale.unblocked_lease_epoch = Some(released.lease_epoch + 1);
+        replace(&stale)?;
+        reopen(false)?;
+        replace(&approval)?;
+        let mut expired = released.clone();
+        expired.job.budget.max_wall = Some(SignedDuration::ZERO);
+        assert!(waiting.check(&jobs, cwd, &expired).is_err());
+
+        // The same detached child can receive a second approval from
+        // another gateway without a TUI reopen or a profile-wide lock.
+        let gateway = JobStore::new(profile);
+        let mut launches = 0;
+        let mut waits = 0;
+        let mut publishing = None;
+        super::drive_detached(
+            &jobs,
+            cwd,
+            id,
+            Some(route),
+            |row, _owner, launch| {
+                launches += 1;
+                assert!(launches <= 2);
+                launch.check(&jobs, cwd, &row)?;
+                let claim = jobs.claim_exact(&row, &request()).map_err(|e| e.to_string())?;
+                assert_eq!(claim.lease.epoch, row.lease_epoch + 1);
+                if launches == 1 {
+                    pause(&claim).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            },
+            |delay| {
+                waits += 1;
+                assert!(waits <= 2);
+                assert!(delay <= std::time::Duration::from_secs(1));
+                assert!(matches!(try_worker_owner(&gateway), Ok(Some(_))));
+                if let Some(release) = publishing.take() {
+                    assert!(replace(&release).is_ok());
+                } else {
+                    let actor = ApprovalActor::Operator { id: "gateway".into() };
+                    assert!(gateway.unblock(id, Timestamp::now(), actor, None).is_ok());
+                    // Expose the Ready row before publishing its new sidecar.
+                    publishing = gateway.get_approval(id).ok().flatten();
+                    assert!(publishing.is_some());
+                    assert!(replace(&approval).is_ok());
+                }
+            },
+        )
+        .map_err(TestError::Unexpected)?;
+        assert_eq!((launches, waits), (2, 2));
         CancelOperation
             .run(&owner, command("/cancel"))
             .await
             .map_err(ctx("cancel resumed work"))?;
+        let cancelled = gateway.get(id).map_err(ctx("observe cancellation"))?;
+        assert_eq!(cancelled.job.state, super::JobState::Cancelled);
+        assert!(waiting.check(&jobs, cwd, &cancelled).is_err());
         RetryOperation
             .run(&owner, command("/retry"))
             .await

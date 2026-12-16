@@ -120,6 +120,9 @@ pub const WORK_DRIVER_INPUT_SCHEMA_VERSION: u32 = 1;
 /// Schema version of [`WorkDriverState`].
 pub const WORK_DRIVER_STATE_SCHEMA_VERSION: u32 = 1;
 
+/// Wall time for a run with no explicit budget, including any approval wait.
+pub const DEFAULT_WORK_DRIVER_WALL: SignedDuration = SignedDuration::from_hours(4);
+
 /// Sidecar directory below the job root (`<job-root>/work_driver/`).
 pub const WORK_DRIVER_STATE_DIR: &str = "work_driver";
 
@@ -996,6 +999,10 @@ pub struct WorkDriverState {
     /// Verification of independent plan work. Goal runs and old sidecars omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_progress: Option<WorkDriverPlanProgress>,
+    /// Lease that parked this checkpoint for an operator decision. A round
+    /// snapshot alone cannot authorize continuation of a personal launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_lease_epoch: Option<u64>,
     /// When the worker last wrote this state.
     pub updated_at: Timestamp,
 }
@@ -1079,10 +1086,14 @@ pub fn write_state_sidecar(
     state: &WorkDriverState,
 ) -> io::Result<()> {
     state_sidecar_path(store, &state.work_id)?;
-    if state.work_id != token.work_id {
+    if state.work_id != token.work_id
+        || state
+            .paused_lease_epoch
+            .is_some_and(|epoch| epoch != token.epoch)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "state and claim belong to different jobs",
+            "state does not belong to this claim",
         ));
     }
     let bytes = serde_json::to_vec(state).map_err(io::Error::other)?;
@@ -4447,6 +4458,7 @@ judge_role = "critic"
             }),
             last_rationale: Vec::new(),
             plan_progress: None,
+            paused_lease_epoch: None,
             updated_at: Timestamp::now(),
         };
         write_state_sidecar(&fx.jobs, &claim.token, &state).map_err(ctx("write sidecar"))?;
@@ -4717,6 +4729,7 @@ judge_role = "critic"
             last_judge: None,
             last_rationale: Vec::new(),
             plan_progress: None,
+            paused_lease_epoch: None,
             updated_at: Timestamp::now(),
         };
         let mut value = serde_json::to_value(&full).map_err(ctx("serialize"))?;
@@ -4730,6 +4743,7 @@ judge_role = "critic"
             serde_json::from_value(value).map_err(ctx("decode old-shaped sidecar JSON"))?;
         assert_eq!(decoded.work_id, full.work_id);
         assert_eq!(decoded.iteration, 1);
+        assert_eq!(decoded.paused_lease_epoch, None);
         assert_eq!(
             decoded.effective_parallel, None,
             "old sidecars have no cap on record"

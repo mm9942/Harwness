@@ -132,6 +132,7 @@ use harw_core::{ModelProvider, StateStore, TurnInput, TurnOutcome, run_turn};
 use harw_job_runtime::{JobClaim, JobKind, JobOutcome, LeaseToken, WorkId};
 use harw_ops::kanban::{RoleAccess, role_access};
 use harw_ops::work_driver::{
+    DEFAULT_WORK_DRIVER_WALL as DEFAULT_RUN_WALL,
     WORK_DRIVER_INPUT_SCHEMA_VERSION, WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverJobInput,
     WorkDriverPlanJobInput, WorkDriverRunInput, WorkDriverState, WorkDriverUsage, WorkerReportSlot,
     WorkerReportToolProvider,
@@ -217,9 +218,6 @@ const RATE_LIMIT_BASE_BACKOFF_SECS: u64 = 5;
 /// Gilt **nicht** für die proaktive Provider-Taktung ([`ProviderPacing`]):
 /// deren gemeldete Wartezeit wird in `execute_wave` ungekappt abgewartet.
 const RATE_LIMIT_MAX_BACKOFF_SECS: u64 = 300;
-
-/// Wandzeit eines Laufs ohne eigenes Budget (wie `WorkDriveLimits::default`).
-const DEFAULT_RUN_WALL: SignedDuration = SignedDuration::from_hours(4);
 
 /// Grund, mit dem der Verifier ohne Sandbox-Backend jeden Befehl ablehnt.
 const NO_VERIFY_SANDBOX: &str = "the job worker has no sandbox backend for verification commands \
@@ -492,6 +490,8 @@ fn spec_parallel(spec: &WorkDriverSpec) -> usize {
 /// zählt nicht als Runde ohne Fortschritt).
 #[derive(Debug, Clone)]
 pub(super) struct RunMemory {
+    /// The detached personal route requires evidence of the exact parked claim.
+    personal: bool,
     /// Start des Laufs (Einreichung des Jobs; Bezug des Wandzeit-Budgets).
     started_at: Timestamp,
     /// Obergrenze der Wellenbreite: `min(spec, Provider − Reserve)`.
@@ -535,6 +535,7 @@ impl RunMemory {
     ) -> Self {
         let ceiling = parallel_ceiling(spec_parallel(spec), provider_cap);
         Self {
+            personal: false,
             started_at,
             ceiling,
             current: ceiling,
@@ -960,6 +961,7 @@ fn new_state(work_id: &WorkId, now: Timestamp) -> WorkDriverState {
         iteration: 0,
         workers: Vec::new(),
         plan_progress: None,
+        paused_lease_epoch: None,
         verification: VerificationState::NotRun,
         usage: WorkDriverUsage::default(),
         last_judge: None,
@@ -1034,6 +1036,30 @@ async fn run_target_rounds(
         }
     };
     let resumed = loaded.is_some();
+    // Recheck the checkpoint under the live claim. A lost or replaced
+    // sidecar after launch must never turn a continuation into round zero.
+    let personal_release = if memory.personal && (resumed || token.epoch > 1) {
+        let release = loaded.as_ref().and_then(|state| {
+            let row = job_store.get(work_id).ok()?;
+            let lease = row.lease.as_ref()?;
+            if row.job.state != harw_job_runtime::JobState::Running
+                || row.lease_epoch != token.epoch
+                || !lease.matches_token(token)
+                || lease.is_expired(Timestamp::now())
+            {
+                return None;
+            }
+            crate::chat_work_driver::released_pause(job_store, &row, state)
+        });
+        let Some(release) = release else {
+            return RoundsEnd::Finished(JobOutcome::Failed {
+                reason: "Personal WorkDriver approval or checkpoint changed.".into(),
+            });
+        };
+        Some(release)
+    } else {
+        None
+    };
     let mut state = loaded.unwrap_or_else(|| new_state(work_id, Timestamp::now()));
     if state.schema_version != WORK_DRIVER_STATE_SCHEMA_VERSION || state.work_id != *work_id {
         return RoundsEnd::Finished(JobOutcome::Failed {
@@ -1049,7 +1075,11 @@ async fn run_target_rounds(
     if plan_only {
         state.plan_progress.get_or_insert_with(Default::default);
     }
-    if resumed && !plan_only {
+    if let Some(release) = personal_release {
+        if !plan_only {
+            apply_operator_answer(&mut state, memory, release.note);
+        }
+    } else if resumed && !plan_only {
         match job_store.get_approval(work_id) {
             Ok(Some(approval)) if approval.approved_at > state.updated_at => {
                 apply_operator_answer(&mut state, memory, approval.note);
@@ -1078,6 +1108,9 @@ async fn run_target_rounds(
             }
         };
         state.updated_at = Timestamp::now();
+        state.paused_lease_epoch = (memory.personal
+            && matches!(&end, RoundEnd::Finish(JobOutcome::Blocked { .. })))
+        .then_some(token.epoch);
         let store = Arc::clone(job_store);
         let write_token = token.clone();
         let checkpoint = state.clone();
@@ -2600,6 +2633,7 @@ pub(super) async fn execute_work_driver_claim(
         Err(reason) => return needs_input(reason),
     };
     let mut memory = RunMemory::new(target.spec(), config.provider_cap, record.submitted_at);
+    memory.personal = driver_model_route == WorkDriverModelRoute::PersonalCatalog;
     let guard = match WorkspaceScopeGuard::new(runtime_root, context, &job_store) {
         Ok(guard) => guard,
         Err(reason) => {
@@ -6309,6 +6343,69 @@ mod tests {
         assert!(calls[1].continuation);
         assert_eq!(calls[0].worker_id, calls[1].worker_id);
         assert!(calls[1].text.contains("## Operator answer\nUnicode 15"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_resume_requires_the_released_checkpoint_after_claim() -> TestResult {
+        for lost in [false, true] {
+            let harness = harness()?;
+            let mut fakes = Fakes::new(goal(vec![command_criterion("fixture", "verify")]));
+            fakes.spawner = FakeSpawner::with_replies(vec![blocked_reply("Which version?")]);
+            let input = input(10);
+            let mut initial = memory_for(&input, None);
+            initial.personal = true;
+            let outcome = outcome_of(
+                run_rounds(
+                    &harness.store,
+                    &work_id(),
+                    &input,
+                    &fakes.ports(),
+                    &mut initial,
+                    None,
+                    &not_cancelled,
+                )
+                .await,
+            )?;
+            assert!(matches!(outcome, JobOutcome::Blocked { .. }));
+            assert_eq!(state_of(&harness)?.paused_lease_epoch, Some(1));
+            park_job(&harness, outcome)?;
+            let gateway = JobStore::new(harness._dir.path());
+            gateway
+                .unblock(
+                    &work_id(),
+                    Timestamp::now(),
+                    ApprovalActor::Operator {
+                        id: "gateway".into(),
+                    },
+                    Some("Version 15".into()),
+                )
+                .map_err(ctx("approve parked claim"))?;
+            let token = test_claim(&harness.store)?;
+            assert_eq!(token.epoch, 2);
+            if lost {
+                let path = harw_ops::work_driver::state_sidecar_path(&gateway, &work_id())
+                    .map_err(ctx("checkpoint path"))?;
+                std::fs::remove_file(path).map_err(ctx("lose checkpoint after claim"))?;
+            }
+            let mut resumed = memory_for(&input, None);
+            resumed.personal = true;
+            let end = step(&harness, &input, &fakes.ports(), &mut resumed, 1).await;
+            let calls = fakes.spawner.calls()?;
+            if lost {
+                assert!(matches!(
+                    end,
+                    RoundsEnd::Finished(JobOutcome::Failed { .. })
+                ));
+                assert_eq!(calls.len(), 1);
+            } else {
+                assert_eq!(end, RoundsEnd::Yielded);
+                assert_eq!(calls.len(), 2);
+                assert!(calls[1].continuation);
+                assert_eq!(calls[0].worker_id, calls[1].worker_id);
+                assert!(calls[1].text.contains("## Operator answer\nVersion 15"));
+            }
+        }
         Ok(())
     }
 
