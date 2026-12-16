@@ -697,6 +697,16 @@ async fn exercise_ingress(
             cancel: &cancel,
         }))
         .await?;
+        phase = "peer write before grant replacement";
+        let peer_write = Box::pin(stale_coordinator::prepare_peer(
+            &mut different_device,
+            instance,
+            revision,
+            &owner_home,
+            &second_phone.id,
+            &cancel,
+        ))
+        .await?;
         drop(different_device);
 
         phase = "authorized correction";
@@ -962,7 +972,17 @@ async fn exercise_ingress(
             .await?;
         assert!(!b_page.can_submit);
         assert!(b_page.history.messages == peer_page.messages);
+        phase = "peer write after reselection";
+        Box::pin(pending.check_peer(
+            peer_write,
+            &mut b_conversation,
+            &b_selected.instance,
+            &mut requests,
+            &cancel,
+        ))
+        .await?;
 
+        phase = "historical receipt";
         assert!(a_scope.restore(&current, revision, &checkpoint).is_err());
         assert!(
             b_scope
