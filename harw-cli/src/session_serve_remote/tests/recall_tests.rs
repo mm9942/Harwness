@@ -480,7 +480,10 @@ async fn exercise_ingress(
         },
     )
     .await?;
-    let result = async {
+    // Keep diagnostics to fixture phases. A dropped Tor stream should
+    // identify which assertion was still outstanding, without retrying a turn.
+    let mut phase = "publication";
+    let result: TestResult = async {
         if !onion.wait_reachable(TOR_BOOTSTRAP).await {
             return Err("fixture Client Onion never became reachable".into());
         }
@@ -519,6 +522,7 @@ async fn exercise_ingress(
         let cancel = ConnectCancellation::new();
         // Keep the original Android selection and its receipt binding from
         // the same visit. Release the presentation slot before opening Chat.
+        phase = "first presentation";
         let original_presentation = connector(phone)?
             .connect_assistant_presentation(&profile, &cancel)
             .await?;
@@ -537,6 +541,7 @@ async fn exercise_ingress(
 
         // A registered member of this tenant without a Discover grant sees
         // no row or continuation, even when given the other owner's exact ID.
+        phase = "ungranted selection";
         let ungranted = connector(other_owner)?
             .connect_assistant_presentation(&profile, &cancel)
             .await?;
@@ -550,6 +555,7 @@ async fn exercise_ingress(
         ));
         drop(ungranted);
 
+        phase = "ordinary turn";
         let mut authorized = connector(phone)?
             .connect_assistant_conversation(&profile, &cancel)
             .await?;
@@ -583,6 +589,7 @@ async fn exercise_ingress(
 
         // This device has an independent, live send grant for the same owner.
         // It has no grant to disclose the other device's selected fact.
+        phase = "other device";
         let mut different_device = connector(second_phone)?
             .connect_assistant_conversation(&profile, &cancel)
             .await?;
@@ -595,6 +602,7 @@ async fn exercise_ingress(
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
+        phase = "foreign UIA";
         let mut different_owner = connector(other_owner)?
             .connect_assistant_conversation(&profile, &cancel)
             .await?;
@@ -621,6 +629,7 @@ async fn exercise_ingress(
             &cancel,
         ))
         .await?;
+        phase = "persona admission";
         Box::pin(persona::exercise_admission(persona::AdmissionFixture {
             root,
             owner_device: &phone.id,
@@ -634,6 +643,7 @@ async fn exercise_ingress(
         .await?;
         drop(different_device);
 
+        phase = "authorized correction";
         let replay_correction = correction::commit(
             root,
             &owner_home,
@@ -646,6 +656,7 @@ async fn exercise_ingress(
         )
         .await?;
 
+        phase = "second selection";
         let second_presentation = connector(second_phone)?
             .connect_assistant_presentation(&profile, &cancel)
             .await?;
@@ -682,6 +693,7 @@ async fn exercise_ingress(
             .history(instance, revision, None, NonZeroU16::MIN, &cancel)
             .await?;
         assert!(page.can_submit);
+        phase = "authorized recall";
         let intent = authorized.prepare_submit(instance, revision, RECALL)?;
         let receipt = intent.receipt_handle();
         // Keep only what Android seals before dispatch. The fixture observes
@@ -712,6 +724,7 @@ async fn exercise_ingress(
         // A keeps the foreground conversation for the processor-change
         // checks below. Its second slot is shared sequentially by the
         // receipt lookup and read-only history, just as on a handset.
+        phase = "origin receipt";
         let receipt_reader = origin
             .connect_assistant_submit_status(&profile, &cancel)
             .await?;
@@ -725,6 +738,7 @@ async fn exercise_ingress(
         ));
 
         drop(receipt_reader);
+        phase = "parallel history";
         let (peer_history, outsider_history) = tokio::try_join!(
             peer.connect_assistant_history(&profile, &cancel),
             outsider.connect_assistant_history(&profile, &cancel),
@@ -748,6 +762,7 @@ async fn exercise_ingress(
         assert!(!user.truncated);
         assert_eq!(assistant.id, assistant_message);
         assert_eq!(assistant.role, AssistantHistoryRole::Assistant);
+        phase = "message continuation";
         Box::pin(history_parts::read_reply(
             &origin_history,
             &origin_page,
@@ -768,6 +783,7 @@ async fn exercise_ingress(
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
+        phase = "processor retirement";
         assert_stale_processor_declines(
             &root.join("home"),
             &mut authorized,
@@ -779,6 +795,7 @@ async fn exercise_ingress(
         )
         .await?;
 
+        phase = "grant replacement";
         Box::pin(history_parts::replace_grant(
             &peer_history,
             &peer_page,
@@ -797,6 +814,7 @@ async fn exercise_ingress(
             Err(mpsc::error::TryRecvError::Empty)
         ));
         let head = harw_session_store::head(transcripts, &record.canonical_session)?;
+        phase = "pending receipt";
         let pending = Box::pin(stale_coordinator::prepare(
             &mut authorized,
             instance,
@@ -814,6 +832,7 @@ async fn exercise_ingress(
             .ok_or("initial gateway missing")?
             .shutdown()
             .await;
+        phase = "Owner restart";
         *ingress = Some(Box::pin(restart()).await?);
         let restarted = ingress.as_ref().ok_or("restarted gateway missing")?;
         let epoch = NonZeroU64::new(restarted.host.epoch()).ok_or("invalid restarted epoch")?;
@@ -862,6 +881,7 @@ async fn exercise_ingress(
         assert_eq!(a_selected.display_name, persona::REVISION_ONE_NAME);
         assert_eq!(b_selected.display_name, persona::REVISION_ONE_NAME);
         assert!(a_selected.description.is_none() && b_selected.description.is_none());
+        phase = "reselected receipt";
         let a_scope = a_presentation.receipt_recovery_scope()?;
         let b_scope = b_presentation.receipt_recovery_scope()?;
         assert!(a_scope.binding_digest() == original_scope.binding_digest());
@@ -953,6 +973,7 @@ async fn exercise_ingress(
             .as_str()
             .ok_or("test restore token missing")?;
         let confirmed = [restore.as_slice(), &["--confirm", confirmation]].concat();
+        phase = "persona restore";
         let restored = persona::owner_cli(&owner_home, &phone.id, &confirmed).await?;
         assert_eq!(restored["persona_revision"], 2);
         let restored_presentation = peer
@@ -977,6 +998,7 @@ async fn exercise_ingress(
             Err(error) if error.stage() == harw_session_remote::ConnectStage::Trust
                 && error.kind() == harw_session_remote::ConnectFailureKind::PinMismatch
         ));
+        phase = "restored conversation";
         let mut a_conversation = origin
             .connect_assistant_conversation(&profile, &cancel)
             .await?;
@@ -1015,6 +1037,7 @@ async fn exercise_ingress(
         ))
         .await?;
         tokio::task::spawn_blocking(replay_correction).await??;
+        phase = "restored correction";
         correction::assert_recalled_after_restart(
             &current,
             revision,
@@ -1027,7 +1050,7 @@ async fn exercise_ingress(
     }
     .await;
     onion.stop_and_join().await;
-    result
+    result.map_err(|error| format!("personal Onion fixture during {phase}: {error}").into())
 }
 
 async fn recall_drops_response_after_processor_change(
