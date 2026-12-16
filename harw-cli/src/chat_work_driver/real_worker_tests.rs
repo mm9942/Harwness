@@ -381,6 +381,8 @@ fn admit(
     Ok(id)
 }
 
+pub(crate) const APPROVAL_QUESTION: &str = "May I verify the fixture artifact?";
+
 pub(crate) struct ModelBarrier {
     pub(crate) endpoint: std::net::SocketAddr,
     pub(crate) entered: mpsc::Receiver<()>,
@@ -398,6 +400,7 @@ pub(crate) struct ModelProbe {
     pub(crate) first_requests: AtomicUsize,
     pub(crate) requests: AtomicUsize,
     pub(crate) after_work: OnceLock<ReviewedReply>,
+    pub(crate) approval_note: OnceLock<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -474,9 +477,14 @@ async fn model_response(
     assert_eq!(body["model"], script.model);
     let stream = body["stream"] == true;
 
-    let has_tool_result = body["messages"]
-        .as_array()
-        .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
+    // A resumed worker may still carry the preceding turn's tool result.
+    let approval = probe.approval_note.get().copied();
+    let messages = body["messages"].as_array().ok_or("missing messages")?;
+    let has_tool_result = messages
+        .iter()
+        .rev()
+        .take_while(|message| approval.is_none() || message["role"] != "user")
+        .any(|message| message["role"] == "tool");
     let foreground = body["messages"].as_array().is_some_and(|messages| {
         messages.iter().any(|message| {
             message["role"] == "user" && message["content"].to_string().contains(script.foreground)
@@ -512,18 +520,48 @@ async fn model_response(
                 })
             })
             .ok_or("missing worker report tool")?;
-        probe.first_requests.fetch_add(1, Ordering::SeqCst);
-        let release = gate.lock().await.take().ok_or("unexpected second worker")?;
-        entered.try_send(())?;
-        tokio::time::timeout(script.barrier_timeout, release).await??;
+        let index = probe.first_requests.fetch_add(1, Ordering::SeqCst);
+        if index == 0 {
+            let release = gate.lock().await.take().ok_or("missing worker gate")?;
+            entered.try_send(())?;
+            tokio::time::timeout(script.barrier_timeout, release).await??;
+        } else {
+            let note = approval.ok_or("unexpected second worker")?;
+            let current = messages
+                .iter()
+                .rfind(|message| message["role"] == "user")
+                .ok_or("missing worker continuation")?["content"]
+                .to_string();
+            if index != 1
+                || !current.contains("## Driver feedback")
+                || !current.contains("## Operator answer")
+                || !current.contains(note)
+            {
+                return Err("expected the exact approved continuation".into());
+            }
+        }
+        let (call, report) = if index == 0 && approval.is_some() {
+            (
+                "fixture-pause",
+                json!({
+                    "status": "blocked", "summary": "Waiting for a fixture decision.",
+                    "blockers": [APPROVAL_QUESTION]
+                }),
+            )
+        } else {
+            (
+                "fixture-report",
+                json!({
+                    "status": "done", "criteria_addressed": [0], "changed_paths": [],
+                    "summary": "The artifact can be checked directly."
+                }),
+            )
+        };
         (
             json!({
                 "role": "assistant",
-                "tool_calls": [{"index": 0, "id": "fixture-report", "type": "function",
-                    "function": {"name": name, "arguments": json!({
-                        "status": "done", "criteria_addressed": [0], "changed_paths": [],
-                        "summary": "The artifact can be checked directly."
-                    }).to_string()}}]
+                "tool_calls": [{"index": 0, "id": call, "type": "function",
+                    "function": {"name": name, "arguments": report.to_string()}}]
             }),
             "tool_calls",
         )

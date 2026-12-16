@@ -66,6 +66,8 @@ use crate::{
     session_serve::STATE_DIR_NAME,
 };
 
+#[path = "approval_process.rs"]
+mod approval_process;
 #[path = "onion_overlap.rs"]
 mod onion_overlap;
 #[path = "signed_cutover.rs"]
@@ -133,6 +135,18 @@ fn personal_goal_admission_pins_the_reviewed_launch_before_any_worker() -> TestR
 }
 
 #[test]
+#[ignore = "requires HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
+fn real_personal_goal_waits_for_owner_approval_across_gateway_restart() -> TestResult {
+    let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
+        .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
+    run_overlap_fixture(
+        Some(&PathBuf::from(binary).canonicalize()?),
+        Some(LiveWork::GoalApproval),
+        WorkerEnding::Complete,
+    )
+}
+
+#[test]
 #[ignore = "requires live Tor and HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
 fn real_goal_worker_continues_through_parallel_personal_onion_chat() -> TestResult {
     let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
@@ -161,6 +175,7 @@ enum LiveWork {
     Cycle,
     CycleCutover,
     Goal,
+    GoalApproval,
 }
 
 #[derive(Clone, Copy)]
@@ -193,7 +208,7 @@ fn run_overlap_fixture_with_origin(
     origin_barrier: Option<onion_overlap::OriginBarrier>,
 ) -> TestResult {
     let cycle_cutover = matches!(live, Some(LiveWork::CycleCutover));
-    let goal_overlap = matches!(live, Some(LiveWork::Goal));
+    let goal_overlap = matches!(live, Some(LiveWork::Goal | LiveWork::GoalApproval));
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let profile_name = if binary.is_some() {
@@ -313,6 +328,19 @@ fn run_overlap_fixture_with_origin(
     harw_home::trust::trust_project(&home, &workspace)?;
     let goal = if goal_overlap {
         let admitted = goal_fixture::admit(&authhub, &home, &workspace, &origin.device, &record)?;
+        // The approval case uses the real remote ingress without publishing
+        // an Onion, connecting to external services or granting observation.
+        if matches!(live, Some(LiveWork::GoalApproval)) {
+            return approval_process::run(
+                &authhub,
+                binary.ok_or("missing Goal worker CLI")?,
+                &home,
+                &profile,
+                &workspace,
+                admitted,
+                goal_model.ok_or("missing loopback model")?,
+            );
+        }
         // The offline test stops before starting Tor, granting observation or spawning a CLI.
         if binary.is_none() {
             return Ok(());
