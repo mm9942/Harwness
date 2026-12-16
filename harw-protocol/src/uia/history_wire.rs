@@ -8,6 +8,7 @@ use std::{
 use harw_types::{ContentDigest, ItemId};
 use serde::{Deserialize, Serialize};
 
+use super::submit_wire::valid_item;
 use super::{AssistantInstanceId, AssistantInstanceRef, AssistantSubmitProof, UiaProtocolError};
 
 pub const MAX_ASSISTANT_HISTORY_PAGE_MESSAGES: u16 = 8;
@@ -75,7 +76,7 @@ impl AssistantHistoryPage {
         let mut ids = HashSet::with_capacity(self.messages.len());
         for message in &self.messages {
             let id = message.id.as_str();
-            if !valid_item_id(id)
+            if !valid_item(&message.id)
                 || message.text.is_empty()
                 || message.text.len() > MAX_ASSISTANT_HISTORY_TEXT_BYTES
                 || !ids.insert(id)
@@ -101,14 +102,6 @@ pub struct AssistantHistoryMessage {
     pub role: AssistantHistoryRole,
     pub text: String,
     pub truncated: bool,
-}
-
-fn valid_item_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
 // A maximal UTF-8 prefix can stop immediately before a four-byte scalar.
@@ -141,7 +134,7 @@ impl AssistantHistoryPartRequest {
     /// Check wire bounds. The carrier separately verifies the exact cursor.
     pub fn validate(&self) -> Result<(), UiaProtocolError> {
         visible_offset(self.offset)?;
-        if !valid_item_id(self.item_id.as_str()) {
+        if !valid_item(&self.item_id) {
             return Err(UiaProtocolError::Page);
         }
         Ok(())
@@ -169,7 +162,7 @@ impl AssistantHistoryPart {
         let end = visible_offset(self.offset)?
             .checked_add(self.text.len())
             .ok_or(UiaProtocolError::Page)?;
-        if !valid_item_id(self.item_id.as_str())
+        if !valid_item(&self.item_id)
             || self.text.is_empty()
             || self.text.len() > MAX_ASSISTANT_HISTORY_TEXT_BYTES
             || end > MAX_VISIBLE_BYTES

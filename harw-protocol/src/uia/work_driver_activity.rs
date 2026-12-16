@@ -6,7 +6,7 @@ use harw_types::{ContentDigest, WorkId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{AssistantInstanceRef, AssistantJobState, UiaProtocolError, scope_id};
+use super::{AssistantInstanceRef, AssistantJobState, UiaProtocolError, activity_work_id};
 
 pub const MAX_ASSISTANT_WORK_DRIVER_REFERENCE_BYTES: usize = 4096;
 
@@ -27,7 +27,7 @@ impl AssistantWorkDriverStatusRequest {
     pub fn validate(&self) -> Result<(), UiaProtocolError> {
         self.instance.validate()?;
         if self.version != Self::VERSION
-            || !scope_id(self.work_id.as_str())
+            || !activity_work_id(self.work_id.as_str())
             || self.admission.as_bytes() == &[0; 32]
         {
             return Err(UiaProtocolError::Activity);

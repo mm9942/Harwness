@@ -6,7 +6,7 @@ use harw_types::WorkId;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{AssistantInstanceRef, UiaProtocolError, scope_id};
+use super::{AssistantInstanceRef, UiaProtocolError, activity_work_id, scope_id};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,7 +20,7 @@ pub struct AssistantJobStatusRequest {
 impl AssistantJobStatusRequest {
     pub fn validate(&self) -> Result<(), UiaProtocolError> {
         self.instance.validate()?;
-        if !scope_id(self.trigger_id.as_str()) || !scope_id(self.work_id.as_str()) {
+        if !scope_id(self.trigger_id.as_str()) || !activity_work_id(self.work_id.as_str()) {
             return Err(UiaProtocolError::Activity);
         }
         Ok(())

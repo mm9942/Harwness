@@ -322,3 +322,39 @@ fn history_part_counts_visible_utf8_bytes_and_cannot_carry_authority() -> TestRe
     }
     Ok(())
 }
+
+#[test]
+fn activity_targets_are_work_keys_even_when_the_trigger_has_a_display_name() -> TestResult {
+    use harw_types::WorkId;
+    let selected = presentation()?;
+    let mut triggered = AssistantJobStatusRequest {
+        instance: selected.instance.clone(),
+        config_revision: selected.config_revision,
+        trigger_id: WorkId::from_str("Weekly check"),
+        work_id: WorkId::from_str("trigger-01"),
+    };
+    let mut driver = AssistantWorkDriverStatusRequest {
+        version: AssistantWorkDriverStatusRequest::VERSION,
+        instance: selected.instance,
+        config_revision: selected.config_revision,
+        work_id: WorkId::from_str("work-driver-02"),
+        admission: ContentDigest::of(b"admission"),
+    };
+    assert!(triggered.validate().is_ok());
+    assert!(driver.validate().is_ok());
+    for id in [
+        "wrong / work",
+        "two words",
+        "../work",
+        r"a\b",
+        ".",
+        "..",
+        "a\u{202e}b",
+    ] {
+        triggered.work_id = WorkId::from_str(id);
+        driver.work_id = WorkId::from_str(id);
+        assert!(triggered.validate().is_err());
+        assert!(driver.validate().is_err());
+    }
+    Ok(())
+}

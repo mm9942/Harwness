@@ -430,6 +430,16 @@ fn opaque_token(text: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+// An activity target is a generated ledger key. User-assigned trigger
+// names and membership identifiers keep their own text contracts.
+fn activity_work_id(text: &str) -> bool {
+    text.len() <= MAX_SCOPE_ID_BYTES
+        && !matches!(text, "" | "." | "..")
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+        })
+}
+
 fn scope_id(text: &str) -> bool {
     text.len() <= MAX_SCOPE_ID_BYTES && safe_text(text, MAX_SCOPE_ID_BYTES)
 }
