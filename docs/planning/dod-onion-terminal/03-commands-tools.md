@@ -16,32 +16,127 @@ Compile/worker/container workloads remain the governed typed lanes of PL-65; rem
 
 ## Use the read-only Workspace CLI
 
-The Unix client needs the `onion-agent-tools-client` feature. The listener
-uses the `onion-agent-tools` feature and explicitly enables
-`HARW_R18_AGENT_TOOLS=1`. Its owner supplies `remote/r18-agent-tools.toml`
-under the listener state directory. The listener uses an independent AuthHub
-node and Onion locator. The configured grant binds one agent public key to the
-exact tenant, session, and workspace root and lists the permitted tools
-(`fs.read`, `fs.list`, or both).
+The Unix gateway needs the `onion-agent-tools` feature and the Unix client
+needs `onion-agent-tools-client`. Use the gateway account and its active
+profile. Resolve the `r18-*` names below under `<profile>/session-host/remote/`.
 
-On the client, save the following as a private regular TOML file in an
-owner-private directory. Use the independent listener's Onion locator, gateway
-node and public key. Use the enrolled agent node and key fingerprint from the
-AuthHub identity of the selected client profile. Copy the exact session from
-the listener's grant.
+### Choose how to publish the Workspace
+
+| Gateway setup | `service_nickname` in `r18-agent-tools.toml` | Workspace directory |
+| --- | --- | --- |
+| Keep an existing standalone Workspace with chat Onion off | Omit the field | `r18-agent-tools-onion/` |
+| Start a separate Workspace, with or without chat Onion | `"harw-workspace"` | `r18-workspace-onion/` |
+
+The new directory gets its own Onion address. This choice never migrates the
+standalone identity. Keep `r18-agent-tools-onion/` and its sibling
+`r18-agent-tools-onion.identity-backup/` intact. Plan a client target
+update before switching an existing installation. When chat Onion is enabled,
+omitting the field prevents gateway startup. Explicit `"harw-session"` and
+other nicknames are invalid.
+
+Keep the chat Onion directory and its backup separate from both Workspace
+directories and their backups. Leave the existing chat pins and `onion_dir`
+unchanged. In one gateway process, chat reserves up to 40 circuits and 40
+streams and the paired Workspace reserves 24 of each. Keep Fleet workers
+and separate Internal publishers out of the same gateway process. The
+`harw admin onion-rotate` and `harw admin onion-internal-identity` commands
+manage other identities. Neither is part of Workspace setup or recovery.
+
+### Set up a fresh Workspace on the gateway
+
+1. Use an enabled global `[session_listener]` and working `[infrastructure]`
+   AuthHub. For parallel chat, keep `onion = true` in `[session_listener]`.
+   Select an existing nonterminal hosted session with its exact tenant and
+   workspace IDs. The read-only sandbox must be available. Choose an existing
+   directory inside the gateway working directory for `workspace_root`.
+   Keep the gateway profile, keys and backups outside this directory.
+2. Verify two independent AuthHub node identities in `harw.node-identity`.
+   The gateway owns the Workspace listener key and the selected client
+   profile owns the agent key. Keep their IDs and keys distinct from the
+   human listener and enrolled devices. Keep both nodes out of
+   `node-devices.conf` and `node-peers.conf`. Resolve any rejected device
+   records first. Exchange only public pins through a trusted channel.
+   Public keys are 1,952 raw ML-DSA-65 bytes encoded as 3,904 hex digits.
+   Each fingerprint is the full BLAKE3 digest of those raw bytes, in 64 hex digits.
+3. Save the policy below as `r18-agent-tools.toml` (maximum 16 KiB). Replace
+   every placeholder. Use a private directory (`0700`) and a regular file
+   (`0600`) owned by the gateway account, without symlinks or hard links.
+   Grant only the operations required. Each tool may appear once. The
+   gateway runs granted reads without a separate approval prompt.
 
 ```toml
-onion = "<agent-tools Onion locator>"
-gateway_node = "<listener node ID>"
-gateway_public_key_hex = "<listener public key in hex>"
-agent_node = "<enrolled agent node ID>"
-agent_fingerprint_hex = "<32-byte agent fingerprint in hex>"
-session = "<granted session ID>"
+service_nickname = "harw-workspace"
+listener_node = "<Workspace listener node ID>"
+listener_fingerprint_hex = "<Workspace listener key fingerprint>"
+agent_node = "<agent node ID>"
+agent_public_key_hex = "<agent public key in hex>"
+agent_id = "workspace-reader"
+tenant = "<hosted session tenant ID>"
+session = "<hosted session ID>"
+workspace = "<hosted session workspace ID>"
+workspace_root = "<absolute path to the permitted directory>"
+tools = ["fs.read", "fs.list"]
 ```
 
+Set `HARW_R18_AGENT_TOOLS=1` in the gateway service environment and start
+or restart the gateway. Let it create the new service and backup directories.
+After startup succeeds, obtain the Workspace address privately from
+`r18-workspace-onion/locator`. For parallel chat, verify that the chat
+address still matches its existing pin. A locator file can survive a failed
+startup. Confirm access with the enrolled client before relying on it.
+
+### Verify the client target
+
+Save the following as a private regular TOML file (maximum 12 KiB, mode
+`0600`, single link) in a client-owned directory (`0700`). Set
+`WORKSPACE_TARGET` to its absolute path. Match the gateway fields to the
+Workspace listener and copy the exact agent and session IDs from its grant.
+Use the client profile whose AuthHub holds the enrolled agent key.
+
+```toml
+onion = "<Workspace locator including port>"
+gateway_node = "<Workspace listener node ID>"
+gateway_public_key_hex = "<Workspace listener public key in hex>"
+agent_node = "<agent node ID>"
+agent_fingerprint_hex = "<agent key fingerprint>"
+session = "<hosted session ID>"
+```
+
+Check the returned tool list against the policy. Run only the checks covered
+by your grant. Choose harmless sample files relative to the granted directory.
+
 ```sh
+WORKSPACE_TARGET=/private/workspace-target.toml
 harw tool remote list --target "$WORKSPACE_TARGET"
+# With fs.list
+harw tool remote list-dir --target "$WORKSPACE_TARGET" docs
+# With fs.read
 harw tool remote read --target "$WORKSPACE_TARGET" notes.txt
+```
+
+### Restart, recover or withdraw access
+
+- Keep a protected copy of `r18-workspace-onion/` and its sibling
+  `r18-workspace-onion.identity-backup/` from the same stopped deployment.
+  The backup record `harw-workspace.v1` contains the private Onion key.
+  Never send it to a client.
+- On restart the gateway restores a missing key from that service's own
+  matching record. It rejects conflicting pins, mismatched keys and empty
+  or damaged backup directories. Stop the gateway and recover the verified
+  matching pair before retrying. Never rename or copy the chat or standalone
+  keystore into the new location. If all identity records are missing, startup
+  can create a new address. Restore the original records first to retain the pin.
+- A detected policy edit or removal retires the Workspace. Restoring the file
+  alone does not reactivate it. Review the policy and restart to apply changes.
+  To disable Workspace access on subsequent starts, unset
+  `HARW_R18_AGENT_TOOLS` or set it to `0` and restart. Keep the chat settings.
+
+### Use the verified target
+
+For an optional model-assisted run, choose a file whose contents may be
+shared with the selected model.
+
+```sh
 harw exec --remote-workspace "$WORKSPACE_TARGET" 'Summarize notes.txt in the selected remote workspace'
 ```
 
