@@ -1,4 +1,4 @@
-//! Cold setup through the public CLI with a synthetic profile, enrolled peers,
+//! Personal UIA setup through the public CLI with a synthetic profile, enrolled peers,
 //! a public-key-only coordinator fixture and a local durable host epoch.
 #![cfg(all(target_os = "linux", feature = "onion"))]
 #![forbid(unsafe_code)]
@@ -12,7 +12,8 @@ use data_encoding::HEXLOWER;
 use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_node_transport::{ML_DSA_65_PUBLIC_KEY_LEN, node_key_fingerprint};
 use harw_session_host::record::RecordStore;
-use harw_types::{DeviceId, NodeId, PermissionTier, TenantId};
+use harw_session_store::{RecordKind, TranscriptRecord, TranscriptStore};
+use harw_types::{DeviceId, NodeId, PermissionTier, SessionId, TenantId, ThreadRef};
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response,
@@ -31,6 +32,7 @@ const DESK: &str = "setup-desk";
 const PHONE: &str = "setup-phone";
 const STUDIO: &str = "harwness.agent.setup-studio@1";
 const REVIEW: &str = "harwness.agent.setup-reviewer@1";
+const PLANNER: &str = "harwness.agent.setup-planner@1";
 
 async fn cli(home: &Path, args: &[&str]) -> TestResult<Output> {
     Ok(timeout(
@@ -80,14 +82,14 @@ async fn confirmed(home: &Path, args: &[&str]) -> TestResult<Value> {
 }
 
 // This isolated AuthHub substitute can return one public key only.
-fn coordinator(home: &Path) -> TestResult<JoinHandle<()>> {
+fn coordinator(home: &Path, listener_settings: &str) -> TestResult<JoinHandle<()>> {
     let socket = home.join("fixture.sock");
     let listener = UnixListener::bind(&socket)?;
     fs::write(
         home.join("config.toml"),
         format!(
             "[session_listener]\nenabled = true\nonion = true\nonion_only = true\n\
-             node_id = 'setup-gateway'\n[infrastructure]\nauth_socket = {socket:?}\n"
+             node_id = 'setup-gateway'\n{listener_settings}\n[infrastructure]\nauth_socket = {socket:?}\n"
         ),
     )?;
     let public = Bytes::from(vec![7; ML_DSA_65_PUBLIC_KEY_LEN]);
@@ -122,14 +124,14 @@ fn peer_key(device: &str) -> [u8; ML_DSA_65_PUBLIC_KEY_LEN] {
     [if device == DESK { 1 } else { 2 }; ML_DSA_65_PUBLIC_KEY_LEN]
 }
 
-fn enroll(remote: &Path) -> TestResult {
+fn enroll(remote: &Path, devices: &[(&str, bool)]) -> TestResult {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(remote)?;
     let registry = DeviceRegistry::new(remote);
     let mut peers = String::new();
-    for device in [DESK, PHONE] {
+    for &(device, approve_optin) in devices {
         registry.enroll(&DeviceRecord {
             node_id: NodeId::try_from_str(device)?,
             device: DeviceId::try_from_str(device)?,
@@ -137,7 +139,7 @@ fn enroll(remote: &Path) -> TestResult {
             tier: PermissionTier::Owner,
             revoked: false,
             label: device.to_owned(),
-            approve_optin: false,
+            approve_optin,
         })?;
         writeln!(peers, "{device} | {}", HEXLOWER.encode(&peer_key(device)))?;
     }
@@ -174,7 +176,11 @@ async fn membership(home: &Path, action: &str, device: &str, user: Option<&str>)
 }
 
 fn install(profile: &Path) -> TestResult {
-    for (name, id) in [("setup-studio", STUDIO), ("setup-reviewer", REVIEW)] {
+    for (name, id) in [
+        ("setup-studio", STUDIO),
+        ("setup-reviewer", REVIEW),
+        ("setup-planner", PLANNER),
+    ] {
         let agent = profile.join("agents").join(name);
         fs::create_dir_all(&agent)?;
         fs::write(
@@ -222,20 +228,20 @@ fn select_model(profile: &Path, provider: &str) -> TestResult {
     Ok(())
 }
 
-async fn provision(home: &Path, definition: &str) -> TestResult<Value> {
+async fn provision(home: &Path, device: &str, definition: &str) -> TestResult<Value> {
     let report = confirmed(
         home,
         &[
             "provision-personal",
             "--device",
-            DESK,
+            device,
             "--definition",
             definition,
         ],
     )
     .await?;
     assert_eq!(report["state"], "provisioned");
-    assert_eq!(report["membership_device"], DESK);
+    assert_eq!(report["membership_device"], device);
     assert_eq!(report["membership_revision"], 1);
     assert_eq!(report["device_grant_created"], false);
     Ok(report)
@@ -256,16 +262,16 @@ async fn cold_personal_uia_setup_keeps_owner_model_and_handset_grants_separate()
     let home = &temp.path().join("home");
     let profile = harw_home::profile_dir(home, "default")?;
     let remote = profile.join("session-host/remote");
-    enroll(&remote)?;
+    enroll(&remote, &[(DESK, false), (PHONE, false)])?;
     install(&profile)?;
-    let socket = coordinator(home)?;
+    let socket = coordinator(home, "")?;
 
     membership(home, "issue", DESK, None).await?;
     let empty = uia(home, &["list", "--device", DESK]).await?;
     assert_eq!(empty["scope"], "local_personal_uia_setup");
     assert_eq!(empty["instances"], json!([]));
-    let first = provision(home, STUDIO).await?;
-    let second = provision(home, REVIEW).await?;
+    let first = provision(home, DESK, STUDIO).await?;
+    let second = provision(home, DESK, REVIEW).await?;
     let studio = first["instance_id"].as_str().ok_or("studio")?;
     let reviewer = second["instance_id"].as_str().ok_or("reviewer")?;
     let owner = first["owner_user_id"].as_str().ok_or("owner")?;
@@ -390,6 +396,170 @@ async fn cold_personal_uia_setup_keeps_owner_model_and_handset_grants_separate()
     membership(home, "revoke", PHONE, Some(owner)).await?;
     refused(home, &inventory, "Genau ein aktives Gerät").await?;
     assert_eq!(details(home, DESK, studio).await?, desk);
+    socket.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_owner_phone_sets_up_three_profile_followers_alongside_shared_sessions() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = &temp.path().join("home");
+    let profile = harw_home::profile_dir(home, "existing")?;
+    let remote = profile.join("session-host/remote");
+    enroll(&remote, &[(PHONE, true)])?;
+    fs::write(harw_home::active_profile_path(home), "existing\n")?;
+    install(&profile)?;
+    // The existing UIA role differs from the ordinary chat default.
+    fs::write(
+        profile.join("models/role-model.toml"),
+        "id = 'role-model'\nprovider = 'offline'\ncontext_window = 32768\n",
+    )?;
+    let settings = format!(
+        "active_uia_definition = '{STUDIO}'\n\
+         default_provider = 'offline'\ndefault_model = 'offline-model'\n\
+         uia_provider = 'offline'\nuia_model = 'role-model'\n\
+         [session]\nstore_dir = 'existing-chats'\n"
+    );
+    fs::write(profile.join("config.toml"), &settings)?;
+    let socket = coordinator(
+        home,
+        "tier = 'maintainer'\nshare_profile_sessions = 'continue'\nshare_tenant = 'fixture'",
+    )?;
+    let listener = fs::read(home.join("config.toml"))?;
+    let host = RecordStore::new(&remote.join("host"));
+    let epoch = host.next_epoch()?;
+    membership(home, "issue", PHONE, None).await?;
+
+    // A profile chat taking the proposed session ID before confirmation must
+    // stay a profile chat, even when the owner can continue shared sessions.
+    let setup = [
+        "provision-personal",
+        "--device",
+        PHONE,
+        "--definition",
+        STUDIO,
+    ];
+    let preview = uia(home, &setup).await?;
+    let token = preview["confirmation"].as_str().ok_or("confirmation")?;
+    let session = preview["canonical_session_id"].as_str().ok_or("session")?;
+    let chat = SessionId::try_from_str(session)?;
+    let shared = TranscriptStore::new(&profile.join("existing-chats"));
+    shared.append(&TranscriptRecord::new(
+        chat.clone(),
+        ThreadRef::from_str(format!("cli-session:{session}")),
+        0,
+        Timestamp::now(),
+        RecordKind::Item,
+        json!({
+            "type": "user_message", "id": "first",
+            "content": [{"type": "text", "text": "fixture"}],
+        }),
+    ))?;
+    let original = fs::read(shared.transcript_path(&chat)?)?;
+    let apply = [&setup[..], &["--confirm", token]].concat();
+    refused(home, &apply, "Gesprächs-ID ist bereits belegt").await?;
+    let inventory = ["list", "--device", PHONE];
+    assert_eq!(uia(home, &inventory).await?["instances"], json!([]));
+
+    let mut instances = std::collections::BTreeMap::new();
+    let mut sessions = std::collections::BTreeSet::new();
+    for definition in [STUDIO, REVIEW, PLANNER] {
+        let issued = provision(home, PHONE, definition).await?;
+        assert_eq!(issued["profile"], "existing");
+        let instance = issued["instance_id"].as_str().ok_or("instance")?.to_owned();
+        let session = issued["canonical_session_id"].as_str().ok_or("session")?;
+        assert_ne!(session, chat.as_str());
+        assert!(sessions.insert(session.to_owned()));
+        let bound = confirmed(
+            home,
+            &[
+                "configure-personal-model",
+                "--device",
+                PHONE,
+                "--instance",
+                &instance,
+                "--follow-profile",
+            ],
+        )
+        .await?;
+        assert_eq!(bound["state"], "applied");
+        assert_eq!(bound["definition_id"], definition);
+        assert_eq!(bound["profile_snapshot"], "uia_pin");
+        assert_eq!(bound["selected_route"]["model"], "role-model");
+        assert_eq!(bound["selected_profile_policy"]["owner_device"], PHONE);
+        assert_eq!(bound["selected_profile_policy"]["membership_revision"], 1);
+        assert!(instances.insert(definition, instance).is_none());
+    }
+
+    // The shared profile, Owner tier and model binding confer no UIA grant.
+    let before = uia(home, &inventory).await?;
+    let rows = before["instances"].as_array().ok_or("inventory")?;
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row["device_grant"] == "missing"));
+    let expiry = Timestamp::now()
+        .checked_add(SignedDuration::from_secs(3600))?
+        .to_string();
+    let permissions = json!([
+        "discover",
+        "read_conversation",
+        "send_message",
+        "observe_activity"
+    ]);
+    for instance in instances.values() {
+        let grant = confirmed(
+            home,
+            &[
+                "grant-personal",
+                "--device",
+                PHONE,
+                "--instance",
+                instance,
+                "--expires-at",
+                &expiry,
+                "--read-conversation",
+                "--send-messages",
+                "--observe-activity",
+            ],
+        )
+        .await?;
+        assert_eq!(grant["grant_revision"], 1);
+        assert_eq!(grant["capabilities"], permissions);
+        let row = details(home, PHONE, instance).await?;
+        assert_eq!(row["model_binding"], "follow_profile");
+        assert_eq!(row["grant"]["permissions"], permissions);
+    }
+    let all = uia(home, &inventory).await?;
+    let rows = all["instances"].as_array().ok_or("inventory")?;
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row["device_grant"] == "messages"));
+
+    let reviewer = instances.get(REVIEW).ok_or("reviewer")?;
+    let revoke = [
+        "revoke-personal",
+        "--device",
+        PHONE,
+        "--instance",
+        reviewer.as_str(),
+    ];
+    confirmed(home, &revoke).await?;
+    for instance in instances.values() {
+        let row = details(home, PHONE, instance).await?;
+        assert_eq!(row["model_binding"], "follow_profile");
+        let status = if instance == reviewer {
+            "revoked"
+        } else {
+            "messages"
+        };
+        assert_eq!(row["device_grant"], status);
+    }
+    assert_eq!(host.durable_epoch()?.get(), epoch);
+    assert_eq!(fs::read(home.join("config.toml"))?, listener);
+    assert_eq!(fs::read_to_string(profile.join("config.toml"))?, settings);
+    assert_eq!(fs::read(shared.transcript_path(&chat)?)?, original);
+    for id in sessions {
+        let path = shared.transcript_path(&SessionId::try_from_str(&id)?)?;
+        assert!(!path.try_exists()?);
+    }
     socket.abort();
     Ok(())
 }
