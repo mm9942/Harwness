@@ -601,6 +601,13 @@ impl ConfiguredOwnerReporter {
         &self.client
     }
 
+    // Reading the pin here would mask a missing pre-POST check.
+    #[cfg(test)]
+    pub(super) fn fixture_pin_withdrawal(&self) -> impl Fn() -> bool + use<> {
+        let gate = Arc::clone(&self.gate);
+        move || gate.pin.withdrawn.load(Ordering::Acquire)
+    }
+
     /// The caller starts this only after the selected owner ingress is up.
     /// No Report ever allocates a placement or modifies the selected host.
     pub(super) async fn run(self, listener: AbortHandle, stop: watch::Receiver<bool>) {

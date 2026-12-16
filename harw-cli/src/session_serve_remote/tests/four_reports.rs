@@ -211,6 +211,7 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         hex_key(&process.identity),
     );
     let mut grants = Vec::new();
+    let mut first_fence = None;
     for session in &sessions {
         let placement = directory.assign_initial(InitialOwner {
             tenant: tenant.as_str(),
@@ -224,6 +225,7 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
             "[[report_assignments]]\ntenant = \"{tenant}\"\nsession = \"{session}\"\ngeneration = {}",
             placement.generation,
         )?;
+        first_fence.get_or_insert(placement);
         grants.push(serde_json::json!({
             "tenant": tenant, "session": session, "device": "dev-test-1",
             "node": phone.id, "key_fingerprint": phone_key, "membership_revision": 1,
@@ -467,5 +469,104 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
     drop(frames);
     drop(chat);
     restarted.shutdown().await;
+
+    // Fence just one of the original sessions for the next actual host.
+    // No other scheduled report can observe the withdrawal for this one.
+    let directory = OwnerDirectory::open(&root.join("owners"))?;
+    let previous = first_fence.ok_or("missing original assignment")?;
+    assert_eq!(previous.session_id, fresh.as_str());
+    let next = directory.refresh_same_node(&previous, INSTANCE, 4)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let next_pin = format!(
+        "loopback_address = \"{}\"\nnode_id = \"{}\"\npublic_key_hex = \"{}\"\n\
+         owner_epoch = {}\nprocess_public_key_hex = \"{}\"\n\
+         [[report_assignments]]\ntenant = \"{}\"\nsession = \"{}\"\ngeneration = {}\n",
+        listener.local_addr()?,
+        hub.id,
+        hex_key(&hub.identity),
+        next.owner_epoch,
+        hex_key(&process.identity),
+        next.tenant,
+        next.session_id,
+        next.generation,
+    );
+    std::fs::write(&pin_file, next_pin)?;
+    let (mut current, chat) = start_owner(&config, &owner, &phone, &hub).await?;
+    assert_eq!(chat.connection().hello_ack().host_epoch, next.owner_epoch);
+    let transport = NodeTransportServer::new(
+        hub.local.clone(),
+        Arc::new(TranscriptWrappedVerifier::new(pinned(&owner.identity)?)),
+        ServerOptions::default(),
+    )?;
+    Box::pin(withdraw_hub_pin_before_report_post(
+        &mut current,
+        &pause,
+        &pin_file,
+        listener,
+        transport,
+        &owner.id,
+    ))
+    .await?;
+    assert!(
+        chat.list()
+            .await?
+            .iter()
+            .any(|row| row.session_id == *fresh)
+    );
+    drop(chat);
+    current.shutdown().await;
+    Ok(())
+}
+
+async fn withdraw_hub_pin_before_report_post(
+    ingress: &mut RemoteIngress,
+    pause: &PauseReport,
+    pin_file: &Path,
+    listener: TcpListener,
+    hub: NodeTransportServer,
+    owner: &NodeId,
+) -> TestResult {
+    use tokio::io::AsyncReadExt as _;
+
+    let withdrawn = ingress
+        .pending_owner_reporter
+        .as_ref()
+        .ok_or("missing configured reporter")?
+        .fixture_pin_withdrawal();
+    let (resume, held) = tokio::sync::oneshot::channel();
+    *pause.resume.lock().map_err(|_| "report gate poisoned")? = Some(held);
+    pause.remaining.store(1, Ordering::Release);
+    let withheld = pin_file.with_extension("withheld");
+    let withdraw = async {
+        // The real reporter passed local validation and the client verified
+        // the pinned Hub's hello. Only the Owner's signature is held.
+        pause.paused.notified().await;
+        assert!(!withdrawn());
+        std::fs::rename(pin_file, &withheld)?;
+        resume.send(()).map_err(|_| "report handshake abandoned")?;
+        TestResult::Ok(())
+    };
+    let receive = async {
+        let (tcp, _) = listener.accept().await?;
+        let (peer, mut tls) = hub.accept(tcp).await?;
+        assert_eq!(&peer.node_id, owner);
+        // Dropping the authenticated client can close TLS without close_notify.
+        // Even a single HTTP byte is a failure. The separate latch assertion
+        // below proves that a transport error cannot pass as a refusal.
+        match tls.read(&mut [0u8; 1]).await {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err("Owner sent HTTP data after Hub pin withdrawal".into()),
+        }
+        TestResult::Ok(())
+    };
+    // Bound the entire exchange before a second ten-second tick can run.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    ingress.start_owner_reporter();
+    tokio::time::timeout_at(deadline, async { tokio::try_join!(withdraw, receive) }).await??;
+    std::fs::rename(&withheld, pin_file)?;
+    assert!(withdrawn(), "the pre-POST check did not revoke the Hub pin");
+    assert!(!ingress.task.is_finished());
     Ok(())
 }
