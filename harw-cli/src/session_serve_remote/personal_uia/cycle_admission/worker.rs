@@ -7,7 +7,7 @@ use std::sync::{
 };
 
 use harw_job_runtime::{JobOutcome, JobState, StoredJob};
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::Instant};
 
 use super::*;
 use crate::personal_uia_cycle::launch;
@@ -106,8 +106,8 @@ impl Script {
         send.try_send(input)?;
         let proposal = match self.proposals.fetch_add(1, Ordering::AcqRel) {
             0 => {
-                // Acknowledge the first model call only after the SDK has
-                // observed the existing lease over an independent channel.
+                // Keep one live lease while both devices perform their
+                // independent, authorized reads through the gateway.
                 tokio::time::timeout(Duration::from_secs(100), self.release.notified()).await?;
                 json!({"kind": "advance", "segments": [{"kind": "read", "target": "readme"}]})
             }
@@ -128,12 +128,14 @@ impl Script {
 }
 
 impl Worker<'_> {
-    pub(super) async fn confirm_without_ack(
+    async fn confirm_without_ack(
         &self,
         confirmation: sdk::AssistantCycleConfirmation,
         selection: &sdk::PersonalUiaSelection,
     ) -> TestResult {
-        assert_eq!(self.child.count(), 0);
+        if self.child.count() != 0 {
+            return Err("worker started before confirmation".into());
+        }
         let hold = self.child.hold_reply();
         let mut confirm = Box::pin(confirmation.confirm(selection));
         tokio::select! {
@@ -147,41 +149,65 @@ impl Worker<'_> {
             }
         }
         // Lose only the SDK reply. The admission and actual worker already
-        // exist. Every subsequent device operation is a read of saved status.
+        // exist. Neither device sends another start or submits a new turn.
         drop(confirm);
         drop(hold);
-        assert_eq!(self.child.count(), 1);
+        if self.child.count() != 1 {
+            return Err("expected exactly one worker launch".into());
+        }
         Ok(())
     }
 
     pub(super) async fn observe_running_and_wait(
         &self,
+        confirmation: sdk::AssistantCycleConfirmation,
         requests: &mut mpsc::Receiver<Value>,
         client: &sdk::AssistantPresentationClient,
         selection: &sdk::PersonalUiaSelection,
-        activity: &sdk::AssistantActivityReference,
-    ) -> TestResult {
+        receipt: &sdk::AssistantSubmitReceipt,
+        watch: &observer::Watch<'_>,
+    ) -> TestResult<sdk::AssistantActivityReference> {
         let observed: TestResult<_> = async {
-            let first = tokio::time::timeout(Duration::from_secs(30), requests.recv())
+            self.confirm_without_ack(confirmation, selection).await?;
+            // One budget for the receipt refusal, first proposal and both
+            // devices' reads. The model's release gate lasts 100 seconds.
+            let observe_by = Instant::now() + Duration::from_secs(80);
+            let refused = tokio::time::timeout_at(
+                observe_by,
+                Box::pin(watch.refuse_receipt(selection, receipt)),
+            )
+            .await;
+            receipt.purge();
+            refused??;
+            let activity = selection.import_activity(&watch.document)?;
+            let first_by = (Instant::now() + Duration::from_secs(30)).min(observe_by);
+            let first = tokio::time::timeout_at(first_by, requests.recv())
                 .await?
                 .ok_or("worker did not reach the model")?;
-            let status = tokio::time::timeout(
-                Duration::from_secs(80),
-                client.read_activity(selection, activity),
-            )
-            .await??;
-            Ok((first, status))
+            let (sender, observer) = tokio::time::timeout_at(observe_by, async {
+                tokio::join!(client.read_activity(selection, &activity), watch.running())
+            })
+            .await?;
+            Ok((first, sender?, observer?, activity))
         }
         .await;
-        // Let the child finish before reporting a failed network observation.
+        // A failed observation must not strand the model gate or leave an
+        // admitted child running. Preserve the original observation error.
         self.script.release.notify_one();
-        let exit = tokio::time::timeout(Duration::from_secs(60), self.child.wait()).await??;
-        let (first, running) = observed?;
-        assert_eq!(running.state, sdk::AssistantActivityState::Running);
-        assert!(running.result.is_none());
+        let exit = if self.child.count() != 0 {
+            Some(tokio::time::timeout(Duration::from_secs(60), self.child.wait()).await)
+        } else {
+            None
+        };
+        let (first, sender, observer, activity) = observed?;
+        let exit = exit.ok_or("worker was not launched")?;
+        assert!(exit??.success());
+        for running in [sender, observer] {
+            assert_eq!(running.state, sdk::AssistantActivityState::Running);
+            assert!(running.result.is_none());
+        }
         assert!(!first.to_string().contains(EXCERPT));
-        assert!(exit.success());
-        Ok(())
+        Ok(activity)
     }
 
     pub(super) fn check_completion(

@@ -1,6 +1,8 @@
 //! Exercise the real Owner CLI, SDK and mounted FleetSubmissions on one gateway.
 //! All keys, memberships, model traffic and durable records belong to this fixture.
 
+#[path = "cycle_admission/observer.rs"]
+mod observer;
 #[path = "cycle_admission/worker.rs"]
 mod worker;
 
@@ -38,6 +40,25 @@ impl sdk::NodeSigner for PhoneKey {
             self.0.signer.sign(message).await.map_err(|_| sdk::SigningError)
         })
     }
+}
+
+fn phone_client(
+    root: &Path,
+    server: &sdk::ConnectionProfile,
+    phone: &TestNode,
+    storage: &str,
+) -> TestResult<sdk::AssistantPresentationClient> {
+    let credentials = sdk::NodeCredentials::new(
+        phone.id.as_str(),
+        phone.identity.public_key.clone(),
+        PhoneKey(phone.local.clone()),
+    )?;
+    let context = sdk::NodeContext::new(credentials, std::slice::from_ref(server))?
+        .with_onion_storage(
+            root.join(format!("{storage}-state")),
+            root.join(format!("{storage}-cache")),
+        );
+    Ok(context.assistant_presentation(server)?)
 }
 
 struct Owner<'a> {
@@ -172,15 +193,29 @@ async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
     );
     let remote = serve.remote_dir();
     private_dir(&remote)?;
-    let (pins, text) = enroll_devices(&remote, &tenant, &[(&phone, device.clone(), OWNER, 1)])?;
+    let observer = script
+        .as_ref()
+        .map(|_| node(observer::PHONE_ID, 57))
+        .transpose()?;
+    let mut devices = vec![(&phone, device.clone(), OWNER, 1)];
+    if let Some(other) = &observer {
+        devices.push((other, DeviceId::try_from_str(observer::PHONE_ID)?, OWNER, 2));
+    }
+    let (pins, text) = enroll_devices(&remote, &tenant, &devices)?;
     serve.peer_pins_digest = Some(*blake3::hash(text.as_bytes()).as_bytes());
     // Grant no global default. Only this enrolled Owner is an approval device.
     let registry = DeviceRegistry::new(&remote);
     let mut rows = registry.records()?;
-    let [row] = rows.as_mut_slice() else { return Err("expected one test phone".into()) };
-    assert_eq!(row.device, device);
-    row.approve_optin = true;
-    fs::write(registry.path(), format!("{}\n", row.render()))?;
+    assert_eq!(rows.len(), devices.len());
+    let mut policy = String::new();
+    for row in &mut rows {
+        assert!(!row.approve_optin);
+        row.approve_optin = row.device == device;
+        policy.push_str(&row.render());
+        policy.push('\n');
+    }
+    assert_eq!(rows.iter().filter(|row| row.approve_optin).count(), 1);
+    fs::write(registry.path(), policy)?;
     let _socket = persona::owner_socket(&home, &gateway)?;
     let created = provision_fixture(&home, &device, DEFINITION).await?;
     let owner = Owner { home: &home, instance: &created.instance.instance_id };
@@ -232,12 +267,21 @@ async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
                 "server_node_id": gateway.id, "server_public_key_hex": key,
                 "onion": onion.locator().to_string(),
             }).to_string())?;
-            let credentials = sdk::NodeCredentials::new(
-                PHONE, phone.identity.public_key.clone(), PhoneKey(phone.local.clone()),
-            )?;
-            let context = sdk::NodeContext::new(credentials, std::slice::from_ref(&server))?
-                .with_onion_storage(root.path().join("client-state"), root.path().join("client-cache"));
-            let client = context.assistant_presentation(&server)?;
+            let client = phone_client(root.path(), &server, &phone, "client")?;
+            let detached = match (script.as_deref(), observer.as_ref()) {
+                (Some(script), Some(other)) => {
+                    let peer = Box::pin(observer::Observer::open(
+                        root.path(),
+                        &owner,
+                        other,
+                        &server,
+                    ))
+                    .await?;
+                    Some((script, peer))
+                }
+                (None, None) => None,
+                _ => return Err("missing detached observer fixture".into()),
+            };
             let jobs = JobStore::new(&profile);
             Box::pin(confirm_and_recover(
                 root.path(),
@@ -246,7 +290,7 @@ async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
                 &jobs,
                 &client,
                 &mut model,
-                script.as_deref(),
+                detached,
             ))
             .await
         }
@@ -266,7 +310,7 @@ async fn confirm_and_recover(
     jobs: &JobStore,
     client: &sdk::AssistantPresentationClient,
     model: &mut LoopbackModel,
-    script: Option<&worker::Script>,
+    detached: Option<(&worker::Script, observer::Observer)>,
 ) -> TestResult {
     let discovery = client.discover(&DiscoveryRequest::default()).await
         .map_err(|error| format!("cycle discovery failed ({error})"))?;
@@ -311,9 +355,14 @@ async fn confirm_and_recover(
     let prepared = owner.prepare(root, &source).await?;
     no_admission()?;
     let work_id = WorkId::try_from_str(prepared["work_id"].as_str().ok_or("work ID")?)?;
-    let worker = script
-        .map(|script| script.install(owner.home, root, &work_id))
-        .transpose()?;
+    let pending = if let Some((script, peer)) = &detached {
+        let worker = script.install(owner.home, root, &work_id)?;
+        Box::pin(peer.refuse_preview(&selection, &receipt)).await?;
+        no_admission()?;
+        Some((worker, peer))
+    } else {
+        None
+    };
     let confirmation = client.preview_cycle(&selection, &receipt).await
         .map_err(|error| format!("cycle preview failed ({error})"))?;
     let offer = confirmation.offer().clone();
@@ -337,8 +386,23 @@ async fn confirm_and_recover(
     if let Some(store) = harw_job_store::RecordStore::<()>::open_existing_ambient(jobs.root())? {
         assert!(store.read_sidecar("personal-cycle-launches", work.as_str())?.is_none());
     }
-    if let Some(worker) = &worker {
-        worker.confirm_without_ack(confirmation, &selection).await?;
+    let (activity, completed) = if let Some((worker, peer)) = pending {
+        let document = fs::read(&saved)?;
+        assert!(!std::str::from_utf8(&document)?.contains(source.client_request_id.as_str()));
+        // Only the selector is imported. The two message IDs check the
+        // history that the second phone reads under its separate grant.
+        let watch = peer.watch(document, user_message, assistant_message)?;
+        let activity = Box::pin(worker.observe_running_and_wait(
+            confirmation,
+            &mut model.requests,
+            client,
+            &selection,
+            &receipt,
+            &watch,
+        ))
+        .await?;
+        let terminal = Box::pin(watch.finish_and_revoke()).await?;
+        (activity, Some((worker, terminal)))
     } else {
         let reply = confirmation
             .confirm(&selection)
@@ -346,19 +410,14 @@ async fn confirm_and_recover(
             .map_err(|error| format!("cycle confirmation failed ({error})"))?;
         assert!(reply.state == sdk::AssistantCycleStartState::Admitted);
         assert!(reply.offer == offer);
-    }
-    receipt.purge();
+        receipt.purge();
+        (selection.import_activity(&fs::read(&saved)?)?, None)
+    };
     assert!(!receipt.has_owner_work_reference());
 
     let schedule = triggers.get(&key)?.ok_or("missing admitted trigger")?;
     assert_eq!(schedule.occurrence_id().as_ref(), Some(work));
     assert_eq!(schedule.approval, offer.approval_digest);
-    let activity = selection.import_activity(&fs::read(&saved)?)?;
-    if let Some(worker) = &worker {
-        worker
-            .observe_running_and_wait(&mut model.requests, client, &selection, &activity)
-            .await?;
-    }
     let stored = jobs.get(work)?;
     assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![stored.clone()]);
     let status = client.read_activity(&selection, &activity).await
@@ -369,7 +428,9 @@ async fn confirm_and_recover(
     ).await?;
     assert_eq!(recovered["activity"], expected);
     assert_eq!(recovered["status"]["revision"], stored.revision);
-    if let Some(worker) = &worker {
+    if let Some((worker, observed)) = &completed {
+        // The second phone's revocation must leave the sender's live authority intact.
+        assert_eq!(observed, &status);
         worker.check_completion(root, &stored, &status, &recovered, &mut model.requests)?;
     } else {
         assert_eq!(stored.job.state, harw_job_runtime::JobState::Ready);
