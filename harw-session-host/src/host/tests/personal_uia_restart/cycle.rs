@@ -281,3 +281,150 @@ async fn cycle_commit_and_private_release_refuse_a_replaced_catalog_record() -> 
     assert!(client.admit_personal_cycle(&source).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn cycle_restart_after_commit_preflight_fences_the_old_admission() -> TestResult {
+    restart_during_cycle(RestartDuring::Commit).await
+}
+
+#[tokio::test]
+async fn cycle_restart_after_reply_preflight_fences_the_old_delivery() -> TestResult {
+    restart_during_cycle(RestartDuring::Reply).await
+}
+
+enum RestartDuring {
+    Commit,
+    Reply,
+}
+
+async fn restart_during_cycle(step: RestartDuring) -> TestResult {
+    use std::sync::atomic::AtomicBool;
+
+    let fx = fixture()?;
+    let root = tempfile::tempdir()?;
+    let record = local_record(root.path())?;
+    let restart = Arc::new(AtomicBool::new(false));
+    let successor = Arc::new(OnceLock::<SessionHost>::new());
+    let gate: AssistantSendGate = {
+        let restart = Arc::clone(&restart);
+        let successor = Arc::clone(&successor);
+        let state = fx._dir.path().to_owned();
+        let driver = Arc::clone(&fx.driver);
+        let epoch = fx.host.epoch();
+        Arc::new(move |effect| {
+            if restart.swap(false, Ordering::AcqRel) {
+                // Both paths have passed the old host's preflight. Advance
+                // the durable epoch before the ordered callback takes it.
+                // Never wait on a lock already held by this very callback.
+                crate::record::RecordStore::new(&state)
+                    .with_current_epoch(epoch, || ())
+                    .ok_or(HostError::Revoked)?;
+                let next = SessionHost::open(
+                    HostConfig::new(state.clone()),
+                    driver.clone(),
+                    driver.transcripts.clone(),
+                    driver.approvals.clone(),
+                )?;
+                successor.set(next).map_err(|_| HostError::Revoked)?;
+            }
+            effect()
+        })
+    };
+    let (old, first, grants) = mount(&fx.host, root.path(), &record, gate, &[]).await?;
+    let source = completed_source(&old, first, &record).await?;
+    let send = old
+        .admit_persistent_uia(record.instance.instance_id.clone(), SendMessage)
+        .await?;
+    let revision = grants.grant(
+        send.member(),
+        Some(send.grant_revision()),
+        Timestamp::MAX,
+        &FULL,
+    )?;
+
+    // A delivered preview does not authorize the later confirmation. The
+    // confirmation acquires its own admission and guarded reply on this phone.
+    let (_, preview) = old.admit_personal_cycle(&source).await?;
+    preview.release(&mut || Ok(()))?;
+    let (admission, reply) = old.admit_personal_cycle(&source).await?;
+    assert_eq!(admission.grant_revision(), revision);
+    let mut commits = 0;
+    let mut transmit = 0;
+    let mut commit = || {
+        old.with_current_personal_cycle(&admission, &source, || {
+            // Conversely, once the commit starts, a concurrent startup
+            // cannot acquire the durable epoch for the duration of the effect.
+            assert!(
+                fx.host
+                    .inner
+                    .records
+                    .with_current_epoch(fx.host.epoch(), || ())
+                    .is_none()
+            );
+            commits += 1;
+            Ok(())
+        })
+    };
+    match step {
+        RestartDuring::Commit => {
+            restart.store(true, Ordering::Release);
+            assert!(matches!(commit(), Err(HostError::Revoked)));
+            assert_eq!(commits, 0);
+        }
+        RestartDuring::Reply => {
+            commit()?;
+            assert_eq!(commits, 1);
+            restart.store(true, Ordering::Release);
+            assert!(matches!(
+                reply.try_release(&mut || {
+                    transmit += 1;
+                    Ok(())
+                }),
+                Err(PortError::Revoked)
+            ));
+        }
+    }
+    let next = successor.get().ok_or("restart did not overlap the cycle")?;
+    assert_eq!(next.epoch(), fx.host.epoch() + 1);
+    assert_eq!(transmit, 0);
+    assert_fenced(&old, &source, &admission, &reply);
+    assert!(old.admit_personal_cycle(&source).await.is_err());
+
+    // Mount the exact same catalog, transcript and grant on the successor.
+    // The durable receipt survives. The old source and admission do not.
+    let (fresh, current, _) =
+        mount(next, root.path(), &record, Arc::new(|effect| effect()), &[]).await?;
+    assert!(fresh.admit_personal_cycle(&source).await.is_err());
+    let (status, delivery) = fresh
+        .read_persistent_uia_submit_status_guarded(
+            &current,
+            source.config_revision,
+            &source.client_request_id,
+            Some(source.text_digest),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        AssistantSubmitStatus::Completed {
+            user_message: source.user_message.clone(),
+            assistant_message: source.assistant_message.clone(),
+        }
+    );
+    delivery.release(&mut || Ok(()))?;
+    let renewed = AssistantOwnerWorkReference {
+        instance: current,
+        ..source
+    };
+    assert!(
+        fresh
+            .with_current_personal_cycle(&admission, &renewed, || Ok(()))
+            .is_err()
+    );
+    let (new_admission, new_preview) = fresh.admit_personal_cycle(&renewed).await?;
+    assert!(new_admission.member() == admission.member());
+    assert_eq!(new_admission.grant_revision(), revision);
+    assert_eq!(new_admission.expires_at(), admission.expires_at());
+    new_preview.release(&mut || Ok(()))?;
+    assert_eq!(fx.driver.turns.load(Ordering::Acquire), 0);
+    Ok(())
+}
