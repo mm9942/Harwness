@@ -339,6 +339,53 @@ impl Dialer {
     }
 
     #[cfg(feature = "onion")]
+    pub(super) async fn connect_assistant_persona_revision(
+        &self,
+        route: &OptionalOnionRoute,
+        profile: &ValidatedProfile,
+        local: &LocalNode,
+        managed_rollover: bool,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantPersonaRevisionConnection, ConnectFailure> {
+        // Use the active visit's transport. Never bind a new network or fall
+        // back to the original locator on a managed enrollment.
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if let Some(managed) = self.managed_for(profile, local) {
+            if !managed_rollover {
+                return Err(route_retired());
+            }
+            return managed::on_bound_route(
+                &route.lifetime,
+                cancellation,
+                deadline,
+                managed
+                    .owner
+                    .connect_assistant_persona_revision(deadline, cancellation),
+            )
+            .await;
+        }
+        if managed_rollover {
+            return Err(route_retired());
+        }
+        let _ = deadline;
+        let target = assistant_target(profile)?;
+        let stream = self
+            .dial_assistant(route, target.locator, cancellation)
+            .await?;
+        harw_session_remote::connect_assistant_persona_revision_over(
+            stream,
+            target,
+            local,
+            &profile.verifier,
+            &onion_transport_options(),
+            cancellation,
+            route.lifetime.clone(),
+        )
+        .await
+    }
+
+    #[cfg(feature = "onion")]
     pub(super) async fn connect_assistant_history(
         &self,
         route: &OptionalOnionRoute,
@@ -1081,6 +1128,22 @@ mod tests {
                     tokio::time::Instant::now() + budget,
                     &cancel,
                 ),
+                Box::pin(dialer.connect_assistant_persona_revision(
+                    &assistant_route,
+                    &profile,
+                    &device,
+                    false,
+                    tokio::time::Instant::now() + budget,
+                    &cancel,
+                )),
+                Box::pin(dialer.connect_assistant_persona_revision(
+                    &assistant_route,
+                    &profile,
+                    &device,
+                    true,
+                    tokio::time::Instant::now() + budget,
+                    &cancel,
+                )),
                 dialer.connect_file_source(&profile, &profile, &device, files_options, 1, &cancel,),
                 async {
                     let client = dialer.owner_status_client(&status_route)?;
@@ -1088,7 +1151,7 @@ mod tests {
                 },
             )
         };
-        let (chat, assistant, files, status) = tokio::select! {
+        let (chat, assistant, persona, missing_mount, files, status) = tokio::select! {
             result = tokio::time::timeout(budget, visits) => result?,
             connection = direct.accept() => {
                 let (_, peer) = connection?;
@@ -1097,6 +1160,10 @@ mod tests {
         };
         assert!(matches!(chat, Err(RemoteError::Connect(detail)) if detail.starts_with("tor:")));
         assert!(matches!(assistant, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
+        assert!(matches!(persona, Err(error) if error.kind() == ConnectFailureKind::Unavailable));
+        assert!(
+            matches!(missing_mount, Err(error) if error.kind() == ConnectFailureKind::Cancelled)
+        );
         assert!(matches!(files, Err(CloudBrowseError::Offline)));
         assert!(matches!(status, Err(MobileError::Connect { .. })));
         assert!(

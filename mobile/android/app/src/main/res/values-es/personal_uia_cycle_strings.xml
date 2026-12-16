@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="personal_uia_cycle_saved">Hay una referencia de ciclo guardada. Abre «Estado de las tareas y referencias de trabajo» para consultar su estado.</string>
+    <string name="personal_uia_cycle_saved">Hay una referencia de ciclo guardada. Puedes consultar su estado más abajo.</string>
     <string name="personal_uia_cycle_preview">Vista previa del ciclo de solo lectura</string>
     <string name="personal_uia_cycle_loading">Buscando un ciclo preparado…</string>
     <string name="personal_uia_cycle_unavailable">No hay ningún ciclo verificado para este mensaje. No se ha iniciado nada.</string>

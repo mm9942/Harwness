@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="personal_uia_cycle_saved">Eine Zyklusreferenz ist gespeichert. Öffne „Jobstatus und Arbeitsreferenzen“, um den Status zu prüfen.</string>
+    <string name="personal_uia_cycle_saved">Eine Zyklusreferenz ist gespeichert. Du kannst den Status unten prüfen.</string>
     <string name="personal_uia_cycle_preview">Vorschau für einen Lesezyklus</string>
     <string name="personal_uia_cycle_loading">Ein vorbereiteter Zyklus wird gesucht…</string>
     <string name="personal_uia_cycle_unavailable">Für diese Nachricht ist kein geprüfter Zyklus verfügbar. Es wurde nichts gestartet.</string>

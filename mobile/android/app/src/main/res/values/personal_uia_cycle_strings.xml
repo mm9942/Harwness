@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="personal_uia_cycle_saved">A cycle reference is saved. Open Job status and work references to check its status.</string>
+    <string name="personal_uia_cycle_saved">A cycle reference is saved. You can check its status below.</string>
     <string name="personal_uia_cycle_preview">Preview a read-only cycle</string>
     <string name="personal_uia_cycle_loading">Checking for a prepared cycle…</string>
     <string name="personal_uia_cycle_unavailable">No verified cycle is available for this message. Nothing was started.</string>

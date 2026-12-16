@@ -55,6 +55,8 @@ pub struct MobilePersonalUiaChoice {
 mod discovery;
 #[cfg(feature = "onion")]
 mod history;
+#[cfg(feature = "onion")]
+mod persona_revision;
 
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobilePersonalUiaPresentation {
@@ -832,6 +834,17 @@ impl MobilePersonalUiaVisit {
         None
     }
 
+    /// Read the Persona revision once for this exact displayed name and selection.
+    /// The installed Persona has revision zero. Never cache or infer a revision.
+    pub async fn persona_revision(&self) -> Result<u64, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            persona_revision::read(self).await
+        }
+        #[cfg(not(feature = "onion"))]
+        Err(unavailable())
+    }
+
     /// Expose a durable reference only from a successfully verified visit.
     pub fn selection(&self) -> Option<Arc<MobilePersonalUiaSelection>> {
         #[cfg(feature = "onion")]
@@ -1190,6 +1203,16 @@ fn unavailable() -> MobileError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "onion"))]
+    #[tokio::test]
+    async fn persona_revision_requires_an_authenticated_onion_visit() {
+        let visit = MobilePersonalUiaVisit {};
+        assert!(matches!(
+            visit.persona_revision().await,
+            Err(MobileError::Denied { .. })
+        ));
+    }
 
     #[test]
     fn personal_selection_accepts_exact_reference_only() -> Result<(), Box<dyn std::error::Error>> {

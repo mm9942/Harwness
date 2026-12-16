@@ -91,6 +91,13 @@
     <string name="personal_uia_directory_switch">Switch UIA</string>
     <string name="personal_uia_directory_saved">Manage saved selections</string>
     <string name="personal_uia_directory_work">Job status and work references</string>
+    <string name="personal_uia_directory_details">UIA details and job status</string>
+    <string name="personal_uia_persona_check">Check persona version</string>
+    <string name="personal_uia_persona_checking">Checking persona version…</string>
+    <string name="personal_uia_persona_original">Installed original (version 0)</string>
+    <string name="personal_uia_persona_version">Persona version %1$s</string>
+    <string name="personal_uia_persona_denied">The persona version is unavailable. Check the UIA selection and this device’s read access.</string>
+    <string name="personal_uia_persona_unavailable">Could not verify the persona version. Check your connection and try again.</string>
     <string name="personal_uia_verify_saved">Verify saved assistant %1$d</string>
     <string name="personal_uia_distinct_saved">%1$s (selection %2$d)</string>
     <string name="personal_uia_remove_selection">Remove</string>

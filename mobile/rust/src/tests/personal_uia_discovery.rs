@@ -265,6 +265,23 @@ async fn live_onion_mobile_discovers_selects_and_reopens_a_personal_uia_without_
         let recovery = core.encode_personal_uia_recovery(profile.clone(), saved.clone(), None)?;
         assert!(!recovery.is_empty());
 
+        // A presentation-only peer cannot supply a revision. The rejected
+        // read must leave the selected visit available for other operations.
+        assert!(matches!(
+            visit.persona_revision().await,
+            Err(MobileError::Denied { .. })
+        ));
+        assert_eq!(
+            visit.presentation().ok_or("lost visit")?.display_name,
+            "Selected assistant"
+        );
+        assert!(
+            visit
+                .selection()
+                .ok_or("lost selection")?
+                .same_reference(saved.clone())
+        );
+
         let document = work.encode_document()?;
         let activity = visit.import_activity(document.clone())?;
         let mut wrong = work.clone();
@@ -279,6 +296,10 @@ async fn live_onion_mobile_discovers_selects_and_reopens_a_personal_uia_without_
         core.reconnect()?;
         assert!(visit.presentation().is_none());
         assert!(visit.selection().is_none());
+        assert!(matches!(
+            visit.persona_revision().await,
+            Err(MobileError::Disconnected)
+        ));
         assert!(matches!(
             visit.read_activity(activity.clone()).await,
             Err(MobileError::Disconnected)

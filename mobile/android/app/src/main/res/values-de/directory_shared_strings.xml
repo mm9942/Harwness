@@ -91,6 +91,13 @@
     <string name="personal_uia_directory_switch">UIA wechseln</string>
     <string name="personal_uia_directory_saved">Gespeicherte Auswahlen verwalten</string>
     <string name="personal_uia_directory_work">Jobstatus und Arbeitsreferenzen</string>
+    <string name="personal_uia_directory_details">UIA-Details und Jobstatus</string>
+    <string name="personal_uia_persona_check">Persona-Version prüfen</string>
+    <string name="personal_uia_persona_checking">Persona-Version wird geprüft…</string>
+    <string name="personal_uia_persona_original">Installiertes Original (Version 0)</string>
+    <string name="personal_uia_persona_version">Persona-Version %1$s</string>
+    <string name="personal_uia_persona_denied">Die Persona-Version ist nicht verfügbar. Prüfe die UIA-Auswahl und die Lesefreigabe für dieses Gerät.</string>
+    <string name="personal_uia_persona_unavailable">Die Persona-Version konnte nicht geprüft werden. Prüfe deine Verbindung und versuche es erneut.</string>
     <string name="personal_uia_verify_saved">Gespeicherten Assistenten %1$d prüfen</string>
     <string name="personal_uia_distinct_saved">%1$s (Auswahl %2$d)</string>
     <string name="personal_uia_remove_selection">Entfernen</string>

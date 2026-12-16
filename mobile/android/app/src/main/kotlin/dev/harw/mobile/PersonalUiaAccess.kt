@@ -1,6 +1,7 @@
 package dev.harw.mobile
 
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
+import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessage
 import uniffi.harw_mobile_ffi.MobilePersonalUiaPendingSend
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceipt
@@ -17,6 +18,13 @@ internal class PersonalUiaAccess(
     fun presentation() = if (current()) visit.presentation() else null
 
     fun reference() = if (current()) visit.selection() else null
+
+    suspend fun personaRevision(entry: PersonalUiaEntry): ULong? {
+        fun matches() = presentation()?.availability == MobilePersonalUiaAvailability.AVAILABLE &&
+            reference()?.use { it.sameReference(entry.reference) } == true
+        if (!matches()) return null
+        return visit.personaRevision().takeIf { matches() }
+    }
 
     fun importActivity(document: ByteArray) = if (current()) visit.importActivity(document) else null
 

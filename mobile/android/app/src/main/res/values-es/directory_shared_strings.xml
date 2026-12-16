@@ -91,6 +91,13 @@
     <string name="personal_uia_directory_switch">Cambiar de UIA</string>
     <string name="personal_uia_directory_saved">Gestionar selecciones guardadas</string>
     <string name="personal_uia_directory_work">Estado de las tareas y referencias de trabajo</string>
+    <string name="personal_uia_directory_details">Detalles de la UIA y estado de las tareas</string>
+    <string name="personal_uia_persona_check">Comprobar la versión de la persona</string>
+    <string name="personal_uia_persona_checking">Comprobando la versión de la persona…</string>
+    <string name="personal_uia_persona_original">Original instalado (versión 0)</string>
+    <string name="personal_uia_persona_version">Versión de la persona · %1$s</string>
+    <string name="personal_uia_persona_denied">La versión de la persona no está disponible. Comprueba la UIA seleccionada y el permiso de lectura de este dispositivo.</string>
+    <string name="personal_uia_persona_unavailable">No se pudo comprobar la versión de la persona. Revisa tu conexión e inténtalo de nuevo.</string>
     <string name="personal_uia_verify_saved">Verificar el asistente guardado %1$d</string>
     <string name="personal_uia_distinct_saved">%1$s (selección %2$d)</string>
     <string name="personal_uia_remove_selection">Quitar</string>

@@ -91,6 +91,13 @@
     <string name="personal_uia_directory_switch">Changer d’UIA</string>
     <string name="personal_uia_directory_saved">Gérer les sélections enregistrées</string>
     <string name="personal_uia_directory_work">État des tâches et références de travail</string>
+    <string name="personal_uia_directory_details">Détails de l’UIA et état des tâches</string>
+    <string name="personal_uia_persona_check">Vérifier la version du persona</string>
+    <string name="personal_uia_persona_checking">Vérification de la version du persona…</string>
+    <string name="personal_uia_persona_original">Version d’origine installée (version 0)</string>
+    <string name="personal_uia_persona_version">Version du persona · %1$s</string>
+    <string name="personal_uia_persona_denied">La version du persona est indisponible. Vérifiez le choix de l’UIA et le droit de lecture de cet appareil.</string>
+    <string name="personal_uia_persona_unavailable">Impossible de vérifier la version du persona. Vérifiez votre connexion et réessayez.</string>
     <string name="personal_uia_verify_saved">Vérifier l’assistant enregistré %1$d</string>
     <string name="personal_uia_distinct_saved">%1$s (sélection %2$d)</string>
     <string name="personal_uia_remove_selection">Retirer</string>

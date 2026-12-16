@@ -246,8 +246,7 @@ internal fun PersonalUiaScreen(
             if (presentation != null) {
                 PersonalUiaConversationControls(connection, source, lifecycle, state, outstanding, onProtectHistory)
             }
-            // Optional job documents are scoped to this verified selection.
-            // Neither picker participates in choosing a UIA.
+            // A picker can return after the visit retired. Only a live visit can check the persona.
             if (source != null && workOwner != null && (presentation != null || showWork)) {
                 if (workOwner.cycleDocument != null && conversation.cycle?.selected !== workOwner.activity) {
                     Text(stringResource(R.string.personal_uia_cycle_saved))
@@ -255,9 +254,22 @@ internal fun PersonalUiaScreen(
                 TextButton(enabled = state.conversationIdle(), onClick = {
                     if (state.conversationIdle()) showWork = !showWork
                 }) {
-                    Text(stringResource(R.string.personal_uia_directory_work))
+                    val label = if (presentation != null) R.string.personal_uia_directory_details
+                    else R.string.personal_uia_directory_work
+                    Text(stringResource(label))
                 }
                 if (showWork) {
+                    if (selected != null && workUnlocked() &&
+                        presentation?.availability == MobilePersonalUiaAvailability.AVAILABLE
+                    ) {
+                        PersonalUiaPersonaAction(
+                            connection, source, workOwner, selected, state::conversationIdle,
+                            currentVisit = {
+                                showWork && selection.access === selected && requests.read == null && workUnlocked()
+                            },
+                            onProtect = onProtectHistory,
+                        )
+                    }
                     val cycle = conversation.cycle
                     if (selected != null && cycle != null && outstanding == null && cycle.owns(workOwner.completedReceipt)) {
                         PersonalUiaCycleAction(

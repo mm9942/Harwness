@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="personal_uia_cycle_saved">Une référence de cycle est enregistrée. Ouvrez « État des tâches et références de travail » pour consulter son état.</string>
+    <string name="personal_uia_cycle_saved">Une référence de cycle est enregistrée. Vous pouvez consulter son état ci-dessous.</string>
     <string name="personal_uia_cycle_preview">Aperçu du cycle en lecture seule</string>
     <string name="personal_uia_cycle_loading">Recherche d’un cycle préparé…</string>
     <string name="personal_uia_cycle_unavailable">Aucun cycle vérifié n’est disponible pour ce message. Aucun cycle n’a démarré.</string>

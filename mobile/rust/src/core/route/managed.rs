@@ -700,7 +700,7 @@ pub(super) struct ManagedNetwork {
     owner: Option<ConnectCancellation>,
 }
 
-async fn on_bound_route<T>(
+pub(super) async fn on_bound_route<T>(
     lifetime: &ChannelLiveness,
     cancellation: &ConnectCancellation,
     deadline: Instant,
