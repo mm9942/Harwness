@@ -25,14 +25,24 @@ fn discovery_requires_a_host_alias_and_keeps_list_local() -> TestResult {
     assert!(matches!(
         parse(&["list"])?.command,
         Some(Command::Uia {
-            action: UiaAction::List { device: None }
+            action: UiaAction::List {
+                device: None,
+                instance: None
+            }
         })
     ));
     assert!(matches!(
         parse(&["list", "--device", "phone"])?.command,
         Some(Command::Uia {
-            action: UiaAction::List { device: Some(id) }
+            action: UiaAction::List { device: Some(id), instance: None }
         }) if id == "phone"
+    ));
+    assert!(parse(&["list", "--instance", "work"]).is_err());
+    assert!(matches!(
+        parse(&["list", "--device", "phone", "--instance", "work"])?.command,
+        Some(Command::Uia {
+            action: UiaAction::List { device: Some(id), instance: Some(instance) }
+        }) if id == "phone" && instance == "work"
     ));
     assert!(parse(&["list", "--device", "phone", "--host", "studio"]).is_err());
     assert!(require_onion(&Target::Unix("/tmp/fixture".into())).is_err());
