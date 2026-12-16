@@ -12,6 +12,10 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use crate::MediaRef;
 
 mod activity_wire;
+mod cycle_start;
+pub use cycle_start::{
+    AssistantCycleOffer, AssistantCyclePreview, AssistantCycleStartReply, AssistantCycleStartState,
+};
 mod work_driver_activity;
 pub use work_driver_activity::{
     AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,

@@ -358,3 +358,67 @@ fn activity_targets_are_work_keys_even_when_the_trigger_has_a_display_name() -> 
     }
     Ok(())
 }
+
+#[test]
+fn cycle_preview_binds_the_original_turn_and_the_full_approval_on_a_dedicated_carrier() -> TestResult
+{
+    use crate::{channel::ClientChannel, methods::*};
+    use harw_types::{ItemId, WorkId};
+    use std::num::NonZeroU32;
+    let selected = presentation()?;
+    let source = AssistantOwnerWorkReference {
+        version: AssistantOwnerWorkReference::VERSION,
+        instance: selected.instance.clone(),
+        config_revision: selected.config_revision,
+        client_request_id: ItemId::from_str("request-42"),
+        user_message: ItemId::from_str("user-42"),
+        assistant_message: ItemId::from_str("assistant-42"),
+        text_digest: ContentDigest::of(b"original objective"),
+    };
+    let offer = AssistantCycleOffer {
+        source: source.clone(),
+        activity: AssistantJobStatusRequest {
+            instance: selected.instance,
+            config_revision: selected.config_revision,
+            trigger_id: WorkId::from_str("weekly-review"),
+            work_id: WorkId::from_str("trigger-01"),
+        },
+        approval_digest: ContentDigest::of(b"reviewed"),
+        due_at: jiff::Timestamp::UNIX_EPOCH,
+        expires_at: jiff::Timestamp::MAX,
+        token_budget: NonZeroU64::MIN,
+        read_targets: NonZeroU32::MIN,
+        checks: NonZeroU32::MIN,
+    };
+    offer.validate_for(&source).map_err(ctx("source"))?;
+    let preview = AssistantCyclePreview {
+        offer: offer.clone(),
+        proof: ContentDigest::of(b"challenge"),
+    };
+    let mut reply = AssistantCycleStartReply {
+        offer,
+        state: AssistantCycleStartState::Admitted,
+    };
+    reply.validate_for(&preview).map_err(ctx("admission"))?;
+    let mut altered = source;
+    altered.text_digest = ContentDigest::of(b"another objective");
+    assert!(reply.offer.validate_for(&altered).is_err());
+    reply.offer.approval_digest = ContentDigest::of(b"changed");
+    assert!(reply.validate_for(&preview).is_err());
+    reply.offer.expires_at = reply.offer.due_at;
+    assert!(reply.offer.validate().is_err());
+    let mut wire = serde_json::to_value(&preview).map_err(ctx("preview"))?;
+    wire["offer"]["workspace"] = serde_json::json!("/untrusted");
+    assert!(serde_json::from_value::<AssistantCyclePreview>(wire).is_err());
+    for name in [METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START] {
+        assert!(ClientChannel::Assistant.session_method_allowed(name));
+        for other in [
+            ClientChannel::Session,
+            ClientChannel::Files,
+            ClientChannel::Dod,
+        ] {
+            assert!(!other.session_method_allowed(name));
+        }
+    }
+    Ok(())
+}
