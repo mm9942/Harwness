@@ -34,6 +34,27 @@ Namensende vor. Verwende pro UIA ein eigenes Testwort.
    Bei unveränderter Liste müssen Nummern je Quelle und Testwörter je Chat
    zugeordnet bleiben. Prüfe auch die lokalen Chats nach dem Wiederöffnen.
 
+## Ausstehende Nachricht beim Modellwechsel
+
+Nutze einen Testserver mit Profilbindung und einem kontrollierten
+Verbindungsabbruch nach dem Speichern der Antwort, bevor das Handy sie
+bestätigen kann. Das Testwort muss eindeutig sein. Schließe die App und
+starte sie erneut. Wiederhole den Versuch mit einem neuen Testwort je Fall.
+
+- Bei unverändertem Modell die Auswahl prüfen und **Nachrichtenstatus prüfen**
+  wählen. Erwartet wird genau ein Paar aus Nachricht und Antwort.
+- Im zweiten Fall vor dem Neustart das Modell der Server-UIA innerhalb des
+  erlaubten Profils wechseln. Der alte Beleg darf unter dem neuen Modell
+  keine Bestätigung liefern. Falls die gespeicherte Auswahl blockiert ist,
+  auf diesem Testgerät **Gespeicherte Auswahl und Nachrichtenstatus
+  verwerfen** wählen. Dabei geht der lokale Nachweis dieser Anfrage verloren.
+  Dieselbe UIA neu auswählen und **Neueste Nachrichten lesen**. Das Testwort
+  darf im Verlauf nur einmal als eigene Nachricht erscheinen.
+
+In beiden Fällen die Modellaufrufe am Testserver zählen. Die Statusprüfung
+darf keinen weiteren Aufruf auslösen. Bei unklarem Status nicht erneut senden.
+Ohne kontrollierten Abbruch bleibt dieser Test offen.
+
 ## Persona-Version
 
 Wähle bei einer verfügbaren Server-UIA **UIA-Details und Jobstatus →

@@ -181,6 +181,28 @@ The 16 December Linux build at `3503083df52fb2c4cb410fc028b2263e4f59a58b` passed
 - [Correction](../../../harw-cli/src/session_serve_remote/tests/recall_tests/correction/live.rs), 77.582 s. A completed device message with explicit Owner review advanced a named fact from revision 1 to 2. Repeating the observation after restart kept revision 2. Re-granting produced revision 3. The exercise applies to the selected fact and existing readership, with a second instance kept separate.
 - [Chat during an outstanding Goal decision](../../../harw-cli/src/personal_uia_cycle/launch/approval_process.rs), 114.345 s. The foreground reply completed without deciding the parked Goal. Only an explicit Owner approval allowed continuation. This succeeded after two reachability failures on the earlier build.
 
+### Profile following and recovery on dd7be216
+
+The 16 December [Linux build](01-integration.md#linux-checks-on-dd7be216) ran against public Tor using disposable Onion identities, isolated test stores and synthetic model replies. The cases ran separately. They do not form one continuous handset session.
+
+On `7d74c561`, 24 of 26 live cases passed on the first pass. The successful cases covered static and managed Hub status, independent routes, desktop Chat and approval replay, two SDK sources, the stored handoff after interruption and the running cycle during a signed route change. They also included a signed Internal switch, access to the selected ChildInfo receipt after restart, live attempt verification, retirement and the installed rotation fixture. One of the two start cases did not establish its recovery route. The other failure was a stack overflow in the unoptimized profile-following fixture during a personal reply. It reproduced on the same binary. No production crash was observed.
+
+[The dispatch change](https://github.com/mm9942/Harwness/commit/3b65c73047c9b440474029a8feab885bf4430d2f) pins the reply future on the heap before the nested profile and provider checks. It stays in the same task. On `dd7be216`, ten of eleven selected cases passed on their first run. The remaining dial timed out at 60 seconds. A separate repeat passed without changing the budget.
+
+| Live case on `dd7be216` | Observation |
+| --- | --- |
+| [Follow profile](../../../harw-cli/src/session_serve_remote/tests/recall_tests/follow.rs) | 42.042 s. The reply completed. History followed the same instance across the model change. An old request and an unreviewed destination were refused. |
+| Reviewed correction, authorized recall and two Persona readers | 56.402 s, 108.643 s and 82.779 s. Correction replay survived restart, disclosure required the selected grant and both viewers observed the revision history. |
+| Parked Goal | After the 60 s dial failure, the repeat passed in 63.309 s. Foreground chat left the outstanding decision for the Owner. |
+| Start acknowledgment and Owner confirmation | Both tests passed in 199.374 s in one process. The SDK recovered the original cycle after losing the start reply. A separate case confirmed an Owner-prepared start from a real receipt. |
+| Detached execution | Chat and host restart passed in 61.015 s. Origin recovery after lost submit acknowledgment took 71.066 s. A running lease survived signed Client rollover in 126.187 s. A Goal worked while a foreground chat completed in 81.106 s. |
+
+### Saved receipt across a model change
+
+[The extended profile test](https://github.com/mm9942/Harwness/commit/c5d69dd8e8e14de494b02986fad551e68dffcc75) passed in 79.459 s on 16 December via live Tor. Before sending, the client saved a lookup-only checkpoint. The test used the actual acknowledgment to establish the expected message IDs. It then restored only the checkpoint and confirmed both IDs on a separate status connection. No work export was available.
+
+After the Owner changed the selected model, that same connection refused a second copy of the unresolved checkpoint. It retired the old handle. Local restoration under the new revision was also refused, despite the identical device and route. Fresh history contained the original pair once. The test provider received no second request until a new message was sent. This simulates losing the acknowledgment by retaining the pre-send state. [The physical test](../../../mobile/PHONE-TEST-BETA-79-DE.md#ausstehende-nachricht-beim-modellwechsel) includes actual app termination and reopening.
+
 ## Transport and channel acceptance
 
 | ID | Disposition and implemented evidence | What remains for closeout |

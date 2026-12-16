@@ -171,6 +171,26 @@ The ordinary run included three new boundaries.
 - [Reflection](../../../harw-cli/src/personal_uia_cycle/reflection_evidence_tests.rs) took verified, instruction-like evidence through an explicit local review. A fresh read remained permitted, child admission stayed denied and the hashes of the technical decisions remained unchanged. This path does not use a model.
 - [Four simulated Owner reports](../../../harw-cli/src/session_serve_remote/tests/four_reports/withdrawal.rs) lost observe authority after the Owner proof. The Hub refused the pending status and the next request. The unrelated Chat link remained live.
 
+### Linux checks on dd7be216
+
+On 16 December, the clean Linux checkout at `dd7be216f68c860d1b6874670751ea325eef43c7` (tree `498963fc4a77f1d9ea0f04897141cc5a30f1a400`) compiled the CLI, 17 library suites and four integration binaries using the locked offline graph. The selected CLI features included `linux-product`, `onion-agent-tools` and `onion-child-info-broker`.
+
+| Scope | Observed result |
+| --- | --- |
+| Ordinary libraries | The first run passed 6,834 tests and failed the cold index read for 3,000 sessions at 313.459 ms against a 300 ms limit. Thirty-two tests were disabled. The same test passed five times in isolation and again in a full repeat of all 1,449 enabled CLI tests. The combined passing set covers 6,835 tests across the 17 libraries. The timing limits were unchanged. |
+| Integration | `personal_uia_setup`, `node_session`, `listener_identity` and `assistant_history_api` passed 33 tests and skipped nine. |
+| Process recovery | Five additional CLI tests passed. A detached submitter and a Goal launcher exited, a killed cycle worker stayed fenced, and two approval tests exercised coordinator restart and loss of a waiting process. |
+| Terminal | Three detached WorkDriver PTY checks passed for decline, Goal and Plan. Four additional TUI PTY cases passed for busy input, stale chat and modal input, and release of a silent reader. Device echo latency remains unmeasured. |
+| Local gates | The architecture tools checked 3,782 dependency edges, seven privilege entries, 55 Warden dependencies, 3,156 architecture items, 2,521 spawn sites and 186 operator decisions. The existing native build exceptions remained in effect. All 83 selected script tests passed. The source inventory still classified 185 conflicts and 67 automatic merges. |
+
+The tests also repeated the [account, reflection and observe-grant checks](#repeat-on-991a1075) and the [direct xAI transport assertion](#linux-direct-xai-and-live-network-checks-on-6c6a1508). No production provider was queried. See [the distinct Tor runs](04b-gateway-evidence.md#profile-following-and-recovery-on-dd7be216) for the debug worker failure and the corrected path.
+
+The [hosted check on 27d083b7](https://github.com/mm9942/Harwness/runs/153472093329) failed on synchronous file operations in asynchronous fixtures. [7d74c561](https://github.com/mm9942/Harwness/runs/153485309338) passed after moving those operations off the executor. A subsequent finding in the PTY helper led to explicit selection among the three supported cases. [2046cb67](https://github.com/mm9942/Harwness/runs/153503363450) passed. [dd7be216](https://github.com/mm9942/Harwness/runs/153545588748) also passed. The GitHub Actions query for this revision returned no runs. The integration branch accepted unsigned commits under a branch-rule exception. The landing tree and its independent review remain open.
+
+### Linux repeat on c5d69dd8
+
+The next clean checkout `c5d69dd8e8e14de494b02986fad551e68dffcc75` (tree `c98d39150d34b6068dbbc76854ed856ce7b7482e`) changed only the profile-following test. All 6,835 ordinary tests passed in the first run, including the cold index read. The 17 libraries left 32 cases disabled. The four integration binaries passed 33 tests and skipped nine. All five separately enabled CLI subprocess checks and seven PTY checks passed. The [extended receipt test](04b-gateway-evidence.md#saved-receipt-across-a-model-change) used a fresh Tor deployment. The other Tor results belong to the revisions recorded above.
+
 ### Automatic merge review
 
 On `f5993e8a9b9e3af7daec937feb2cd473429cc97b` (tree `a5cb8b2e43e96f1fece90109fbedf38428fb2f9d`), compare the [inventory](integration-paths.tsv) with the pinned bases, both parents, merge `e4ad06ee` and initial review `3d5200d1`. The 67 automatically merged paths include 59 plain merges and eight with recorded adjustments. In the merge, 42 combined both parents, 17 matched the second parent and eight matched the first. On this checkpoint 41 remained identical to the merge and 26 had since changed. All 67 were compared at the source level using entries, declarations and lines added by the parents. The separate [conflict decisions](01a-merge-decisions.md) cover the 185 conflicts.
