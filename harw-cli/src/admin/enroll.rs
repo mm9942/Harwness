@@ -722,28 +722,25 @@ pub(crate) fn apply_approval(remote_dir: &Path, tenant: &str, pending: &Pending)
     Ok(())
 }
 
+mod client_route;
+
 /// Öffentliche Serverseite des Profils (nur öffentliche Werte).
 #[derive(Clone)]
 pub(crate) struct ServerIdentity {
     pub node_id: String,
     pub public_key_hex: String,
     pub endpoint: String,
-    /// Datei mit dem Onion-Locator (wird bei jedem Profil neu gelesen).
-    pub onion_locator_file: std::path::PathBuf,
+    /// Only static listeners publish this file. Managed listeners retain a
+    /// signed Client record separately in this profile's publication fence.
+    pub onion_locator_file: Option<PathBuf>,
+    pub rollover_config: Option<PathBuf>,
     /// Öffentliche Admin-URL (aus `[admin] public_url`), falls gesetzt.
     pub admin_url: Option<String>,
 }
 
 impl ServerIdentity {
-    fn onion(&self) -> Option<String> {
-        let text = std::fs::read_to_string(&self.onion_locator_file).ok()?;
-        let text = text.trim();
-        (text.len() <= 100 && text.contains(".onion:") && text.bytes().all(|b| b.is_ascii_graphic()))
-            .then(|| text.to_owned())
-    }
-
     /// Profil-JSON, wie `parseServerProfile` der App es erwartet.
-    pub(crate) fn profile_json(&self) -> String {
+    fn profile_json(&self, remote: &Path, tenant: &str) -> Result<String, &'static str> {
         let mut profile = json!({
             "version": 1,
             "label": format!("Harw {}", self.node_id),
@@ -751,20 +748,26 @@ impl ServerIdentity {
             "server_node_id": self.node_id,
             "server_public_key_hex": self.public_key_hex,
         });
-        if let Some(onion) = self.onion() {
+        if let Some(onion) = self.client_onion(remote, tenant)? {
             profile["onion"] = json!(onion);
         }
         if let Some(url) = &self.admin_url {
             profile["admin_url"] = json!(url);
         }
-        profile.to_string()
+        Ok(profile.to_string())
     }
 
     /// `harw://profile?req=<id>&data=<base64url Profil>`.
-    pub(crate) fn deep_link(&self, request_id: &str) -> String {
-        format!(
+    pub(crate) fn deep_link(
+        &self,
+        request_id: &str,
+        remote: &Path,
+        tenant: &str,
+    ) -> Result<String, &'static str> {
+        let profile = self.profile_json(remote, tenant)?;
+        Ok(format!(
             "harw://profile?req={request_id}&data={}",
-            data_encoding::BASE64URL_NOPAD.encode(self.profile_json().as_bytes())
-        )
+            data_encoding::BASE64URL_NOPAD.encode(profile.as_bytes())
+        ))
     }
 }

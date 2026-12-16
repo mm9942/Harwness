@@ -34,6 +34,13 @@ pub(crate) struct ClientPublicationFence {
 }
 
 impl ClientPublicationFence {
+    /// Enrollment reads the profile anchor and last active Client decision
+    /// without taking the gateway writer lease or initializing a new marker.
+    pub(crate) fn retained(remote: &Path) -> Result<Option<([u8; 32], [u8; 32])>> {
+        let directory = open_directory(remote)?;
+        Ok(read_marker(&directory)?.map(|(_, marker)| (marker.anchor, marker.active)))
+    }
+
     pub(crate) fn legacy(remote: &Path) -> Result<Self> {
         Self::acquire(remote, None)
     }

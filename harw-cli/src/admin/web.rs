@@ -848,7 +848,24 @@ impl App {
     }
 
     fn enrolled_page(&self, pending: &Pending, restart_note: &str, auto_open: bool) -> Reply {
-        let link = self.server.deep_link(&pending.id);
+        let Ok(link) = self
+            .server
+            .deep_link(&pending.id, &self.remote_dir, &self.admin.tenant)
+        else {
+            let body = format!(
+                "<h1>Gerät freigegeben</h1><p>{}</p>\
+<p>Die aktuelle Onion-Adresse ist nicht bestätigt. Bitte prüfe die Gateway-Konfiguration. \
+Die Freigabe ist gespeichert.</p><p><a class=\"btn\" href=\"/enroll?req={}\">Profil erneut abrufen</a></p>",
+                esc(restart_note),
+                esc(&pending.id)
+            );
+            return Reply::html(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Profil nicht verfügbar",
+                &body,
+                None,
+            );
+        };
         let body = format!(
             "<h1>Gerät freigegeben</h1><p class=\"ok\">{} ist eingetragen.</p><p>{}</p>\
 <p><a class=\"btn\" href=\"{}\">Harw-App öffnen</a></p>\
@@ -1177,7 +1194,8 @@ pub(super) fn serve(home: &std::path::Path, config: &ResolvedConfig) -> Result<(
             node_id,
             public_key_hex: public_key.iter().map(|b| format!("{b:02x}")).collect(),
             endpoint,
-            onion_locator_file: onion_file,
+            onion_locator_file: listener_cfg.onion.then_some(onion_file),
+            rollover_config: std::env::var_os("HARW_ONION_ROLLOVER_CONFIG").map(PathBuf::from),
             admin_url: base.clone(),
         };
 
