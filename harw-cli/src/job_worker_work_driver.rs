@@ -5442,11 +5442,12 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn plan_only_worker_stages_exact_scope_and_waits_for_review() -> TestResult {
+    fn plan_candidate_fixture(
+        now: Timestamp,
+        rounds: u32,
+    ) -> TestResult<(WorkDriverPlanJobInput, Fakes)> {
         use harw_ops::work_driver::{AdmittedPlanBaseline, FrozenPlanScope, WorkDriverPlanTarget};
 
-        let now = Timestamp::now();
         let at = offset_from_timestamp(now);
         let plan = Plan {
             id: PlanId::parse("p-candidate").map_err(ctx("plan id"))?,
@@ -5488,11 +5489,18 @@ mod tests {
             frozen_scope: FrozenPlanScope { plan_revision: 1, scope_summary: "src/approved.rs".into() },
             orchestrator_role: "orchestrator".into(),
             requested_by: "operator".into(),
-            spec: spec(1),
+            spec: spec(rounds),
             tenant: None,
         };
         let mut fakes = Fakes::new(goal(vec![]));
         fakes.goals.plan = Some(plan);
+        Ok((input, fakes))
+    }
+
+    #[tokio::test]
+    async fn plan_only_worker_stages_exact_scope_and_waits_for_review() -> TestResult {
+        let now = Timestamp::now();
+        let (input, mut fakes) = plan_candidate_fixture(now, 1)?;
         fakes.spawner = FakeSpawner::with_replies(vec![WorkerReply::Paused("Candidate staged for review".into())]);
         let mut state = new_state(&work_id(), now);
         state.plan_progress = Some(Default::default());
@@ -5508,6 +5516,77 @@ mod tests {
         let resumed = plan_only::drive_round(&input, &mut state, &mut memory, &fakes.ports(), now).await;
         assert!(matches!(resumed, RoundEnd::Finish(JobOutcome::Blocked { .. })));
         assert_eq!(fakes.spawner.calls()?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_only_rate_limits_preserve_attempts_but_still_count_stalled_rounds() -> TestResult
+    {
+        let now = Timestamp::now();
+        for limited_rounds in [2, 3] {
+            let (mut input, mut fakes) = plan_candidate_fixture(now, 4)?;
+            input.spec.max_attempts_per_worker = 1;
+            input.spec.stall_iterations = 3;
+            let limited = limited_rounds * (MAX_RATE_LIMIT_RETRIES + 1);
+            let mut replies: Vec<_> = (0..limited)
+                .map(|_| WorkerReply::RateLimited {
+                    retry_after_secs: 1,
+                })
+                .collect();
+            replies.push(WorkerReply::Paused("Candidate staged for review".into()));
+            fakes.spawner = FakeSpawner::with_replies(replies);
+            let mut state = new_state(&work_id(), now);
+            state.plan_progress = Some(Default::default());
+            let mut memory = RunMemory::new(&input.spec, None, now);
+            let ports = fakes.ports();
+            for round in 1..=limited_rounds {
+                let end =
+                    plan_only::drive_round(&input, &mut state, &mut memory, &ports, now).await;
+                assert_eq!(end, RoundEnd::Next);
+                assert_eq!(state.iteration, round);
+                assert_eq!(state.usage.iterations_without_progress, round);
+                let [worker] = state.workers.as_slice() else {
+                    return Err(TestError::Missing("one admitted plan worker"));
+                };
+                assert_eq!(worker.attempts, 0);
+            }
+            assert_eq!(state.rate_limited, limited);
+            assert_eq!(state.usage.tokens_used, u64::from(limited) * 100);
+            assert_eq!(state.effective_parallel, Some(1));
+
+            if limited_rounds == 2 {
+                // A checkpoint alone cannot authorize a fresh claim to retry.
+                let mut reopened = state.clone();
+                let mut fresh = RunMemory::new(&input.spec, None, now);
+                let end =
+                    plan_only::drive_round(&input, &mut reopened, &mut fresh, &ports, now).await;
+                assert!(matches!(end, RoundEnd::Finish(JobOutcome::Blocked { .. })));
+            }
+            let end = plan_only::drive_round(&input, &mut state, &mut memory, &ports, now).await;
+            let calls = fakes.spawner.calls()?;
+            let first = calls.first().ok_or(TestError::Missing("plan worker"))?;
+            assert!(calls.iter().all(|call| {
+                !call.continuation
+                    && call.worker_id == first.worker_id
+                    && call.text == first.text
+                    && call.owned_paths == first.owned_paths
+            }));
+            let count = u32::try_from(calls.len()).map_err(ctx("plan calls"))?;
+            if limited_rounds == 2 {
+                assert_eq!(count, limited + 1);
+                assert!(
+                    matches!(end, RoundEnd::Finish(JobOutcome::Blocked { reason })
+                    if reason.contains("Candidate staged"))
+                );
+            } else {
+                assert_eq!(count, limited);
+                assert!(
+                    matches!(end, RoundEnd::Finish(JobOutcome::Failed { reason })
+                    if reason.contains("stalled"))
+                );
+            }
+            assert_eq!(fakes.verifier.calls(), 0);
+        }
         Ok(())
     }
 

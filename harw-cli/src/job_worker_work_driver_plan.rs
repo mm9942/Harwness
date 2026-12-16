@@ -235,9 +235,10 @@ pub(super) async fn drive_round(
     for (node, scope, existing) in candidates {
         let worker_id = match existing {
             Some(index) => {
-                let worker = &mut state.workers[index];
+                // Only an in-claim 429 can reach this branch. It consumes the
+                // round and usage budgets without spending a worker attempt.
+                let worker = &state.workers[index];
                 memory.rate_limit_pending.remove(&worker.worker_id);
-                worker.attempts = worker.attempts.saturating_add(1);
                 worker.worker_id.clone()
             }
             None => {
