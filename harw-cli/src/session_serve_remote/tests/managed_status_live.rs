@@ -530,9 +530,11 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             completed: Arc::from([completed]),
         },
     )?;
-    let mut owner_config = onion.owner_config.clone();
-    owner_config.limits.max_streams = 12;
-    owner_config.limits.max_circuits = 6;
+    // Use the ordinary publisher limits. The phone's recovery, control,
+    // Chat and status channels and the Hub's two proof paths use independent
+    // Tor isolation scopes. Closed streams can still leave idle circuits
+    // charged when the Hub restarts and proves the successor again.
+    let owner_config = onion.owner_config.clone();
     private_dir(&owner_config.state_dir)?;
     private_dir(&owner_config.cache_dir)?;
     let spec = OnionServiceSpec {
@@ -543,8 +545,8 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
     };
     let inventory = OnionServiceManager::new(
         OnionAggregateLimits {
-            circuits: 8,
-            streams: 16,
+            circuits: spec.config.limits.max_circuits,
+            streams: spec.config.limits.max_streams,
         },
         [spec.clone()],
     )?;
