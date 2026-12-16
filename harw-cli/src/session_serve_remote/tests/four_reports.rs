@@ -4,20 +4,23 @@
 use super::*;
 use std::fmt::Write as _;
 use std::num::NonZeroU64;
+use std::sync::{Mutex, atomic::AtomicUsize};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use harw_cloud_gateway::{
-    owner_direct_link::{ConfiguredOwnerDirectLink, OwnerDirectLinks},
+    owner_direct_link::{ConfiguredOwnerDirectLink, DirectOwnerStatusPlan, OwnerDirectLinks},
     owner_directory::{InitialOwner, OwnerDirectory},
-    owner_ingress::{GrantFuture, HubSessionGrants, HubTransportIngress},
+    owner_ingress::{GrantFuture, HubIngressError, HubSessionGrants, HubTransportIngress},
     owner_liveness::HubOwnerRoutes,
-    owner_placement_listener::serve_owner_placement_listener,
+    owner_placement_listener::{
+        OwnerPlacementProofExchange, OwnerPlacementProofLink, serve_owner_placement_listener,
+    },
     owner_process_proof::{DestinationProcessKeyPin, OwnerProcessTrustSet},
     owner_proof_exchange::PinnedOwnerPlacementProofExchange,
     owner_session_grants::ExplicitDirectObserveGrants,
     route_admission::AttachKind,
 };
-use harw_node_transport::AuthenticatedPeer;
+use harw_node_transport::{AuthenticatedPeer, SignerError};
 use harw_protocol::{
     PortError,
     session_wire::{
@@ -28,10 +31,59 @@ use harw_session_remote::{FencedOwnerStatusLink, OwnerStatusDevice, OwnerStatusH
 
 const INSTANCE: &str = "fixture-owner";
 
+// Only the scheduled reports start new connections between arming this
+// signer and the pause. Hold the second handshake while every other call
+// still uses the original transcript-wrapped signer.
+struct PauseReport {
+    signer: Arc<dyn NodeSigner>,
+    remaining: AtomicUsize,
+    paused: tokio::sync::Notify,
+    resume: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl NodeSigner for PauseReport {
+    fn sign<'a>(&'a self, transcript: &'a [u8]) -> SignFuture<'a> {
+        let remaining = self
+            .remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if remaining != Ok(1) {
+            return self.signer.sign(transcript);
+        }
+        let resume = self.resume.lock().ok().and_then(|mut slot| slot.take());
+        Box::pin(async move {
+            let resume = resume.ok_or_else(|| SignerError::new("missing report gate"))?;
+            self.paused.notify_one();
+            resume
+                .await
+                .map_err(|_| SignerError::new("report gate closed"))?;
+            self.signer.sign(transcript).await
+        })
+    }
+}
+
+struct CountedProof {
+    pinned: PinnedOwnerPlacementProofExchange,
+    opens: AtomicUsize,
+}
+
+type ProofResult = Result<Box<dyn OwnerPlacementProofLink>, HubIngressError>;
+
+impl OwnerPlacementProofExchange for CountedProof {
+    fn open<'a>(
+        &'a self,
+        plan: &'a DirectOwnerStatusPlan,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ProofResult> + Send + 'a>> {
+        self.opens.fetch_add(1, Ordering::Release);
+        self.pinned.open(plan)
+    }
+}
+
 // A missing directory row also returns Denied. Verify that the real grant
 // resolver itself rejected the unrelated session on the accepted channel.
 struct ObservedGrants {
     policy: ExplicitDirectObserveGrants,
+    blocked: SessionId,
+    granted: Arc<AtomicBool>,
     unrelated: SessionId,
     denied: Arc<AtomicBool>,
 }
@@ -57,6 +109,9 @@ impl HubSessionGrants for ObservedGrants {
                 .policy
                 .resolve_direct_observe(caller, key, session)
                 .await;
+            if session == self.blocked.as_str() && grant.is_some() {
+                self.granted.store(true, Ordering::Release);
+            }
             if session == self.unrelated.as_str() && grant.is_none() {
                 self.denied.store(true, Ordering::Release);
             }
@@ -125,7 +180,7 @@ async fn status_links(
 }
 
 pub(super) async fn exercise(root: &Path) -> TestResult {
-    let owner = wrapped_node("gateway", 1)?;
+    let mut owner = wrapped_node("gateway", 1)?;
     let phone = wrapped_node("phone", 2)?;
     let hub = wrapped_node("hub", 3)?;
     let process = node("proof-process", 31)?;
@@ -210,6 +265,14 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         }
     }
     std::fs::write(&pin_file, pin.as_bytes())?;
+    let (resume, held) = tokio::sync::oneshot::channel();
+    let pause = Arc::new(PauseReport {
+        signer: Arc::clone(&owner.local.signer),
+        remaining: AtomicUsize::new(0),
+        paused: tokio::sync::Notify::new(),
+        resume: Mutex::new(Some(held)),
+    });
+    owner.local.signer = pause.clone();
     let (mut current, chat) = start_owner(&config, &owner, &phone, &hub).await?;
     assert_eq!(chat.connection().hello_ack().host_epoch, epoch.get());
     let owner_addr = current.addr().ok_or("missing restarted Owner listener")?;
@@ -227,9 +290,14 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
     let routes = HubOwnerRoutes::new(directory, move |node: &str| {
         (node == enrolled.as_str()).then_some(epoch)
     });
+    let (fresh, remaining) = sessions.split_first().ok_or("missing first session")?;
+    let blocked = remaining.first().ok_or("missing second session")?;
+    let granted = Arc::new(AtomicBool::new(false));
     let denied = Arc::new(AtomicBool::new(false));
     let grants = ObservedGrants {
         policy,
+        blocked: blocked.clone(),
+        granted: Arc::clone(&granted),
         unrelated: unrelated.clone(),
         denied: Arc::clone(&denied),
     };
@@ -253,10 +321,14 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         Arc::new(TranscriptWrappedVerifier::new(peers)),
         ServerOptions::default(),
     )?;
-    let proof = Arc::new(PinnedOwnerPlacementProofExchange::new(hub.local.clone()));
+    let proof = Arc::new(CountedProof {
+        pinned: PinnedOwnerPlacementProofExchange::new(hub.local.clone()),
+        opens: AtomicUsize::new(0),
+    });
+    let exchange = Arc::clone(&proof);
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        serve_owner_placement_listener(&server, listener, ingress, Some(proof), async {
+        serve_owner_placement_listener(&server, listener, ingress, Some(exchange), async {
             let _ = shutdown.await;
         })
         .await
@@ -267,21 +339,52 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         // The policy and directory are already valid. No report has run.
         let (mut direct, mut status) =
             status_links(&device, &owner, owner_addr, &hub, hub_addr).await?;
-        let session = sessions.first().ok_or("missing first session")?;
-        let reserved = direct.reserve(session.clone()).await?;
+        let reserved = direct.reserve(fresh.clone()).await?;
         assert!(matches!(
             reserved.read(&mut status).await,
             Err(PortError::Denied(_))
         ));
     }
+    assert_eq!(proof.opens.load(Ordering::Acquire), 0);
+    let first_round = tokio::time::Instant::now() + Duration::from_secs(10);
+    pause.remaining.store(2, Ordering::Release);
     current.start_owner_reporter();
-    // Give all four staggered slots one reporting period before making
-    // one definitive read per assignment, with no manual publication.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    let partial = async {
+        pause.paused.notified().await;
+        // First prove that the Hub has a fresh report from this exact node
+        // while the second assignment is still waiting for its handshake.
+        let (mut direct, mut status) =
+            status_links(&device, &owner, owner_addr, &hub, hub_addr).await?;
+        let reserved = direct.reserve(fresh.clone()).await?;
+        assert_eq!(
+            reserved.read(&mut status).await?,
+            OwnerObservationStatus::Idle
+        );
+        let opens = proof.opens.load(Ordering::Acquire);
+        assert_eq!(opens, 1);
+
+        // The same authenticated pair has an exact grant for session two.
+        // Session one's report cannot authorize opening a proof for it.
+        assert!(!granted.load(Ordering::Acquire));
+        let reserved = direct.reserve(blocked.clone()).await?;
+        assert!(matches!(
+            reserved.read(&mut status).await,
+            Err(PortError::Denied(_))
+        ));
+        assert!(granted.load(Ordering::Acquire));
+        assert_eq!(proof.opens.load(Ordering::Acquire), opens);
+        resume
+            .send(())
+            .map_err(|_| "second report already abandoned")?;
+        TestResult::Ok(())
+    };
+    tokio::time::timeout_at(first_round, Box::pin(partial)).await??;
+    // Give the remaining reports the rest of the original ten seconds.
+    tokio::time::sleep_until(first_round).await;
     {
         let (mut direct, mut status) =
             status_links(&device, &owner, owner_addr, &hub, hub_addr).await?;
-        for session in &sessions {
+        for session in remaining {
             let reserved = direct.reserve(session.clone()).await?;
             assert_eq!(
                 reserved.read(&mut status).await?,
@@ -297,6 +400,7 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
             denied.load(Ordering::Acquire),
             "the Hub must deny the exact session"
         );
+        assert_eq!(proof.opens.load(Ordering::Acquire), sessions.len());
     }
 
     let _ = stop.send(());
