@@ -265,6 +265,33 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         }
     }
     std::fs::write(&pin_file, pin.as_bytes())?;
+    // The pinned Hub ID remains correct in both cases. Neither its key
+    // nor the process key may also authenticate an ordinary phone node.
+    let peers_path = config
+        .remote_dir()
+        .join(crate::session_listener::PEERS_FILE);
+    let original = std::fs::read_to_string(&peers_path)?;
+    for shared in [&hub.identity, &process.identity] {
+        let pins = original.replace(&hex_key(&phone.identity), &hex_key(shared));
+        std::fs::write(&peers_path, &pins)?;
+        let mut changed = config.clone();
+        changed.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
+        let (peers, skipped) = crate::session_listener::parse_peers(&pins);
+        assert_eq!((peers.len(), skipped), (2, 0));
+        let refusal = start_remote_with_driver(
+            &changed,
+            Arc::new(NoopDriver),
+            owner.local.clone(),
+            Arc::new(TranscriptWrappedVerifier::new(peers)),
+            TcpListener::bind("127.0.0.1:0").await?,
+        )
+        .await
+        .err()
+        .ok_or("a shared proof key started the Gateway")?;
+        assert!(refusal.contains("separate from other peer pins"));
+        assert_eq!(records.durable_epoch()?, NonZeroU64::MIN);
+    }
+    std::fs::write(&peers_path, original)?;
     let (resume, held) = tokio::sync::oneshot::channel();
     let pause = Arc::new(PauseReport {
         signer: Arc::clone(&owner.local.signer),

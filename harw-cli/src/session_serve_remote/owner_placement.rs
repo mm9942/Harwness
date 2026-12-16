@@ -3,7 +3,7 @@
 //! startup cannot mint a key, grant, or alternate route.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     future::Future,
     io::{ErrorKind, Read as _},
@@ -188,6 +188,19 @@ impl HubPinGate {
     }
 }
 
+// The ordinary device mapper excludes the Hub by node ID. Its key must
+// identify only that node and the process key must never be a peer key.
+fn independent_proof_keys(
+    keys: &BTreeMap<String, [u8; 32]>,
+    hub: &NodeId,
+    hub_key: [u8; 32],
+    process_key: [u8; 32],
+) -> bool {
+    keys.get(hub.as_str()) == Some(&hub_key)
+        && keys.values().filter(|key| **key == hub_key).count() == 1
+        && !keys.values().any(|key| *key == process_key)
+}
+
 /// Cross-check an independently retained historical snapshot. This never
 /// opens a credential, constructs a signer or installs a placement authority.
 #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
@@ -235,9 +248,7 @@ pub(crate) fn check_static_recovery_pin(
     let devices = super::DeviceRegistry::new(remote)
         .scan_bounded(super::POLICY_MAX_BYTES)
         .map_err(|_| invalid)?;
-    if keys.get(hub.as_str()) != Some(&hub_key)
-        || keys.values().filter(|key| **key == hub_key).count() != 1
-        || keys.values().any(|key| *key == process_key)
+    if !independent_proof_keys(&keys, &hub, hub_key, process_key)
         || !devices.rejected.is_empty()
         || devices
             .records
@@ -333,6 +344,17 @@ impl ConfiguredPlacementAuthority {
             hub_key,
         });
         gate.current().map_err(|_| "the independent Hub pin is not current in both owner trust files")?;
+        let process_key = node_key_fingerprint(&process_public_key).ok_or_else(error)?;
+        if !independent_proof_keys(
+            &gate.peer_policy.fingerprints,
+            &gate.hub,
+            hub_key,
+            process_key,
+        ) {
+            return Err(
+                "the Hub and Owner process keys must be separate from other peer pins".into(),
+            );
+        }
         let process_pin = DestinationProcessKeyPin::new(
             local.node_id().as_str(), instance, pin.owner_epoch,
             &process_public_key, &local.identity.public_key,
