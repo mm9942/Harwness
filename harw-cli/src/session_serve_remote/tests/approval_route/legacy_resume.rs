@@ -319,7 +319,12 @@ async fn old_unbound_row_survives_owner_resume_question_and_new_tool_request() -
 
 #[tokio::test]
 async fn approval_device_handoff_retargets_only_new_requests_in_same_chat() -> TestResult {
-    tokio::time::timeout(Duration::from_secs(60), Box::pin(approval_handoff())).await?
+    tokio::time::timeout(Duration::from_secs(60), Box::pin(approval_handoff(false))).await?
+}
+
+#[tokio::test]
+async fn fresh_phone_hello_moves_approval_to_existing_owner_without_rebinding() -> TestResult {
+    tokio::time::timeout(Duration::from_secs(60), Box::pin(approval_handoff(true))).await?
 }
 
 async fn check_replay(
@@ -330,6 +335,9 @@ async fn check_replay(
     tool: &str,
 ) -> TestResult {
     let (ack, mut reopened) = responder.attach(visit).await?;
+    let hello = responder.connection().hello_ack();
+    assert_eq!(ack.host_epoch, hello.host_epoch);
+    assert_eq!(ack.granted, hello.granted);
     assert!(ack.granted.approve);
     assert_eq!(ack.session.state, HostedState::WaitingForApproval);
     let mut replayed = None;
@@ -370,7 +378,9 @@ async fn check_replay(
     Ok(())
 }
 
-async fn approval_handoff() -> TestResult {
+async fn approval_handoff(transfer_opt_in: bool) -> TestResult {
+    use harw_protocol::{ClientCaps, StreamProfile, session_wire::features};
+
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     write_fixture_uia(dir)?;
@@ -385,14 +395,50 @@ async fn approval_handoff() -> TestResult {
     let mut config = injected_config(dir);
     config.tier = PermissionTier::Operator;
     private_dir(&config.remote_dir())?;
-    // Only the designated device changes on restart. The creator cannot
-    // approve, while both opted-in phones remain authorized responders.
-    std::fs::write(
-        config.remote_dir().join("node-devices.conf"),
-        "creator|submitter|tenant-a|operator|active|creator\n\
-         node-a|phone-1001|tenant-a|operator|active|A|approve\n\
-         node-b|phone-3990|tenant-a|operator|active|B|approve\n",
-    )?;
+    let registry = config.remote_dir().join("node-devices.conf");
+    let enroll = |old: &str, tier: &str, new: &str| {
+        std::fs::write(
+            &registry,
+            format!(
+                "creator|submitter|tenant-a|operator|active|creator\n\
+                 node-a|phone-1001|tenant-a|operator|active|A{old}\n\
+                 node-b|phone-3990|tenant-a|{tier}|active|B{new}\n"
+            ),
+        )
+    };
+    if transfer_opt_in {
+        enroll("|approve", "owner", "")?;
+    } else {
+        // Changing only the designation leaves both responders authorized.
+        enroll("|approve", "operator", "|approve")?;
+    }
+    let connect = async |addr: SocketAddr, phone: &TestNode| -> TestResult<RemotePort> {
+        if !transfer_opt_in {
+            return Ok(dial(addr, &gateway, phone).await?);
+        }
+        // Match the normal Android chat's explicit cap request and compact stream.
+        let mut options = ConnectOptions::new("Android");
+        options.requested_caps = Some(ClientCaps::ALL);
+        options.features = vec![features::COMPACT.into(), features::COMPACT_REASONING.into()];
+        let connection = connect_node(
+            NodeEndpoint {
+                addr,
+                expected_node: gateway.id.clone(),
+            },
+            &phone.local,
+            &pinned(&gateway.identity)?,
+            options,
+        )
+        .await?;
+        assert!(
+            connection
+                .hello_ack()
+                .features
+                .iter()
+                .any(|f| f == features::COMPACT_REASONING)
+        );
+        Ok(RemotePort::new(connection))
+    };
     let start = async |config: &RemoteServeConfig| -> TestResult<RemoteIngress> {
         Ok(start_remote(
             config,
@@ -406,7 +452,8 @@ async fn approval_handoff() -> TestResult {
     config.approval_device = Some(DeviceId::try_from_str("phone-1001")?);
     let first = start(&config).await?;
     let addr = first.addr().ok_or("missing first listener")?;
-    let requester = dial(addr, &gateway, &creator).await?;
+    let requester = connect(addr, &creator).await?;
+    let original_epoch = requester.connection().hello_ack().host_epoch;
     let store = ApprovalStore::new(&transcript_root(&config, None)?);
     let parked = park_request(&requester, &store).await?;
     assert_eq!(parked.actor, config.actor());
@@ -421,28 +468,64 @@ async fn approval_handoff() -> TestResult {
             std::fs::read(base.with_extension("payload.json"))?,
         ))
     };
+    let visit = || AttachParams {
+        session_id: session.clone(),
+        from: None,
+        profile: if transfer_opt_in {
+            StreamProfile::CompactReasoning
+        } else {
+            StreamProfile::Full
+        },
+        tail_items: 50,
+    };
     let before = parked_bytes()?;
+    if transfer_opt_in {
+        let old = connect(addr, &a).await?;
+        let owner = connect(addr, &b).await?;
+        assert!(old.connection().hello_ack().granted.approve);
+        let (ack, mut frames) = old.attach(visit()).await?;
+        assert!(ack.granted.approve);
+        assert_eq!(next_approval(frames.as_mut()).await?, parked.request);
+        let caps = owner.connection().hello_ack().granted;
+        assert!(caps.control && !caps.approve);
+        assert!(matches!(
+            owner.respond(reject(&parked)).await,
+            Err(PortError::Denied(_))
+        ));
+    }
     drop(requester);
     first.shutdown().await;
 
     config.approval_device = Some(DeviceId::try_from_str("phone-3990")?);
+    if transfer_opt_in {
+        enroll("", "owner", "|approve")?;
+    }
     let second = start(&config).await?;
     let addr = second.addr().ok_or("missing second listener")?;
-    let requester = dial(addr, &gateway, &creator).await?;
-    let a = dial(addr, &gateway, &a).await?;
-    let b = dial(addr, &gateway, &b).await?;
-    let visit = || AttachParams {
-        session_id: session.clone(),
-        from: None,
-        profile: Default::default(),
-        tail_items: 50,
-    };
+    let requester = connect(addr, &creator).await?;
+    let a = connect(addr, &a).await?;
+    let b = connect(addr, &b).await?;
+    let hello = b.connection().hello_ack();
+    assert!(hello.host_epoch > original_epoch);
+    assert_eq!(a.connection().hello_ack().host_epoch, hello.host_epoch);
+    assert_eq!(a.connection().hello_ack().granted.approve, !transfer_opt_in);
+    assert!(hello.granted.approve);
+    if transfer_opt_in {
+        assert_eq!(hello.granted, ClientCaps::ALL);
+    }
     let (ack, mut frames) = requester.attach(visit()).await?;
     assert_eq!(ack.session.state, HostedState::Interrupted);
     assert!(ack.granted.steer && !ack.granted.approve);
     requester.resume(session.clone()).await?;
     read_recovery(frames.as_mut(), PROMPT, 0).await?;
     for responder in [&a, &b] {
+        if !responder.connection().hello_ack().granted.approve {
+            assert!(matches!(
+                responder.respond(reject(&parked)).await,
+                Err(PortError::Denied(_))
+            ));
+            continue;
+        }
         assert_eq!(
             responder.respond(reject(&parked)).await?,
             RespondResult::Expired
@@ -452,10 +535,12 @@ async fn approval_handoff() -> TestResult {
     assert!(store.resolution(session, &parked.request)?.is_none());
 
     submit_report(&requester, session, ack.head).await?;
-    for (tool, responder, actor) in [
-        ("ask_user", &a, parked.actor.clone()),
-        ("fs.write", &b, config.actor()),
-    ] {
+    let question = if transfer_opt_in {
+        ("ask_user", &b, config.actor())
+    } else {
+        ("ask_user", &a, parked.actor.clone())
+    };
+    for (tool, responder, actor) in [question, ("fs.write", &b, config.actor())] {
         let id = next_approval(frames.as_mut()).await?;
         assert_ne!(id, parked.request);
         let fresh = store.pending(session, &id)?;
@@ -476,6 +561,13 @@ async fn approval_handoff() -> TestResult {
         );
         assert!(store.resolution(session, &id)?.is_none());
         let reply = report_reply(&fresh, tool);
+        if transfer_opt_in {
+            assert!(matches!(
+                a.respond(reply.clone()).await,
+                Err(PortError::Denied(_))
+            ));
+            assert!(store.resolution(session, &id)?.is_none());
+        }
         assert_eq!(
             responder.respond(reply.clone()).await?,
             RespondResult::Resolved
