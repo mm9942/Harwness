@@ -54,6 +54,7 @@ Agents and knowledge
   tool list [FAMILY] | describe NAME            Tool index (same data as `tool.index`)
 
 Services
+  cloud fleet control-identity --service-state DIR --service-cache DIR [--port N] [--provision]
   gateway [install|start|stop|restart|enable|disable|status]
   serve [--config-dir DIR]
   web [--socket PATH] [--system [--socket-group GROUP] | --systemd-socket]
@@ -89,6 +90,32 @@ hyphen. They correspond to the chat commands `/skills`, `/plugins`,
 default paths of `harw-dod/scripts/install.sh`. Without `UNIT` it prints every
 unit, each after a `# ---- deploy/systemd/<name> ----` header. It writes,
 enables and starts nothing.
+
+## Hosted Fleet Worker control identity
+
+For a new Linux Worker paired with a static Client Onion, use a build with
+`onion-fleet`. As the gateway operator, choose two new, separate directories
+outside the Chat, outbound client and journal trees. Keep their parents
+under operator control. Use absolute paths without symlinks.
+
+```sh
+mkdir -m 700 "$HOME/fleet-state" "$HOME/fleet-cache" &&
+harw cloud fleet control-identity --service-state "$HOME/fleet-state" \
+  --service-cache "$HOME/fleet-cache" --provision
+```
+
+Only `--provision` creates a key. Both directories must be empty. Repeat the
+command without that flag to show the existing public locator. The virtual
+port defaults to 443. Supply the same `--port N` each time if it differs.
+Use `--json` for `service_nickname` and `onion`.
+
+Before `harw cloud fleet provision`, set top-level `service_state`,
+`service_cache` and `service_nickname = "harw-fleet-control"` in the private
+Worker configuration. Set `onion` under `[local]` to the verified locator
+and pin that control address separately on the Hub. Keep the existing
+Client address. This offline command leaves enrollment, journals and running
+services unchanged. An enrolled Worker needs a separately coordinated
+migration before changing its control address.
 
 ## TUI interface settings (`/settings`)
 

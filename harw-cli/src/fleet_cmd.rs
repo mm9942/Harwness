@@ -273,6 +273,8 @@ enum Mode {
     CompileReview(Option<String>),
 }
 
+#[path = "fleet_cmd/control_identity.rs"]
+mod control_identity;
 #[path = "fleet_cmd/hosted_turn.rs"]
 mod hosted_turn;
 #[cfg(feature = "onion-fleet-process")]
@@ -284,8 +286,20 @@ mod compile;
 #[cfg(feature = "onion-fleet-compile")]
 pub use compile::owner::{mount_local_fleet_compile, review_local_fleet_compile};
 
-pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(), String> {
+pub(crate) fn run(
+    home: Option<PathBuf>,
+    action: CloudFleetAction,
+    output: crate::output::OutputFormat,
+) -> Result<(), String> {
     let (path, mode) = match action {
+        CloudFleetAction::ControlIdentity {
+            service_state,
+            service_cache,
+            port,
+            provision,
+        } => {
+            return control_identity::run(&service_state, &service_cache, port, provision, output);
+        }
         CloudFleetAction::Provision { config } => (config, Mode::Provision),
         CloudFleetAction::Prepare { config, id } => (config, Mode::Prepare(id)),
         CloudFleetAction::Serve { config } => (config, Mode::Serve),

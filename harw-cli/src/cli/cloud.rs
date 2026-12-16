@@ -41,6 +41,25 @@ pub enum CloudPolicyAction {
 #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
 #[derive(Debug, Subcommand)]
 pub enum CloudFleetAction {
+    /// Show the hosted Worker's dedicated Fleet control Onion locator offline.
+    ControlIdentity {
+        /// Existing private absolute directory for the control service state.
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        service_state: PathBuf,
+        /// Separate existing private absolute directory for the control service cache.
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        service_cache: PathBuf,
+        /// Virtual port to include in the locator.
+        #[arg(
+            long,
+            default_value_t = harw_onion::DEFAULT_VIRTUAL_PORT,
+            value_parser = clap::value_parser!(u16).range(1..)
+        )]
+        port: u16,
+        /// Create the fixed harw-fleet-control identity in two empty directories.
+        #[arg(long)]
+        provision: bool,
+    },
     /// Provision a new private authority journal from existing custody and trust.
     Provision {
         #[arg(long, value_hint = ValueHint::FilePath)]

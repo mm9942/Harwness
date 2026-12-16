@@ -1316,7 +1316,9 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Node { action }) => node_cmd::run(&global, action),
         Some(Command::Cloud { action: cli::CloudAction::Policy { action } }) => cloud_policy_cmd::run(&global, action),
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
-        Some(Command::Cloud { action: cli::CloudAction::Fleet { action } }) => fleet_cmd::run(home_override, action),
+        Some(Command::Cloud { action: cli::CloudAction::Fleet { action } }) => {
+            fleet_cmd::run(home_override, action, global.output())
+        }
         Some(Command::Admin { action }) => admin::run(&global, action),
         Some(Command::Update {
             check,
