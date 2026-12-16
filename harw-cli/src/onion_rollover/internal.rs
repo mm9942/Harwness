@@ -174,9 +174,28 @@ impl AgentProbeTrial {
         spec: &OnionServiceSpec,
         identity: &Path,
     ) -> Result<Option<Self>> {
+        let path = std::env::var_os(CONFIG_ENV).map(PathBuf::from);
+        Self::load_from(
+            policy,
+            peer_registry,
+            intake,
+            spec,
+            identity,
+            path.as_deref(),
+        )
+    }
+
+    fn load_from(
+        policy: Option<&ProbePolicy>,
+        peer_registry: Digest,
+        intake: &InternalProbeIntake,
+        spec: &OnionServiceSpec,
+        identity: &Path,
+        path: Option<&Path>,
+    ) -> Result<Option<Self>> {
         let identity = PrivateDirectory::open(identity)?;
         let retained_active = read_active(&identity)?;
-        let Some(path) = std::env::var_os(CONFIG_ENV).map(PathBuf::from) else {
+        let Some(path) = path else {
             return if retained_active.is_some() {
                 Err("managed Agent Onion publication requires its journal")
             } else {
@@ -187,7 +206,7 @@ impl AgentProbeTrial {
         if *policy.peer_registry_digest.as_bytes() != peer_registry {
             return Err("Agent Onion rollover policy differs from the installed peer registry");
         }
-        let (config, settings) = read_config(&path)?;
+        let (config, settings) = read_config(path)?;
         let scope = config.scope;
         if config.version != VERSION
             || scope.plane != RolloverPlane::Internal
@@ -937,6 +956,9 @@ async fn next_confirmation(owner: &mut Option<InternalCandidateOwner>) -> Option
         None => pending().await,
     }
 }
+
+#[cfg(test)]
+mod live;
 
 #[cfg(test)]
 mod tests {
