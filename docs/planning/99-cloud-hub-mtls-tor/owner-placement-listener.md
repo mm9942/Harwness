@@ -314,8 +314,10 @@ status route, a direct address, or a local socket.
 Android optionally accepts `owner_status_hub` in a consciously imported
 private profile file. The record contains `node_id`, `public_key_hex`,
 and `onion` for a separately provisioned Hub. The owner and Hub must
-have distinct node IDs, verification keys and Onion services. QR
+have distinct node IDs, verification keys and Onion services. Ordinary QR
 pairing and online enrollment cannot supply this second trust anchor.
+For a saved static Owner profile, use the separate
+[Hub document or matching offline QR](../../setup/gateway-route-preference.md#add-the-hub-to-a-saved-owner-profile).
 In an already open Onion chat, **Verify owner status** in chat settings
 runs the one read, not a background check, and does not change that
 chat's normal connection route. Old profiles need no change and do

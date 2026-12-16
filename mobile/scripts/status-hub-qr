@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Render an operator-verified private Hub file as one offline QR.
+"""Prepare a private companion document for an existing static Owner profile.
 
-Usage: status-hub-qr private-hub.json new-private-code.svg
-Requires python3-segno. Keep both files private. Compare the selected Owner
-and Hub against independent records before confirming on the phone.
+Usage:
+  status-hub-qr --phone-file private-owner-with-hub.json new-private-hub.json
+  status-hub-qr private-hub.json new-private-code.svg
+
+Only QR rendering needs python3-segno. Keep all files private. Independently
+check both transport identities and addresses before confirming on the phone.
 """
 import hashlib
 import io
@@ -13,14 +16,14 @@ import re
 import stat
 import sys
 
-from public_profile import open_profile, unique_fields, valid_onion
+from public_profile import create_private, open_profile, unique_fields, valid_onion, validate_profile
 
 
 PREFIX = "HARW:STATUS-HUB:1:"
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
 
 
-def hub_text(contents):
+def hub_fields(contents):
     if len(contents) > 16 * 1024:
         raise ValueError
     doc = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_fields)
@@ -48,9 +51,13 @@ def hub_text(contents):
     ):
         raise ValueError
 
+    return (owner, chat, node, address), digest, key
+
+
+def hub_text(contents):
+    fields, digest, key = hub_fields(contents)
     # Four u8 lengths, ASCII fields in the same order, 32 digest bytes and
     # one 1952-byte public key. Base45 keeps the QR in alphanumeric mode.
-    fields = (owner, chat, node, address)
     raw = bytes(map(len, fields)) + "".join(fields).encode("ascii") + bytes.fromhex(digest + key)
     chars = [PREFIX]
     for index in range(0, len(raw), 2):
@@ -62,9 +69,7 @@ def hub_text(contents):
     return "".join(chars)
 
 
-def render(source, destination):
-    import segno
-
+def private_contents(source):
     with os.fdopen(open_profile(source), "rb") as stream:
         info = os.fstat(stream.fileno())
         if (
@@ -72,24 +77,67 @@ def render(source, destination):
             or info.st_mode & 0o077 or info.st_nlink != 1
         ):
             raise ValueError
-        text = hub_text(stream.read(16 * 1024 + 1))
+        contents = stream.read(16 * 1024 + 1)
+    if len(contents) > 16 * 1024:
+        raise ValueError
+    return contents
+
+
+def export_phone_file(source, destination):
+    profile = json.loads(private_contents(source).decode("utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(profile, dict):
+        raise ValueError
+    hub = profile.pop("owner_status_hub", None)
+    if not isinstance(hub, dict) or not isinstance(hub.get("public_key_hex"), str):
+        raise ValueError
+    # Static Owner profiles may encode an absent direct route as an empty string.
+    if profile.get("endpoint") == "":
+        del profile["endpoint"]
+    validate_profile(profile, require_onion=True)
+    owner_key = bytes.fromhex(profile["server_public_key_hex"])
+    if not any(owner_key):
+        raise ValueError
+    hub["public_key_hex"] = hub["public_key_hex"].lower()
+    # Android hashes the raw Owner key when matching the already paired phone.
+    link = {
+        "version": 1,
+        "owner_node_id": profile["server_node_id"],
+        "owner_key_sha256": hashlib.sha256(owner_key).hexdigest(),
+        "owner_onion": profile["onion"],
+        "owner_status_hub": hub,
+    }
+    encoded = (json.dumps(link, separators=(",", ":")) + "\n").encode("utf-8")
+    hub_fields(encoded)
+    with os.fdopen(create_private(destination), "wb") as target:
+        target.write(encoded)
+
+
+def render(source, destination):
+    import segno
+
+    text = hub_text(private_contents(source))
     try:
         qr = segno.make_qr(text, error="M", mode="alphanumeric")
     except segno.DataOverflowError:
         qr = segno.make_qr(text, error="L", mode="alphanumeric")
     svg = io.BytesIO()
     qr.save(svg, kind="svg", scale=8, border=4, light="white")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    with os.fdopen(os.open(destination, flags, 0o600), "wb") as target:
+    with os.fdopen(create_private(destination), "wb") as target:
         target.write(svg.getvalue())
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("Usage: status-hub-qr private-hub.json new-private-code.svg")
+    if sys.argv[1:] in (["--help"], ["-h"]):
+        print(__doc__)
+        sys.exit(0)
     try:
-        render(sys.argv[1], sys.argv[2])
+        if len(sys.argv) == 4 and sys.argv[1] == "--phone-file":
+            export_phone_file(sys.argv[2], sys.argv[3])
+        elif len(sys.argv) == 3 and sys.argv[1] != "--phone-file":
+            render(sys.argv[1], sys.argv[2])
+        else:
+            sys.exit(__doc__)
     except ImportError:
         sys.exit("Install python3-segno to render a private Status Hub code offline.")
     except Exception:
-        sys.exit("Cannot render Status Hub QR. Use a valid private Hub file and a new output file.")
+        sys.exit("Cannot prepare Status Hub file. Check the private input and use a new output file.")

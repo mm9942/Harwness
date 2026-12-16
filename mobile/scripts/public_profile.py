@@ -66,7 +66,7 @@ def check_profile_directory(fd, owners):
         raise ValueError("unsafe profile directory")
 
 
-def open_profile(path):
+def _open_profile(path, flags):
     directory, filename = os.path.split(os.fsdecode(path))
     filename = profile_component(filename)
     components = [
@@ -84,9 +84,18 @@ def open_profile(path):
             parent = os.open(component, directory_flags, dir_fd=previous)
             os.close(previous)
         check_profile_directory(parent, owners)
-        return os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        return os.open(filename, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
     finally:
         os.close(parent)
+
+
+def open_profile(path):
+    return _open_profile(path, os.O_RDONLY)
+
+
+def create_private(path):
+    """Create one new file through the same trusted parent directories."""
+    return _open_profile(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
 
 
 def read_profile(path):
@@ -112,9 +121,16 @@ def read_profile(path):
 
 
 def parse_profile(contents):
-    fields = {"version", "label", "endpoint", "server_node_id", "server_public_key_hex"}
-    allowed = fields | {"onion"}
     profile = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_fields)
+    validate_profile(profile, require_onion=False)
+    return profile
+
+
+def validate_profile(profile, *, require_onion):
+    """Public pairing requires an endpoint. Private Status Hub export requires Onion."""
+    fields = {"version", "label", "server_node_id", "server_public_key_hex"}
+    fields.add("onion" if require_onion else "endpoint")
+    allowed = fields | {"endpoint", "onion"}
     if (
         not isinstance(profile, dict)
         or not fields <= profile.keys() <= allowed
@@ -133,11 +149,10 @@ def parse_profile(contents):
         or any(unicodedata.category(char) == "Cc" for char in label)
         or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", profile["server_node_id"])
         or not re.fullmatch(r"[A-Fa-f0-9]{3904}", profile["server_public_key_hex"])
-        or not valid_endpoint(profile["endpoint"])
+        or ("endpoint" in profile and not valid_endpoint(profile["endpoint"]))
         or ("onion" in profile and not valid_onion(profile["onion"]))
     ):
         raise ValueError("invalid public profile fields")
-    return profile
 
 
 if __name__ == "__main__":

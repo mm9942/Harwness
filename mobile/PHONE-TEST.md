@@ -381,8 +381,7 @@ has separate provisioning.
 
 1. In **Settings → Cloud connection** select the saved Owner profile. If the Hub
    is absent, disconnect, choose **Onion only** and use **Add Status Hub from
-   file** or **Scan Status Hub QR code** with the separate operator-issued Hub
-   document. Compare the Hub address, node ID and SHA-256 fingerprint over a
+   file** or **Scan Status Hub QR code** with the separate [operator-issued Hub document](../docs/setup/gateway-route-preference.md#add-the-hub-to-a-saved-owner-profile). Compare the Hub address, node ID and SHA-256 fingerprint over a
    trusted second channel before **Details match, save**. Cancel a mismatch.
    A pending personal receipt or saved selection can block linking. Resolve
    receipts first. The chat address must stay unchanged.

@@ -46,7 +46,7 @@ command and DoD access. It cannot grant Hub Observe.
    `harw gateway owner-placement-hub --config /absolute/private/owner-hub.toml`.
    Require a fresh report for this assignment.
 
-### Import the private profile
+### Prepare the private profile
 
 Add `owner_status_hub` to the trusted Chat profile. Replace all placeholders
 in this Onion-only example with independently verified details.
@@ -70,9 +70,44 @@ Use distinct v3 hosts and the actual virtual ports. Device, Owner and Hub need
 distinct node IDs and keys. Use full raw ML-DSA-65 transport public keys
 (3,904 hex digits). Omit fingerprints, process keys and secrets.
 
+### Add the Hub to a saved Owner profile
+
+On the operator machine, save the verified profile above as
+`private-owner-with-hub.json` in a private directory. Use a regular file
+owned by the operator with mode `0600` and no other hard links. The export
+accepts the static fields shown above and an optional direct endpoint.
+Leave out admin URLs, unrelated settings, enrollment data and private keys.
+
+From the repository root, choose unused output paths and run the first
+command. The second command is optional and requires `python3-segno`.
+
+```sh
+mobile/scripts/status-hub-qr --phone-file private-owner-with-hub.json harw-status-hub.json
+mobile/scripts/status-hub-qr harw-status-hub.json harw-status-hub.svg
+```
+
+The first command binds the Hub to the existing Owner node, the SHA-256
+of its raw public key and its exact Chat Onion address, including the port.
+The file omits the label, direct endpoint and raw Owner key. Both commands
+work offline and refuse to overwrite an existing destination. The outputs
+contain private routing information. Keep them out of source control, logs
+and public update channels.
+
+On the original phone, disconnect and select the enrolled static Owner
+profile. Choose **Onion only** and **Add Status Hub from file** or
+**Scan Status Hub QR code**. Use only the companion document or its QR.
+Compare the Hub address, node ID and SHA-256 fingerprint with independent
+operator records. Save only if all three match and the Chat address stays
+unchanged. An outstanding receipt or saved personal selection can block a
+change. Resolve the receipt first and keep the original device identity.
+This import cannot enroll the phone, activate the Hub or grant Observe.
+
+### Import a complete profile
+
 1. While disconnected, import the trusted UTF-8 JSON file (up to 128 KiB)
-   with **Profil importieren** or **Profil ersetzen**. QR pairing, online
-   enrollment and `mobile/scripts/public_profile.py` cannot supply this Hub pin.
+   with **Profil importieren** or **Profil ersetzen**. Ordinary pairing QR codes and
+   online enrollment carry no second pin. The separate Status Hub QR is for
+   an existing Owner profile.
 2. In connection settings, visually compare **Saved chat Onion address** and
    **Saved Status Hub Onion address** with the trusted records. Both appear
    as non-selectable text without a copy action. Avoid screenshots. Expect
