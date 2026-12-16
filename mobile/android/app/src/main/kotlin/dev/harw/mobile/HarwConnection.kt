@@ -2572,7 +2572,9 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun persistPersonalUiaSelectionOnly(entry: PersonalUiaEntry) {
         val expected = personalUiaSource(state.value)
         if (expected == null) {
-            clearPersonalUiaRecovery()
+            // A send may be cancelled during disconnect. Keep its sealed cycle
+            // until the same selection can be verified again.
+            if (entry.cycleDocument == null) clearPersonalUiaRecovery()
             return
         }
         val ticket = personalUiaRecovery.next()
@@ -2597,11 +2599,19 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     suspend fun discardPersonalUiaReceipt(entry: PersonalUiaReceiptEntry): Boolean {
-        if (personalUiaSelections.value.selectedSlot !== entry.selection || personalUiaReceipts.value[entry.selection] !== entry) return false
-        val ticket = personalUiaRecovery.next()
-        if (!personalUiaRecovery.clear(ticket) || ticket != personalUiaRecovery.current()) return false
-        if (personalUiaReceipts.value[entry.selection] !== entry) return false
-        forgetPersonalUiaReceipt(entry)
+        val selected = personalUiaSelections.value.selected ?: return false
+        val keepCycle = selected.cycleDocument != null
+        val source = personalUiaSource(state.value)
+        fun current() = selected.slot === entry.selection && personalUiaSelections.value.selectedSlot === entry.selection &&
+            personalUiaReceipts.value[entry.selection] === entry &&
+            (!keepCycle || source != null && personalUiaSelections.value.selected === selected &&
+                personalUiaReceiptCurrent(source, entry))
+        if (!current()) return false
+        val committed = personalUiaRecovery.discardReceipt(keepCycle) { ticket ->
+            savePersonalUiaRecovery(checkNotNull(source), selected, null, ticket, preserveOnFailure = true)
+        }
+        if (!committed || !current()) return false
+        forgetPersonalUiaReceipt(entry, persistSelection = !keepCycle)
         return true
     }
 

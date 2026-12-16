@@ -70,6 +70,52 @@ class PersonalUiaRecoveryTest {
     }
 
     @Test
+    fun discardingALaterMessageKeepsTheCycleAcrossRestartWithoutDeletingTheCheckpoint() = runBlocking {
+        val disk = MemoryDisk()
+        val store = PersonalUiaRecoveryStore(disk, Mutex())
+        val pending = byteArrayOf(1, 2)
+        val selection = byteArrayOf(1)
+        val cycle = byteArrayOf(3, 4)
+        assertEquals(
+            PersonalUiaRecoveryWrite.Recorded,
+            store.replace(owner, pending.copyOf(), store.next(), cycle = cycle),
+        )
+        suspend fun discard() = store.discardReceipt(keepCycle = true) { ticket ->
+            store.replace(owner, selection.copyOf(), ticket, preserveOnFailure = true, cycle = cycle)
+        }
+        disk.failWrite = true
+        assertFalse(discard())
+        val unchanged = requireNotNull(store.read(owner, store.current()))
+        assertArrayEquals(pending, unchanged.native)
+        assertArrayEquals(cycle, unchanged.cycle)
+        disk.failWrite = false
+        assertTrue(discard())
+        assertEquals(0, disk.clears)
+        val restarted = PersonalUiaRecoveryStore(disk, Mutex())
+        val saved = requireNotNull(restarted.read(owner, restarted.current()))
+        assertArrayEquals(selection, saved.native)
+        assertArrayEquals(cycle, saved.cycle)
+        assertFalse(restarted.canReplaceUnopened(owner, restarted.current()) { true })
+        assertNull(restarted.read(owner.copy(device = "other"), restarted.current()))
+    }
+
+    @Test
+    fun receiptDiscardRejectsSupersededResealAndOnlyClearsAnUnprotectedMessage() = runBlocking {
+        val disk = MemoryDisk()
+        val store = PersonalUiaRecoveryStore(disk, Mutex())
+        val cycle = byteArrayOf(3)
+        assertFalse(store.discardReceipt(keepCycle = true) { ticket ->
+            store.replace(owner, byteArrayOf(1), ticket, cycle = cycle).also { store.next() }
+        })
+        assertArrayEquals(cycle, store.read(owner, store.current())?.cycle)
+        assertEquals(0, disk.clears)
+        assertEquals(PersonalUiaRecoveryWrite.Recorded, store.replace(owner, byteArrayOf(2), store.next()))
+        assertTrue(store.discardReceipt(keepCycle = false) { error("no cycle") })
+        assertEquals(1, disk.clears)
+        assertFalse(store.available())
+    }
+
+    @Test
     fun generationChangeKeepsARecordButProfileDeviceAndRevocationFenceIt() {
         val current = WorkspaceState(profile = profile, deviceNodeId = owner.device, generation = 9L)
         assertFalse(current.invalidatesPersonalUiaRecovery(current.copy(generation = 10L)))
@@ -226,6 +272,7 @@ class PersonalUiaRecoveryTest {
         private var document: ByteArray? = null
         var reset = false
         var failWrite = false
+        var clears = 0
 
         override fun hasPendingReset() = reset
         override fun hasPersonalUiaRecovery() = document != null
@@ -234,6 +281,9 @@ class PersonalUiaRecoveryTest {
             check(!failWrite)
             document = plain.copyOf()
         }
-        override fun clearPersonalUiaRecovery() { document = null }
+        override fun clearPersonalUiaRecovery() {
+            clears++
+            document = null
+        }
     }
 }

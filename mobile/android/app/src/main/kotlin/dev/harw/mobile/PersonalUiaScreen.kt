@@ -228,7 +228,9 @@ internal fun PersonalUiaScreen(
                 }) { Text(stringResource(R.string.personal_uia_directory_switch)) }
             }
             PersonalUiaSelectionControls(connection, source, lifecycle, state, selections, recovery.saved, outstanding)
-            PersonalUiaReceiptControls(connection, source, lifecycle, state, outstanding, onProtectHistory)
+            PersonalUiaReceiptControls(
+                connection, source, lifecycle, state, outstanding, selections.selected?.cycleDocument != null, onProtectHistory,
+            )
             if (presentation != null) {
                 PersonalUiaConversationControls(connection, source, lifecycle, state, outstanding, onProtectHistory)
             }
@@ -715,6 +717,7 @@ private fun PersonalUiaReceiptControls(
     lifecycle: Lifecycle,
     state: PersonalUiaScreenState,
     outstanding: PersonalUiaReceiptEntry?,
+    hasSavedCycle: Boolean,
     onProtectHistory: () -> Unit,
 ) {
     if (outstanding != null && state.conversation.send == null) {
@@ -732,7 +735,7 @@ private fun PersonalUiaReceiptControls(
             },
         ) { Text(stringResource(R.string.personal_uia_receipt_check)) }
         OutlinedButton(
-            enabled = state.selection.receiptRead == null && !state.requests.deleting,
+            enabled = state.selection.receiptRead == null && !state.requests.deleting && (!hasSavedCycle || source != null),
             onClick = {
                 if (!state.requests.deleting) {
                     state.requests.deleting = true

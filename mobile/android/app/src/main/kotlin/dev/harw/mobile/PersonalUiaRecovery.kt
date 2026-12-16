@@ -193,6 +193,17 @@ internal class PersonalUiaRecoveryStore(private val store: PersonalUiaRecoveryDi
         }
     }
 
+    /** A later message and its preceding cycle share one encrypted file.
+     * Never delete the only status selector while removing just the message. */
+    suspend fun discardReceipt(
+        keepCycle: Boolean,
+        reseal: suspend (Long) -> PersonalUiaRecoveryWrite,
+    ): Boolean {
+        val ticket = next()
+        val committed = if (keepCycle) reseal(ticket) == PersonalUiaRecoveryWrite.Recorded else clear(ticket)
+        return committed && ticket == current()
+    }
+
     suspend fun clear(ticket: Long): Boolean = runOrNull {
         withContext(Dispatchers.IO) {
             storage.withLock {
