@@ -1,13 +1,20 @@
 # Personal UIA V0 staging walkthrough
 
-Use this procedure on a disposable Linux gateway and tenant with synthetic data. Record one candidate commit and tree for the CLI, gateway, worker and both APK installations. Link the run to the applicable [acceptance chains](20a-acceptance.md). Android exports the confirmed turn. Only the local Owner admits the cycle. A can send and read conversation history. B can read that history and observe the admitted work.
+Use this procedure on a disposable Linux gateway and tenant with synthetic data. Record one candidate commit and tree for the CLI, gateway, worker and both APK installations. Link the run to the applicable [acceptance chains](20a-acceptance.md). Android A sends the request and exports its confirmed turn. Android B reads the conversation and observes the work. Choose one admission path per run.
+
+| Start | Local Owner | Android A | Evidence to collect |
+|---|---|---|---|
+| `phone` | Approves one exact read-only cycle with `prepare-for-device` | Reviews and starts that occurrence once | [AC-01](20a-acceptance.md#ac-01) and [AC-02](20a-acceptance.md#ac-02) on physical devices |
+| `owner` | Approves and admits with `submit` | Sends the original message only | Independent CLI control run |
+
+Use a fresh confirmed message, trigger and private run directory for each run. Keep both acceptance gates open until the corresponding device and worker evidence is recorded.
 
 ## Prerequisites
 
 - Use the same Linux Harw build with Onion support for owner commands, Gateway and worker. Use builds that support Personal UIA discovery on the gateway and both Android devices. The Android builds also need work reference export and activity import. Both devices connect to the same pinned Client Onion in the staging profile.
 - Run the owner commands as the account that owns the private gateway state. Set `STAGE_HOME` to the absolute path of the dedicated, already configured Harw home. Use the same active profile in both shells and the detached child. Clear an unrelated `HARW_PROFILE` override before starting. The global configuration needs `[session_listener]` with `enabled = true`, `onion = true`, `onion_only = true` and the staging `node_id`. The staging AuthHub must already serve that exact node's identity. The active profile needs an installed UIA definition with a valid display name. Provisioning also expects the existing, private gateway state and enrollment registry. On a fresh staging profile complete gateway and device enrollment before this walkthrough. Set `DEFINITION`, `PROVIDER` and `MODEL` to exact installed IDs. Use a configured HTTP inference route supported by Personal UIA recall and an existing staging provider credential through the configured secret resolver. Both the gateway and the detached worker must be able to resolve the same approved provider, model, destination and staging credential under that profile.
-- Enroll and verify both device pins independently. Set `PHONE_A` to the originating Android device ID and `PHONE_B` to the second device ID. Inspect each using `harw --home "$STAGE_HOME" admin membership inspect --device "$PHONE_A"` and the corresponding command for B. Issue both bindings in the disposable tenant using the first binding's opaque `--user` on the second. A needs the gateway's underlying steering permission as well as a Personal UIA SendMessage grant. Keep B read-only with a separate activity grant. Follow the [membership procedure](../../setup/cloud-device-membership.md).
-- Use the ordinary local writer root under the active profile. A private writer marker denies this staging workflow. The confirmed submit invokes one detached child of the same installed binary. The gateway and a generic service worker never infer permission from a matching job name. No additional MCP listener is required.
+- Enroll and verify both device pins independently. Set `PHONE_A` to the originating Android device ID and `PHONE_B` to the second device ID. Inspect each using `harw --home "$STAGE_HOME" admin membership inspect --device "$PHONE_A"` and the corresponding command for B. Issue both bindings in the disposable tenant using the first binding's opaque `--user` on the second. A needs the gateway's underlying steering permission as well as a Personal UIA SendMessage grant. Keep B read-only with a separate activity grant. For `phone`, A must already be an enrolled human Owner with the per-device `approve` opt-in and effective observe, steer and approve permissions. Check that the signed app and mounted gateway support `assistant.cycle-start.v1`. A Personal UIA grant cannot change the enrollment policy. Follow the [membership procedure](../../setup/cloud-device-membership.md).
+- Use the ordinary local writer root under the active profile. A private writer marker denies this staging workflow. The first admission can request one detached child of the installed binary. Configure the staging provider to hold the first worker response while still serving the chat. Have that barrier ready before either start path. The gateway and a generic service worker never infer permission from a matching job name. No additional MCP listener is required.
 - Use Bash, `jq`, Python 3, GNU `date` and `sha256sum` on the staging host. Run the snippets in one dedicated Bash shell unless a step specifies the second terminal. Stop on any failed command or declined confirmation. Keep exported references, specs and receipts in a private staging directory. Record any diagnostic excerpts without keys, Onion addresses, live identifiers or chat contents.
 
 ## Provision and grant access
@@ -15,6 +22,7 @@ Use this procedure on a disposable Linux gateway and tenant with synthetic data.
 Use this helper to print each exact preview, wait for an owner decision, then apply those same inputs. `review_from` opens the same file on both invocations for the manual fact case.
 
 ```bash
+set -euo pipefail
 umask 077
 RUN=$(mktemp -d)
 h() { harw --home "$STAGE_HOME" --json "$@"; }
@@ -24,7 +32,7 @@ review_from() {
     preview=$(h "$@" < "$input") || return
     expected=$(jq -er 'select(.state == "preview") | .confirmation | strings | select(length > 0)' <<< "$preview") || return
     if [[ "${1-}" == uia && "${2-}" == cycle-personal ]]; then
-        jq -e '{work: .work_id, approval: .review.request.approval.request}
+        jq -e '{work: .work_id, approval: .review.request.approval.request, digest: .approval_digest}
                | select((.work | type == "string" and length > 0)
                     and (.approval | type == "string" and length > 0))' \
             <<< "$preview" > "$RUN/cycle-preview.json" || return
@@ -72,13 +80,29 @@ harw --home "$STAGE_HOME" gateway
 
 Wait for the intended Client Onion listener and Personal UIA mount. The history, send and activity grants below require the profile's durable coordinator epoch. Check both pinned connections. On each phone open **Personal UIA** (**Persönliche UIA**) from either home tab. Before granting access, verify that the newly provisioned instance is absent from the live list under **On the server** (**Auf dem Server**).
 
+Choose the start path explicitly. Review the intended device, instance, expiry and **all** permissions before pasting each confirmation. Every grant includes `discover`. With no permission flags, that is the only permission. Replacing a grant replaces its entire scope and changes its revision. Use an absolute future expiry within 24 hours. Keep A's original grant unchanged until the work finishes.
+
 ```bash
+read -r -p 'Choose phone or owner for this run ' START_MODE </dev/tty
+RIGHTS=(--read-conversation --send-messages)
+if [[ "$START_MODE" == phone ]]; then
+    RIGHTS+=(--observe-activity --delegate-tasks)
+elif [[ "$START_MODE" != owner ]]; then
+    exit 1
+fi
 SEND_EXPIRES=$(date -u -d '2 hours' +%FT%TZ)
 review uia grant-personal --device "$PHONE_A" --instance "$INSTANCE" \
-    --expires-at "$SEND_EXPIRES" --read-conversation --send-messages
+    --expires-at "$SEND_EXPIRES" "${RIGHTS[@]}"
+h uia list --device "$PHONE_A" --instance "$INSTANCE" > "$RUN/grant-a.json"
+jq -e --arg mode "$START_MODE" '
+    .grant.permissions == (["discover","read_conversation","send_message"] +
+        (if $mode == "phone" then ["observe_activity","delegate_tasks"] else [] end))
+' "$RUN/grant-a.json"
 ```
 
-Reopen the chooser on both devices. Only A should see the new instance. Next review the independent grant for B. Each grant includes `Discover` and replaces the previous permission set for that device and instance.
+For `phone`, the grant preview must include `delegation_scope` limiting the start to previously approved read-only Intent Cycles. The four ordinary permissions together still confer no start right. Check the [instance details](../../setup/personal-uia-inspection.md) even when the summary says `messages`. The inventory describes local policy. Verify access on both devices independently.
+
+Reopen the chooser on both devices. Only A should see the new instance. Next review the independent grant for B.
 
 ```bash
 review uia grant-personal --device "$PHONE_B" --instance "$INSTANCE" \
@@ -121,13 +145,15 @@ review_from "$RUN/fact.txt" uia memory --device "$PHONE_A" --instance "$INSTANCE
 
 Before any recall, send an ordinary question about the marker without writing its value into the chat. The request gets no mounted fact. Then send `/recall staging-marker What is the staging fixture marker?` on A. The named fact is eligible only for that explicit, authorized turn. Its contents can appear in the model's answer and become visible to all authorized readers of the canonical conversation. For [AC-07](20a-acceptance.md#ac-07), use an inspectable staging provider. Record redacted assertions that the ordinary request lacked the marker, the explicit request carried the approved marker to the selected destination, and the provider answered. The answer alone cannot prove disclosure.
 
-Next, on A send exactly the following text as a new ordinary message, without quotes, extra whitespace or a recall prefix. Wait for a confirmed user message and reply, and immediately choose **Export work reference** before sending another message or changing selections. Transfer the resulting `harw-owner-work-reference.json` privately to `$RUN/source.json`. Use the export from the originating Android device.
+Next, on A send exactly the following text as a new ordinary message, without quotes, extra whitespace or a recall prefix. Wait for a confirmed user message and reply, and immediately open **Job status and work references** and choose **Export work reference** before sending another message or changing selections. Transfer the resulting `harw-owner-work-reference.json` privately to `$RUN/source.json`. Use the export from the originating Android device. Keep the app process, device key, pinned profile, instance, coordinator epoch and configuration unchanged. Do not send another message before admission. A receipt restored from disk provides lookup only.
 
 ```text
 Check the project README for the Usage heading.
 ```
 
 ## Admit one detached read-only occurrence
+
+Keep the exported JSON and cycle spec as private regular files. The [reference](../../../harw-protocol/src/uia/work_reference.rs) is limited to 4 KiB and the [spec file](../../../harw-cli/src/personal_uia_cycle.rs) to 128 KiB. The objective must match the original Android message byte for byte. The [read-only schema](../../../harw-plan-bridge/src/cycle_spec.rs) requires a nonblank objective of at most 2,000 characters, 1–64 read targets and at least one check. It allows up to 64 transitions, 8 parallel segments and 8 stall transitions with zero chain and spawn depth. The fixture uses narrower limits.
 
 Create a synthetic workspace outside the gateway home. Verify the exact canonical directory and trust it. Keep the workspace unchanged after approval. Generate a fresh trigger and relative due/expiry window immediately before review.
 
@@ -163,44 +189,81 @@ json.dump({
     },
 }, sys.stdout, indent=2)
 PY
-review uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE" submit \
-    --source "$RUN/source.json" --spec "$RUN/cycle.json" > "$RUN/admission.json"
-WORK=$(jq -er 'select(.state == "admitted") | .activity.work_id | strings | select(length > 0)' "$RUN/admission.json")
-jq -e --arg trigger "$TRIGGER" --arg work "$WORK" \
-    '.activity.trigger_id == $trigger and .activity.work_id == $work' "$RUN/admission.json"
+cycle=(uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE")
+inputs=(--source "$RUN/source.json" --spec "$RUN/cycle.json")
+```
+
+### Review on the local Owner CLI
+
+The gateway verifies the completed receipt in A's export against its own transcript. In the CLI preview, compare `.review.request.source_revision` to the export's `config_revision`, `.review.request.fence.owner_epoch` to the exported coordinator epoch and `.review.request.fence.grant_revision` to the saved grant revision. Review the proposed Work ID, workspace, target, acceptance check, model route, destination commitment, budget and time window. For `phone` also require `action == "prepare_for_device"` and the exact device A. The local Owner confirms only once the work is due and strictly before its expiry. The example gives about 20 minutes for admission. The [personal job budget](../../../harw-plan-bridge/src/cycle_job.rs) allows one attempt with a 30-minute wall-time budget.
+
+```bash
+if [[ "$START_MODE" == phone ]]; then
+    review "${cycle[@]}" prepare-for-device "${inputs[@]}" > "$RUN/prepared.json"
+    WORK=$(jq -er --slurpfile plan "$RUN/cycle-preview.json" '
+        select(.state == "prepared_for_device" and .launch == "not_requested"
+            and .work_id == $plan[0].work and .approval_digest != null
+            and .approval_digest == $plan[0].digest) | .work_id
+    ' "$RUN/prepared.json")
+    if h "${cycle[@]}" recover --trigger "$TRIGGER" --work "$WORK" \
+        > "$RUN/before-start.json" 2> "$RUN/before-start.err"; then
+        printf '%s\n' 'Unexpected job before device confirmation' >&2
+        exit 1
+    else
+        test "$?" -eq 2
+        test ! -s "$RUN/before-start.json"
+        grep -Fxq 'harw: not found' "$RUN/before-start.err"
+    fi
+else
+    review "${cycle[@]}" submit "${inputs[@]}" > "$RUN/admission.json"
+    WORK=$(jq -er 'select(.state == "admitted") | .activity.work_id | strings | select(length > 0)' "$RUN/admission.json")
+    jq -er .launch "$RUN/admission.json"
+fi
 test "$WORK" = "$(jq -er .work "$RUN/cycle-preview.json")"
 ```
 
-The preview displays the exact workload and proposed Work ID. Before approval, `recover` for that ID should find no admitted occurrence. The spec's objective must match the original Android message bytes. The JSON source includes the exact request and completed user/assistant item IDs, text digest, instance, configuration revision and coordinator epoch. Keep the unmodified export as a regular file. It must resolve the original receipt for A under the current coordinator epoch and configuration. If the approval window expires before confirmation, review fresh inputs. If the confirm response is missing, recover the original Work ID from the saved preview before deciding on any further operation.
+For `phone`, the [confirmed preparation](../../../harw-cli/src/personal_uia_cycle/prepare_for_device_tests.rs) stores an immutable execution binding and one Owner approval. Verify that no trigger occurrence, job, launch ticket or worker call exists yet. Expect the pre-start `recover` command to report no admitted job. Stop on any other failure. A failed lookup alone cannot prove absence. Use an authorized staging fixture to verify the stores. A change to the spec cannot replace this approval. A `submit` token cannot confirm `prepare-for-device` even if both previews show the same Work ID.
 
-After approval, inspect the launch disposition and recover the same admitted job.
+### Start on Android A for AC-01
+
+Skip this section for `owner`. Keep the Owner's terminal available to observe the same Work ID. Never run `submit` or `launch` to complete a handset acceptance run.
+
+1. After the export picker closes, select the same **On the server** entry on A again. Open the latest conversation with **Open conversation for writing**. Require the exact original request and reply as the newest pair. If another turn intervened, the original receipt was lost or the gateway restarted, stop this run. Sending the same words again creates a different receipt.
+2. Open **Job status and work references** and tap **Preview a read-only cycle**. Verify the original message, one read target, one check, a token limit of 2,048, the due time, approval expiry and **Confirm by** time. The workspace and approval decision stay on the gateway. Choose **Cancel** once. Verify zero jobs and worker calls, then request a fresh preview for the same turn.
+3. Keep the dialog in the foreground. Wait for **Start read-only cycle** to become enabled, then tap it once before the displayed deadline. The [one-use preview](../../../harw-node-listener/src/assistant/cycle.rs) requires the same authenticated connection. Android allows at most 120 seconds from its preview request, bounded by the Owner's expiry. Current membership, device permissions, grant, route, workspace trust and approval must still match.
+4. Android saves the status reference before sending the start. If saving fails, require zero start calls. For an accepted or already accepted response, use **Check job status**. If the reply is missing or uncertain, use status and local recovery only. Do not retry the start. Admission alone says nothing about a worker claim or completion.
+
+### Match the admission to the reviewed occurrence
 
 ```bash
-jq -er .launch "$RUN/admission.json"
-h uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE" recover \
-    --trigger "$TRIGGER" --work "$WORK" > "$RUN/status.json"
-jq -er .status.state "$RUN/status.json"
+h "${cycle[@]}" recover --trigger "$TRIGGER" --work "$WORK" > "$RUN/status.json"
+jq -e --arg trigger "$TRIGGER" --arg work "$WORK" '
+    .activity.trigger_id == $trigger and .activity.work_id == $work and .status.work_id == $work
+' "$RUN/status.json"
+if [[ "$START_MODE" == phone ]]; then
+    cp "$RUN/status.json" "$RUN/admission.json"
+fi
 ```
 
-`requested` records a successful process spawn. Wait for the worker claim or terminal result. Exact confirmed replay within the original admission window and epoch may return `not_requested` with the same Work ID. After a lost acknowledgment or an `uncertain`, `spawn_failed` or `already_recorded` disposition, recover the existing occurrence first. If the owner explicitly decides to replace an unused ticket for a pristine `ready` job with no prior attempt or lease, run the following command. Skip it on the ordinary successful path. The launch lock fences a delayed child holding a replaced ticket before it can claim work or contact the model.
+Preserve `admission.json` for the epoch comparison. For `phone`, use an authorized transport assertion to compare the offer’s activity and approval digest with the recovered selector and the Owner’s `prepared.json`. Android displays the scope and counts without exposing the full Work ID or digest. If a reply is lost, use the saved Work ID and [interrupted admission checks](#interrupted-admission). For the CLI control run, `requested` records a successful process spawn. A confirmed replay in the original window and epoch may return `not_requested` with the same Work ID. For `uncertain`, `spawn_failed` or `already_recorded`, recover first.
+
+### Close A while the worker is running for AC-02
+
+Leave the worker response on hold. Once the worker has claimed the job and reached the provider barrier, recover the original job and export its exact selector for B.
 
 ```bash
-h uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE" launch \
-    --trigger "$TRIGGER" --work "$WORK"
-```
-
-Use a staging provider that holds only the first worker response and can still answer the foreground chat. Once the worker has claimed the job and reached this barrier, recover the original job and export its exact selector for B.
-
-```bash
-cycle=(uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE")
 h "${cycle[@]}" recover --trigger "$TRIGGER" --work "$WORK" > "$RUN/held.json"
 jq -e --arg work "$WORK" '.status.work_id == $work and .status.state == "running" and .result == null' "$RUN/held.json"
 h "${cycle[@]}" export --trigger "$TRIGGER" --work "$WORK" > "$RUN/held-activity.json"
 ```
 
-Transfer `held-activity.json` privately to B and choose **Import job reference**. Require **Intent Cycle · Running**. On A send an unrelated message and confirm its reply before releasing the worker. Record the ordering, the foreground item pair and the unchanged worker attempt from the authorized fixture. A has no ObserveActivity grant. Check denial on Android A separately from the authorized local Owner command.
+Transfer `held-activity.json` privately to B and choose **Import job reference** under **Job status and work references**. Require **Intent Cycle · Running**. For `phone`, verify the same state on A using its saved reference without an import. For `owner`, A lacks ObserveActivity and its Android status lookup must fail. On A confirm an unrelated chat turn while the worker is still held. Record the foreground pair and the unchanged worker attempt from the authorized fixture.
 
-Force-stop A and restart only the staging gateway process while leaving the detached worker alive. A service manager that stops an entire control group can terminate both processes. Check their PIDs separately. Record the new coordinator epoch and reverify the selected UIA with the pinned identity. Confirm that work under the previous epoch can only continue with current membership, model route, original tenant, workspace, grant, job and lease. A changed pin or withdrawn authorization must block access. Release the worker after verifying the restart. On A reopen the pinned profile, choose **Verify selection again** and, after an epoch mismatch, **Reauthorize saved assistant after restart**. If the run finishes too quickly for this exercise, use a delayed test provider with the same staging procedure and a new approved occurrence.
+Force-stop A without clearing its storage. On B check that the original work remains running. Restart only the staging gateway under the same profile while leaving A closed and the detached worker alive. A service manager that stops an entire control group can terminate both processes. Check their PIDs separately. Record the new coordinator epoch and recover the same Work ID. Require one job and one original worker claim. Keep the original membership, tenant, grant revision, route, workspace and lease valid. Release the barrier while A is closed. Record completion independently on the gateway before reopening A. If the worker finishes before the barrier, repeat as a separate exercise with a fresh approved occurrence.
+
+For `phone`, reopen the same pinned profile on A and choose **Verify selection again**. After an epoch mismatch choose **Reauthorize saved assistant after restart**. Under **Job status and work references**, use **Check job status** without importing B's file. Confirm the original completion with no second start, new worker or automatic message send.
+
+Android keeps [one encrypted recovery checkpoint](../../../mobile/android/app/src/main/kotlin/dev/harw/mobile/PersonalUiaRecovery.kt) for the selected profile and device. It can hold a pending message lookup alongside one cycle status reference. Native recovery and the sealed cycle document are each limited to 8 KiB, with a 17 KiB limit on the combined envelope. The [activity selector](../../../mobile/rust/src/core/personal_uia/cycle.rs) inside the cycle document is limited to 4 KiB. No message text, start proof or approval authority is restored. A later selection or cycle can replace the checkpoint. A revoked connection, a profile or device change, or explicit deletion can invalidate it. Test account isolation separately after recording recovery. Another profile or device must obtain no access through A's saved state.
 
 ## Recover, observe and review the result
 
@@ -213,7 +276,7 @@ h "${cycle[@]}" export --trigger "$TRIGGER" --work "$WORK" > "$RUN/activity.json
 sha256sum -c "$RUN/workspace.sha256"
 ```
 
-On B reverify the same assistant after reconnect. Use **Reauthorize saved job** for the retained reference after the epoch change. After Android process death, reimport the fresh `activity.json` with **Import job reference**. Choose **Check job status**. Compare the Work ID in the selector to the CLI and the projected state to the [native observation](../../../mobile/rust/src/core/personal_uia/activity.rs). Reading it must start no work. For this fixture require **Intent Cycle · Completed**, **Verified criteria: 1** and **Awaiting owner acceptance**. A missing, failed or blocked result remains a separate state and is not completion evidence.
+On B reverify the same assistant after reconnect. Use **Reauthorize saved job** for the retained reference after the epoch change. If B's Android process also died, reimport the fresh `activity.json` with **Import job reference**. Choose **Check job status**. Compare the Work ID in the selector to the CLI and the projected state to the [native observation](../../../mobile/rust/src/core/personal_uia/activity.rs). Reading it must start no work. For this fixture require **Intent Cycle · Completed**, **Verified criteria: 1** and **Awaiting owner acceptance**. Record a missing, failed or blocked result separately. Only verified completion counts here.
 
 Refresh `status.json` with the same recover command. Check the durable terminal state and verified result before reviewing disclosure.
 
@@ -241,6 +304,8 @@ review uia memory --device "$PHONE_A" --instance "$INSTANCE" grant-result \
 
 Before confirming, compare the preview’s `result_source` to the original trigger and Work ID. Match its `result_preview` to the recorded attempt, checkpoint and verified count. After confirmation, on A send `/recall staging-result What was verified, and what decision is still pending?` Record a redacted provider assertion for the approved report. The approved report contains the verified criteria count and completion proposal reference. It carries no workspace path, job input, transcript or artifact contents. Disclosure approval allows the report into the named conversation. Owner acceptance of the proposed completion remains outstanding. After A sees the committed reply, use **Read latest messages** on B to check that same reply. B uses its separate ReadConversation grant. Starting a new recall turn on B would require both a SendMessage grant and a separate disclosure approved for B.
 
+Marking a completion notice as read on Android changes only the local notice. It leaves the Owner's result decision and disclosure permissions unchanged.
+
 ### Lost worker after claim
 
 Use a new approved occurrence with a delayed staging worker. Terminate only that test worker after it claims the job. Once its lease expires, repeated checks on the CLI and B must report an unknown outcome (`.status.state == "outcome_unknown"` in CLI JSON). Compare CLI `.status.work_id` and `.status.revision` with the authorized [wire reply](../../../harw-protocol/src/uia/activity_wire.rs) fields `work_id` and `job_revision`. B displays the Intent Cycle state and update time. Only the separate WorkDriver view displays a job revision. Use the worker ledger for the attempt identity. There must be no second claim, relaunch or releasable result. A delayed response at the same revision cannot restore the running indicator. Record a separate result if an installed reconciler has already committed a terminal state.
@@ -253,7 +318,7 @@ A server without the historical receipt extension must decline the cross-epoch l
 
 ## Interrupted admission
 
-The review helper saves only the two identifiers required for recovery in the private staging directory. If the confirmation reply is lost, first use the original Work ID from that file with `recover`. An interrupted write between the durable trigger outbox and the JobStore requires a separate read-only diagnostic.
+The review helper saves the Work ID, approval ID and, for phone preparation, the approval digest in the private staging directory. A prepared occurrence alone has no pending handoff. The status reference on A cannot authorize a replacement worker. If the confirmation reply is lost, first use the original Work ID from that file with `recover`. An interrupted write between the durable trigger outbox and the JobStore requires a separate read-only diagnostic.
 
 ```bash
 WORK=$(jq -er .work "$RUN/cycle-preview.json")
@@ -264,7 +329,26 @@ h uia cycle-personal --device "$PHONE_A" --instance "$INSTANCE" recover-pending 
 
 Expect `.state == "pending_admission"`, `.pending.work_id` equal to the preview and the historical `.pending.original_fence` only when the exact authorized handoff exists and no job had been stored at the time of the read. Repeat the read and check that the outbox and jobs have not changed. Losing the response does not authorize a new occurrence or an automatic retry. A missing, changed or revoked reference must disclose no pending state.
 
+### Recover an unused launch ticket in a separate run
+
+Only in a separate recovery exercise may the local Owner explicitly replace an unused ticket for a pristine `ready` job with no prior attempt or lease. The launch lock fences a delayed child holding a replaced ticket.
+
+```bash
+h "${cycle[@]}" launch --trigger "$TRIGGER" --work "$WORK"
+```
+
 ## Evidence and negative cases
+
+Use separate disposable runs for these [AC-01](20a-acceptance.md#ac-01) and [AC-02](20a-acceptance.md#ac-02) checks. Record the candidate, device roles, grant and catalog revisions, original and recovered coordinator epochs, and redacted counts of jobs, tickets, attempts and provider calls. Distinguish the foreground turn from the worker dispatch.
+
+| Exercise | Required observation |
+|---|---|
+| Omit any of the three companion flags from `--delegate-tasks`, or use an Owner device without `approve` | Refuse the grant and preserve the previous revision. A valid chat grant alone cannot prepare a cycle. |
+| Try a phone preview before local approval, after cancellation with no new confirmation, or using B's separate enrollment | No job or launch. B can only read status for an authorized job. |
+| Change the approval payload, workspace trust, sender, instance or grant revision before start | Reject the changed binding. Regranting the same flags creates a new revision. Record zero new jobs and dispatches. |
+| Let the preview expire, remove the Owner opt-in or restart the gateway between preview and confirmation | The old challenge must not start work. A recovered message lookup or saved status reference cannot revive it. |
+| Lose the reply after a recorded admission | Check status by the original selector and Work ID. Require one job, one attempt and one dispatch, with no automatic replay. |
+| Close A, reconnect to the same pinned profile, then test a different account separately | Require the original completion under the authorized selection. The unrelated account must see no status or start controls for that work. |
 
 - Record the planned and admitted Work IDs, the unchanged workspace fixture, the recovered status revision and final attempt/checkpoint, B's authenticated status projection, and the explicit result disclosure revision. Keep the provider assertions for ordinary chat, named recall and approved result disclosure with the same run. Keep released APK or live deployment evidence separate.
 - Use a copy of the spec with a different objective, an untrusted workspace, a stale confirmation or a source from another device or instance. Submit must refuse the changed request and leave the original occurrence unchanged. A missing or mismatched trigger/Work ID pair must yield no observation or result disclosure.
@@ -281,7 +365,9 @@ cargo test --locked --offline -p harw-cli --lib --features onion detached_person
 env -u HARW_PROFILE cargo test --locked --offline -p harw-cli --lib --features onion personal_recall_rechecks_the_exact_fact_before_model_dispatch_without_tor
 ```
 
-These fixtures cover the exact admission ledger, one-use worker ticket and loopback provider bytes. The first worker fixture substitutes a launch function. In `fc9e073f` the [live cycle overlap fixture](../../../harw-cli/src/personal_uia_cycle/launch/end_to_end_tests.rs) exports the SDK receipt of a real conversation turn. It adds CLI disclosure approval after worker completion, an explicit post-restart recall, provider byte checks and a separate read-only history comparison. The [recall fixture](../../../harw-cli/src/session_serve_remote/tests/recall_tests.rs) also checks discovery and exact selection on separate devices, an ungranted member and a coordinator restart. Both require their own recorded runs and handset acceptance. For Plan or Goal work follow [the separate WorkDriver receipt procedure](../../design/personal-uia-workdriver-observation.md#discuss-a-completion-receipt-after-explicit-review). For an actual detached process, set `HARW_BIN` to the absolute path of the matching Linux CLI built with `onion`. The five ignored Onion fixtures use temporary real Tor publishers and require Tor reachability even when Cargo resolves dependencies offline.
+For the phone path, also check the [CLI approval and recovery cases](../../../harw-cli/src/personal_uia_cycle/prepare_for_device_tests.rs) and the [Client Onion SDK fixture](../../../harw-cli/src/session_serve_remote/personal_uia/cycle_admission.rs). The latter explicitly requires `HARW_DETACHED_TEST_BIN` to be unset. It checks admission and read-only recovery of a ready job without launching a worker. Capture a separate run with the actual worker and both signed APKs for the device gates.
+
+These fixtures cover the exact admission ledger, one-use worker ticket and loopback provider bytes. The first worker fixture substitutes a launch function. In `fc9e073f` the [live cycle overlap fixture](../../../harw-cli/src/personal_uia_cycle/launch/end_to_end_tests.rs) exports the SDK receipt of a real conversation turn. It adds CLI disclosure approval after worker completion, an explicit post-restart recall, provider byte checks and a separate read-only history comparison. The [recall fixture](../../../harw-cli/src/session_serve_remote/tests/recall_tests.rs) also checks discovery and exact selection on separate devices, an ungranted member and a coordinator restart. Both require their own recorded runs and handset acceptance. For Plan or Goal work follow [the separate WorkDriver receipt procedure](../../design/personal-uia-workdriver-observation.md#discuss-a-completion-receipt-after-explicit-review). For an actual detached process, set `HARW_BIN` to the absolute path of the matching Linux CLI built with `onion`. The ignored Onion fixtures below use temporary real Tor publishers and require Tor reachability even when Cargo resolves dependencies offline.
 
 ```bash
 HARW_DETACHED_TEST_BIN="$HARW_BIN" cargo test --locked --offline -p harw-cli --lib --features onion real_detached_cli_survives_submit_process_exit -- --ignored
