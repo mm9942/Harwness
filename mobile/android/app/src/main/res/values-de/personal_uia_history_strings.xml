@@ -12,4 +12,5 @@
     <string name="personal_uia_history_part_unavailable">Der Rest der Nachricht ist hier nicht verfügbar.</string>
     <string name="personal_uia_history_end">Ende der Nachricht</string>
     <string name="personal_uia_history_return">Zurück zum Verlauf</string>
+    <string name="personal_uia_history_expired">Diese Seite ist abgelaufen. Öffne den Verlauf erneut, um weitere Abschnitte oder ältere Nachrichten zu laden.</string>
 </resources>

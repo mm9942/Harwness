@@ -140,6 +140,44 @@ class PersonalUiaHistoryPartsTest {
     }
 
     @Test
+    fun aLostCarrierExpiresTheWholePageButKeepsReadTextAndOnlyTheSameSelectionsDraft() = runBlocking {
+        val proof = PersonalUiaComposerPermit().apply { draft = "unsent draft" }
+        val page = view(message("first", "a"), message("second", "b", user), interactive = true, permit = proof)
+        val (read, failing) = page.rows
+        assertTrue(page.request(read, read.section, 0, 300))
+        page.load(requireNotNull(page.pending), { true }) { _, _ -> message("already read", "c") }
+        val previous = read.section
+        page.close()
+        assertNull(page.retainedDraft(slot))
+        assertTrue(page.request(failing, failing.section, 500, 300))
+        page.load(requireNotNull(page.pending), { true }) { _, _ -> throw IllegalStateException() }
+        assertTrue(page.expired)
+        assertFalse(page.hasOlder)
+        assertTrue(page.rows.all { it.section.message.continuation == null })
+        assertEquals(R.string.personal_uia_history_expired, read.notice)
+        assertTrue(failing.failed)
+        page.close()
+        page.openLatest(read, read.section, 1000)
+        assertSame(read, page.opened)
+        assertEquals("already read", read.section.message.text)
+        assertEquals(2, read.section.number)
+        assertFalse(page.request(read, previous, 1500, 300))
+        assertFalse(page.request(read, read.section, 1500, 300))
+        assertNull(page.pending)
+
+        assertFalse(proof.consume())
+        assertNull(page.retainedDraft(Any()))
+        val saved = requireNotNull(page.retainedDraft(slot))
+        val fresh = PersonalUiaComposerPermit()
+        saved.restore(Any(), fresh)
+        assertEquals("", fresh.draft)
+        saved.restore(slot, fresh)
+        assertEquals("unsent draft", fresh.draft)
+        assertFalse(fresh.used)
+        assertFalse(fresh.invalidated)
+    }
+
+    @Test
     fun invalidResponsesAndCancellationCannotReplayOrReplaceTheOriginalMessage() = runBlocking {
         for (answer in listOf(
             message("other role", null, user),
@@ -158,6 +196,8 @@ class PersonalUiaHistoryPartsTest {
                 assertNull(answer)
             }
             assertTrue(row.failed)
+            assertTrue(page.expired)
+            assertFalse(page.hasOlder)
             assertNull(page.pending)
             assertEquals("first", row.text)
             assertNull(row.section.message.continuation)

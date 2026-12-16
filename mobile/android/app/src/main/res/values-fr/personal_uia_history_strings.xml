@@ -12,4 +12,5 @@
     <string name="personal_uia_history_part_unavailable">La suite du message n’est pas disponible ici.</string>
     <string name="personal_uia_history_end">Fin du message</string>
     <string name="personal_uia_history_return">Retour à la conversation</string>
+    <string name="personal_uia_history_expired">Cette page a expiré. Rouvrez la conversation pour charger la suite ou les messages précédents.</string>
 </resources>

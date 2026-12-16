@@ -25,10 +25,25 @@ internal class PersonalUiaComposerPermit {
     var used by mutableStateOf(false)
         private set
 
+    var invalidated by mutableStateOf(false)
+        private set
+    var draft by mutableStateOf("")
+
+    fun invalidate() {
+        invalidated = true
+    }
+
     fun consume(): Boolean {
-        if (used) return false
+        if (used || invalidated) return false
         used = true
         return true
+    }
+}
+
+/** Only unsent text can cross a manual refresh within the same foreground selection. */
+internal class PersonalUiaRetainedDraft(private val slot: Any, private val text: String) {
+    fun restore(current: Any, fresh: PersonalUiaComposerPermit) {
+        if (current === slot && !fresh.used && !fresh.invalidated && fresh.draft.isEmpty()) fresh.draft = text
     }
 }
 
@@ -52,6 +67,19 @@ internal fun PersonalUiaComposer(
     readingPart: () -> Boolean,
     onSubmit: (String) -> Unit,
 ) {
+    if (permit.invalidated) {
+        if (permit.draft.isNotEmpty()) {
+            OutlinedTextField(
+                value = permit.draft,
+                onValueChange = {},
+                readOnly = true,
+                label = { Text(label) },
+                maxLines = 5,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        return
+    }
     val currentProof by rememberUpdatedState(canSubmitNow)
     var expired by remember(permit) { mutableStateOf(false) }
     // A continuation temporarily borrows the native connection. Keep the draft
@@ -63,15 +91,13 @@ internal fun PersonalUiaComposer(
         while (paused() || currentProof()) delay(500)
         expired = true
     }
-    // Drafts belong to this proof and this composition. Android never saves them.
-    var draft by remember(permit) { mutableStateOf("") }
-    val valid = validPersonalUiaMessage(draft)
+    val valid = validPersonalUiaMessage(permit.draft)
     OutlinedTextField(
-        value = draft,
-        onValueChange = { if (it.length <= MaxPersonalUiaMessageBytes) draft = it },
+        value = permit.draft,
+        onValueChange = { if (!permit.invalidated && it.length <= MaxPersonalUiaMessageBytes) permit.draft = it },
         label = { Text(label) },
         supportingText = { Text(limitLabel) },
-        isError = draft.isNotBlank() && !valid,
+        isError = permit.draft.isNotBlank() && !valid,
         minLines = 2,
         maxLines = 5,
         modifier = Modifier.fillMaxWidth(),
@@ -79,9 +105,9 @@ internal fun PersonalUiaComposer(
     Button(
         enabled = valid && !paused(),
         onClick = {
-            val text = draft
+            val text = permit.draft
             if (!paused() && validPersonalUiaMessage(text) && canSubmitNow() && permit.consume()) {
-                draft = ""
+                permit.draft = ""
                 onSubmit(text)
             }
         },

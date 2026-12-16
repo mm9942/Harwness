@@ -21,7 +21,10 @@ internal class PersonalUiaHistoryRow(first: MobilePersonalUiaMessage, hasOlder: 
     var lastTap: Long? = null
     val role = first.role
     val text = first.text
-    val notice = personalUiaHistoryNotice(first, hasOlder)
+    private val firstNotice = personalUiaHistoryNotice(first, hasOlder)
+    var expired by mutableStateOf(false)
+        private set
+    val notice: Int? get() = if (expired) R.string.personal_uia_history_expired else firstNotice
     var section by mutableStateOf(Section(first, 1))
         private set
     var failed by mutableStateOf(false)
@@ -35,10 +38,16 @@ internal class PersonalUiaHistoryRow(first: MobilePersonalUiaMessage, hasOlder: 
             (next.continuation != null && (!next.hasNextPart() || next.continuation == section.message.continuation))
         ) {
             failed = true
-            section = Section(MobilePersonalUiaMessage(role, text, truncated = true, continuation = null), 1)
         } else {
             section = Section(next, section.number + 1)
         }
+    }
+
+    fun expire() {
+        val last = section.message
+        if (!last.hasNextPart()) return
+        section = Section(MobilePersonalUiaMessage(role, last.text, last.truncated, null), section.number)
+        expired = true
     }
 }
 
@@ -52,7 +61,10 @@ internal class PersonalUiaHistoryView(
     val permit: PersonalUiaComposerPermit?,
     private val slot: Any,
 ) {
-    val hasOlder = page.hasOlder
+    var expired by mutableStateOf(false)
+        private set
+    private val older = page.hasOlder
+    val hasOlder: Boolean get() = older && !expired
     val rows = page.messages.map { PersonalUiaHistoryRow(it, hasOlder) }
     var opened by mutableStateOf<PersonalUiaHistoryRow?>(null)
         private set
@@ -60,6 +72,12 @@ internal class PersonalUiaHistoryView(
         private set
 
     fun selected(currentSlot: Any?): Boolean = slot === currentSlot
+
+    fun retainedDraft(currentSlot: Any?): PersonalUiaRetainedDraft? {
+        val prior = permit ?: return null
+        if (!selected(currentSlot) || !expired || !prior.invalidated || prior.used || prior.draft.isEmpty()) return null
+        return PersonalUiaRetainedDraft(slot, prior.draft)
+    }
 
     fun openLatest(row: PersonalUiaHistoryRow, from: PersonalUiaHistoryRow.Section, now: Long) {
         if (opened != null || row !in rows || row.section !== from || from.number == 1) return
@@ -77,7 +95,7 @@ internal class PersonalUiaHistoryView(
         now: Long,
         doubleTapMillis: Long,
     ): Boolean {
-        if (pending != null || row !in rows || row.section !== from || !from.message.hasNextPart()) return false
+        if (expired || pending != null || row !in rows || row.section !== from || !from.message.hasNextPart()) return false
         if ((from.number == 1 && opened != null) || (from.number > 1 && opened !== row)) return false
         if (row.lastTap?.let { now - it <= doubleTapMillis } == true) return false
         row.lastTap = now
@@ -107,6 +125,13 @@ internal class PersonalUiaHistoryView(
             if (pending === read) {
                 val active = currentCoroutineContext().isActive && current()
                 read.row.finish(result.takeIf { active })
+                if (read.row.failed) {
+                    // A failed native read can drop the carrier for the entire page.
+                    // Keep the text, discard every cursor and retire this page’s proof.
+                    expired = true
+                    rows.forEach { it.expire() }
+                    permit?.invalidate()
+                }
                 pending = null
                 if (!active) opened = null
             }

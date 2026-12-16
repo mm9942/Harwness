@@ -168,6 +168,7 @@ private class PersonalUiaScreenSelection {
 }
 
 private class PersonalUiaScreenConversation {
+    var retainedDraft: PersonalUiaRetainedDraft? = null
     var historyRead by mutableStateOf<PersonalUiaHistoryRead?>(null)
     var history by mutableStateOf<PersonalUiaHistoryView?>(null)
     var send by mutableStateOf<PersonalUiaSend?>(null)
@@ -347,6 +348,7 @@ private fun PersonalUiaVisitLifecycle(
                 state.selection.access = null
                 state.conversation.historyRead = null
                 state.conversation.history = null
+                state.conversation.retainedDraft = null
                 state.conversation.send?.let { discardUnstarted(connection, it) }
                 state.conversation.send = null
                 state.selection.receiptNotice = null
@@ -452,6 +454,10 @@ private fun PersonalUiaHistoryEffect(
                 lifecycle.currentState == Lifecycle.State.RESUMED &&
                 pending.access.presentation() != null
             ) {
+                result.permit?.let { fresh ->
+                    state.conversation.retainedDraft?.restore(pending.slot, fresh)
+                    state.conversation.retainedDraft = null
+                }
                 state.conversation.history = result
                 state.selection.unavailableHistory = null
                 state.conversation.submitStatus = null
@@ -835,7 +841,9 @@ private fun PersonalUiaConversationControls(
             ) onProtectHistory()
         },
         onRead = { older, interactive ->
-            requestPersonalUiaHistory(connection, lifecycle, state, onProtectHistory, older, interactive)
+            if (state.conversation.history === view) {
+                requestPersonalUiaHistory(connection, lifecycle, state, onProtectHistory, older, interactive)
+            }
         },
     )
     state.conversation.history?.permit?.takeIf { outstanding == null }?.let { permit ->
@@ -865,11 +873,13 @@ private fun requestPersonalUiaHistory(
 ) {
     val expected = state.selection.access ?: return
     val slot = connection.personalUiaSelections.value.selectedSlot ?: return
-    if (!state.conversationIdle() ||
-        expected.presentation() == null ||
+    val previous = state.conversation.history
+    if (!state.conversationIdle() || (older && previous?.hasOlder != true) ||
+        (previous != null && !previous.selected(slot)) || expected.presentation() == null ||
         lifecycle.currentState != Lifecycle.State.RESUMED
     ) return
     onProtectHistory()
+    previous?.retainedDraft(slot)?.let { state.conversation.retainedDraft = it }
     state.conversation.history = null
     state.selection.unavailableHistory = null
     state.conversation.historyRead = PersonalUiaHistoryRead(expected, older, interactive, slot)
@@ -931,6 +941,7 @@ private fun PersonalUiaHistory(
     }
     if (loading) Text(stringResource(R.string.personal_uia_history_loading))
     val shown = view ?: return
+    if (shown.expired) Text(stringResource(R.string.personal_uia_history_expired))
     if (shown.rows.isEmpty()) Text(stringResource(R.string.personal_uia_history_empty))
     if (shown.hasOlder) {
         OutlinedButton(enabled = enabled, onClick = { onRead(true, shown.interactive) }) {
@@ -965,6 +976,13 @@ private fun PersonalUiaHistory(
                     }
                 } else if (notice != null) {
                     Text(stringResource(R.string.personal_uia_history_excerpt), style = MaterialTheme.typography.labelSmall)
+                }
+                if (message.expired) {
+                    OutlinedButton(enabled = enabled, onClick = { onRead(false, shown.interactive) }) {
+                        val action = if (shown.interactive) R.string.personal_uia_submit_open
+                        else R.string.personal_uia_history_recent
+                        Text(stringResource(action))
+                    }
                 }
                 if (shown.opened === message) {
                     PersonalUiaPartDialog(

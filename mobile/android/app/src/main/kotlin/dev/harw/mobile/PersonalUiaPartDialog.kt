@@ -33,11 +33,12 @@ internal fun PersonalUiaPartDialog(
         text = {
             when {
                 loading -> Text(stringResource(R.string.personal_uia_history_part_loading))
-                row.failed -> Text(stringResource(R.string.personal_uia_history_part_failed))
+                row.failed && section.number == 1 -> Text(stringResource(R.string.personal_uia_history_part_failed))
                 else -> Column(
                     Modifier.verticalScroll(remember(section) { ScrollState(0) }),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (row.failed) Text(stringResource(R.string.personal_uia_history_part_failed))
                     Text(
                         stringResource(R.string.personal_uia_history_section, section.number),
                         style = MaterialTheme.typography.labelLarge,
@@ -48,8 +49,11 @@ internal fun PersonalUiaPartDialog(
                             Text(stringResource(R.string.personal_uia_history_read_more))
                         }
                     } else {
-                        val end = if (section.message.truncated) R.string.personal_uia_history_part_unavailable
-                        else R.string.personal_uia_history_end
+                        val end = when {
+                            !section.message.truncated -> R.string.personal_uia_history_end
+                            row.expired -> R.string.personal_uia_history_expired
+                            else -> R.string.personal_uia_history_part_unavailable
+                        }
                         Text(stringResource(end), style = MaterialTheme.typography.labelLarge)
                     }
                 }
