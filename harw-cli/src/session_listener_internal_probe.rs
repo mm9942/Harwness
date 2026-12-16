@@ -67,6 +67,27 @@ struct LaneCapacity {
     streams_per_circuit: u32,
 }
 
+fn validate_extra_capacity(
+    client: AcceptLimits,
+    internal: AcceptLimits,
+    client_candidate: bool,
+    internal_candidate: bool,
+    additional: bool,
+) -> Result<(), String> {
+    // The pair leaves at most one more physical publisher in the process.
+    if u8::from(client_candidate) + u8::from(internal_candidate) + u8::from(additional) > 1 {
+        return Err("only one Client candidate, Internal candidate or additional publisher fits alongside this Onion pair".into());
+    }
+    let remaining = crate::onion_internal::MANAGED_CLIENT_LIMIT;
+    if additional
+        && (client.max_circuits.saturating_add(internal.max_circuits) > remaining
+            || client.max_streams.saturating_add(internal.max_streams) > remaining)
+    {
+        return Err("reserve 24 circuits and 24 streams for Fleet or workspace in the Onion pair capacity settings".into());
+    }
+    Ok(())
+}
+
 impl Capacity {
     fn resolve(self) -> Result<(AcceptLimits, AcceptLimits), String> {
         let client = LaneCapacity::resolve(self.client, CLIENT_LIMIT)?;
@@ -410,6 +431,16 @@ impl PairedInternal {
 }
 
 impl ManagedProbePair {
+    pub(crate) fn initial_statuses(
+        &self,
+    ) -> (super::OnionPublicationStatus, super::OnionPublicationStatus) {
+        let client = match &self.client {
+            PairedClient::Managed(rollover) => rollover.initial_status(),
+            PairedClient::Legacy(publisher) => publisher.status(),
+        };
+        (client, self.internal.initial_status())
+    }
+
     #[cfg(feature = "onion-fleet")]
     pub(crate) fn fleet_binding(&self) -> Option<(OnionLocator, harw_session_host::FleetTurnCurrent, bool)> {
         match &self.client {
@@ -449,6 +480,22 @@ impl ManagedProbePair {
 }
 
 impl Prepared {
+    pub(super) fn check_inventory(
+        &self,
+        client_candidate: bool,
+        additional: bool,
+    ) -> Result<(), String> {
+        validate_extra_capacity(
+            self.client_limits,
+            self.spec.publisher.limits,
+            client_candidate,
+            self.trial
+                .as_ref()
+                .is_some_and(AgentProbeTrial::has_candidate),
+            additional,
+        )
+    }
+
     pub(super) fn has_trial(&self) -> bool {
         self.trial.is_some()
     }
@@ -521,8 +568,9 @@ pub(super) async fn launch_managed_pair(
     intake: StreamIntake,
     mut probe: Prepared,
     remote_dir: &Path,
+    startup: super::InitialOnionDispatch,
 ) -> Result<ManagedProbePair, String> {
-    use super::{InitialOnionDispatch, ONION_STARTUP_TIMEOUT, release_initial_onion_pair, start_client_with_initial_peer};
+    use super::{ONION_STARTUP_TIMEOUT, wait_for_initial_onion_pair, start_client_with_initial_peer};
 
     let limits = if controller.has_candidate_proposal()? {
         split_capacity(probe.client_limits, "Client")?
@@ -533,7 +581,7 @@ pub(super) async fn launch_managed_pair(
     let active = controller.active_spec()?;
     let internal = probe.scoped_spec()?;
     let manager = paired_inventory(active.clone(), internal.clone())?;
-    let (release, gate) = InitialOnionDispatch::closed();
+    let (release, gate) = startup.for_probe_pair();
     let internal = probe.launch_scoped(&manager, internal, gate.clone())?;
     let internal_status = internal.initial_status();
     let deadline = tokio::time::Instant::now() + ONION_STARTUP_TIMEOUT;
@@ -548,7 +596,10 @@ pub(super) async fn launch_managed_pair(
             return Err(error);
         }
     };
-    if let Err(error) = release_initial_onion_pair(release, client.initial_status(), internal_status, deadline).await {
+    if let Err(error) =
+        wait_for_initial_onion_pair(release, client.initial_status(), internal_status, deadline)
+            .await
+    {
         tokio::join!(client.stop_and_join(), internal.stop_and_join());
         return Err(error);
     }
@@ -559,8 +610,9 @@ pub(super) async fn launch_managed_internal_pair(
     dir: &Path,
     intake: StreamIntake,
     mut probe: Prepared,
+    startup: super::InitialOnionDispatch,
 ) -> Result<ManagedProbePair, String> {
-    use super::{InitialOnionDispatch, ONION_STARTUP_TIMEOUT, release_initial_onion_pair};
+    use super::{ONION_STARTUP_TIMEOUT, wait_for_initial_onion_pair};
 
     let (locator, state, cache) = pinned_client_paths(
         dir, "Internal rollover requires an existing pinned Client Onion locator",
@@ -577,7 +629,7 @@ pub(super) async fn launch_managed_internal_pair(
     };
     let internal = probe.scoped_spec()?;
     let manager = paired_inventory(client.clone(), internal.clone())?;
-    let (release, gate) = InitialOnionDispatch::closed();
+    let (release, gate) = startup.for_probe_pair();
     let internal = probe.launch_scoped(&manager, internal, gate.clone())?;
     let client = match manager.start(&client.id, |_| {}, move |stream| {
         let intake = intake.clone();
@@ -595,9 +647,54 @@ pub(super) async fn launch_managed_internal_pair(
         }
     };
     let deadline = tokio::time::Instant::now() + ONION_STARTUP_TIMEOUT;
-    if let Err(error) = release_initial_onion_pair(release, client.status(), internal.initial_status(), deadline).await {
+    if let Err(error) = wait_for_initial_onion_pair(
+        release,
+        client.status(),
+        internal.initial_status(),
+        deadline,
+    )
+    .await
+    {
         tokio::join!(client.stop_and_join(), internal.stop_and_join());
         return Err(error);
     }
     Ok(ManagedProbePair { client: PairedClient::Legacy(client), internal })
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+
+    #[test]
+    fn custom_capacity_accounts_for_a_third_publisher_and_both_physical_limits()
+    -> Result<(), String> {
+        let (mut client, mut internal) = Capacity::default().resolve()?;
+        assert_eq!((client.max_circuits, internal.max_streams), (40, 24));
+        assert!(validate_extra_capacity(client, internal, false, false, true).is_err());
+        validate_extra_capacity(client, internal, true, false, false)?;
+        validate_extra_capacity(client, internal, false, true, false)?;
+        client.max_circuits = 24;
+        client.max_streams = 24;
+        internal.max_circuits = 16;
+        internal.max_streams = 16;
+        for mask in 0u8..8 {
+            assert_eq!(
+                validate_extra_capacity(
+                    client,
+                    internal,
+                    mask & 1 != 0,
+                    mask & 2 != 0,
+                    mask & 4 != 0
+                )
+                .is_ok(),
+                mask.count_ones() <= 1,
+            );
+        }
+        client.max_circuits += 1;
+        assert!(validate_extra_capacity(client, internal, false, false, true).is_err());
+        client.max_circuits -= 1;
+        internal.max_streams += 1;
+        assert!(validate_extra_capacity(client, internal, false, false, true).is_err());
+        Ok(())
+    }
 }

@@ -807,6 +807,7 @@ impl RemoteIngress {
         remote_dir: &Path,
         config: &Path,
         identity: &harw_node_transport::NodeIdentity,
+        startup: crate::session_listener::InitialOnionDispatch,
     ) -> Result<(), String> {
         use harw_onion::{OnionPlane, OnionPublisherStatus};
 
@@ -833,6 +834,7 @@ impl RemoteIngress {
                     self.host.clone(),
                     &self.intake,
                     managed,
+                    startup,
                 )
                 .await?,
             );
@@ -863,12 +865,59 @@ impl RemoteIngress {
                     self.host.clone(),
                     &self.intake,
                     false,
+                    startup,
                 )
                 .await?,
             );
             return Ok(());
         }
         Err("a hosted-turn fleet worker requires the gateway's live client Onion publication".into())
+    }
+
+    /// Each selected publisher has completed its own startup. Recheck all
+    /// of them under their status guards before opening the shared gate.
+    #[cfg(all(unix, feature = "onion"))]
+    pub(crate) fn release_additional_publishers(
+        &self,
+        release: watch::Sender<bool>,
+    ) -> Result<(), String> {
+        use crate::session_listener::{OnionPublicationStatus, release_onion_group};
+
+        let invalid = "incomplete Onion publication group";
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        let fleet = self.fleet.as_ref().map(crate::fleet_cmd::MountedFleetWorker::initial_status);
+        #[cfg(not(all(target_os = "linux", feature = "onion-fleet")))]
+        let fleet: Option<OnionPublicationStatus> = None;
+        #[cfg(feature = "onion-agent-tools")]
+        let workspace = self.guards.iter().find_map(|guard| {
+            guard.downcast_ref::<agent_tools::AgentToolsPublication>()?.initial_status()
+        });
+        #[cfg(not(feature = "onion-agent-tools"))]
+        let workspace: Option<OnionPublicationStatus> = None;
+        let peer = match (fleet, workspace) {
+            (Some(control), None) | (None, Some(control)) => control,
+            _ => return Err(invalid.into()),
+        };
+        let single = match self.onion.as_slice() {
+            [client] => Some((client.status(), None::<OnionPublicationStatus>)),
+            [] => None,
+            _ => return Err(invalid.into()),
+        };
+        #[cfg(target_os = "linux")]
+        let single = single.or_else(|| self.rollover.as_ref().map(|rollover| (rollover.initial_status(), None)));
+        #[cfg(all(target_os = "linux", feature = "onion-internal-probe"))]
+        let single = single.or_else(|| self.guards.iter().find_map(|guard| {
+            let (client, internal) = guard.downcast_ref::<crate::session_listener::ManagedProbePair>()?.initial_statuses();
+            Some((client, Some(internal)))
+        }));
+        let (client, probe) = single.ok_or(invalid)?;
+        if *self.shutdown.borrow() || self.task.is_finished() {
+            return Err(invalid.into());
+        }
+        let client = client.borrow();
+        let peer = peer.borrow();
+        let probe = probe.as_ref().map(watch::Receiver::borrow);
+        release_onion_group(&release, &client, &peer, probe.as_deref())
     }
 
     /// Start reporting only after the configured owner inlet is installed.

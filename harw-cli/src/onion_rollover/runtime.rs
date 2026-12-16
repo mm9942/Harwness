@@ -271,7 +271,6 @@ impl ConfiguredRollover {
         let binding = FleetPublication {
             logical: self.journal.genesis_locator()?,
             gate: gate.clone(),
-            startup: startup.clone(),
             status: std::sync::Arc::new(std::sync::RwLock::new(primary.status())),
         };
         #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
@@ -789,7 +788,6 @@ type ActivePublisher =
 struct FleetPublication {
     logical: OnionLocator,
     gate: RolloverAdmission,
-    startup: crate::session_listener::InitialOnionDispatch,
     status: ActivePublisher,
 }
 
@@ -798,15 +796,16 @@ impl RunningRollover {
     pub(crate) fn fleet_binding(&self) -> (OnionLocator, harw_session_host::FleetTurnCurrent) {
         let gate = self.binding.gate.clone();
         let status = self.binding.status.clone();
-        let startup = self.binding.startup.clone();
+        // The Worker checks this physical publication while mounting. Its
+        // ingress and turn authority independently require the dispatch gate.
         let shutdown = self.shutdown.subscribe();
         (
             self.binding.logical.clone(),
             std::sync::Arc::new(move || {
-                startup.is_open() && !*shutdown.borrow() && status.read().is_ok_and(|status| {
-                matches!(&*status.borrow(), harw_onion::OnionPublisherStatus::Published(publication)
-                    if gate.current_publication(publication))
-            })
+                !*shutdown.borrow() && status.read().is_ok_and(|status| {
+                    matches!(&*status.borrow(), harw_onion::OnionPublisherStatus::Published(publication)
+                        if gate.current_publication(publication))
+                })
             }),
         )
     }

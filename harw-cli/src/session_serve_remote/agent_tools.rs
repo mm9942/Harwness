@@ -197,6 +197,7 @@ impl PublishedPolicy {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConfiguredAgentTools {
+    startup: crate::session_listener::InitialOnionDispatch,
     policy: Arc<PublishedPolicy>,
     publication: Publication,
     scope: ReadOnlyWorkspaceToolScope,
@@ -211,6 +212,7 @@ impl ConfiguredAgentTools {
         remote: &Path,
         human_onion: Option<PathBuf>,
         client: AuthHubClient,
+        startup: crate::session_listener::InitialOnionDispatch,
     ) -> Result<Self, String> {
         let text = read_private_policy(remote)?;
         let policy: AgentToolPolicy = toml::from_str(&text)
@@ -263,6 +265,7 @@ impl ConfiguredAgentTools {
             public_key: agent_public_key,
         };
         Ok(Self {
+            startup,
             policy: Arc::new(PublishedPolicy::new(remote, &text)),
             publication,
             scope: ReadOnlyWorkspaceToolScope {
@@ -352,11 +355,12 @@ impl ConfiguredAgentTools {
             let lock = Arc::clone(&lock);
             let intake = Arc::clone(&intake);
             let ready = Arc::clone(&ready);
+            let startup = self.startup.clone();
             move |stream: AcceptedOnionStream| {
                 // The manager retains this closure across supervisor restarts.
                 let lock = Arc::clone(&lock);
                 let intake = Arc::clone(&intake);
-                let ready = ready.load(Ordering::Acquire);
+                let ready = ready.load(Ordering::Acquire) && startup.is_open();
                 async move {
                     let _lock = lock;
                     let (io, ingress) = stream.into_parts();
@@ -385,6 +389,7 @@ impl ConfiguredAgentTools {
             .ok_or("workspace agent Onion publisher retired during startup")?;
         let policy = Arc::clone(&self.policy);
         let active = Arc::clone(&intake);
+        let status = supervisor.status();
         let task = tokio::spawn(async move {
             let _supervisor = supervisor;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -397,13 +402,26 @@ impl ConfiguredAgentTools {
                 }
             }
         });
-        Ok(AgentToolsPublication { intake, task })
+        Ok(AgentToolsPublication {
+            intake,
+            task,
+            status,
+            policy: Arc::clone(&self.policy),
+        })
     }
 }
 
 pub(super) struct AgentToolsPublication {
+    status: crate::session_listener::OnionPublicationStatus,
+    policy: Arc<PublishedPolicy>,
     intake: Arc<AgentToolIntake>,
     task: JoinHandle<()>,
+}
+
+impl AgentToolsPublication {
+    pub(super) fn initial_status(&self) -> Option<crate::session_listener::OnionPublicationStatus> {
+        (!self.task.is_finished() && self.policy.current()).then(|| self.status.clone())
+    }
 }
 
 impl Drop for AgentToolsPublication {

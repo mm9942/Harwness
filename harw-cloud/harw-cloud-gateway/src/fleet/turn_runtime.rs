@@ -86,6 +86,20 @@ impl FleetRuntime {
         onion: String,
         live: FleetTurnCurrent,
     ) -> Result<()> {
+        self.mount_hosted_turns_with_gate(host, instance, onion, live, Arc::new(|| true))
+    }
+
+    /// Verify the actual publication before installing the authority. For a
+    /// gateway with multiple publishers, every subsequent turn must also
+    /// observe the one-time release of all configured ingress handlers.
+    pub fn mount_hosted_turns_with_gate(
+        self: &Arc<Self>,
+        host: SessionHost,
+        instance: String,
+        onion: String,
+        live: FleetTurnCurrent,
+        dispatch: FleetTurnCurrent,
+    ) -> Result<()> {
         let Authority::Worker(store) = &self.authority else {
             return Err(FleetError::Denied);
         };
@@ -112,6 +126,7 @@ impl FleetRuntime {
         };
         host.install_fleet_turns(owner.clone(), Arc::new(WorkerAuthority(Arc::downgrade(self))))
             .map_err(|_| FleetError::Unavailable)?;
+        let live: FleetTurnCurrent = Arc::new(move || dispatch() && live());
         self.hosted_turn_host
             .set(HostedTurnMount { host, live, owner })
             .map_err(|_| FleetError::Conflict)

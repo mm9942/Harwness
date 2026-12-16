@@ -716,6 +716,10 @@ async fn prepare(
 pub(crate) struct MountedFleetWorker(harw_onion::OnionSupervisor);
 
 impl MountedFleetWorker {
+    pub(crate) fn initial_status(&self) -> crate::session_listener::OnionPublicationStatus {
+        self.0.status()
+    }
+
     pub(crate) async fn shutdown(self) {
         self.0.stop_and_join().await;
     }
@@ -738,6 +742,7 @@ pub(crate) async fn mount_hosted_worker(
     host: harw_session_host::SessionHost,
     intake: &harw_node_listener::StreamIntake,
     managed_rollover: bool,
+    dispatch: crate::session_listener::InitialOnionDispatch,
 ) -> Result<MountedFleetWorker, String> {
     let prepared = prepare(home, config, !managed_rollover).await?;
     let expected = prepared
@@ -768,12 +773,13 @@ pub(crate) async fn mount_hosted_worker(
     }
     cap_control(&mut service_config.limits);
     let (release, startup) = crate::session_listener::InitialOnionDispatch::closed();
+    let accepting = dispatch.clone();
     let publisher = harw_cloud_gateway::fleet::start_hosted_worker_control_with_gate(
         control.clone(),
         service_config,
         verifier,
         crate::onion_internal::DUAL_LIMITS,
-        move || startup.is_open(),
+        move || startup.is_open() && accepting.is_open(),
     )
     .map_err(|error| error.to_string())?;
     let result: Result<(), String> = async {
@@ -790,7 +796,13 @@ pub(crate) async fn mount_hosted_worker(
         // Managed Clients retain their logical locator across a signed switch.
         // The gateway's own live predicate verifies the actual current route.
         control
-            .mount_hosted_turns(host, instance, onion.to_string(), live.clone())
+            .mount_hosted_turns_with_gate(
+                host,
+                instance,
+                onion.to_string(),
+                live.clone(),
+                Arc::new(move || dispatch.is_open()),
+            )
             .map_err(|err| err.to_string())?;
         #[cfg(feature = "onion-fleet-process")]
         if processes_enabled {
