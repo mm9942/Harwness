@@ -20,6 +20,8 @@ use harw_protocol::e2ee::{
 use harw_types::{ContentDigest, ItemId};
 use serde::{Deserialize, Serialize};
 
+mod retained;
+
 const STATE: &str = "reservations-v1.json";
 const FLOOR: &str = "floor-v1.json";
 const INITIALIZING: &str = "sealed-delivery-initializing-v1.json";
@@ -621,7 +623,7 @@ impl SealedDeliveryLedger {
         let (journal_path, floor_path) = separate_paths(journal, floor)?;
         let floor = PrivateDirectory::open(&floor_path)?;
         let _guard = floor.lock()?;
-        let retained = read_floor(&floor, scope)?;
+        let retained = read_floor(&floor, scope, None)?;
         let journal = SealedDeliveryStore::reopen(&journal_path, retained)?;
         journal.files.require_distinct(&floor)?;
         let ledger = Self { journal, floor };
@@ -668,7 +670,7 @@ impl SealedDeliveryLedger {
         receipt_grace_ms: u64,
     ) -> Result<(), Error> {
         let _floor = self.floor.lock()?;
-        let retained = read_floor(&self.floor, self.journal.scope)?;
+        let retained = read_floor(&self.floor, self.journal.scope, None)?;
         self.reconcile_head(
             retained,
             InterruptedReservation::RejectChildInfo {
@@ -705,7 +707,7 @@ impl SealedDeliveryLedger {
                 receipt_grace_ms,
             )?;
         }
-        write_floor(&self.floor, current)
+        retained::advance(&self.floor, retained, current)
     }
 
     fn reject_interrupted_child_info(
@@ -758,10 +760,10 @@ impl SealedDeliveryLedger {
     ) -> Result<(), Error> {
         // Every operation takes the floor lock before the journal lock.
         let _guard = self.floor.lock()?;
-        let retained = read_floor(&self.floor, self.journal.scope)?;
+        let retained = read_floor(&self.floor, self.journal.scope, Some(now_ms))?;
         self.journal
             .reserve(header, frame, now_ms, retained, None, |next| {
-                write_floor(&self.floor, next)
+                retained::advance(&self.floor, retained, next)
             })?;
         Ok(())
     }
@@ -779,7 +781,7 @@ impl SealedDeliveryLedger {
             return Err(Error::NotAdmitted);
         }
         let _floor = self.floor.lock()?;
-        let retained = read_floor(&self.floor, self.journal.scope)?;
+        let retained = read_floor(&self.floor, self.journal.scope, Some(now_ms))?;
         let state = self.current_reservations()?;
         let frame = ContentDigest::of(wire);
         if let Some(entry) = self.unassociated_child_info(&state, now_ms)? {
@@ -793,7 +795,7 @@ impl SealedDeliveryLedger {
         }
         self.journal
             .reserve(header, frame, now_ms, retained, Some(wire), |next| {
-                write_floor(&self.floor, next)
+                retained::advance(&self.floor, retained, next)
             })?;
         Ok(())
     }
@@ -1289,6 +1291,17 @@ impl SealedDeliveryLedger {
         wire: &[u8],
         now_ms: u64,
     ) -> Result<Option<ChildInfoEvidence>, Error> {
+        let _floor = self.floor.lock()?;
+        let state = self.current_reservations()?;
+        self.child_info_evidence_locked(wire, now_ms, &state)
+    }
+
+    fn child_info_evidence_locked(
+        &self,
+        wire: &[u8],
+        now_ms: u64,
+        state: &State,
+    ) -> Result<Option<ChildInfoEvidence>, Error> {
         let frame = SealedControlFrame::decode(wire).map_err(|_| Error::NotAdmitted)?;
         let header = frame.header();
         if header.plane != SealedControlPlane::AgentInternal
@@ -1296,14 +1309,12 @@ impl SealedDeliveryLedger {
         {
             return Err(Error::NotAdmitted);
         }
-        let _floor = self.floor.lock()?;
-        let state = self.current_reservations()?;
         let digest = ContentDigest::of(wire);
         if header.sequence >= state.next_sequence {
             return Ok(None);
         }
         if let Some(rejection) = self
-            .recovery_floor(&state, now_ms)?
+            .recovery_floor(state, now_ms)?
             .rejections
             .into_iter()
             .find(|row| row.sequence == header.sequence && now_ms < row.retire_at_ms)
@@ -1346,12 +1357,16 @@ impl SealedDeliveryLedger {
     }
 
     fn current_reservations(&self) -> Result<State, Error> {
-        let retained = read_floor(&self.floor, self.journal.scope)?;
+        Ok(self.current_snapshot()?.0)
+    }
+
+    fn current_snapshot(&self) -> Result<(State, retained::Floor), Error> {
+        let floor = read_floor_record(&self.floor, self.journal.scope)?;
         let (state, head) = self.journal.snapshot()?;
-        if retained != head {
+        if floor.checkpoint() != head {
             return Err(Error::Uncertain);
         }
-        Ok(state)
+        Ok((state, floor))
     }
 
     fn child_info_references(&self) -> Result<ChildInfoReferences, Error> {
@@ -1411,20 +1426,28 @@ pub(super) fn separate_paths(journal: &Path, floor: &Path) -> Result<(PathBuf, P
 fn read_floor(
     files: &PrivateDirectory,
     scope: ContentDigest,
+    admission_ms: Option<u64>,
 ) -> Result<SealedDeliveryCheckpoint, Error> {
+    read_floor_record(files, scope)?.validated_checkpoint(files, admission_ms)
+}
+
+fn read_floor_record(
+    files: &PrivateDirectory,
+    scope: ContentDigest,
+) -> Result<retained::Floor, Error> {
     if files
         .read_optional(INITIALIZING, MAX_FLOOR_BYTES)?
         .is_some()
     {
         return Err(Error::Uncertain);
     }
-    let checkpoint: SealedDeliveryCheckpoint =
+    let record: retained::Floor =
         serde_json::from_slice(&files.read(FLOOR, MAX_FLOOR_BYTES)?).map_err(|_| Error::Storage)?;
-    if checkpoint.scope != scope || scope.as_bytes() == &[0; 32] {
+    if record.checkpoint().scope != scope || scope.as_bytes() == &[0; 32] {
         return Err(Error::NotAdmitted);
     }
     files.dir.sync_all().map_err(|_| Error::Uncertain)?;
-    Ok(checkpoint)
+    Ok(record)
 }
 
 pub(super) struct GenesisRecord<'a> {

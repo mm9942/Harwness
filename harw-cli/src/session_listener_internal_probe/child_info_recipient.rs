@@ -22,11 +22,13 @@ use harw_protocol::e2ee::{
 use harw_session_remote::endpoint_credentials::{
     ChildInfoDestination, ChildInfoEvidence, ChildInfoTranscriptReference, EndpointEnrollment,
     EndpointIssuerPin, EndpointScope, EndpointUse, SealedDeliveryLedger, SealedMessageSigner,
-    SealedRecipientKey, VerifiedEndpointCredential, sign_committed_child_info_receipt,
-    sign_rejected_child_info_receipt,
+    SealedRecipientKey, VerifiedEndpointCredential,
 };
 use harw_types::{ContentDigest, NodeId, SessionId};
 
+#[cfg(test)]
+#[path = "child_info_recipient/authorized_read.rs"]
+mod authorized_read;
 #[path = "child_info_recipient/deadline.rs"]
 mod deadline;
 #[path = "child_info_recipient/ingress.rs"]
@@ -90,7 +92,9 @@ pub(super) fn register<O: ChildInfoOwner>(
     sender_transport_key: Vec<u8>,
     keys: RecipientKeys,
     owner: O,
+    receipt_only: Option<ContentDigest>,
 ) -> Result<ChildInfoAttemptRegistration, String> {
+    let access = DirectAccess::new(receipt_only)?;
     validate_grant(intake, &grant, &sender_transport_key)?;
     let context = grant.context().commitment()
         .map_err(|_| "invalid child information context")?;
@@ -108,7 +112,7 @@ pub(super) fn register<O: ChildInfoOwner>(
             receiver.grant.sender.node.clone(),
             sender_transport_key,
             context,
-            Arc::new(Handler(receiver)),
+            Arc::new(Handler { receiver, access }),
             move || owner.upgrade().is_some_and(|receiver| {
                 receiver.time().is_some() && receiver.owner.is_current(&receiver.grant)
             }),
@@ -270,15 +274,11 @@ impl<O: ChildInfoOwner> Recipient<O> {
                 recipient: &recipient,
                 context: &context,
             };
-            let signed = match &evidence {
-                ChildInfoEvidence::Transcript(reference) => {
-                    sign_committed_child_info_receipt(wire, reference, &destination, &self.keys.signer, time)
-                }
-                ChildInfoEvidence::Rejected(rejection) => {
-                    sign_rejected_child_info_receipt(wire, rejection, &destination, &self.keys.signer, time)
-                }
+            let Ok(receipt) = self.ledger.retained_child_info_receipt(
+                wire, proven, &destination, &self.keys.signer, time,
+            ) else {
+                return Unavailable;
             };
-            let Ok(receipt) = signed else { return Unavailable; };
             if retire_ciphertext && let ChildInfoEvidence::Transcript(reference) = &evidence {
                 let Some(now) = self.time().filter(|_| admitted()) else {
                     return Unavailable;
@@ -287,7 +287,14 @@ impl<O: ChildInfoOwner> Recipient<O> {
                     return Unavailable;
                 }
             }
-            if self.time().is_some() && admitted() {
+            // Publication and retirement can cross the evidence or enrollment deadline.
+            if self.ledger_evidence(wire, &admitted)
+                .is_ok_and(|current| matches_receipt_evidence(proven, &current))
+                && self.time().is_some_and(|now| {
+                    now < sender.valid_until_ms() && now < recipient.valid_until_ms()
+                })
+                && admitted()
+            {
                 Found(receipt.into())
             } else {
                 Unavailable
@@ -296,13 +303,38 @@ impl<O: ChildInfoOwner> Recipient<O> {
     }
 }
 
-struct Handler<O>(Arc<Recipient<O>>);
+pub(super) struct DirectAccess(Option<ContentDigest>);
+
+impl DirectAccess {
+    pub(super) fn new(receipt_only: Option<ContentDigest>) -> Result<Self, String> {
+        if receipt_only.is_some_and(|pin| pin.as_bytes() == &[0; 32]) {
+            return Err("invalid ChildInfo receipt commitment".into());
+        }
+        Ok(Self(receipt_only))
+    }
+
+    fn accepts_delivery(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn allows_receipt(&self, wire: &[u8]) -> bool {
+        self.0.is_none_or(|pin| pin == ContentDigest::of(wire))
+    }
+}
+
+struct Handler<O> {
+    receiver: Arc<Recipient<O>>,
+    access: DirectAccess,
+}
 
 impl<O: ChildInfoOwner> InternalSealedChildInfoHandler for Handler<O> {
     fn accept<'a>(
         &'a self, peer: &'a InternalPeerAdmission, wire: bytes::Bytes,
     ) -> Pin<Box<dyn Future<Output = SealedChildInfoIntakeOutcome> + Send + 'a>> {
-        let receiver = self.0.clone();
+        if !self.access.accepts_delivery() {
+            return Box::pin(std::future::ready(SealedChildInfoIntakeOutcome::Rejected));
+        }
+        let receiver = self.receiver.clone();
         let peer = peer.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || receiver.accept_fenced(&peer, &wire))
@@ -315,7 +347,10 @@ impl<O: ChildInfoOwner> InternalSealedChildInfoHandler for Handler<O> {
         &'a self, peer: &'a InternalPeerAdmission, wire: bytes::Bytes,
     ) -> Pin<Box<dyn Future<Output = SealedChildInfoReceiptOutcome> + Send + 'a>> {
         use SealedChildInfoReceiptOutcome::{Pending, Rejected, Unavailable};
-        let receiver = self.0.clone();
+        if !self.access.allows_receipt(&wire) {
+            return Box::pin(std::future::ready(Rejected));
+        }
+        let receiver = self.receiver.clone();
         let peer = peer.clone();
         Box::pin(async move {
             let lookup = {
@@ -361,6 +396,22 @@ fn matches_receipt_evidence(proven: &ChildInfoEvidence, current: &ChildInfoEvide
         (ChildInfoEvidence::Rejected(proven), ChildInfoEvidence::Rejected(current)) => proven == current,
         _ => false,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn receipt_only_never_accepts_delivery_and_checks_the_entire_wire() -> Result<(), String> {
+    let wire = b"sealed frame";
+    let access = DirectAccess::new(Some(ContentDigest::of(wire)))?;
+    assert!(!access.accepts_delivery());
+    assert!(access.allows_receipt(wire));
+    assert!(!access.allows_receipt(b"sealed framE"));
+    assert!(!access.allows_receipt(b"sealed frame\0"));
+    let normal = DirectAccess::new(None)?;
+    assert!(normal.accepts_delivery());
+    assert!(normal.allows_receipt(wire));
+    assert!(normal.allows_receipt(b"other frame"));
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]

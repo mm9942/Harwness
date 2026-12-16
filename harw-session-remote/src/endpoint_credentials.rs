@@ -494,18 +494,24 @@ mod tests {
             context.commitment().map_err(|_| "context")?,
         )?;
         let reference = ledger
-            .child_info_reference(wire, 161)?
+            .child_info_reference(wire, 121)?
             .ok_or("receiver reference")?;
         assert_eq!(reference.item, item);
         assert_eq!(reference.result_digest, result_digest);
         let archive_signer = SealedMessageSigner::from_seed(NonZeroU32::MIN, &[0x23; 32])?;
-        let proof = sign_committed_child_info_receipt(
-            wire,
-            &reference,
-            &destination,
-            &archive_signer,
-            161,
+        let confirmed = ChildInfoEvidence::Transcript(reference.clone());
+        let proof = ledger.retained_child_info_receipt(
+            wire, &confirmed, &destination, &archive_signer, 121,
         )?;
+        ledger.retire_child_info_ciphertext(&reference, 121)?;
+        assert!(ledger.retained_child_info_receipt(
+            wire, &confirmed, &destination, &wrong_key, 121,
+        ).is_err());
+        let mut unrelated = reference.clone();
+        unrelated.result_digest = ContentDigest::of(b"changed result");
+        assert!(ledger.retained_child_info_receipt(
+            wire, &ChildInfoEvidence::Transcript(unrelated), &destination, &archive_signer, 121,
+        ).is_err());
         assert_eq!(
             child_info_receipt::verify_child_info_receipt(&proof, wire, &destination, 162)?,
             SealedChildInfoOutcome::Consumed
@@ -621,13 +627,52 @@ mod tests {
             )
             .is_err()
         );
-        let receipt = sign_rejected_child_info_receipt(
-            &next,
-            &rejection,
-            &destination,
-            &recipient_signer,
-            162,
+        // The second reservation advanced the floor. The original signed
+        // reply remains authoritative through that advance and slot retirement.
+        assert_eq!(ledger.retained_child_info_receipt(
+            wire, &confirmed, &destination, &recipient_signer, 162,
+        )?, proof);
+        let rejected = ChildInfoEvidence::Rejected(rejection);
+        let receipt = ledger.retained_child_info_receipt(
+            &next, &rejected, &destination, &recipient_signer, 162,
         )?;
+        drop(ledger);
+        let mount = || SealedDeliveryLedger::reopen(
+            &root.path().join("journal"), &root.path().join("floor"), scope,
+        );
+        let ledger = mount()?;
+        let replay = |frame: &[u8], evidence: &ChildInfoEvidence, now| {
+            ledger.retained_child_info_receipt(frame, evidence, &destination, &recipient_signer, now)
+        };
+        assert_eq!(replay(wire, &confirmed, 163)?, proof);
+        assert_eq!(replay(&next, &rejected, 164)?, receipt);
+        assert!(replay(&next, &confirmed, 164).is_err());
+        assert!(replay(&changed_wire, &confirmed, 164).is_err());
+        assert!(replay(wire, &confirmed, 161).is_err());
+        assert!(replay(&next, &rejected, 175).is_err());
+        assert!(replay(wire, &confirmed, 175).is_err());
+        // A missing active set or a rollback to the older set must never
+        // silently issue a replacement signature, even to a mounted handle.
+        let floor = root.path().join("floor");
+        let active = floor.join("child-info-receipts-b-v1.json");
+        let prior = floor.join("child-info-receipts-a-v1.json");
+        let original = std::fs::read(&active)?;
+        std::fs::write(&active, std::fs::read(&prior)?)?;
+        assert!(mount().is_err());
+        assert!(replay(wire, &confirmed, 164).is_err());
+        std::fs::remove_file(&active)?;
+        assert!(mount().is_err());
+        assert!(replay(&next, &rejected, 164).is_err());
+        assert!(!active.exists());
+        {
+            use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+            let mut file = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(active)?;
+            file.write_all(&original)?;
+            file.sync_all()?;
+        }
+        assert_eq!(replay(wire, &confirmed, 164)?, proof);
+        assert_eq!(replay(&next, &rejected, 164)?, receipt);
+        drop(ledger);
         let other_authenticated = authenticate_child_info(&pending, &destination, 122)?;
         let other_receipt = sign_child_info_receipt(
             &other_authenticated,

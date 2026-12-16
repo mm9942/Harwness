@@ -38,9 +38,26 @@ struct Settings {
     grant: Grant,
     job_root: PathBuf,
     lease_commitment: ContentDigest,
+    /// Restrict this direct registration to receipts for one exact sealed wire.
+    #[serde(default)]
+    receipt_only: Option<ContentDigest>,
     #[cfg(feature = "onion-child-info-broker")]
     #[serde(default)]
     broker: Option<BrokerSettings>,
+}
+
+impl Settings {
+    fn parse(raw: &[u8]) -> Result<Self, String> {
+        let settings: Self =
+            toml::from_str(std::str::from_utf8(raw).map_err(|_| "invalid ChildInfo settings")?)
+                .map_err(|_| "invalid ChildInfo settings")?;
+        child_info_recipient::DirectAccess::new(settings.receipt_only)?;
+        #[cfg(feature = "onion-child-info-broker")]
+        if settings.receipt_only.is_some() && settings.broker.is_some() {
+            return Err("ChildInfo receipt_only requires direct registration".into());
+        }
+        Ok(settings)
+    }
 }
 
 pub(in crate::session_listener) struct Registration {
@@ -230,9 +247,7 @@ pub(super) fn prepare(
     let directory = path.parent().ok_or("ChildInfo settings need a private directory")?;
     owned_directory(directory)?;
     let (config_pin, raw) = read_pin(path, MAX_CONFIG)?;
-    let settings: Settings = toml::from_str(
-        std::str::from_utf8(&raw).map_err(|_| "invalid ChildInfo settings")?,
-    ).map_err(|_| "invalid ChildInfo settings")?;
+    let settings = Settings::parse(&raw)?;
     let (sender_pin, sender_transport) = read_pin(
         &directory.join("sender-transport.pub"), harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN as u64,
     )?;
@@ -288,8 +303,15 @@ pub(super) fn prepare(
         )?;
         return Ok(PreparedRegistration::Broker(Box::new(PreparedBroker { recipient, target, tor })));
     }
-    child_info_recipient::register(intake, grant, sender_transport.to_vec(), keys, owner)
-        .map(PreparedRegistration::Direct)
+    child_info_recipient::register(
+        intake,
+        grant,
+        sender_transport.to_vec(),
+        keys,
+        owner,
+        settings.receipt_only,
+    )
+    .map(PreparedRegistration::Direct)
 }
 
 fn read_pin(path: &Path, max: u64) -> Result<(ConfigPin, Zeroizing<Vec<u8>>), String> {
@@ -307,4 +329,92 @@ fn directory_identity(path: &Path) -> Result<(u64, u64), String> {
     owned_directory(path)?;
     path.metadata().map(|m: Metadata| (m.dev(), m.ino()))
         .map_err(|_| "ChildInfo job directory unavailable".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ContentDigest, Settings};
+
+    fn settings(options: &str) -> Result<Settings, String> {
+        let digest = ContentDigest::of(b"fixture");
+        let raw = format!(
+            r#"
+job_root = "jobs"
+lease_commitment = "{digest}"
+{options}
+[grant]
+issuer = "issuer"
+issuer_version = 1
+deployment = "deployment"
+tenant = "tenant"
+workspace = "workspace"
+root = "parent"
+context_id = "{digest}"
+grant_revision = 1
+policy_revision = 1
+work_id = "work"
+attempt = 1
+owner_epoch = 1
+valid_until_ms = 9
+journal = "journal"
+checkpoint_floor = "floor"
+[grant.sender]
+session = "child"
+node = "source"
+transport_key = "{digest}"
+credential = "{digest}"
+signing_version = 1
+recipient_version = 1
+revision = 1
+role = {{ kind = "runtime", instance = "worker", work_id = "work", attempt = 1 }}
+[grant.recipient]
+session = "parent"
+node = "target"
+transport_key = "{digest}"
+credential = "{digest}"
+signing_version = 1
+recipient_version = 1
+revision = 1
+role = {{ kind = "owner" }}
+"#
+        );
+        Settings::parse(raw.as_bytes())
+    }
+
+    #[test]
+    fn receipt_only_requires_an_explicit_nonzero_digest() -> Result<(), String> {
+        let pin = ContentDigest::of(b"sealed frame");
+        assert_eq!(settings("")?.receipt_only, None);
+        assert_eq!(
+            settings(&format!(r#"receipt_only = "{pin}""#))?.receipt_only,
+            Some(pin)
+        );
+        for invalid in ["false", "true", "1", "[]", r#""""#, r#""short""#] {
+            assert!(settings(&format!("receipt_only = {invalid}")).is_err());
+        }
+        assert!(settings(&format!(r#"receipt_only = "{:064}""#, 0)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_only_cannot_be_combined_with_broker() {
+        let pin = ContentDigest::of(b"sealed frame");
+        let broker = format!(
+            r#"
+[broker]
+service_id = "service"
+locator = "locator"
+locator_generation = 1
+node = "broker"
+key_fingerprint = "{pin}"
+mailbox = "{pin}"
+outbound_directory = "outbound"
+"#
+        );
+        assert_eq!(
+            settings(&broker).is_ok(),
+            cfg!(feature = "onion-child-info-broker")
+        );
+        assert!(settings(&format!(r#"receipt_only = "{pin}"{broker}"#)).is_err());
+    }
 }
