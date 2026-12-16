@@ -34,6 +34,17 @@ fn memory(
     body: &str,
     confirmation: Option<&str>,
 ) -> TestResult<Value> {
+    memory_for(home, ORIGIN, slot, action, body, confirmation)
+}
+
+fn memory_for(
+    home: &Path,
+    device: &str,
+    slot: &str,
+    action: &[&str],
+    body: &str,
+    confirmation: Option<&str>,
+) -> TestResult<Value> {
     let mut args = vec![
         "harw",
         "--home",
@@ -41,7 +52,7 @@ fn memory(
         "uia",
         "memory",
         "--device",
-        ORIGIN,
+        device,
         "--instance",
         slot,
     ];
@@ -65,6 +76,16 @@ fn memory(
 }
 
 fn seed_fact(home: &Path, slot: &str, expiry: &str, body: &str) -> TestResult<Value> {
+    seed_fact_for(home, ORIGIN, slot, expiry, body)
+}
+
+fn seed_fact_for(
+    home: &Path,
+    device: &str,
+    slot: &str,
+    expiry: &str,
+    body: &str,
+) -> TestResult<Value> {
     let grant = [
         "grant",
         "--fact",
@@ -74,8 +95,8 @@ fn seed_fact(home: &Path, slot: &str, expiry: &str, body: &str) -> TestResult<Va
         "--allow-canonical-readership",
         "--allow-corrections",
     ];
-    let preview = memory(home, slot, &grant, body, None)?;
-    memory(home, slot, &grant, body, Some(token(&preview)?))
+    let preview = memory_for(home, device, slot, &grant, body, None)?;
+    memory_for(home, device, slot, &grant, body, Some(token(&preview)?))
 }
 
 #[test]

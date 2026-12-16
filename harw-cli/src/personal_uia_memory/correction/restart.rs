@@ -26,7 +26,12 @@ fn load_fact(directory: &Path, device: &DeviceId) -> TestResult<MemoryRecord> {
 
 // Read the next question's dedicated memory fragment, independently of any
 // occurrence of the correction in conversation history. No inference is needed.
-fn check_recall(home: &Path, target: &Target, expected: &MemoryRecord) -> TestResult {
+fn check_recall(
+    home: &Path,
+    target: &Target,
+    expected: &MemoryRecord,
+    body: &str,
+) -> TestResult {
     let profile = harw_home::profile_dir(home, target.profile_name())?;
     target.with_current_work_directory_at_live_epoch(|directory, _, record, epoch| {
         let send = target.current_send_grant()?;
@@ -76,6 +81,19 @@ fn check_recall(home: &Path, target: &Target, expected: &MemoryRecord) -> TestRe
             let mounted =
                 RecallDirectory::new(target.instance_dir(), Arc::new(directory.try_clone()?));
             mounted.with_exact_recall_disclosure(expected, |current| {
+                let permitted = || {
+                    current.permits(
+                        record,
+                        target.member(),
+                        send.revision,
+                        send.expires_at,
+                        &processor,
+                        Timestamp::now(),
+                    )
+                };
+                if !permitted() {
+                    return Err(HostError::Revoked);
+                }
                 let store = mounted.open_facts(current)?;
                 let recall = PersonalRecallMount::from_verified_mount(&binding, space, &store)
                     .map_err(|_| HostError::Revoked)?;
@@ -84,26 +102,157 @@ fn check_recall(home: &Path, target: &Target, expected: &MemoryRecord) -> TestRe
                         (source == space
                             && name == current.fact_name.as_str()
                             && requested == route
-                            && current.permits(
-                                record,
-                                target.member(),
-                                send.revision,
-                                send.expires_at,
-                                &processor,
-                                Timestamp::now(),
-                            ))
+                            && permitted())
                         .then_some(CurrentFactAccess { processor: None })
                     })
                     .map_err(|_| HostError::Revoked)?
                     .ok_or(HostError::NotFound)?;
                 assert_eq!(fragment.digest, current.fact_digest);
-                assert!(fragment.body.ends_with(&format!("\n{NEW}\n")));
-                assert!(!fragment.body.contains(OLD));
-                assert!(!fragment.body.contains("Friday"));
+                assert_eq!(
+                    fragment.body,
+                    format!("Owner-approved Personal UIA fact\n{body}\n")
+                );
                 Ok(())
             })
         })
     })?;
+    Ok(())
+}
+
+#[test]
+fn correction_cursors_survive_a_return_to_prior_text_and_stay_per_device() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home,
+        remote,
+        authhub,
+        record,
+        ..
+    } = owner_fixture(root.path())?;
+    let host = remote.join("host");
+    let epoch = NonZeroU64::new(RecordStore::new(&host).next_epoch()?).ok_or("initial epoch")?;
+    let origin = DeviceId::try_from_str(ORIGIN)?;
+    let peer = DeviceId::try_from_str(OTHER_DEVICE)?;
+    let open = |device: &DeviceId| authhub.block_on(Target::open(&home, device, Some(INSTANCE)));
+    let now = Timestamp::now();
+    let ttl = now.checked_add(SignedDuration::from_secs(3600))?;
+    let expiry = now
+        .checked_add(SignedDuration::from_secs(1800))?
+        .to_string();
+    for device in [&origin, &peer] {
+        open(device)?.apply_fixture_grant(ttl, SEND)?;
+    }
+    let directory = open(&origin)?.instance_dir();
+    assert_eq!(directory, open(&peer)?.instance_dir());
+    let seed = seed_fact(&home, INSTANCE, &expiry, OLD)?;
+    let other = seed_fact_for(&home, OTHER_DEVICE, INSTANCE, &expiry, OLD)?;
+    let code = seed["correction_code"].as_str().ok_or("origin code")?;
+    let peer_code = other["correction_code"].as_str().ok_or("peer code")?;
+    assert_ne!(code, peer_code);
+    let initial = load_fact(&directory, &origin)?;
+    let untouched = load_fact(&directory, &peer)?;
+
+    // Both devices share the transcript, the same fact name and starting text.
+    // Review the first turn only after later turns have already committed.
+    let submit = |device: &DeviceId, text: &str, completed: bool| {
+        let target = open(device)?;
+        write_fixture_message(
+            &directory,
+            &record,
+            instance(&record, epoch),
+            target.member(),
+            text,
+            completed,
+        )
+    };
+    let first = format!("/correct {FACT} {code} {NEW}");
+    let independent = format!("/correct {FACT} {peer_code} Friday");
+    let skipped = format!("/correct {FACT} {code} Wednesday");
+    let revert = format!("/correct {FACT} {code} {OLD}");
+    let first_turn = submit(&origin, &first, true)?;
+    let peer_turn = submit(&peer, &independent, true)?;
+    let late_turn = submit(&origin, &skipped, true)?;
+    let revert_turn = submit(&origin, &revert, true)?;
+    let copied = submit(&peer, &first, true)?;
+    let unfinished = submit(&origin, &first, false)?;
+    let head = || {
+        harw_session_store::head(
+            &TranscriptStore::new(&directory.join("transcripts")),
+            &record.canonical_session,
+        )
+    };
+    let before = head()?;
+    let file = root.path().join("source.json");
+    let review_for = |device: &str,
+                      row: &AssistantOwnerWorkReference,
+                      text: &str,
+                      confirm: Option<&str>| {
+        fs::write(&file, row.encode_document()?)?;
+        let command = [
+            "correct",
+            "--source",
+            file.to_str().ok_or("source")?,
+            "--allow-canonical-readership",
+        ];
+        memory_for(&home, device, INSTANCE, &command, text, confirm)
+    };
+    let review = |row: &AssistantOwnerWorkReference, text: &str, confirm: Option<&str>| {
+        review_for(ORIGIN, row, text, confirm)
+    };
+    assert!(review(&copied, &first, None).is_err());
+    assert!(review_for(OTHER_DEVICE, &copied, &first, None).is_err());
+    assert!(review(&unfinished, &first, None).is_err());
+    let preview = review(&first_turn, &first, None)?;
+    assert!(load_fact(&directory, &origin)? == initial);
+    let applied = review(&first_turn, &first, Some(token(&preview)?))?;
+    assert_eq!(applied["revision"], 2);
+    assert_eq!(applied["source"]["sequence"], 0);
+    let middle = load_fact(&directory, &origin)?;
+    check_recall(&home, &open(&origin)?, &middle, NEW)?;
+
+    let obsolete = review(&late_turn, &skipped, None)?;
+    let change = review(&revert_turn, &revert, None)?;
+    assert!(load_fact(&directory, &origin)? == middle);
+    let latest = review(&revert_turn, &revert, Some(token(&change)?))?;
+    assert_eq!(latest["state"], "applied");
+    assert_eq!(latest["revision"], 3);
+    assert_eq!(latest["previous_fact_digest"], applied["fact_digest"]);
+    assert_eq!(latest["fact_digest"], seed["fact_digest"]);
+    assert_eq!(latest["source"]["sequence"], 9);
+
+    // Returning to the original bytes must leave the old disclosure and
+    // all earlier receipts stale, including after a coordinator restart.
+    assert!(RecordStore::new(&host).next_epoch()? > epoch.get());
+    let saved = load_fact(&directory, &origin)?;
+    assert_eq!(json!(saved)["correction"]["last"], latest["source"]);
+    assert!(check_recall(&home, &open(&origin)?, &initial, OLD).is_err());
+    assert!(review(&first_turn, &first, Some(token(&preview)?)).is_err());
+    assert!(review(&late_turn, &skipped, Some(token(&obsolete)?)).is_err());
+    assert!(review(&late_turn, &skipped, None).is_err());
+    let retry = review(&revert_turn, &revert, Some(token(&change)?))?;
+    assert_eq!(retry["state"], "already_observed");
+    assert_eq!(retry["source"], latest["source"]);
+    assert!(retry["confirmation"].is_null());
+    assert!(load_fact(&directory, &origin)? == saved);
+
+    // A lower sequence is still new for the other device. Its own explicit
+    // consent updates its projection without moving the first cursor.
+    assert!(load_fact(&directory, &peer)? == untouched);
+    let peer_review = |confirm: Option<&str>| {
+        review_for(OTHER_DEVICE, &peer_turn, &independent, confirm)
+    };
+    let peer_change = peer_review(None)?;
+    assert!(peer_review(Some(token(&change)?)).is_err());
+    let accepted = peer_review(Some(token(&peer_change)?))?;
+    assert_eq!(accepted["revision"], 2);
+    assert_eq!(accepted["source"]["sequence"], 3);
+    let peer_saved = load_fact(&directory, &peer)?;
+    assert_eq!(json!(peer_saved)["correction"]["last"], accepted["source"]);
+    assert!(check_recall(&home, &open(&origin)?, &peer_saved, "Friday").is_err());
+    assert!(check_recall(&home, &open(&peer)?, &saved, OLD).is_err());
+    check_recall(&home, &open(&peer)?, &peer_saved, "Friday")?;
+    check_recall(&home, &open(&origin)?, &saved, OLD)?;
+    assert_eq!(head()?, before);
     Ok(())
 }
 
@@ -230,7 +379,7 @@ fn corrected_fact_and_reviewed_feedback_reopen_once_for_the_originating_instance
     for key in ["correction_sequence", "feedback_sequence", "feedback"] {
         assert!(other_status.get(key).is_none());
     }
-    check_recall(&home, &open(INSTANCE)?, &reopened)?;
+    check_recall(&home, &open(INSTANCE)?, &reopened, NEW)?;
 
     // Even the original correction may be retried after feedback. It must
     // leave the rating in place, without another delivery or correction.
@@ -381,7 +530,7 @@ fn fact_revocation_fences_pending_correction_and_feedback_across_restart() -> Te
     let retry = review("correct", &first, &edit, Some(token(&preview)?))?;
     assert_eq!(retry["state"], "already_observed");
     assert!(load_fact(&directory, &device)? == corrected);
-    check_recall(&home, &open()?, &corrected)?;
+    check_recall(&home, &open()?, &corrected, NEW)?;
     assert_eq!(head()?, before);
 
     // Revoke only the fact. Keep the device grant, receipts and local file.
@@ -401,7 +550,7 @@ fn fact_revocation_fences_pending_correction_and_feedback_across_restart() -> Te
         let owner = open()?;
         let send = owner.with_current_catalog(|_, _| owner.current_send_grant())?;
         assert_eq!(send.revision, send_revision);
-        assert!(check_recall(&home, &owner, &corrected).is_err());
+        assert!(check_recall(&home, &owner, &corrected, NEW).is_err());
         drop(owner);
         assert!(matches!(
             open_fact_store(&directory, &corrected),
