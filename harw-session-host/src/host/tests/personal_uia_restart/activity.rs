@@ -210,7 +210,7 @@ async fn restart_preserves_work_and_checkpoint_but_profile_return_fences_old_rep
     fresh.cycle.instance = current;
     fresh.install(&next)?;
     let reader = visit(&next, &readers[0], 835, gate).await?;
-    jobs.assert_stale(&reader, &pending).await?;
+    jobs.assert_stale(&reader, &pending).await;
     let (driver, cycle, pending) = fresh.observe(&reader).await?;
     assert!(driver.follows(&running) && cycle.follows(&completed));
     assert_eq!(driver.job_revision, running.job_revision);
@@ -236,7 +236,7 @@ async fn restart_preserves_work_and_checkpoint_but_profile_return_fences_old_rep
     let mut back = record.clone();
     back.config_revision = away.config_revision.checked_add(1).ok_or("A revision")?;
     catalog.try_replace_profile_route(&away, &back)?;
-    fresh.assert_stale(&reader, &pending).await?;
+    fresh.assert_stale(&reader, &pending).await;
 
     let mut relabeled = fresh.driver;
     relabeled.config_revision = back.config_revision;
