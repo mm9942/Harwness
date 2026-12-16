@@ -2,8 +2,6 @@ package dev.harw.mobile
 
 import android.content.ContentResolver
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -17,64 +15,117 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import java.io.OutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-private class WorkExportTicket(val source: PersonalUiaSource, val entry: PersonalUiaEntry, val destination: Uri? = null)
+// Window memory only. Do not retain a displayed name, conversation, proof or document bytes.
+internal typealias PersonalUiaWorkPicker = PersonalUiaExportPicker<PersonalUiaReceiptEntry, Uri>
+internal typealias WorkExportTicket = PersonalUiaExportRequest<PersonalUiaReceiptEntry, Uri>
+
+internal class PersonalUiaExportRequest<R : Any, D : Any>(
+    val source: PersonalUiaSource,
+    private val slot: Any,
+    private val receipt: R,
+) {
+    var destination by mutableStateOf<D?>(null)
+        internal set
+    private var started = false
+
+    fun matches(active: PersonalUiaSource?, selected: Any?, completed: R?) =
+        source == active && slot === selected && receipt === completed
+
+    fun claim(unlocked: Boolean): D? {
+        val file = destination ?: return null
+        if (!unlocked || started) return null
+        started = true
+        return file
+    }
+}
+
+internal class PersonalUiaExportPicker<R : Any, D : Any> {
+    var request by mutableStateOf<PersonalUiaExportRequest<R, D>?>(null)
+        private set
+
+    fun begin(source: PersonalUiaSource, slot: Any, receipt: R): Boolean {
+        if (request != null) return false
+        request = PersonalUiaExportRequest<R, D>(source, slot, receipt)
+        return true
+    }
+
+    fun finish(destination: D?, current: (PersonalUiaExportRequest<R, D>) -> Boolean) {
+        val pending = request ?: return
+        if (pending.destination != null) return
+        if (destination == null || !current(pending)) clear(pending)
+        else pending.destination = destination
+    }
+
+    fun clear(expected: PersonalUiaExportRequest<R, D>) {
+        if (request === expected) {
+            expected.destination = null
+            request = null
+        }
+    }
+}
+
+internal fun WorkExportTicket.current(connection: HarwConnection): Boolean {
+    val selected = connection.personalUiaSelections.value.selected ?: return false
+    return matches(personalUiaSource(connection.state.value), selected.slot, selected.completedReceipt) &&
+        connection.personalUiaWorkExportCurrent(source, selected)
+}
 
 @Composable
 internal fun PersonalUiaWorkExport(
     connection: HarwConnection,
-    source: PersonalUiaSource?,
-    entry: PersonalUiaEntry?,
+    source: PersonalUiaSource,
+    entry: PersonalUiaEntry,
     enabled: Boolean,
+    picker: PersonalUiaWorkPicker,
+    chooseFile: () -> Unit,
+    unlocked: () -> Boolean,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val resolver = LocalContext.current.contentResolver
-    val receipt = entry?.completedReceipt
-    var picker by remember { mutableStateOf<WorkExportTicket?>(null) }
-    var pending by remember(source, entry?.slot, receipt) { mutableStateOf<WorkExportTicket?>(null) }
-    var notice by remember(source, entry?.slot, receipt) { mutableStateOf<Int?>(null) }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        val ticket = picker
-        picker = null
-        if (uri != null && ticket != null && ticket.source == source && ticket.entry.slot === entry?.slot &&
-            connection.personalUiaWorkExportCurrent(ticket.source, ticket.entry)
-        ) pending = WorkExportTicket(ticket.source, ticket.entry, uri)
-    }
-    LaunchedEffect(lifecycle, pending, enabled) {
-        if (!enabled) {
-            pending = null
+    val receipt = entry.completedReceipt
+    val ticket = picker.request
+    var notice by remember(source, entry.slot, receipt) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(lifecycle, ticket, ticket?.destination, enabled) {
+        if (ticket == null || ticket.destination == null) return@LaunchedEffect
+        if (!enabled || !ticket.matches(source, entry.slot, receipt)) {
+            picker.clear(ticket)
             return@LaunchedEffect
         }
-        val ticket = pending ?: return@LaunchedEffect
-        val destination = ticket.destination ?: return@LaunchedEffect
-        var started = false
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            fun current() = lifecycle.currentState == Lifecycle.State.RESUMED &&
-                connection.personalUiaWorkExportCurrent(ticket.source, ticket.entry)
-            if (started || !current()) return@repeatOnLifecycle
-            started = true
-            notice = null
+            val destination = ticket.claim(unlocked()) ?: return@repeatOnLifecycle
+            fun current() = lifecycle.currentState == Lifecycle.State.RESUMED && unlocked() &&
+                picker.request === ticket && ticket.current(connection)
             try {
-                val outcome = exportWorkReference(connection, resolver, ticket, destination, ::current)
+                if (!current()) return@repeatOnLifecycle
+                notice = null
+                val outcome = exportWorkReference(connection, resolver, ticket, entry, destination, ::current)
                 if (outcome != null && current()) notice = outcome
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 if (current()) notice = R.string.personal_uia_work_export_failed
             } finally {
-                if (pending === ticket) pending = null
+                picker.clear(ticket)
             }
         }
     }
-    if (source != null && entry != null && connection.personalUiaWorkExportCurrent(source, entry)) {
-        OutlinedButton(enabled = enabled && picker == null && pending == null, onClick = {
-            if (lifecycle.currentState == Lifecycle.State.RESUMED && connection.personalUiaWorkExportCurrent(source, entry)) {
-                picker = WorkExportTicket(source, entry)
-                launcher.launch("harw-owner-work-reference.json")
+    if (receipt != null && connection.personalUiaWorkExportCurrent(source, entry)) {
+        OutlinedButton(enabled = enabled && ticket == null, onClick = {
+            if (lifecycle.currentState == Lifecycle.State.RESUMED && unlocked() &&
+                connection.personalUiaWorkExportCurrent(source, entry) && picker.begin(source, entry.slot, receipt)
+            ) {
+                try {
+                    chooseFile()
+                } catch (_: Exception) {
+                    picker.finish(null) { false }
+                    notice = R.string.personal_uia_work_export_failed
+                }
             }
         }) { Text(stringResource(R.string.personal_uia_work_export)) }
     }
@@ -85,15 +136,16 @@ private suspend fun exportWorkReference(
     connection: HarwConnection,
     resolver: ContentResolver,
     ticket: WorkExportTicket,
+    entry: PersonalUiaEntry,
     destination: Uri,
     current: () -> Boolean,
 ): Int? {
-    val document = connection.exportPersonalUiaWorkReference(ticket.source, ticket.entry)
+    val document = connection.exportPersonalUiaWorkReference(ticket.source, entry)
         ?: return R.string.personal_uia_work_export_failed
     try {
         if (!current()) return null
-        val written = writeWorkReference(resolver, destination, document) {
-            connection.personalUiaWorkExportCurrent(ticket.source, ticket.entry)
+        val written = writeWorkReference(document, { withContext(Dispatchers.Main.immediate) { current() } }) {
+            resolver.openOutputStream(destination, "wt")
         }
         return R.string.personal_uia_work_export_done.takeIf { written }
     } finally {
@@ -101,15 +153,15 @@ private suspend fun exportWorkReference(
     }
 }
 
-private suspend fun writeWorkReference(
-    resolver: ContentResolver,
-    destination: Uri,
+// Recheck PIN, foreground, route and receipt on both sides of the provider call.
+internal suspend fun writeWorkReference(
     document: ByteArray,
-    current: () -> Boolean,
+    current: suspend () -> Boolean,
+    open: () -> OutputStream?,
 ): Boolean = withContext(Dispatchers.IO) {
     ensureActive()
     if (!current()) return@withContext false
-    requireNotNull(resolver.openOutputStream(destination, "wt")).use { stream ->
+    requireNotNull(open()).use { stream ->
         ensureActive()
         if (!current()) return@withContext false
         stream.write(document)

@@ -1,6 +1,8 @@
 package dev.harw.mobile
 
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,6 +51,70 @@ class PersonalUiaSourceTest {
         assertNull(personalUiaSource(online.copy(forgetting = true)))
         assertNull(personalUiaSource(online.copy(stopping = true)))
         assertNull(personalUiaSource(online.copy(local = true)))
+    }
+
+    @Test
+    fun workFileBehindPinNeedsUnlockAndCanOnlyBeClaimedOnceAcrossRotation() {
+        val source = requireNotNull(personalUiaSource(online))
+        val slot = Any()
+        val receipt = Any()
+        val picker = PersonalUiaExportPicker<Any, String>()
+        assertTrue(picker.begin(source, slot, receipt))
+        assertFalse(picker.begin(source, slot, Any()))
+        picker.finish("file") { it.matches(source, slot, receipt) }
+        val ticket = requireNotNull(picker.request)
+        assertNull(ticket.claim(unlocked = false))
+        picker.finish("replacement") { error("Already delivered") }
+        assertEquals("file", ticket.claim(unlocked = true))
+        assertNull(ticket.claim(unlocked = true))
+        picker.clear(ticket)
+        assertNull(picker.request)
+        val restarted = PersonalUiaExportPicker<Any, String>()
+        restarted.finish("late") { error("No request survives process death") }
+        assertNull(restarted.request)
+    }
+
+    @Test
+    fun workFileRejectsChangedSourceSlotOrReceiptAndLateCleanup() {
+        val source = requireNotNull(personalUiaSource(online))
+        val slot = Any()
+        val receipt = Any()
+        val picker = PersonalUiaExportPicker<Any, String>()
+        for (next in listOf(
+            source.copy(generation = 8L), source.copy(deviceNodeId = "new"),
+            source.copy(profileVisit = SessionProfileVisit("other", 0)),
+            source.copy(profile = profile.copy(serverPublicKeyHex = "other")), null,
+        )) {
+            assertTrue(picker.begin(source, slot, receipt))
+            picker.finish("file") { it.matches(next, slot, receipt) }
+            assertNull(picker.request)
+        }
+        assertTrue(picker.begin(source, slot, receipt))
+        val old = requireNotNull(picker.request)
+        assertFalse(old.matches(source, Any(), receipt))
+        assertFalse(old.matches(source, slot, Any()))
+        picker.finish(null) { error("Picker cancelled") }
+        assertTrue(picker.begin(source, slot, receipt))
+        picker.clear(old)
+        picker.finish("new") { it.matches(source, slot, receipt) }
+        assertEquals("new", picker.request?.claim(unlocked = true))
+    }
+
+    @Test
+    fun lockedWorkspaceNeverOpensTheFileAndRelockDuringOpenPreventsWriting() = runBlocking {
+        val payload = byteArrayOf(1, 2, 3)
+        val file = ByteArrayOutputStream()
+        var unlocked = false
+        assertFalse(writeWorkReference(payload, { unlocked }) { error("Locked") })
+        unlocked = true
+        assertFalse(writeWorkReference(payload, { unlocked }) {
+            unlocked = false
+            file
+        })
+        assertEquals(0, file.size())
+        unlocked = true
+        assertTrue(writeWorkReference(payload, { unlocked }) { file })
+        assertArrayEquals(payload, file.toByteArray())
     }
 
     @Test

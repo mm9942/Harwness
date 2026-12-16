@@ -161,6 +161,9 @@ internal fun PersonalUiaScreen(
     privateChatAvailable: Boolean,
     onOpenPrivate: () -> Unit,
     onProtectHistory: () -> Unit,
+    workExport: PersonalUiaWorkPicker,
+    chooseWorkFile: () -> Unit,
+    exportUnlocked: () -> Boolean,
     onBack: () -> Unit,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -173,8 +176,14 @@ internal fun PersonalUiaScreen(
     val receipts by connection.personalUiaReceipts.collectAsState()
     val outstanding = selections.selectedSlot?.let(receipts::get)
     val recovery = rememberRecoveryState(connection, source, selections.entries.isEmpty(), requests.recoveryRevision)
-    var showWork by remember(source, selections.selectedSlot) { mutableStateOf(false) }
     val workOwner = selections.selected.takeIf { source != null }
+    val export = workExport.request
+    val returning = export != null && export.destination != null &&
+        export.matches(source, workOwner?.slot, workOwner?.completedReceipt)
+    var showWork by remember(source, selections.selectedSlot) { mutableStateOf(returning) }
+    LaunchedEffect(export, returning) {
+        if (returning) showWork = true
+    }
 
     PersonalUiaVisitLifecycle(connection, source, lifecycle, state, selected)
     PersonalUiaSelectionEffect(connection, source, lifecycle, state)
@@ -254,7 +263,9 @@ internal fun PersonalUiaScreen(
                             onProtect = onProtectHistory,
                         )
                     }
-                    PersonalUiaWorkExport(connection, source, workOwner, enabled = state.conversationIdle())
+                    PersonalUiaWorkExport(
+                        connection, source, workOwner, state.conversationIdle(), workExport, chooseWorkFile, exportUnlocked,
+                    )
                     PersonalUiaActivityPanel(
                         connection, source, workOwner,
                         enabled = state.conversationIdle(),

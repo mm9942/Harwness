@@ -175,6 +175,12 @@ internal open class MainActivity : HarwLocaleActivity() {
         window.statusHubFile.finish(cloud.state.value, uri?.takeIf { it.scheme == "content" })
     }
 
+    // A full-screen document picker may stop the Activity and lock the workspace.
+    // Accept only the destination here. The unlocked UI exports the original receipt.
+    private val workFilePicker = registerForActivityResult(ActivityResultContracts.CreateDocument(JsonMimeType)) { uri ->
+        window.workExport.finish(uri?.takeIf { it.scheme == "content" }) { it.current(cloud) }
+    }
+
     private fun pickPrivateLibraryPhoto(
         owner: LocalUiaDevSession, vault: VaultPinScope, revision: ULong,
     ) {
@@ -619,6 +625,13 @@ internal open class MainActivity : HarwLocaleActivity() {
             if (window.statusHubFile.item != null) {
                 if (window.statusHubFile.source === cloud.state.value) openSettings(SettingsRoute.Connection)
                 else window.statusHubFile.clear()
+            }
+        }
+        val export = window.workExport.request
+        LaunchedEffect(export, export?.destination, personalSelections.selectedSlot, cloudState.generation) {
+            if (export != null && export.destination != null && window.workExport.request === export) {
+                if (export.current(cloud)) openSettings(SettingsRoute.PersonalUia)
+                else window.workExport.clear(export)
             }
         }
         var devProfile by remember { mutableStateOf<LocalUiaProfile?>(null) }
@@ -1112,6 +1125,12 @@ internal open class MainActivity : HarwLocaleActivity() {
                     localConnection = onDevice,
                     source = personalUiaSource(cloudState),
                     onProtectHistory = ::preparePrivateWindow,
+                    workExport = window.workExport,
+                    chooseWorkFile = { workFilePicker.launch("harw-owner-work-reference.json") },
+                    exportUnlocked = {
+                        !isFinishing && settingsRouteName == SettingsRoute.PersonalUia.name &&
+                            (startupPin == null || startupAuthenticated)
+                    },
                     viewingLocal = viewLocal,
                     privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
                     onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,
@@ -1817,6 +1836,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)
     val statusHubFile = StatusHubFilePick<Uri>()
+    val workExport = PersonalUiaExportPicker<PersonalUiaReceiptEntry, Uri>()
     var dodRoute by mutableStateOf<DodRoute?>(null)
     var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
         private set
