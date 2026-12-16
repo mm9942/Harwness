@@ -18,10 +18,12 @@ struct Publisher {
 impl Publisher {
     fn launch<const N: usize>(addresses: [SocketAddr; N]) -> TestResult<Self> {
         let root = tempfile::tempdir()?;
+        // Tor requires a regular configuration file, even for an empty
+        // configuration. Keep it with the disposable publisher state.
+        let torrc = root.path().join("torrc");
+        std::fs::write(&torrc, b"")?;
         let mut tor = Command::new("tor");
-        tor.args([
-            "-f",
-            "/dev/null",
+        tor.arg("-f").arg(torrc).args([
             "--SocksPort",
             "0",
             "--RunAsDaemon",
