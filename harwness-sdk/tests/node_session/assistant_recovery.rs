@@ -439,7 +439,7 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
     selection.select(snapshot)?;
     let limit = NonZeroU16::new(4).ok_or("page limit")?;
     let mut chat = client.open_conversation(&selection).await?;
-    let empty = chat.page(None, limit).await?;
+    let empty = chat.page_with_parts(None, limit).await?;
     assert!(empty.can_submit && empty.history.messages.is_empty());
     assert!(empty.history.continuations.is_empty());
     let intent = chat.prepare_submit(MESSAGE)?;
@@ -493,7 +493,7 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
     };
 
     let history = client.open_history(&selection).await?;
-    let page = history.page(None, limit).await?;
+    let page = history.page_with_parts(None, limit).await?;
     let [user, assistant] = page.messages.as_slice() else {
         return Err("expected exactly one committed pair".into());
     };
@@ -512,7 +512,7 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
     // Only new visits negotiate parts. The original submit remains consumed.
     owner.offer_parts.store(true, Ordering::SeqCst);
     let history = client.open_history(&selection).await?;
-    let extended = history.page(None, limit).await?;
+    let extended = history.page_with_parts(None, limit).await?;
     assert!(extended.messages == page.messages && extended.next.is_none());
     let [None, Some(cursor)] = extended.continuations.as_slice() else {
         return Err("only the truncated reply may have a continuation".into());
@@ -538,7 +538,7 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
     drop(history);
 
     let mut chat = client.open_conversation(&selection).await?;
-    let latest = chat.page(None, limit).await?;
+    let latest = chat.page_with_parts(None, limit).await?;
     assert!(!latest.can_submit && !chat.can_submit());
     assert!(matches!(
         chat.history_part(cursor).await,

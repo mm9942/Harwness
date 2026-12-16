@@ -206,7 +206,12 @@ impl AssistantPresentationPort for Reader {
                 value: WirePage {
                     instance: self.instance.clone(),
                     config_revision: request.config_revision,
-                    messages: Vec::new(),
+                    messages: vec![crate::AssistantHistoryMessage {
+                        id: ItemId::from_str("previous-reply"),
+                        role: crate::AssistantHistoryRole::Assistant,
+                        text: "x".repeat(harw_protocol::uia::MAX_ASSISTANT_HISTORY_TEXT_BYTES),
+                        truncated: true,
+                    }],
                     next: None,
                     submit_proof: submit.then(request_proof),
                 },
@@ -525,6 +530,10 @@ async fn connect(
     .await
     .map_err(|error| error.to_string())?;
     let connection = crate::conn::start(ws, &options, Some(authenticated), false).await?;
+    assert!(crate::assistant_presentation::negotiated_connection(
+        &connection,
+        &options
+    ));
     let route = ONION.parse()?;
     Ok(AssistantPresentationConnection::new(
         connection,
@@ -595,12 +604,16 @@ async fn exercise() -> TestResult {
         connect_options(),
     )
     .await?;
+    // This dispatcher supports history and submit, but no fragment reads.
+    assert!(!interactive.has_feature(ASSISTANT_HISTORY_PART_FEATURE));
     let original_source = interactive.receipt_recovery_scope()?;
     let mut conversation =
         AssistantConversationConnection::new(AssistantHistoryConnection::new(interactive));
     let page = conversation
-        .history(&initial, revision, None, NonZeroU16::MIN, &cancel)
+        .history_with_parts(&initial, revision, None, NonZeroU16::MIN, &cancel)
         .await?;
+    assert!(matches!(page.history.messages.as_slice(), [message] if message.truncated));
+    assert!(matches!(page.history.continuations.as_slice(), [None]));
     assert!(page.can_submit);
     let intent = conversation.prepare_submit(&initial, revision, MESSAGE)?;
     let original = intent.receipt_handle();

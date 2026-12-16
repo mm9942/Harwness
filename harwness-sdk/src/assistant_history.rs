@@ -8,7 +8,7 @@ use crate::{AssistantPresentationSnapshot, RemoteCallErrorKind, SdkError};
 
 pub use harw_protocol::uia::MAX_ASSISTANT_HISTORY_PAGE_MESSAGES;
 pub use harw_session_remote::{
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPart,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
     AssistantHistoryPartCursor, AssistantHistoryRole,
 };
 
@@ -43,6 +43,26 @@ impl<'selection> AssistantHistoryReader<'selection> {
             limit,
             &self.cancellation,
         ).await.map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
+    /// Read a page with optional per-message continuation cursors.
+    /// Use the cursors before loading another page on this visit.
+    /// A peer without fragment support returns only empty cursor slots.
+    pub async fn page_with_parts(
+        &self,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+    ) -> crate::Result<AssistantHistoryPageWithParts> {
+        self.channel
+            .history_with_parts(
+                &self.selection.instance,
+                self.selection.config_revision,
+                before,
+                limit,
+                &self.cancellation,
+            )
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
     /// Fetch one more bounded text segment from this same history visit.

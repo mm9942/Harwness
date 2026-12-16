@@ -11,7 +11,7 @@ use crate::{
 };
 
 pub use harw_session_remote::{
-    AssistantConversationPage, AssistantSubmissionError, AssistantSubmitOutcome,
+    AssistantConversationPage, AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 
@@ -50,6 +50,26 @@ impl<'selection> AssistantConversation<'selection> {
         ).await.map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
+    /// Read a page with optional per-message continuation cursors.
+    /// Use the cursors before loading another page on this visit.
+    /// A peer without fragment support returns only empty cursor slots.
+    pub async fn page_with_parts(
+        &mut self,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+    ) -> crate::Result<AssistantConversationPageWithParts> {
+        self.channel
+            .history_with_parts(
+                &self.selection.instance,
+                self.selection.config_revision,
+                before,
+                limit,
+                &self.cancellation,
+            )
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
     /// Read one more bounded text segment from a message on this conversation.
     /// Use `page.history.continuations` or `part.next` from this visit.
     /// A part read never issues or renews permission to submit.
@@ -60,11 +80,11 @@ impl<'selection> AssistantConversation<'selection> {
     ///
     /// # Example
     /// ```no_run
-    /// use harwness_sdk::{AssistantConversation, AssistantConversationPage, AssistantHistoryPart};
+    /// use harwness_sdk::{AssistantConversation, AssistantConversationPageWithParts, AssistantHistoryPart};
     ///
     /// async fn read_more(
     ///     chat: &AssistantConversation<'_>,
-    ///     page: &AssistantConversationPage,
+    ///     page: &AssistantConversationPageWithParts,
     ///     index: usize,
     /// ) -> harwness_sdk::Result<Option<AssistantHistoryPart>> {
     ///     match page.history.continuations.get(index) {

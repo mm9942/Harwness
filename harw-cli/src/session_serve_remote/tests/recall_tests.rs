@@ -577,7 +577,7 @@ async fn exercise_ingress(
         let ordinary = next_request(&mut requests).await?;
         assert!(!ordinary.to_string().contains(APPROVED_BODY));
         let short = authorized
-            .history(instance, revision, None, NonZeroU16::MIN, &cancel)
+            .history_with_parts(instance, revision, None, NonZeroU16::MIN, &cancel)
             .await?;
         let [answer] = short.history.messages.as_slice() else {
             return Err("missing ordinary reply".into());
@@ -749,8 +749,8 @@ async fn exercise_ingress(
         }
         let limit = NonZeroU16::new(2).ok_or("invalid fixture history page size")?;
         let (origin_page, peer_page) = tokio::try_join!(
-            origin_history.history(instance, revision, None, limit, &cancel),
-            peer_history.history(instance, revision, None, limit, &cancel),
+            origin_history.history_with_parts(instance, revision, None, limit, &cancel),
+            peer_history.history_with_parts(instance, revision, None, limit, &cancel),
         )?;
         assert!(origin_page.messages == peer_page.messages);
         let [user, assistant] = origin_page.messages.as_slice() else {

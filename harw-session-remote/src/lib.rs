@@ -69,13 +69,15 @@ pub use connector::{OnionConnectBudgets, OnionConnector, connect_agent_tools};
 pub use assistant_activity::{AssistantActivityConnection, AssistantWorkDriverConnection};
 #[cfg(feature = "onion-files")]
 pub use assistant_conversation::{
-    AssistantConversationConnection, AssistantConversationPage, AssistantSubmissionError,
-    AssistantSubmitIntent, AssistantSubmitOutcome, MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+    AssistantConversationConnection, AssistantConversationPage, AssistantConversationPageWithParts,
+    AssistantSubmissionError, AssistantSubmitIntent, AssistantSubmitOutcome,
+    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 #[cfg(feature = "onion-files")]
 pub use assistant_history::{
     AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryMessage,
-    AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartCursor, AssistantHistoryRole,
+    AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
+    AssistantHistoryPartCursor, AssistantHistoryRole,
 };
 #[cfg(feature = "onion-files")]
 pub use assistant_presentation::AssistantPresentationConnection;

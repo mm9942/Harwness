@@ -127,12 +127,12 @@ pub use assistant_activity::{
 };
 #[cfg(feature = "onion")]
 pub use assistant_conversation::{
-    AssistantConversation, AssistantConversationPage, AssistantSubmissionError, AssistantSubmitOutcome,
+    AssistantConversation, AssistantConversationPage, AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 #[cfg(feature = "onion")]
 pub use assistant_history::{
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPart,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
     AssistantHistoryPartCursor, AssistantHistoryReader, AssistantHistoryRole,
     MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
 };

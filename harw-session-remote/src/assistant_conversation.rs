@@ -17,8 +17,8 @@ use harw_types::{ContentDigest, SessionId};
 use tokio::time::Instant;
 
 use crate::{
-    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryPage, AssistantHistoryPart,
-    AssistantHistoryPartCursor,
+    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryPage,
+    AssistantHistoryPageWithParts, AssistantHistoryPart, AssistantHistoryPartCursor,
     AssistantSubmitReceiptHandle, ConnectCancellation, ConnectOptions,
 };
 
@@ -41,6 +41,12 @@ pub struct AssistantConversationConnection {
 /// The selected conversation page and whether it currently admits one submit.
 pub struct AssistantConversationPage {
     pub history: AssistantHistoryPage,
+    pub can_submit: bool,
+}
+
+/// The selected conversation page with optional text continuations.
+pub struct AssistantConversationPageWithParts {
+    pub history: AssistantHistoryPageWithParts,
     pub can_submit: bool,
 }
 
@@ -124,6 +130,25 @@ impl AssistantConversationConnection {
         limit: NonZeroU16,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantConversationPage, PortError> {
+        let page = self
+            .history_with_parts(expected, config_revision, before, limit, cancellation)
+            .await?;
+        Ok(AssistantConversationPage {
+            history: page.history.without_parts(),
+            can_submit: page.can_submit,
+        })
+    }
+
+    /// Like [`Self::history`], with optional cursors for [`Self::history_part`].
+    /// The same newest-page rule applies. Read fragments before changing pages.
+    pub async fn history_with_parts(
+        &mut self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantConversationPageWithParts, PortError> {
         let started = Instant::now();
         if before.is_none() || self.proof.as_ref().is_some_and(|proof| !proof.matches(expected, config_revision)) {
             self.proof = None;
@@ -147,7 +172,10 @@ impl AssistantConversationConnection {
                 generation: Arc::new(()),
             });
         }
-        Ok(AssistantConversationPage { history, can_submit: self.can_submit() })
+        Ok(AssistantConversationPageWithParts {
+            history,
+            can_submit: self.can_submit(),
+        })
     }
 
     /// Read only the next text fragment. This never obtains or renews a submit proof.
@@ -489,7 +517,9 @@ mod tests {
             conversation.submit(&expected, revision, "Hello", &cancellation).await,
             Err(AssistantSubmissionError::HistoryRequired)
         ));
-        let page = conversation.history(&expected, revision, None, NonZeroU16::MIN, &cancellation).await?;
+        let page: crate::AssistantConversationPageWithParts = conversation
+            .history_with_parts(&expected, revision, None, NonZeroU16::MIN, &cancellation)
+            .await?;
         assert!(page.can_submit);
         assert!(matches!(
             conversation.submit(&expected, revision, "", &cancellation).await,
@@ -534,8 +564,14 @@ mod tests {
             conversation.submit(&expected, revision, "Hello", &cancellation).await,
             Err(AssistantSubmissionError::HistoryRequired)
         ));
-        let page = conversation.history(&expected, revision, None, NonZeroU16::MIN, &cancellation).await?;
-        assert!(page.can_submit);
+        let AssistantConversationPage {
+            history,
+            can_submit,
+        } = conversation
+            .history(&expected, revision, None, NonZeroU16::MIN, &cancellation)
+            .await?;
+        assert!(can_submit);
+        assert!(matches!(history.messages.as_slice(), [message] if message.truncated));
         let intent = conversation.prepare_submit(&expected, revision, "Hello")?;
         let receipt = intent.receipt_handle();
         assert!(matches!(

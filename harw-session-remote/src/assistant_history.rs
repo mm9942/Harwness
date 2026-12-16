@@ -52,9 +52,25 @@ pub struct AssistantHistoryPart {
 /// One chronological page of visible text from the selected conversation.
 pub struct AssistantHistoryPage {
     pub messages: Vec<AssistantHistoryMessage>,
+    pub next: Option<AssistantHistoryCursor>,
+}
+
+/// A chronological page with optional text continuations for its messages.
+/// Read any further fragments before fetching another page on this visit.
+pub struct AssistantHistoryPageWithParts {
+    pub messages: Vec<AssistantHistoryMessage>,
     /// One slot per message. Only negotiated, truncated messages have a cursor.
     pub continuations: Vec<Option<AssistantHistoryPartCursor>>,
     pub next: Option<AssistantHistoryCursor>,
+}
+
+impl AssistantHistoryPageWithParts {
+    pub(crate) fn without_parts(self) -> AssistantHistoryPage {
+        AssistantHistoryPage {
+            messages: self.messages,
+            next: self.next,
+        }
+    }
 }
 
 impl AssistantHistoryConnection {
@@ -82,6 +98,21 @@ impl AssistantHistoryConnection {
         limit: NonZeroU16,
         cancellation: &ConnectCancellation,
     ) -> Result<AssistantHistoryPage, PortError> {
+        self.history_with_parts(expected, config_revision, before, limit, cancellation)
+            .await
+            .map(AssistantHistoryPageWithParts::without_parts)
+    }
+
+    /// Like [`Self::history`], with cursors for [`Self::history_part`] on this page.
+    /// Without negotiated part support, every continuation slot is `None`.
+    pub async fn history_with_parts(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantHistoryPageWithParts, PortError> {
         let (page, proof) = self.history_with_submit_proof(
             expected, config_revision, before, limit, cancellation,
         ).await?;
@@ -169,7 +200,7 @@ impl AssistantHistoryConnection {
         before: Option<&AssistantHistoryCursor>,
         limit: NonZeroU16,
         cancellation: &ConnectCancellation,
-    ) -> Result<(AssistantHistoryPage, Option<AssistantSubmitProof>), PortError> {
+    ) -> Result<(AssistantHistoryPageWithParts, Option<AssistantSubmitProof>), PortError> {
         if before.is_some_and(|cursor| {
             !Arc::ptr_eq(&self.visit, &cursor.visit)
                 || &cursor.instance != expected
@@ -201,7 +232,7 @@ impl AssistantHistoryConnection {
             return Err(PortError::Protocol("submit proof on older Assistant history".into()));
         }
         Ok((
-            AssistantHistoryPage {
+            AssistantHistoryPageWithParts {
                 messages: page.messages,
                 continuations,
                 next: page.next.map(|token| AssistantHistoryCursor {
@@ -434,7 +465,7 @@ mod tests {
             let cancel = ConnectCancellation::new();
             let limit = NonZeroU16::new(2).ok_or("page size")?;
             let page = history
-                .history(&expected, revision, None, limit, &cancel)
+                .history_with_parts(&expected, revision, None, limit, &cancel)
                 .await?;
             let [None, Some(cursor)] = page.continuations.as_slice() else {
                 return Err("expected one continuation on the second message".into());
@@ -535,7 +566,7 @@ mod tests {
             server.send(encode_response(&reply).map_err(|_| "encode hello ack")?)
                 .await.map_err(|_| "send hello ack")?;
 
-            for prior in [None, Some(token)] {
+            for prior in [None, None, Some(token)] {
                 let raw = server.next().await.ok_or("missing history request")?.map_err(|_| "read request")?;
                 let Inbound::Request(request) = decode(raw, &limits).map_err(|_| "decode request")? else {
                     return Err("expected history request");
@@ -592,13 +623,20 @@ mod tests {
             history.history(&expected, revision, Some(&foreign), NonZeroU16::MIN, &cancellation).await,
             Err(PortError::Denied(_))
         ));
-        let page = history.history(&expected, revision, None, NonZeroU16::MIN, &cancellation).await?;
-        let message = page.messages.first().ok_or("first page missing")?;
+        let AssistantHistoryPage { messages, next } = history
+            .history(&expected, revision, None, NonZeroU16::MIN, &cancellation)
+            .await?;
+        let message = messages.first().ok_or("first page missing")?;
         assert_eq!(
             message.text.len(),
             harw_protocol::uia::MAX_ASSISTANT_HISTORY_TEXT_BYTES
         );
         assert!(message.truncated);
+        assert!(next.is_some());
+        let page: crate::AssistantHistoryPageWithParts = history
+            .history_with_parts(&expected, revision, None, NonZeroU16::MIN, &cancellation)
+            .await?;
+        assert!(page.messages == messages);
         assert!(matches!(page.continuations.as_slice(), [None]));
         let next = page.next.ok_or("cursor missing")?;
         assert!(matches!(

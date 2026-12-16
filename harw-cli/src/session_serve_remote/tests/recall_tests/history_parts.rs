@@ -11,7 +11,7 @@ use harw_protocol::{
 };
 use harw_session_host::{AssistantGrantAuthority, HostError, membership::VerifiedUserMembership};
 use harw_session_remote::{
-    AssistantHistoryConnection, AssistantHistoryPage, AssistantHistoryPartCursor,
+    AssistantHistoryConnection, AssistantHistoryPageWithParts, AssistantHistoryPartCursor,
 };
 
 pub(super) fn arm(gate: &ReplyGate) -> TestResult {
@@ -122,7 +122,7 @@ pub(super) fn check_wire(
     Ok(())
 }
 
-fn cursor(page: &AssistantHistoryPage) -> TestResult<&AssistantHistoryPartCursor> {
+fn cursor(page: &AssistantHistoryPageWithParts) -> TestResult<&AssistantHistoryPartCursor> {
     let [None, Some(cursor)] = page.continuations.as_slice() else {
         return Err("expected only the assistant reply to continue".into());
     };
@@ -131,7 +131,7 @@ fn cursor(page: &AssistantHistoryPage) -> TestResult<&AssistantHistoryPartCursor
 
 pub(super) async fn read_reply(
     reader: &AssistantHistoryConnection,
-    page: &AssistantHistoryPage,
+    page: &AssistantHistoryPageWithParts,
     chat: &mut AssistantConversationConnection,
     instance: &AssistantInstanceRef,
     revision: NonZeroU64,
@@ -160,7 +160,7 @@ pub(super) async fn read_reply(
         .await?;
     let limit = NonZeroU16::new(2).ok_or("invalid page size")?;
     let selected = chat
-        .history(instance, revision, None, limit, cancel)
+        .history_with_parts(instance, revision, None, limit, cancel)
         .await?;
     assert!(selected.history.messages == page.messages);
     let own = chat
@@ -186,7 +186,7 @@ pub(super) async fn read_reply(
 
 pub(super) async fn replace_grant(
     reader: &AssistantHistoryConnection,
-    page: &AssistantHistoryPage,
+    page: &AssistantHistoryPageWithParts,
     instance: &AssistantInstanceRef,
     revision: NonZeroU64,
     cancel: &ConnectCancellation,
@@ -207,7 +207,7 @@ pub(super) async fn replace_grant(
     ));
     let limit = NonZeroU16::new(2).ok_or("invalid page size")?;
     let fresh = reader
-        .history(instance, revision, None, limit, cancel)
+        .history_with_parts(instance, revision, None, limit, cancel)
         .await?;
     assert!(fresh.messages == page.messages);
     let renewed = reader

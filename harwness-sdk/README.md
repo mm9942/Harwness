@@ -96,17 +96,18 @@ Zwei Dinge, die die SDK nicht verstecken kann:
 
 ## Lange persönliche Nachrichten lesen (Feature `onion`)
 
-`AssistantHistoryReader::page` liefert zu jeder Nachricht einen Eintrag in
-`page.continuations`. Bei `AssistantConversation::page` steht die Liste unter
+`AssistantHistoryReader::page_with_parts` liefert zu jeder Nachricht einen Eintrag in
+`page.continuations`. Bei `AssistantConversation::page_with_parts` steht die Liste unter
 `page.history.continuations`. Ein vorhandener Cursor lädt auf derselben
-Verbindung mit `history_part` genau einen weiteren Textabschnitt.
+Verbindung mit `history_part` genau einen weiteren Textabschnitt. Lade weitere Abschnitte vor dem
+nächsten Seitenwechsel. Die bisherige Methode `page` bleibt verfügbar.
 
 ```rust,no_run
-use harwness_sdk::{AssistantHistoryPage, AssistantHistoryPartCursor, AssistantHistoryReader};
+use harwness_sdk::{AssistantHistoryPageWithParts, AssistantHistoryPartCursor, AssistantHistoryReader};
 
 async fn nachladen(
     reader: &AssistantHistoryReader<'_>,
-    page: &AssistantHistoryPage,
+    page: &AssistantHistoryPageWithParts,
     index: usize,
     anzeige: &mut String,
 ) -> harwness_sdk::Result<Option<AssistantHistoryPartCursor>> {

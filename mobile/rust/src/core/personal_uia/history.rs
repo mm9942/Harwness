@@ -240,7 +240,7 @@ impl MobilePersonalUiaVisit {
                     let (page, can_submit) = match &mut channel {
                         Channel::History(connection) => {
                             let page = connection
-                                .history(
+                                .history_with_parts(
                                     &reader.expected,
                                     revision,
                                     before.as_ref(),
@@ -253,7 +253,7 @@ impl MobilePersonalUiaVisit {
                         }
                         Channel::Conversation(connection) => {
                             let page = connection
-                                .history(
+                                .history_with_parts(
                                     &reader.expected,
                                     revision,
                                     before.as_ref(),
