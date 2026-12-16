@@ -501,6 +501,9 @@ fn read_private_policy(remote: &Path) -> Result<String, String> {
 #[cfg(all(test, target_os = "linux"))]
 mod live;
 
+#[cfg(all(test, target_os = "linux"))]
+mod withdrawal;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
