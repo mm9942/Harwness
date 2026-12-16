@@ -359,6 +359,32 @@ internal data class WindowState(
     val preserveAnswerWhileReloading: Boolean = false,
 )
 
+internal fun WindowState.withCurrentAttachment(
+    fresh: SessionSnapshot,
+    generation: Long,
+    holder: MobileHolder?,
+): WindowState {
+    // Keep the previous answer read-only until replay replaces it. Never append
+    // deltas from a new attachment to text from its predecessor.
+    val prior = snapshot
+    val keepStale = !fresh.online && prior?.sessionId == fresh.sessionId &&
+        (preserveAnswerWhileReloading ||
+            (!prior?.liveText.isNullOrBlank() && fresh.detail?.let(::isAnswerReplayPending) == true))
+    val shown = if (keepStale) {
+        prior?.copy(
+            online = false, canSubmit = false, canInterrupt = false, canApprove = false,
+            detail = fresh.detail,
+        ) ?: fresh
+    } else fresh
+    return copy(
+        snapshot = shown, generation = generation.takeIf { fresh.online }, holder = holder,
+        // Detach may have finished while the retained window had no observer.
+        // A current read cannot be accepted until that detach has finished.
+        answerReloadPending = false,
+        preserveAnswerWhileReloading = keepStale,
+    )
+}
+
 /** Main-thread tickets for native attachment reads; reload invalidates only its own session. */
 internal class AttachmentReadEpochs {
     private val reads = mutableMapOf<String, Any>()
@@ -4138,23 +4164,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             }
             val previous = updates[id] ?: WindowState()
             updates[id] = if (snapshot != null) {
-                // Native replay rebuilds from an authoritative snapshot. Hold the prior
-                // visible text (read-only) while that same observed session catches up;
-                // never concatenate its stale deltas with the replacement stream.
-                val prior = previous.snapshot
-                val keepStale = !snapshot.online && prior?.sessionId == snapshot.sessionId &&
-                    (previous.preserveAnswerWhileReloading ||
-                        (!prior?.liveText.isNullOrBlank() && snapshot.detail?.let(::isAnswerReplayPending) == true))
-                val shown = if (keepStale) {
-                    previous.snapshot?.copy(
-                        online = false, canSubmit = false, canInterrupt = false, canApprove = false,
-                        detail = snapshot.detail,
-                    ) ?: snapshot
-                } else snapshot
-                previous.copy(
-                    snapshot = shown, generation = generation.takeIf { snapshot.online }, holder = holder,
-                    preserveAnswerWhileReloading = keepStale,
-                )
+                previous.withCurrentAttachment(snapshot, generation, holder)
             } else {
                 previous.copy(generation = null, error = result.exceptionOrNull()?.displayMessage())
             }

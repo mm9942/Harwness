@@ -121,6 +121,47 @@ class SessionContextUsageTest {
     }
 
     @Test
+    fun returningToChatAfterDetachFinishedWithoutAnObserverRestoresApprovalActions() {
+        val question = MobileApproval(
+            id = "question", summary = "Choose", risk = ApprovalRisk.LOW,
+            requestedAt = "2026-01-01T00:00:00Z", timeoutAt = "2027-01-01T00:00:00Z",
+            decisions = listOf(ApprovalDecision.APPROVED_ONCE, ApprovalDecision.REJECTED),
+            isQuestion = true, questions = listOf(MobileApprovalQuestion(
+                question = "Which report?", header = null, multiSelect = false,
+                options = listOf(MobileApprovalQuestionOption(label = "Daily", description = null)),
+            )), details = null,
+        )
+        val ready = snapshot.copy(canApprove = true, approvals = listOf(question), approvalVisit = "attachment-2")
+        // The last observer left during reload. Its window survived the configuration change.
+        val retained = window.copy(
+            snapshot = snapshot.copy(detail = ApprovalReplayIncompleteNotice, liveText = "Prior answer"),
+            generation = null, answerReloadPending = true, preserveAnswerWhileReloading = true,
+        )
+        val replay = retained.withCurrentAttachment(
+            ready.copy(online = false, detail = ApprovalReplayReloadingNotice), 5L, null,
+        )
+        assertEquals("Prior answer", replay.snapshot?.liveText)
+        assertNull(replay.generation)
+        assertEquals(false, replay.snapshot?.canApprove)
+        assertNull(withWindow(replay).currentApproval("session-a", 5L, question.id))
+        assertFalse(withWindow(replay).canRetryApprovalReplay("session-a", 5L))
+
+        val incomplete = withWindow(retained.withCurrentAttachment(
+            ready.copy(detail = ApprovalReplayIncompleteNotice), 5L, null,
+        ))
+        assertTrue(incomplete.canRetryApprovalReplay("session-a", 5L))
+        assertNull(incomplete.currentApproval("session-a", 5L, question.id))
+        val denied = withWindow(retained.withCurrentAttachment(ready.copy(canApprove = false), 5L, null))
+        assertNull(denied.currentApproval("session-a", 5L, question.id))
+
+        val restored = withWindow(replay.withCurrentAttachment(ready, 5L, null))
+        assertEquals("attachment-2", restored.windows["session-a"]?.snapshot?.approvalVisit)
+        assertEquals(question, restored.currentApproval("session-a", 5L, question.id))
+        assertNull(restored.currentApproval("session-a", 4L, question.id))
+        assertFalse(restored.canRetryApprovalReplay("session-a", 5L))
+    }
+
+    @Test
     fun onlyOffersAReplyForAnAvailableQuestionFormOnTheCurrentAttachment() {
         val skip = MobileApproval(
             id = "question", summary = "Choose", risk = ApprovalRisk.LOW,
