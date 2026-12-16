@@ -152,8 +152,15 @@ impl MemoryRecord {
             .ok_or(HostError::Revoked)
     }
 
-    pub(super) fn feedback(&self) -> Option<Feedback> {
-        Some(self.correction.as_ref()?.feedback.as_ref()?.outcome)
+    // The local inspection needs only transcript positions. Keep the
+    // originating message IDs, receipt witnesses and opt-in code private.
+    pub(super) fn correction_sequence(&self) -> Option<u64> {
+        Some(self.correction.as_ref()?.last.as_ref()?.sequence)
+    }
+
+    pub(super) fn feedback(&self) -> Option<(u64, Feedback)> {
+        let reviewed = self.correction.as_ref()?.feedback.as_ref()?;
+        Some((reviewed.source.sequence, reviewed.outcome))
     }
 
     /// One reviewed outcome for this exact revision. New feedback never
@@ -1526,6 +1533,102 @@ mod tests {
                 .map_err(ctx("unchanged record"))?
                 .is_some_and(|current| current == row)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_exposes_review_positions_only_for_a_matching_disclosure() -> TestResult {
+        use super::super::inspect;
+        use serde_json::json;
+
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = Arc::new(open_private(&path).map_err(ctx("private fixture directory"))?);
+        let directory = RecallDirectory::new(path.clone(), Arc::clone(&instance));
+        let (uia, member, send, now) = fixture().map_err(ctx("fixture authority"))?;
+        let name = "calendar";
+        let body = "Fixture appointment.\n";
+        let mut row = test_fact_record(&uia, &member, &send, name, body, NonZeroU64::MIN)?;
+        let code = CorrectionCode::generate().map_err(ctx("correction code"))?;
+        row.enable_corrections(code.clone())
+            .map_err(ctx("opt in"))?;
+        publish(&instance, &path, None, &row, Some(body)).map_err(ctx("seed fact"))?;
+        let binding = Some((send.revision, send.expires_at, "fixture-route"));
+        let read = |grant, at| {
+            inspect::project(&directory, &uia, &member, name, grant, at).map_err(ctx("inspect"))
+        };
+        let observation = |sequence: u64| Observation {
+            sequence,
+            user_message: harw_types::ItemId::new(),
+            witness: ContentDigest::of(&sequence.to_le_bytes()),
+        };
+        let rate = |current: &MemoryRecord, source: &Observation| -> TestResult<MemoryRecord> {
+            let next = some_or(
+                current
+                    .with_feedback(&code, current.revision, source, Feedback::Unhelpful)
+                    .map_err(ctx("plan feedback"))?,
+                "new feedback",
+            )?;
+            publish_feedback(&instance, &path, current, &next).map_err(ctx("publish feedback"))?;
+            Ok(next)
+        };
+
+        // A rating can precede any correction. Zero is a valid transcript position.
+        let rated = rate(&row, &observation(0))?;
+        let first = json!(read(binding, now)?);
+        assert!(first.get("correction_sequence").is_none());
+        assert_eq!(first["feedback_sequence"], 0);
+        let correction = observation(3);
+        let confirmed = some_or(
+            rated
+                .corrected(&code, &correction, rated.fact_digest)
+                .map_err(ctx("same value"))?,
+            "new correction",
+        )?;
+        publish_correction(&instance, &path, &rated, &confirmed, body)
+            .map_err(ctx("publish same value"))?;
+        let same = json!(read(binding, now)?);
+        assert_eq!(same["revision"], first["revision"]);
+        assert_eq!(same["correction_sequence"], 3);
+        assert!(same.get("feedback_sequence").is_none() && same.get("feedback").is_none());
+
+        let assessment = observation(6);
+        let latest = rate(&confirmed, &assessment)?;
+        let report = read(binding, now)?;
+        let text = report.text();
+        assert!(text.contains("Sequenznummer 3") && text.contains("Sequenznummer 6"));
+        assert!(text.contains("nicht hilfreich"));
+        for source in [&correction, &assessment] {
+            assert!(!text.contains(source.user_message.as_str()));
+            assert!(!text.contains(&source.witness.to_string()));
+        }
+        assert!(!text.contains(body.trim()) && !text.contains(code.as_str()));
+        assert_eq!(
+            json!(report),
+            json!({
+                "version": 1, "action": "inspect", "instance": "fixture-personal-uia",
+                "device": "fixture-device", "fact": name, "revision": 1,
+                "expires_at": send.expires_at, "authorization": "matches",
+                "corrections_opted_in": true, "local_artifacts": "present",
+                "correction_sequence": 3, "feedback_sequence": 6, "feedback": "unhelpful"
+            })
+        );
+        let hidden = |grant, at, status: &str| -> TestResult {
+            let report = read(grant, at)?;
+            let text = report.text();
+            assert!(!text.contains("Sequenznummer") && !text.contains("hilfreich"));
+            let value = json!(report);
+            assert_eq!(value["authorization"], status);
+            for field in ["correction_sequence", "feedback_sequence", "feedback"] {
+                assert!(value.get(field).is_none());
+            }
+            Ok(())
+        };
+        hidden(None, now, "blocked")?;
+        hidden(binding, latest.expires_at, "expired")?;
+        let retired = latest.revoke(some_or(latest.revision.checked_add(1), "revocation")?);
+        publish(&instance, &path, Some(&latest), &retired, None).map_err(ctx("revoke"))?;
+        hidden(binding, now, "revoked")?;
         Ok(())
     }
 

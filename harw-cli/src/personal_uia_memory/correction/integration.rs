@@ -484,12 +484,17 @@ fn check_reviewed_feedback(follow: bool) -> TestResult {
         let blocked = inspect()?;
         assert_eq!(blocked["authorization"], "blocked");
         assert!(blocked.get("feedback").is_none());
+        assert!(blocked.get("correction_sequence").is_none());
+        assert!(blocked.get("feedback_sequence").is_none());
         fs::write(&profile_file, defaults)?;
         assert_eq!(inspect()?["feedback"], "useful");
     }
     let replaced = feedback(&later, &no, Some(token(&replacement)?))?;
     assert_eq!(replaced["state"], "observed");
-    assert_eq!(inspect()?["feedback"], "unhelpful");
+    let latest = inspect()?;
+    assert_eq!(latest["feedback"], "unhelpful");
+    assert_eq!(latest["feedback_sequence"], replaced["source"]["sequence"]);
+    assert_eq!(latest["correction_sequence"], edited["source"]["sequence"]);
     assert_eq!(fs::metadata(&generation)?.ino(), inode);
     assert_eq!(fs::read(&generation)?, original);
     assert!(feedback(&selected, &yes, None).is_err());
@@ -501,7 +506,13 @@ fn check_reviewed_feedback(follow: bool) -> TestResult {
     let edit = review("correct", &update, &next, None)?;
     let updated = review("correct", &update, &next, Some(token(&edit)?))?;
     assert_eq!(updated["revision"], 3);
-    assert!(inspect()?.get("feedback").is_none());
+    let current = inspect()?;
+    assert_eq!(
+        current["correction_sequence"],
+        updated["source"]["sequence"]
+    );
+    assert!(current.get("feedback_sequence").is_none());
+    assert!(current.get("feedback").is_none());
     assert!(feedback(&fresh, &yes, Some(token(&pending)?)).is_err());
     let third = format!("/fact-feedback {FACT} {code} 3 useful");
     let row = turn(&third)?;
@@ -518,6 +529,8 @@ fn check_reviewed_feedback(follow: bool) -> TestResult {
     let blocked = inspect()?;
     assert_eq!(blocked["authorization"], "blocked");
     assert!(blocked.get("feedback").is_none());
+    assert!(blocked.get("correction_sequence").is_none());
+    assert!(blocked.get("feedback_sequence").is_none());
     let forget = ["forget", "--fact", FACT];
     let withdrawal = memory(&home, INSTANCE, &forget, "", None)?;
     memory(&home, INSTANCE, &forget, "", Some(token(&withdrawal)?))?;

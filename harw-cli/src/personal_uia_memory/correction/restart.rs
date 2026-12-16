@@ -220,6 +220,16 @@ fn corrected_fact_and_reviewed_feedback_reopen_once_for_the_originating_instance
         )
     };
     let before = head()?;
+    let inspect = |slot: &str| memory(&home, slot, &["inspect", "--fact", FACT], "", None);
+    let status = inspect(INSTANCE)?;
+    assert_eq!(status["revision"], applied["revision"]);
+    assert_eq!(status["correction_sequence"], applied["source"]["sequence"]);
+    assert_eq!(status["feedback_sequence"], observed["source"]["sequence"]);
+    assert_eq!(status["feedback"], observed["feedback"]);
+    let other_status = inspect(sibling)?;
+    for key in ["correction_sequence", "feedback_sequence", "feedback"] {
+        assert!(other_status.get(key).is_none());
+    }
     check_recall(&home, &open(INSTANCE)?, &reopened)?;
 
     // Even the original correction may be retried after feedback. It must
@@ -235,6 +245,7 @@ fn corrected_fact_and_reviewed_feedback_reopen_once_for_the_originating_instance
         assert!(load_fact(&directory, &device)? == saved);
     }
 
+    assert_eq!(inspect(INSTANCE)?, status);
     assert_eq!(head()?, before);
     let after_replay = open_fact_store(&directory, &saved)?;
     assert_eq!(after_replay.feedback(FACT), Some(usage));
@@ -258,6 +269,7 @@ fn corrected_fact_and_reviewed_feedback_reopen_once_for_the_originating_instance
     submit(INSTANCE, &invalid, &stale)?;
     assert!(review("feedback", &invalid, &stale, None).is_err());
 
+    assert_eq!(inspect(INSTANCE)?, status);
     let active = load_fact(&directory, &device)?;
     assert!(active == saved);
     assert!(load_fact(&other, &device)? == sibling_before);

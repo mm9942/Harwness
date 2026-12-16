@@ -43,6 +43,10 @@ pub(super) struct Inspection {
     authorization: Authorization,
     corrections_opted_in: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    correction_sequence: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feedback_sequence: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     feedback: Option<Feedback>,
     local_artifacts: LocalArtifacts,
 }
@@ -96,6 +100,13 @@ pub(super) fn project(
         if !record.belongs_to_fact_namespace(catalog, member) {
             return Err(HostError::NotFound);
         }
+        let local_artifacts = match storage::has_fact_artifacts(root, &record) {
+            Ok(true) => LocalArtifacts::Present,
+            Ok(false) => LocalArtifacts::NoneFound,
+            Err(_) => LocalArtifacts::Unknown,
+        };
+        // A long artifact scan can outlast the authorization sampled at entry.
+        let now = now.max(Timestamp::now());
         let authorization = if record.revoked {
             Authorization::Revoked
         } else if now >= record.expires_at {
@@ -107,11 +118,11 @@ pub(super) fn project(
         } else {
             Authorization::Blocked
         };
-        let local_artifacts = match storage::has_fact_artifacts(root, &record) {
-            Ok(true) => LocalArtifacts::Present,
-            Ok(false) => LocalArtifacts::NoneFound,
-            Err(_) => LocalArtifacts::Unknown,
+        let (correction_sequence, review) = match authorization {
+            Authorization::Matches => (record.correction_sequence(), record.feedback()),
+            _ => (None, None),
         };
+        let (feedback_sequence, feedback) = review.unzip();
         Ok(Inspection {
             version: 1,
             action: "inspect",
@@ -120,12 +131,11 @@ pub(super) fn project(
             fact: fact.to_owned(),
             revision: record.revision,
             expires_at: record.expires_at,
-            feedback: match authorization {
-                Authorization::Matches => record.feedback(),
-                _ => None,
-            },
             authorization,
             corrections_opted_in: record.corrections_opted_in(),
+            correction_sequence,
+            feedback_sequence,
+            feedback,
             local_artifacts,
         })
     })
@@ -148,12 +158,23 @@ impl Inspection {
             LocalArtifacts::NoneFound => "Keine zugehörigen lokalen Dateien gefunden.",
             LocalArtifacts::Unknown => "Lokale Dateien konnten nicht vollständig geprüft werden.",
         };
-        let feedback = match self.feedback {
-            Some(Feedback::Useful) => "\nBestätigte Rückmeldung zu dieser Revision: hilfreich.",
-            Some(Feedback::Unhelpful) => {
-                "\nBestätigte Rückmeldung zu dieser Revision: nicht hilfreich."
+        let correction = match self.correction_sequence {
+            Some(sequence) => format!(
+                "\nDie letzte bestätigte Korrektur stammt aus dem Beitrag mit Sequenznummer {sequence}."
+            ),
+            None => String::new(),
+        };
+        let feedback = match self.feedback.zip(self.feedback_sequence) {
+            Some((outcome, sequence)) => {
+                let rating = match outcome {
+                    Feedback::Useful => "hilfreich",
+                    Feedback::Unhelpful => "nicht hilfreich",
+                };
+                format!(
+                    "\nDer bestätigte Beitrag mit Sequenznummer {sequence} bewertet diese Revision als {rating}."
+                )
             }
-            None => "",
+            None => String::new(),
         };
         let corrections = if self.corrections_opted_in {
             "ja"
@@ -161,7 +182,7 @@ impl Inspection {
             "nein"
         };
         format!(
-            "Personal UIA · Faktfreigabe\nInstanz: {}\nGerät: {}\nFakt: {}\nRevision: {}\nAblauf: {}\nKorrekturfreigabe gespeichert: {corrections}{feedback}\n{status}\n{files}\nDer Inhalt wurde nicht gelesen. Jeder Abruf wird erneut geprüft.",
+            "Personal UIA · Faktfreigabe\nInstanz: {}\nGerät: {}\nFakt: {}\nRevision: {}\nAblauf: {}\nKorrekturfreigabe gespeichert: {corrections}{correction}{feedback}\n{status}\n{files}\nDer Inhalt wurde nicht gelesen. Jeder Abruf wird erneut geprüft.",
             self.instance.escape_default(),
             self.device.escape_default(),
             self.fact,
