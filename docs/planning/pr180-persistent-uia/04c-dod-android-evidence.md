@@ -170,6 +170,20 @@ The public Beta channel advanced to [0.4.20-beta.17](https://upd.harw.dev/apk/ha
 
 The [device procedure](../../../mobile/PHONE-TEST-BETA-78-DE.md) still requires in-place installs, conversation with the configured provider, static Hub enrollment, real approval recovery and visible terminal checks. Later UIA selection and Persona display changes need their own signed build.
 
+## Signed Beta 79 candidate
+
+On 16 December 2026 the signed ARM64 package `dev.harw.mobile` version `0.4.20-beta.18` (79, minimum API 28) was built from clean commit `ba0bf5bcdc44cef91576ef792f63fbea8c30f1df`, tree `e367c3f5e05313197c27a01321720d8d5d21aec1`. The current GitHub heads of #177 `6066f611`, #178 `cbb0dcce` and #179 `bd234d17` were each rechecked as ancestors of this commit.
+
+| Check | Result |
+| --- | --- |
+| Mobile Rust | The locked Linux build with `local-host,live-onion-approvals` passed 408 tests. The two opt-in network tests ran separately. |
+| Live Tor | `live_onion_mobile_discovers_selects_and_reopens_a_personal_uia_without_import` passed in 105.044 s. `live_onion_waiting_chat_replays_request_without_reconnecting_other_chat` passed in 34.761 s. The second fixture exercised the pending decision and a structured reply while the other chat stayed connected. |
+| Native and JVM | NDK 28.2.13676358 with `local-llama,android-vpn,fleet-hub-publisher,vault-uia-chat`. Generated Kotlin bindings, including the optional Persona call, and both APKs matched the native build after NDK stripping. All 717 JVM tests passed with no skips. |
+| Release | 121,511,138 bytes, SHA-256 `e4ccd84ca7bcab1e6f510c05b006276b9ee28c91426dc0bc984e080772bfba54`. The delivered test copy matched the release bytes. Signer SHA-256 `515c54bff3dc692a5c90c7f54fab3c17a30bd19f96bff6510ff149aa4ec518ea` matched both retained predecessors. |
+| Preflight | Public manifests and Beta event agreed with Stable 61 and Beta 78. The offline verifier compared both APKs with pins 61 and 78 and returned `matched-prepublication-codes`. [SonarCloud](https://github.com/mm9942/Harwness/runs/153569181005) passed. The GitHub Actions query returned no runs for this candidate. |
+
+At 16:48 UTC the public updater still offered Beta 78 and Stable 61. No Beta 79 OTA event or public delivery is claimed here. The [V1 release decision](04f-177-closeout.md#v1-release-decision) and [physical procedure](../../../mobile/PHONE-TEST-BETA-79-DE.md) remain open. No attached handset was available. Test each upgrade, direct xAI replies, two saved Onion routes and Hub verification, pending approvals, TalkBack and visible PTY echo separately on hardware.
+
 ## Beta 74 and inherited Android device acceptance
 
 The [handset procedure](android-walkthrough.md) pins the published source and the two upgrade paths. The earlier **native** ARM64 build with local UIA, VPN, Fleet Hub publisher and the local model engine completed on `e0402ca5b08a43978dbc8658e1d0ba111c2d0c45` (tree `106f509adede1b4c1e5eec748da57414aea57d6e`). This stage generated the UniFFI bindings. Later changes `de4c86d7` and `757c894e` address an empty terminal stream and local failure visibility across restarts. The rebuild and preflight for these changes are recorded above. The device run remains open.

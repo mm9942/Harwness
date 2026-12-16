@@ -1,6 +1,6 @@
 # 04d — Android closeout for #179
 
-[Original checklist](04-source-closeout.md#179--android-workspace-approval-terminal-and-dod) · [DoD M1–M8](04c-dod-android-evidence.md#179-m1m8) · [Handset procedure](android-walkthrough.md) · [Beta 78 steps](../../../mobile/PHONE-TEST-BETA-78-DE.md)
+[Original checklist](04-source-closeout.md#179--android-workspace-approval-terminal-and-dod) · [DoD M1–M8](04c-dod-android-evidence.md#179-m1m8) · [Handset procedure](android-walkthrough.md) · [Beta 79 steps](../../../mobile/PHONE-TEST-BETA-79-DE.md)
 
 **Source reviewed** at `6a85b5985f349377e719c18ee229e6468630e88a`, tree `2875ea86bf3f1d80a2050e4b188d696be58cc1c4`. [Gradle](../../../mobile/android/app/build.gradle.kts) declares `dev.harw.mobile`, `0.4.20-beta.17` (78), ARM64, minimum API 28. This review adds no execution, publication or device results.
 
@@ -8,7 +8,7 @@
 
 **Earlier execution.** [Beta 77](04c-dod-android-evidence.md#signed-beta-77-and-ota-delivery) records 685 JVM and 392 Linux mobile tests, two separate live Tor runs, signed APK verification and a public Beta download. The directory fixture exercised presentation and reselection without sending a message. The waiting-chat fixture exercised rejection and a structured answer while the sibling chat stayed usable. Neither drove Android controls.
 
-**Next candidate.** The [Beta 79 procedure](../../../mobile/PHONE-TEST-BETA-79-DE.md) adds an optional Persona revision read, distinguishes named choices from the two sources and exercises the new language resources. Repeat the two upgrade runs starting separately from Stable 61 and Beta 78. Record each gate against the actual signed APK.
+**[Signed candidate](04c-dod-android-evidence.md#signed-beta-79-candidate).** The [Beta 79 procedure](../../../mobile/PHONE-TEST-BETA-79-DE.md) adds an optional Persona revision read, distinguishes named choices from the two sources and exercises the new language resources. Repeat the two upgrade runs starting separately from Stable 61 and Beta 78. Record each gate against the actual signed APK.
 
 ## Release scope
 
@@ -39,6 +39,6 @@ Kotlin anchors use the [app package](../../../mobile/android/app/src/main/kotlin
 
 ## Checks remaining for the next release
 
-- **Localization and accessibility.** `FirstRunScreen.kt` and `DodScreen.kt` now use translated resources. `LocalizedResourcesTest` compares translatable keys, quantities and format arguments across all four locales. Run it alongside `FirstRunResourcesTest`, then check TalkBack focus, large text and narrow split-screen. Use two long UIA names with the same prefix and duplicate names within a source. Verify the full choice before opening a conversation.
+- **Localization and accessibility.** `FirstRunScreen.kt` and `DodScreen.kt` now use translated resources. `LocalizedResourcesTest` compares translatable keys, quantities and format arguments across all four locales. Both resource suites passed on `ba0bf5bc`. Check TalkBack focus, large text and narrow split-screen on a handset. Use two long UIA names with the same prefix and duplicate names within a source. Verify the full choice before opening a conversation.
 - **Provider evidence.** `device_chat_grok_46_omits_output_limits_only_on_direct_foreground_requests` inspects serialized requests using test credentials, including failover to a different endpoint. Exercise both API formats and a custom direct xAI route name on the signed device. Record the model and field presence only. Reply length alone cannot establish the request limit.
-- **Release provenance.** Use the [predecessor pins](android-walkthrough.md#candidate-upgrade-from-stable-61-and-beta-78) during preflight. Compare the signed files and retained manifests with pre-publication observations. An offline verifier alone cannot establish the current public version or delivered event.
+- **Release provenance.** Preflight matched Stable 61 and Beta 78 on `ba0bf5bc`. Before publishing, verify the [predecessor pins](android-walkthrough.md#candidate-upgrade-from-stable-61-and-beta-78) again. Compare the signed files and retained manifests with pre-publication observations. An offline verifier alone cannot establish the current public version or delivered event.

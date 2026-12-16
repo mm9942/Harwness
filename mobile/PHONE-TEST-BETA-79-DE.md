@@ -8,11 +8,20 @@ Chattexte oder Bildschirmfotos in den Bericht aufnehmen.
 
 ## Aktualisierung
 
-Starte getrennte Durchläufe mit **Stabil (61)** und **0.4.20-beta.17 (78)**.
-Wähle **Menü → Einstellungen → Update-Kanal → Beta**, dann **App-Updates**.
-Nur beim passenden Angebot **Jetzt installieren** antippen und in Android
-bestätigen. Prüfe unter **Cloud-Verbindung** die **App-Version 0.4.20-beta.18
-(79)**. Profil, lokaler Verlauf und bestehender PIN-Zugang müssen erhalten bleiben.
+Beginne getrennte Durchläufe mit **Stabil (61)** und **0.4.20-beta.17 (78)**.
+Lass die vorhandene App installiert. Nutze für jeden Ausgangsstand ein eigenes
+Testgerät oder einen wiederhergestellten Teststand.
+
+- Für die **direkte APK** vergleiche die SHA-256-Prüfsumme der bereitgestellten
+  Datei mit der [Prüfsumme des signierten Pakets](../docs/planning/pr180-persistent-uia/04c-dod-android-evidence.md#signed-beta-79-candidate).
+  Nur bei Übereinstimmung die Datei auf dem Testgerät öffnen und das Update
+  bestätigen. Eine direkte Installation lässt die OTA-Prüfung offen.
+- Für **OTA** warte auf das Angebot für 79. Wähle **Menü → Einstellungen
+  → Update-Kanal → Beta**, dann **App-Updates**. Nur beim passenden Angebot
+  **Jetzt installieren** antippen und in Android bestätigen.
+
+Prüfe unter **Cloud-Verbindung** die **App-Version 0.4.20-beta.18 (79)**.
+Profil, lokaler Verlauf und bestehender PIN-Zugang müssen erhalten bleiben.
 
 ## Persönliche UIA auswählen
 
@@ -98,13 +107,19 @@ Entscheidung gesperrt bleiben. Prüfe bei Bedarf **Neu laden**.
 
 ## Optionaler Status-Hub
 
-Nutze ein separates Profil mit Tor-Chat-Adresse ohne Hub, gespeicherte UIA
-oder offene Nachweise. Prüfe den Chat zuerst ohne Hub. Wähle unter **Einstellungen
-→ Cloud-Verbindung** bei getrennter Verbindung **Nur Onion**. Teste **Status-Hub
-aus Datei hinzufügen** mit dem privaten Hub-JSON oder **Status-Hub-QR-Code
-scannen** mit dem separaten Hub-Code. Ein Abbruch muss das Profil unverändert
-lassen. Vergleiche vor **Angaben stimmen, speichern** Hub-Adresse, Knoten-ID
-und Fingerabdruck über einen zweiten vertrauenswürdigen Kanal.
+Nutze ein bereits registriertes Testprofil mit Tor-Chat-Adresse, ohne Hub,
+gespeicherte UIA oder offene Nachweise. Prüfe den Chat zuerst ohne Hub. Öffne
+**Einstellungen → Verbindung & Profile → Cloud-Verbindung**. Prüfe die
+Chat-Adresse, tippe bei bestehender Verbindung auf **Trennen** und warte auf
+**Offline**. Das Profil muss erhalten bleiben.
+
+Wähle **Nur Onion** und **Status-Hub aus Datei hinzufügen**. Die private
+Hub-JSON muss dafür auf dem Handy liegen. Alternativ **Status-Hub-QR-Code
+scannen** wählen und den separat angezeigten Hub-Code verwenden. Brich einmal
+ab und prüfe, ob das Profil unverändert ist. Vergleiche beim zweiten Versuch
+im Dialog **Status-Hub prüfen** die Chat-Adresse sowie über einen zweiten
+vertrauenswürdigen Kanal Hub-Adresse, Knoten-ID und Fingerabdruck. Wähle erst
+danach **Angaben stimmen, speichern**.
 
 Beide Tor-Adressen müssen lesbar sein, die Chat-Adresse unverändert. Tippe auf
 **Verbinden** und im berechtigten Cloud-Chat auf **Chat-Einstellungen →
