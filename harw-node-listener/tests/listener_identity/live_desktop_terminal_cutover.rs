@@ -5,7 +5,7 @@ use harw_protocol::onion_rollover::Digest;
 use harw_protocol::terminal::{TerminalProfileInfo, TerminalSize, TerminalSnapshot, TerminalState};
 use harw_session_host::{ClientIdentity, membership::VerifiedUserMembership};
 use harw_session_remote::rollover::{MountedRollover, RolloverError};
-use harw_session_remote::terminal::{OpenIntent, TerminalConnection, TerminalError};
+use harw_session_remote::terminal::{Disconnect, OpenIntent, TerminalConnection, TerminalError};
 use harw_session_remote::ConnectCancellation;
 use harw_terminal::{
     TerminalAccess, TerminalDirectoryIdentity, TerminalGrant, TerminalGrantTable, TerminalIdentity,
@@ -130,7 +130,25 @@ impl PendingOpen {
         cancel: &ConnectCancellation,
     ) -> TestResult {
         assert!(self.connection.route_retired());
-        assert!(matches!(self.connection.next_event().await, Err(TerminalError::OutcomeUnknown(_))));
+        assert!(self.connection.has_pending());
+        assert!(matches!(
+            self.connection.next_event().await,
+            Err(TerminalError::OutcomeUnknown(Disconnect::Unavailable))
+        ));
+        assert!(!self.connection.has_pending());
+        assert_eq!(
+            self.connection.begin_list().await,
+            Err(TerminalError::Disconnected(Disconnect::Unavailable))
+        );
+
+        // The committed origin permits receipt lookup only. It can no longer
+        // select a Terminal channel, even while the old publisher is live.
+        assert!(matches!(
+            owner
+                .connect_monitored_terminal_at(Instant::now() + NETWORK, cancel, Some(self.origin))
+                .await,
+            Err(RolloverError::Stale)
+        ));
 
         let exact = self.intent.request_id();
         assert!(matches!(
