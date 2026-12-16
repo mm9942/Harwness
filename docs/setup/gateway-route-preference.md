@@ -46,6 +46,22 @@ command and DoD access. It cannot grant Hub Observe.
    `harw gateway owner-placement-hub --config /absolute/private/owner-hub.toml`.
    Require a fresh report for this assignment.
 
+### Monitor Owner reports
+
+The Owner gateway logs `Owner Hub confirmed all assigned reports` when it first
+receives a successful response for every assignment. A delayed or failed report
+logs `Owner Hub report confirmation unavailable` once. The next confirmation
+requires a successful response for each assignment after that warning. A later
+failure for any one of them puts it back on the waiting list. Both messages
+omit session identifiers, addresses and content.
+
+The Hub logs `Owner Hub accepted a fresh authenticated owner report` when an
+assignment becomes current. Renewals of a current assignment can be silent.
+A gateway running an older build may log only the warning. Silence after a
+warning leaves recovery unconfirmed on that build. A positive gateway report
+describes acknowledgments at that time. Verify current access separately
+from the assigned phone.
+
 ### Prepare the private profile
 
 Add `owner_status_hub` to the trusted Chat profile. Replace all placeholders

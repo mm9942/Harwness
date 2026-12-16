@@ -16,27 +16,41 @@ struct Slot<T> {
     pending: Option<Id>,
 }
 
-/// Only a successful report from every configured session ends an outage.
+/// Report transitions only. The Hub remains authoritative for current status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReportTransition {
+    Missing,
+    Confirmed,
+}
+
 struct ReportHealth {
     awaiting_confirmation: Vec<bool>,
+    outage: bool,
 }
 
 impl ReportHealth {
     fn new(count: usize) -> Self {
         Self {
-            awaiting_confirmation: vec![false; count],
+            awaiting_confirmation: vec![true; count],
+            outage: false,
         }
     }
 
-    fn should_warn(&mut self, index: usize, confirmed: bool) -> bool {
-        if !confirmed && !self.awaiting_confirmation.contains(&true) {
+    fn record(&mut self, index: usize, confirmed: bool) -> Option<ReportTransition> {
+        let waiting = self.awaiting_confirmation.get_mut(index)?;
+        if !confirmed && !self.outage {
+            // Require a new confirmation for *every* assignment after a gap.
             self.awaiting_confirmation.fill(true);
-            return true;
+            self.outage = true;
+            return Some(ReportTransition::Missing);
         }
-        if let Some(waiting) = self.awaiting_confirmation.get_mut(index) {
-            *waiting = !confirmed;
+        let newly_confirmed = *waiting && confirmed;
+        *waiting = !confirmed;
+        if newly_confirmed && !self.awaiting_confirmation.contains(&true) {
+            self.outage = false;
+            return Some(ReportTransition::Confirmed);
         }
-        false
+        None
     }
 }
 
@@ -124,12 +138,18 @@ pub(super) async fn run<T, F, Attempt>(
         if !active(&listener, &stop) {
             return;
         }
-        if health.should_warn(index, confirmed) {
-            tracing::warn!(
+        match health.record(index, confirmed) {
+            Some(ReportTransition::Missing) => tracing::warn!(
                 target: "harw::owner_status",
                 parent: None,
                 "Owner Hub report confirmation unavailable"
-            );
+            ),
+            Some(ReportTransition::Confirmed) => tracing::info!(
+                target: "harw::owner_status",
+                parent: None,
+                "Owner Hub confirmed all assigned reports"
+            ),
+            None => {}
         }
     }
 }
@@ -280,23 +300,44 @@ mod tests {
     }
 
     #[test]
-    fn owner_report_warns_once_until_all_reports_are_confirmed() {
+    fn report_confirmation_is_emitted_once_at_startup_and_once_after_a_gap() {
+        use ReportTransition::{Confirmed, Missing};
+
         let mut single = ReportHealth::new(1);
-        assert!(!single.should_warn(0, true));
-        assert!(single.should_warn(0, false));
-        assert!(!single.should_warn(0, false));
-        assert!(!single.should_warn(0, true));
-        assert!(single.should_warn(0, false));
+        assert_eq!(single.record(0, true), Some(Confirmed));
+        assert_eq!(single.record(0, true), None);
+        assert_eq!(single.record(0, false), Some(Missing));
+        assert_eq!(single.record(0, false), None);
+        assert_eq!(single.record(0, true), Some(Confirmed));
+        assert_eq!(single.record(0, false), Some(Missing));
 
         let mut health = ReportHealth::new(4);
-        assert!(health.should_warn(2, false));
-        for index in [2, 0, 1] {
-            assert!(!health.should_warn(index, true));
+        for index in [3, 0, 0, 2] {
+            assert_eq!(health.record(index, true), None);
         }
-        assert!(!health.should_warn(0, false));
-        assert!(!health.should_warn(3, true));
-        assert!(!health.should_warn(0, false));
-        assert!(!health.should_warn(0, true));
-        assert!(health.should_warn(1, false));
+        assert_eq!(health.record(4, false), None);
+        assert_eq!(health.record(1, true), Some(Confirmed));
+        for index in 0..4 {
+            assert_eq!(health.record(index, true), None);
+        }
+    }
+
+    #[test]
+    fn owner_report_warns_once_until_all_reports_are_confirmed() {
+        use ReportTransition::{Confirmed, Missing};
+
+        let mut health = ReportHealth::new(4);
+        assert_eq!(health.record(3, true), None);
+        assert_eq!(health.record(2, false), Some(Missing));
+        for index in [2, 0, 1] {
+            // The early success for 3 predates the warning.
+            assert_eq!(health.record(index, true), None);
+        }
+        // Losing confirmation again for 0 blocks recovery even after 3 returns.
+        assert_eq!(health.record(0, false), None);
+        assert_eq!(health.record(3, true), None);
+        assert_eq!(health.record(0, false), None);
+        assert_eq!(health.record(0, true), Some(Confirmed));
+        assert_eq!(health.record(1, false), Some(Missing));
     }
 }
