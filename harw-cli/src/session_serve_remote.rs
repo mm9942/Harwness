@@ -1779,7 +1779,7 @@ mod tests {
         config
     }
 
-    struct SeedSigner(PqdsaKeyPair);
+    pub(super) struct SeedSigner(pub(super) PqdsaKeyPair);
 
     impl NodeSigner for SeedSigner {
         fn sign<'a>(&'a self, transcript: &'a [u8]) -> SignFuture<'a> {
@@ -1818,7 +1818,7 @@ mod tests {
         })
     }
 
-    struct NoopDriver;
+    pub(super) struct NoopDriver;
 
     impl TurnDriver for NoopDriver {
         // This test double performs no privileged runtime/tool effects.
@@ -1857,7 +1857,7 @@ mod tests {
         }
     }
 
-    fn pinned(identity: &NodeIdentity) -> TestResult<PinnedPeers> {
+    pub(super) fn pinned(identity: &NodeIdentity) -> TestResult<PinnedPeers> {
         let mut peers = PinnedPeers::new();
         peers.pin_identity(identity)?;
         Ok(peers)
@@ -1906,7 +1906,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn fixture_key(path: &Path, data: &[u8]) -> TestResult {
+    pub(super) fn fixture_key(path: &Path, data: &[u8]) -> TestResult {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
             .open(path)?.write_all(data)?;
@@ -2455,8 +2455,11 @@ mod tests {
         }
     }
 
-    #[cfg(all(unix, feature = "owner-placement-hub-onion"))]
-    async fn wait_for_fixture_onion(
+    #[cfg(any(
+        all(unix, feature = "owner-placement-hub-onion"),
+        all(target_os = "linux", feature = "onion-agent-tools"),
+    ))]
+    pub(super) async fn wait_for_fixture_onion(
         client: &harw_onion::OnionClient,
         locator: &harw_onion::OnionLocator,
     ) -> TestResult<harw_onion::OnionStream> {

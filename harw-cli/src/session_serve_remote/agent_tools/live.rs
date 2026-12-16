@@ -1,0 +1,313 @@
+//! Live Tor only. Run this ignored test alone because initial dispatch also
+//! updates the process-wide Chat locator. All keys and stores are disposable.
+
+use std::os::unix::fs::PermissionsExt as _;
+
+use aws_lc_rs::signature::{KeyPair as _, ML_DSA_65_SIGNING, PqdsaKeyPair};
+use data_encoding::HEXLOWER;
+use harw_node_listener::{DeviceRecord, DeviceRegistry};
+use harw_node_transport::{ClientOptions, TranscriptWrappedSigner, TranscriptWrappedVerifier};
+use harw_onion::{OnionClient, OnionClientConfig, OnionPublisherStatus};
+use harw_protocol::{HostedState, ToolPort, session_wire::ToolListParams};
+use harw_session_host::record::HostedSessionRecord;
+use harw_session_remote::{
+    AgentToolTarget, ConnectCancellation, ConnectOptions, OnionConnectBudgets, connect_agent_tools,
+};
+use harw_types::{DeviceId, PermissionTier};
+use tokio::io::AsyncReadExt as _;
+
+use super::super::tests::{NoopDriver, SeedSigner, fixture_key, pinned, wait_for_fixture_onion};
+use super::super::{RemoteServeConfig, start_remote_composed};
+use super::*;
+use crate::session_listener::{self, InitialOnionDispatch};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn ephemeral_node(name: &str) -> TestResult<LocalNode> {
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut seed[..]).map_err(|_| "test node entropy unavailable")?;
+    let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed[..]).map_err(|_| "test node key")?;
+    let identity = NodeIdentity {
+        node_id: NodeId::try_from_str(name)?,
+        public_key: key.public_key().as_ref().to_vec(),
+        key_ref: format!("test-only/{name}"),
+    };
+    Ok(LocalNode::new(
+        identity,
+        Arc::new(TranscriptWrappedSigner::new(SeedSigner(key))),
+    ))
+}
+
+// Assemble the post-AuthHub configuration with temporary signers. Private
+// files, the host record and both policy digests are real.
+fn configure(
+    root: &Path,
+    phone: &LocalNode,
+    listener: &LocalNode,
+    agent: &LocalNode,
+    startup: InitialOnionDispatch,
+) -> TestResult<RemoteServeConfig> {
+    let gateway = root.join("gateway");
+    let workspace_root = gateway.join("docs");
+    private_dir(&gateway)?;
+    private_dir(&workspace_root)?;
+    let mut config = RemoteServeConfig::new(root, root, &gateway);
+    let remote = config.remote_dir();
+    let host = remote.join("host");
+    private_dir(&remote)?;
+    private_dir(&host)?;
+    let tenant = TenantId::try_from_str("fixture")?;
+    let session = SessionId::try_from_str("fixture-session")?;
+    let workspace = WorkspaceId::try_from_str("docs")?;
+    let pins = format!("{}|{}\n", phone.node_id(), HEXLOWER.encode(&phone.identity.public_key));
+    fixture_key(&remote.join(session_listener::PEERS_FILE), pins.as_bytes())?;
+    config.peer_pins_digest = Some(*blake3::hash(pins.as_bytes()).as_bytes());
+    DeviceRegistry::new(&remote).enroll(&DeviceRecord {
+        node_id: phone.node_id().clone(),
+        device: DeviceId::try_from_str("phone")?,
+        tenant: tenant.clone(),
+        tier: PermissionTier::Operator,
+        revoked: false,
+        label: "phone".into(),
+        approve_optin: false,
+    })?;
+    let now = jiff::Timestamp::now();
+    RecordStore::new(&host).save(&HostedSessionRecord {
+        session_id: session.clone(),
+        tenant: Some(tenant.clone()),
+        owner_principal: "device:phone".into(),
+        fresh_human_origin: false,
+        creator_execution: None,
+        manual_cloud_work_receipt: None,
+        exact_rewrites: Vec::new(),
+        workspace: Some(workspace.as_str().into()),
+        title: None,
+        created_at: now,
+        updated_at: now,
+        state: HostedState::Idle,
+        host_epoch: 1,
+        generation: 1,
+        owner_agent: None,
+        tool_agents: Vec::new(),
+    })?;
+    let local_fingerprint =
+        node_key_fingerprint(&listener.identity.public_key).ok_or("bad listener key")?;
+    let text = format!(
+        r#"service_nickname = "harw-workspace"
+listener_node = "{}"
+listener_fingerprint_hex = "{}"
+agent_node = "{}"
+agent_public_key_hex = "{}"
+agent_id = "fixture-agent"
+tenant = "{}"
+session = "{}"
+workspace = "{}"
+workspace_root = {}
+tools = ["fs.read"]
+"#,
+        listener.node_id(),
+        HEXLOWER.encode(&local_fingerprint),
+        agent.node_id(),
+        HEXLOWER.encode(&agent.identity.public_key),
+        tenant.as_str(),
+        session.as_str(),
+        workspace.as_str(),
+        serde_json::to_string(&workspace_root)?,
+    );
+    fixture_key(&remote.join(POLICY), text.as_bytes())?;
+    let policy: AgentToolPolicy = toml::from_str(&read_private_policy(&remote)?)?;
+    config.agent_tools = Some(ConfiguredAgentTools {
+        startup,
+        policy: Arc::new(PublishedPolicy::new(&remote, &text)),
+        publication: Publication::select(
+            policy.service_nickname.as_deref(),
+            Some(root.join(session_listener::ONION_DIR)),
+        )?,
+        scope: ReadOnlyWorkspaceToolScope {
+            agent_id: policy.agent_id,
+            node: policy.agent_node,
+            key_fingerprint: node_key_fingerprint(&agent.identity.public_key).ok_or("bad agent key")?,
+            tenant: policy.tenant,
+            session: policy.session,
+            workspace: policy.workspace,
+            grant_ceiling: ToolGrant::from_names(&policy.tools),
+        },
+        workspace_root: policy.workspace_root,
+        local: listener.clone(),
+        local_fingerprint,
+        agent: agent.identity.clone(),
+    });
+    Ok(config)
+}
+
+// Require an established stream. A bootstrap or dial failure is never proof
+// of a closed gate. An admitted idle peer would wait 30s for the handshake.
+async fn expect_closed(client: &OnionClient, pin: &OnionLocator) -> TestResult {
+    let mut stream = wait_for_fixture_onion(client, pin).await?;
+    let mut byte = [0u8; 1];
+    let count = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte)).await??;
+    assert_eq!(count, 0, "pre-release Onion stream received a response");
+    Ok(())
+}
+
+async fn exercise(root: &Path) -> TestResult {
+    let chat = ephemeral_node("fixture-chat")?;
+    let phone = ephemeral_node("fixture-phone")?;
+    let listener = ephemeral_node("fixture-workspace")?;
+    let agent = ephemeral_node("fixture-agent")?;
+    let (release, gate) = InitialOnionDispatch::closed();
+    let config = configure(root, &phone, &listener, &agent, gate.clone())?;
+    let session_id = config.agent_tools.as_ref().ok_or("missing scope")?.scope.session.clone();
+    let mut ingress = start_remote_composed(
+        &config,
+        None,
+        Arc::new(NoopDriver),
+        None,
+        chat.clone(),
+        Arc::new(TranscriptWrappedVerifier::new(pinned(&phone.identity)?)),
+        None,
+    )
+    .await?;
+    let result: TestResult = async {
+        let mut workspace_status = ingress
+            .guards
+            .iter()
+            .find_map(|guard| guard.downcast_ref::<AgentToolsPublication>()?.initial_status())
+            .ok_or("workspace publisher missing")?;
+        let OnionPublisherStatus::Published(work) = workspace_status.borrow().clone() else {
+            return Err("workspace publisher not ready".into());
+        };
+        assert!(work.is_live());
+        assert_eq!(work.plane(), OnionPlane::Internal);
+        assert_eq!(work.service_id().as_str(), workspace::NICKNAME);
+        let work_dir = config.remote_dir().join(WORKSPACE_PUBLICATION);
+        assert!(workspace::expected_locator(&work_dir)?.as_ref() == Some(work.locator()));
+        // Publication itself must already have written the bound backup.
+        assert!(!workspace::backup_now(&work_dir)?);
+        assert!(!config.remote_dir().join(LEGACY_PUBLICATION).exists());
+
+        // The first service alone must not release the real shared gate.
+        assert!(ingress.release_additional_publishers(release.clone()).is_err());
+        assert!(!gate.is_open());
+        let chat_dir = root.join(session_listener::ONION_DIR);
+        let supervisor = session_listener::start_static_chat_for_workspace_test(
+            &chat_dir,
+            ingress.intake(),
+            gate.clone(),
+        )
+        .await?;
+        let chat_status = supervisor.status();
+        ingress.attach_onion(supervisor);
+        let OnionPublisherStatus::Published(human) = chat_status.borrow().clone() else {
+            return Err("Chat publisher not ready".into());
+        };
+        assert!(human.is_live());
+        assert_eq!(human.plane(), OnionPlane::Client);
+        assert!(onion_identity::expected_locator(&chat_dir)?.as_ref() == Some(human.locator()));
+        assert!(human.locator().host() != work.locator().host());
+        assert!(session_listener::onion_locator().is_none());
+
+        let client = Arc::new(OnionClient::launch(&OnionClientConfig::new(
+            root.join("outbound/state"),
+            root.join("outbound/cache"),
+        ))?);
+        tokio::try_join!(
+            expect_closed(&client, human.locator()),
+            expect_closed(&client, work.locator()),
+        )?;
+        assert!(!gate.is_open());
+        ingress.release_additional_publishers(release)?;
+        assert!(gate.is_open());
+        assert!(session_listener::onion_locator() == Some(human.locator().to_string()));
+
+        // Both applications must now admit their own independently pinned peers.
+        let mut options = ConnectOptions::new("isolated workspace fixture");
+        options.limits.hello_timeout = Duration::from_secs(45);
+        let chat_connection = harw_session_remote::conn::connect_node_over(
+            wait_for_fixture_onion(&client, human.locator()).await?,
+            chat.node_id(),
+            &phone,
+            &TranscriptWrappedVerifier::new(pinned(&chat.identity)?),
+            options,
+            &ClientOptions::default(),
+        )
+        .await?;
+        assert_eq!(chat_connection.authenticated_node(), Some(chat.node_id()));
+        let target = AgentToolTarget::new(
+            work.locator().clone(),
+            listener.node_id().clone(),
+            listener.identity.public_key.clone(),
+            session_id.clone(),
+        )?;
+        let tools = connect_agent_tools(
+            &target,
+            &agent,
+            &client,
+            OnionConnectBudgets::default(),
+            &ConnectCancellation::new(),
+        )
+        .await?;
+        let available = tools.list_tools(ToolListParams { session_id }).await?;
+        assert_eq!(available.tools.len(), 1);
+        assert_eq!(available.tools.first().map(|tool| tool.name.as_str()), Some("fs.read"));
+        assert!(work.is_live() && human.is_live());
+
+        // Rechecking this same pair for an initial commit must fail once
+        // the workspace policy has been withdrawn, even before its next tick.
+        std::fs::remove_file(config.remote_dir().join(POLICY))?;
+        let (attempt, unopened) = InitialOnionDispatch::closed();
+        assert!(ingress.release_additional_publishers(attempt).is_err());
+        assert!(!unopened.wait().await);
+        drop(tools);
+        // Even a captured Published snapshot must lose the ability to open
+        // a gate once this exact launch stops. Chat remains live throughout.
+        let stopped = workspace_status.wait_for(|status| matches!(status, OnionPublisherStatus::Stopped));
+        drop(tokio::time::timeout(Duration::from_secs(60), stopped).await??);
+        assert!(human.is_live() && !work.is_live());
+        let (attempt, unopened) = InitialOnionDispatch::closed();
+        assert!(
+            session_listener::release_onion_group(
+                &attempt,
+                &OnionPublisherStatus::Published(human),
+                &OnionPublisherStatus::Published(work),
+                None,
+            )
+            .is_err()
+        );
+        assert!(!unopened.is_open());
+        Ok(())
+    }
+    .await;
+    ingress.shutdown().await;
+    result
+}
+
+#[test]
+#[ignore = "requires live Tor and the Linux read-only workspace sandbox"]
+fn live_workspace_backup_and_static_chat_share_initial_dispatch() -> TestResult {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| -> TestResult {
+            let temp = tempfile::tempdir()?;
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))?;
+            let root = temp.path().canonicalize()?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(8 * 1024 * 1024)
+                .enable_all()
+                .build()?;
+            assert!(session_listener::onion_locator().is_none(), "run this test alone");
+            struct ClearLocator;
+            impl Drop for ClearLocator {
+                fn drop(&mut self) {
+                    session_listener::project_onion_locator(None);
+                }
+            }
+            let _clear = ClearLocator;
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(1800), exercise(&root)).await?
+            })
+        })?
+        .join()
+        .map_err(|_| "workspace live test panicked")?
+}

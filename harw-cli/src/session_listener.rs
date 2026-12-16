@@ -1084,6 +1084,19 @@ async fn publish_configured_services(
     }
 }
 
+#[cfg(all(test, target_os = "linux", feature = "onion-agent-tools"))]
+pub(crate) async fn start_static_chat_for_workspace_test(
+    dir: &Path,
+    intake: harw_node_listener::StreamIntake,
+    startup: InitialOnionDispatch,
+) -> Result<harw_onion::OnionSupervisor, String> {
+    let spec = prepared_managed_client(dir)?;
+    let id = spec.id.clone();
+    let manager = harw_onion::OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, [spec])
+        .map_err(|error| error.to_string())?;
+    start_onion(dir, intake, Some((&manager, &id)), startup).await
+}
+
 /// Put a static Client alongside a second publisher without changing its
 /// identity. New identities are only provisioned for a fresh, unpinned store.
 #[cfg(all(unix, feature = "onion"))]
