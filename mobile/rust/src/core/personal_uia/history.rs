@@ -1,6 +1,10 @@
 //! One live page per visit. Only random, page-local handles cross UniFFI.
 
-use std::{num::NonZeroU16, sync::{Arc, Mutex}, time::Duration};
+use std::{
+    num::NonZeroU16,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use harw_protocol::uia::{
     AssistantHistoryMessage, AssistantHistoryRole, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
@@ -40,7 +44,8 @@ impl HistoryLane {
     }
 
     pub(super) fn can_submit(&self) -> bool {
-        self.sender().is_ok_and(|connection| connection.can_submit())
+        self.sender()
+            .is_ok_and(|connection| connection.can_submit())
     }
 
     pub(super) fn into_sender(self) -> Result<ConversationLane, MobileError> {
@@ -74,8 +79,13 @@ impl<C> PageParts<C> {
         {
             return Err(unavailable());
         }
-        let mut parts = Self { interactive, pending: Vec::new() };
-        let messages = messages.into_iter().zip(cursors)
+        let mut parts = Self {
+            interactive,
+            pending: Vec::new(),
+        };
+        let messages = messages
+            .into_iter()
+            .zip(cursors)
             .map(|(message, next)| parts.push(message, next))
             .collect::<Result<_, _>>()?;
         Ok((messages, parts))
@@ -87,7 +97,8 @@ impl<C> PageParts<C> {
         next: Option<C>,
     ) -> Result<MobilePersonalUiaMessage, MobileError> {
         // Old peers may truncate without offering another part.
-        if message.text.is_empty() || message.text.len() > MAX_ASSISTANT_HISTORY_TEXT_BYTES
+        if message.text.is_empty()
+            || message.text.len() > MAX_ASSISTANT_HISTORY_TEXT_BYTES
             || (next.is_some() && !message.truncated)
         {
             return Err(unavailable());
@@ -96,7 +107,10 @@ impl<C> PageParts<C> {
             let local = SessionId::new();
             let handle = local.as_str().to_owned();
             self.pending.push(PendingPart {
-                local, item: message.id, role: message.role, cursor,
+                local,
+                item: message.id,
+                role: message.role,
+                cursor,
             });
             handle
         });
@@ -119,7 +133,10 @@ impl<C> PageParts<C> {
         if self.interactive != interactive {
             return Err(unavailable());
         }
-        let index = self.pending.iter().position(|part| part.local.as_str() == id)
+        let index = self
+            .pending
+            .iter()
+            .position(|part| part.local.as_str() == id)
             .ok_or_else(unavailable)?;
         Ok(self.pending.swap_remove(index))
     }
@@ -157,7 +174,9 @@ impl MobilePersonalUiaVisit {
     fn publish_history(&self, lane: HistoryLane) -> Result<bool, MobileError> {
         let can_submit = lane.can_submit();
         let keep = lane.parts.retain(lane.before.is_some(), can_submit);
-        publish(&self.history, keep.then_some(lane), || self.reader.current())?;
+        publish(&self.history, keep.then_some(lane), || {
+            self.reader.current()
+        })?;
         Ok(can_submit)
     }
 
@@ -168,62 +187,111 @@ impl MobilePersonalUiaVisit {
     ) -> Result<MobilePersonalUiaConversationPage, MobileError> {
         let history = Arc::clone(&self.history);
         let revision = self.config_revision;
-        let ((history, lane), _slot) = self.reader.run_exclusive(
-            PersonalUiaLane::Conversation,
-            Duration::from_secs(45),
-            move |reader, deadline, cancellation| async move {
-                let (mut channel, before) = if older {
-                    let mut state = history.lock().map_err(|_| unavailable())?;
-                    if !state.as_ref().is_some_and(|lane| {
-                        lane.parts.interactive == interactive && lane.before.is_some()
-                    }) {
-                        return Err(unavailable());
-                    }
-                    let lane = state.take().ok_or_else(unavailable)?;
-                    (lane.channel, lane.before)
-                } else {
-                    // Release the prior slot and all its handles before a fresh dial.
-                    drop(history.lock().map_err(|_| unavailable())?.take());
-                    let channel = if interactive {
-                        Channel::Conversation(reader.carrier(reader.shared.dialer.connect_assistant_conversation(
-                            &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                        )).await?)
+        let ((history, lane), _slot) = self
+            .reader
+            .run_exclusive(
+                PersonalUiaLane::Conversation,
+                Duration::from_secs(45),
+                move |reader, deadline, cancellation| async move {
+                    let (mut channel, before) = if older {
+                        let mut state = history.lock().map_err(|_| unavailable())?;
+                        if !state.as_ref().is_some_and(|lane| {
+                            lane.parts.interactive == interactive && lane.before.is_some()
+                        }) {
+                            return Err(unavailable());
+                        }
+                        let lane = state.take().ok_or_else(unavailable)?;
+                        (lane.channel, lane.before)
                     } else {
-                        Channel::History(reader.carrier(reader.shared.dialer.connect_assistant_history(
-                            &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                        )).await?)
+                        // Release the prior slot and all its handles before a fresh dial.
+                        drop(history.lock().map_err(|_| unavailable())?.take());
+                        let channel = if interactive {
+                            Channel::Conversation(
+                                reader
+                                    .carrier(reader.shared.dialer.connect_assistant_conversation(
+                                        &reader.route,
+                                        &reader.profile,
+                                        &reader.local,
+                                        deadline,
+                                        &cancellation,
+                                    ))
+                                    .await?,
+                            )
+                        } else {
+                            Channel::History(
+                                reader
+                                    .carrier(reader.shared.dialer.connect_assistant_history(
+                                        &reader.route,
+                                        &reader.profile,
+                                        &reader.local,
+                                        deadline,
+                                        &cancellation,
+                                    ))
+                                    .await?,
+                            )
+                        };
+                        (channel, None)
                     };
-                    (channel, None)
-                };
-                if !reader.current() {
-                    return Err(MobileError::Disconnected);
-                }
-                let limit = NonZeroU16::new(MAX_ASSISTANT_HISTORY_PAGE_MESSAGES).ok_or_else(unavailable)?;
-                let (page, can_submit) = match &mut channel {
-                    Channel::History(connection) => {
-                        let page = connection.history(
-                            &reader.expected, revision, before.as_ref(), limit, &cancellation,
-                        ).await.map_err(|_| unavailable())?;
-                        (page, false)
+                    if !reader.current() {
+                        return Err(MobileError::Disconnected);
                     }
-                    Channel::Conversation(connection) => {
-                        let page = connection.history(
-                            &reader.expected, revision, before.as_ref(), limit, &cancellation,
-                        ).await.map_err(|_| unavailable())?;
-                        (page.history, !older && page.can_submit && connection.can_submit())
+                    let limit = NonZeroU16::new(MAX_ASSISTANT_HISTORY_PAGE_MESSAGES)
+                        .ok_or_else(unavailable)?;
+                    let (page, can_submit) = match &mut channel {
+                        Channel::History(connection) => {
+                            let page = connection
+                                .history(
+                                    &reader.expected,
+                                    revision,
+                                    before.as_ref(),
+                                    limit,
+                                    &cancellation,
+                                )
+                                .await
+                                .map_err(|_| unavailable())?;
+                            (page, false)
+                        }
+                        Channel::Conversation(connection) => {
+                            let page = connection
+                                .history(
+                                    &reader.expected,
+                                    revision,
+                                    before.as_ref(),
+                                    limit,
+                                    &cancellation,
+                                )
+                                .await
+                                .map_err(|_| unavailable())?;
+                            (
+                                page.history,
+                                !older && page.can_submit && connection.can_submit(),
+                            )
+                        }
+                    };
+                    if cancellation.is_cancelled() {
+                        return Err(MobileError::Disconnected);
                     }
-                };
-                if cancellation.is_cancelled() {
-                    return Err(MobileError::Disconnected);
-                }
-                let (messages, parts) = PageParts::project(interactive, page.messages, page.continuations)?;
-                let history = MobilePersonalUiaHistoryPage { messages, has_older: page.next.is_some() };
-                let lane = HistoryLane { channel, before: page.next, parts, submit_reviewed: can_submit };
-                Ok((history, lane))
-            },
-        ).await?;
+                    let (messages, parts) =
+                        PageParts::project(interactive, page.messages, page.continuations)?;
+                    let history = MobilePersonalUiaHistoryPage {
+                        messages,
+                        has_older: page.next.is_some(),
+                    };
+                    let lane = HistoryLane {
+                        channel,
+                        before: page.next,
+                        parts,
+                        submit_reviewed: can_submit,
+                    };
+                    Ok((history, lane))
+                },
+            )
+            .await?;
         let can_submit = self.publish_history(lane)?;
-        Ok(MobilePersonalUiaConversationPage { history, can_submit })
+        Ok(MobilePersonalUiaConversationPage {
+            history,
+            can_submit,
+        })
     }
 
     pub(super) async fn read_part(
@@ -233,35 +301,57 @@ impl MobilePersonalUiaVisit {
     ) -> Result<MobilePersonalUiaMessage, MobileError> {
         let history = Arc::clone(&self.history);
         let revision = self.config_revision;
-        let ((result, lane), _slot) = self.reader.run_exclusive(
-            PersonalUiaLane::Conversation,
-            Duration::from_secs(45),
-            move |reader, _, cancellation| async move {
-                let (mut lane, pending) = {
-                    let mut state = history.lock().map_err(|_| unavailable())?;
-                    let pending = state.as_mut().ok_or_else(unavailable)?.parts.take(&continuation, interactive)?;
-                    (state.take().ok_or_else(unavailable)?, pending)
-                };
-                // The carrier belongs exclusively to this in-flight read.
-                // No lock spans the RPC, and a failed read cannot reinstall it.
-                if !reader.current() {
-                    return Err(MobileError::Disconnected);
-                }
-                let part = match &lane.channel {
-                    Channel::History(connection) => connection.history_part(
-                        &reader.expected, revision, &pending.cursor, &cancellation,
-                    ).await,
-                    Channel::Conversation(connection) => connection.history_part(
-                        &reader.expected, revision, &pending.cursor, &cancellation,
-                    ).await,
-                }.map_err(|_| unavailable())?;
-                if cancellation.is_cancelled() {
-                    return Err(MobileError::Disconnected);
-                }
-                let message = lane.parts.advance(pending, part.message, part.next)?;
-                Ok((message, lane))
-            },
-        ).await?;
+        let ((result, lane), _slot) = self
+            .reader
+            .run_exclusive(
+                PersonalUiaLane::Conversation,
+                Duration::from_secs(45),
+                move |reader, _, cancellation| async move {
+                    let (mut lane, pending) = {
+                        let mut state = history.lock().map_err(|_| unavailable())?;
+                        let pending = state
+                            .as_mut()
+                            .ok_or_else(unavailable)?
+                            .parts
+                            .take(&continuation, interactive)?;
+                        (state.take().ok_or_else(unavailable)?, pending)
+                    };
+                    // The carrier belongs exclusively to this in-flight read.
+                    // No lock spans the RPC, and a failed read cannot reinstall it.
+                    if !reader.current() {
+                        return Err(MobileError::Disconnected);
+                    }
+                    let part = match &lane.channel {
+                        Channel::History(connection) => {
+                            connection
+                                .history_part(
+                                    &reader.expected,
+                                    revision,
+                                    &pending.cursor,
+                                    &cancellation,
+                                )
+                                .await
+                        }
+                        Channel::Conversation(connection) => {
+                            connection
+                                .history_part(
+                                    &reader.expected,
+                                    revision,
+                                    &pending.cursor,
+                                    &cancellation,
+                                )
+                                .await
+                        }
+                    }
+                    .map_err(|_| unavailable())?;
+                    if cancellation.is_cancelled() {
+                        return Err(MobileError::Disconnected);
+                    }
+                    let message = lane.parts.advance(pending, part.message, part.next)?;
+                    Ok((message, lane))
+                },
+            )
+            .await?;
         self.publish_history(lane)?;
         Ok(result)
     }
@@ -281,15 +371,24 @@ mod tests {
     }
 
     #[test]
-    fn local_parts_rotate_independently_and_reject_other_pages_and_lanes() -> Result<(), MobileError> {
-        let page = || PageParts::project(
-            true,
-            vec![message("first", true), message("second", true)],
-            vec![Some("remote-a"), Some("remote-b")],
-        );
+    fn local_parts_rotate_independently_and_reject_other_pages_and_lanes() -> Result<(), MobileError>
+    {
+        let page = || {
+            PageParts::project(
+                true,
+                vec![message("first", true), message("second", true)],
+                vec![Some("remote-a"), Some("remote-b")],
+            )
+        };
         let (rows, mut parts) = page()?;
-        let first = rows.first().and_then(|row| row.continuation.as_deref()).ok_or_else(unavailable)?;
-        let second = rows.last().and_then(|row| row.continuation.as_deref()).ok_or_else(unavailable)?;
+        let first = rows
+            .first()
+            .and_then(|row| row.continuation.as_deref())
+            .ok_or_else(unavailable)?;
+        let second = rows
+            .last()
+            .and_then(|row| row.continuation.as_deref())
+            .ok_or_else(unavailable)?;
         assert_ne!(first, second);
         let (_, mut replacement) = page()?;
         assert!(replacement.take(first, true).is_err());
@@ -319,13 +418,23 @@ mod tests {
     fn legacy_truncation_and_read_only_parts_never_grant_submission() -> Result<(), MobileError> {
         let (rows, mut parts) = PageParts::project(
             false,
-            vec![message("legacy", true), message("complete", false), message("read", true)],
+            vec![
+                message("legacy", true),
+                message("complete", false),
+                message("read", true),
+            ],
             vec![None, None, Some(1u8)],
         )?;
         let legacy = rows.first().ok_or_else(unavailable)?;
         assert!(legacy.truncated && legacy.continuation.is_none());
-        assert!(rows.get(1).is_some_and(|row| !row.truncated && row.continuation.is_none()));
-        let handle = rows.last().and_then(|row| row.continuation.as_deref()).ok_or_else(unavailable)?;
+        assert!(
+            rows.get(1)
+                .is_some_and(|row| !row.truncated && row.continuation.is_none())
+        );
+        let handle = rows
+            .last()
+            .and_then(|row| row.continuation.as_deref())
+            .ok_or_else(unavailable)?;
         assert!(parts.take(handle, true).is_err());
         let pending = parts.take(handle, false)?;
         let last = parts.advance(pending, message("read", false), None)?;
@@ -347,8 +456,12 @@ mod tests {
         let mut huge = message("a", false);
         huge.text = "ü".repeat(MAX_ASSISTANT_HISTORY_TEXT_BYTES / 2 + 1);
         for reply in [wrong_role, message("b", false), empty, huge] {
-            let (rows, mut parts) = PageParts::project(false, vec![message("a", true)], vec![Some(1u8)])?;
-            let handle = rows.first().and_then(|row| row.continuation.as_deref()).ok_or_else(unavailable)?;
+            let (rows, mut parts) =
+                PageParts::project(false, vec![message("a", true)], vec![Some(1u8)])?;
+            let handle = rows
+                .first()
+                .and_then(|row| row.continuation.as_deref())
+                .ok_or_else(unavailable)?;
             let pending = parts.take(handle, false)?;
             assert!(parts.advance(pending, reply, None).is_err());
             assert!(parts.take(handle, false).is_err());
@@ -357,7 +470,8 @@ mod tests {
     }
 
     #[test]
-    fn late_page_delivery_cannot_revive_a_visit_or_overwrite_a_newer_page() -> Result<(), MobileError> {
+    fn late_page_delivery_cannot_revive_a_visit_or_overwrite_a_newer_page()
+    -> Result<(), MobileError> {
         let state = Mutex::new(None);
         assert!(publish(&state, Some(1), || false).is_err());
         assert!(state.lock().map_err(|_| unavailable())?.is_none());
