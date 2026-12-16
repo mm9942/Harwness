@@ -7,7 +7,7 @@
 //! submitted as turns, and slash commands steer the session.
 //!
 //! Commands: `/approve [ID]`, `/once [ID]`, `/reject [ID]`,
-//! `/answer ID JSON`, `/interrupt`, `/help`, `/detach` (also `/quit`, `/q`, EOF).
+//! `/answer ID JSON`, `/interrupt`, `/continue`, `/help`, `/detach` (also `/quit`, `/q`, EOF).
 //!
 //! Live token deltas are not rendered; a finished item is printed when the
 //! host reports it (replay and live therefore look the same).
@@ -610,11 +610,35 @@ impl View<'_> {
                 "help" => {
                     writeln!(
                         self.out,
-                        "/approve [ID]  /once [ID]  /reject [ID]  /answer ID JSON  /interrupt  /detach; any other line is sent as a turn"
+                        "/approve [ID]  /once [ID]  /reject [ID]  /answer ID JSON  /interrupt  /continue  /detach"
+                    )?;
+                    writeln!(
+                        self.out,
+                        "/continue resumes an interrupted chat. Plain text sends a new message."
                     )?;
                     #[cfg(all(unix, feature = "onion-operator-command"))]
                     if self.commands.is_some() {
                         writeln!(self.out, "/command lists the available operator command actions")?;
+                    }
+                    Ok(false)
+                }
+                "continue" => {
+                    if arg.is_some() {
+                        writeln!(self.out, "! usage: /continue")?;
+                    } else if !self.can_steer {
+                        writeln!(
+                            self.out,
+                            "! resuming this chat requires steering permission"
+                        )?;
+                    } else {
+                        let result = self.port.resume(self.session.clone()).await;
+                        if result.is_ok() {
+                            writeln!(
+                                self.out,
+                                "-- resume acknowledged. No message or approval decision was sent."
+                            )?;
+                        }
+                        self.report(result)?;
                     }
                     Ok(false)
                 }
@@ -845,6 +869,12 @@ async fn attach_loop_inner(
         session_id.as_str(),
         ack.session.title.as_deref().unwrap_or("untitled")
     )?;
+    if ack.session.state == harw_protocol::HostedState::Interrupted && ack.granted.steer {
+        writeln!(
+            out,
+            "-- Interrupted chat. Enter /continue, then submit a new message."
+        )?;
+    }
     #[cfg(feature = "onion-dod")]
     if input.dod.is_some() {
         writeln!(out, "/dod opens the security view for this pinned worker")?;
@@ -1188,6 +1218,10 @@ mod tests {
         attach_head: Cursor,
         attach_from: Cursor,
         attach_epoch: Option<u64>,
+        interrupted: bool,
+        without_steer: bool,
+        resumes: Mutex<Vec<SessionId>>,
+        resume_error: Option<PortError>,
         attaches: Mutex<Vec<AttachParams>>,
         frames: Mutex<Vec<FrameEnvelope>>,
         stream_error: Option<PortError>,
@@ -1232,12 +1266,17 @@ mod tests {
             let head = self.attach_head;
             let replay_from = self.attach_from;
             let host_epoch = self.attach_epoch.unwrap_or(1);
+            let mut session = summary(p.session_id.as_str());
+            if self.interrupted {
+                session.state = HostedState::Interrupted;
+            }
+            let steer = !self.without_steer;
             Box::pin(async move {
                 let ack = AttachAck {
-                    session: summary(p.session_id.as_str()),
+                    session,
                     granted: ClientCaps {
                         observe: true,
-                        steer: true,
+                        steer,
                         approve: true,
                         control: false,
                         ..ClientCaps::default()
@@ -1276,8 +1315,12 @@ mod tests {
         fn interrupt(&self, _: InterruptParams) -> PortFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
-        fn resume(&self, _: SessionId) -> PortFuture<'_, ()> {
-            nope()
+        fn resume(&self, id: SessionId) -> PortFuture<'_, ()> {
+            if let Ok(mut calls) = self.resumes.lock() {
+                calls.push(id);
+            }
+            let result = self.resume_error.clone().map_or(Ok(()), Err);
+            Box::pin(async move { result })
         }
         fn close(&self, _: SessionId) -> PortFuture<'_, ()> {
             nope()
@@ -1726,6 +1769,58 @@ mod tests {
         assert_eq!(submits[0].text, "hello there");
         assert!(!submits[0].force);
         assert_eq!(fake.detached.lock().map(|n| *n).unwrap_or(0), 1);
+    }
+
+    #[tokio::test]
+    async fn line_continue_only_resumes_the_attached_chat_on_explicit_request() {
+        let fake = Arc::new(Fake {
+            interrupted: true,
+            ..Fake::default()
+        });
+        let (result, out) = drive(
+            Arc::clone(&fake),
+            Some("earlier"),
+            &["/help", "/continue another", "/continue", "/detach"],
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(out.contains("Interrupted chat. Enter /continue"));
+        assert!(out.contains("/continue resumes an interrupted chat"));
+        assert!(out.contains("usage: /continue"));
+        assert!(out.contains("resume acknowledged"));
+        let calls = fake
+            .resumes
+            .lock()
+            .map(|calls| calls.clone())
+            .unwrap_or_default();
+        assert_eq!(calls, [SessionId::from_str("earlier")]);
+        assert!(fake.submits.lock().is_ok_and(|calls| calls.is_empty()));
+        assert!(fake.responds.lock().is_ok_and(|calls| calls.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn line_continue_respects_steer_and_a_fresh_host_denial() {
+        for without_steer in [true, false] {
+            let fake = Arc::new(Fake {
+                interrupted: true,
+                without_steer,
+                resume_error: Some(PortError::Denied("steering withdrawn".into())),
+                ..Fake::default()
+            });
+            let (result, out) = drive(Arc::clone(&fake), Some("earlier"), &["/continue"]).await;
+            assert!(result.is_ok());
+            let expected = if without_steer {
+                "requires steering permission"
+            } else {
+                "steering withdrawn"
+            };
+            assert!(out.contains(expected));
+            assert!(!out.contains("resume acknowledged"));
+            let count = usize::from(!without_steer);
+            assert!(fake.resumes.lock().is_ok_and(|calls| calls.len() == count));
+            assert!(fake.submits.lock().is_ok_and(|calls| calls.is_empty()));
+            assert!(fake.responds.lock().is_ok_and(|calls| calls.is_empty()));
+        }
     }
 
     #[tokio::test]
