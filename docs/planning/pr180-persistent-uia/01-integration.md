@@ -145,6 +145,12 @@ At `0de71191`, 4,829 tests passed and 19 were ignored in twelve libraries. The s
 
 The local counts exclude separately launched process, PTY and real network tests. A passing inventory verifies the presence and consistency of the tracked decisions. Each acceptance chain still needs its own outcome.
 
+### Hosted checkpoint on 1dbacc61
+
+[SonarCloud](https://github.com/mm9942/Harwness/runs/153379897855) passed on `1dbacc6103edc8e348d82a381b7cb06ecf1e6ea4`. This checkpoint includes exact paused WorkDriver approval recovery, separate authorization for viewing a Persona revision and the static Hub recovery procedure. All three source tips remained ancestors. Branch policy exceptions reported at push and pending scan or deployment checks require independent review before integration.
+
+The [signed Beta 78](04c-dod-android-evidence.md#signed-beta-78-and-ota-delivery) and [static Owner check](04b-gateway-evidence.md#static-owner-deployment-on-16-december) use earlier commits. Each entry names its own tested artifact.
+
 ### Automatic merge review
 
 On `f5993e8a9b9e3af7daec937feb2cd473429cc97b` (tree `a5cb8b2e43e96f1fece90109fbedf38428fb2f9d`), compare the [inventory](integration-paths.tsv) with the pinned bases, both parents, merge `e4ad06ee` and initial review `3d5200d1`. The 67 automatically merged paths include 59 plain merges and eight with recorded adjustments. In the merge, 42 combined both parents, 17 matched the second parent and eight matched the first. On this checkpoint 41 remained identical to the merge and 26 had since changed. All 67 were compared at the source level using entries, declarations and lines added by the parents. The separate [conflict decisions](01a-merge-decisions.md) cover the 185 conflicts.

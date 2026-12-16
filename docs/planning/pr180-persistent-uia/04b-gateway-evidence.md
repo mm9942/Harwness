@@ -175,6 +175,14 @@ The model returned a fixed reply in these checks. The test separately compared a
 | ROT-09 | Partial. Explicit local Linux Client `HARW_ONION_ROLLOVER_CONFIG` and Internal `HARW_AGENT_INTERNAL_ROLLOVER_CONFIG`. Configured candidate and commit policy. CLI `--rollover-preflight` authenticated view and Android owner enrollment/import. | Finish actual scheduled operator lifecycle, signed durable activation logs, per-role status and rollback/expiry runbook. Keep operator authorization explicit and report verified route capabilities. |
 | ROT-10 | Open acceptance. The source Client Chat case passed. Ignored real candidate, real Internal-route observation, Desktop Chat and separate Terminal VM fixtures anchor current scope. Production fail-injection matrix remains open. | Exact integrated signed live Client and independent Internal cutovers, concurrent applications and cross-plane untouched state, Hub restart and Android VPN/device, failure/recovery and bounded timing. Measure actual token, PTY and relay impact in the live test. |
 
+### Static Owner deployment on 16 December
+
+The installed Linux product build `d2fc3ffd46be67ec1f2e28a970c176c5f77cd6df` (0.10.0, SHA-256 `e283d88339c778e61ac036126a37245c7df389b74f0ad6928cb51a64560fa195`) served Chat and a separately enrolled Status Hub. Independent Tor connections reached each distinct saved Onion on port 443. Those reachability checks sent no application messages. Separately, the publisher delivered four fresh authenticated status reports to the Hub in 5.05 seconds. A later check still found four current reports under the active placement. The phone enrollment file and matching QR were checked locally and kept outside the repository.
+
+During replacement the earlier gateway reached its stop timeout and systemd ended the process group. The new gateway acquired the next epoch. All six pre-existing session identities remained, and a legacy waiting conversation resumed in interrupted state. Existing requests retained their previous binding. The selected Owner device is configured for future ordinary approvals. Status publication covers only the four sessions matching the configured creator.
+
+This exercise covers static placement. A physical phone import, managed locator cutover, a clean stop before timeout and re-authorization following another gateway epoch change remain separate checks.
+
 ## Managed Status Hub
 
 - Static Linux startup, independent AuthHub node pin/NetSec activation epoch and Observe scope are wired in `harw-cli/src/owner_hub.rs`, `owner_hub_prepare_session` and `harw-cloud/harw-cloud-gateway/src/owner_ingress.rs`. `docs/planning/99-cloud-hub-mtls-tor/owner-placement-listener.md` describes private original client/device/session and separate Hub enrollment. The 76.30 s Tor read exercised the static pinned route. Managed successor proof requires its own live fixture.

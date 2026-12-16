@@ -157,6 +157,19 @@ The public Beta feed published [0.4.20-beta.16](https://upd.harw.dev/apk/harw-be
 
 For a [physical check](android-walkthrough.md#upgrade-from-stable-61-and-beta-76-to-beta-77), exercise the personal history continuation button, retained incomplete-reply marker, queue and resume approval behavior, and stale Hub reply after reattachment. No physical install or live provider response was measured by these tests.
 
+## Signed Beta 78 and OTA delivery
+
+The public Beta channel advanced to [0.4.20-beta.17](https://upd.harw.dev/apk/harw-beta-78.apk) at 11:45 UTC on 16 December 2026. Package `dev.harw.mobile` (78, minimum API 28, ARM64) came from clean commit `27a9919cfa347b3655bbe44ff1660a5bff381cdb`, tree `1bb27c899635c53c6f2a7e53e52830e834f0badc`.
+
+| Check | Result |
+| --- | --- |
+| Mobile Rust | The locked Linux build with `local-host,live-onion-approvals` passed 402 tests. The selected UIA and model test used a synthetic provider. |
+| Live Tor | `live_onion_mobile_discovers_selects_and_reopens_a_personal_uia_without_import` passed in 40.764 s. `live_onion_waiting_chat_replays_request_without_reconnecting_other_chat` passed in 67.834 s. The two fixtures used isolated publishers and temporary credentials. |
+| Android | NDK 28.2.13676358, `local-llama,android-vpn,fleet-hub-publisher,vault-uia-chat`. Generated bindings and the packaged library after `llvm-strip --strip-unneeded` matched the source build. All 707 JVM tests passed, with zero skips. Both APK variants passed the native and signature checks. |
+| Signature and channel | Release signer SHA-256 `515c54bff3dc692a5c90c7f54fab3c17a30bd19f96bff6510ff149aa4ec518ea` matches both predecessors. Retained manifests and verified APKs gave `previousStableVersionCode=61` and `previousBetaVersionCode=77`. An open event stream advanced to 78. The public download and repeat verification matched the signed release, 121,082,462 bytes, SHA-256 `9fb0ba381c0381eb1e618981b08a3399af6d2e0d62e2d38e5875a75df83f2ab7`. Stable 61 remained unchanged. |
+
+The [device procedure](../../../mobile/PHONE-TEST-BETA-78-DE.md) still requires in-place installs, conversation with the configured provider, static Hub enrollment, real approval recovery and visible terminal checks. Later UIA selection and Persona display changes need their own signed build.
+
 ## Beta 74 and inherited Android device acceptance
 
 The [handset procedure](android-walkthrough.md) pins the published source and the two upgrade paths. The earlier **native** ARM64 build with local UIA, VPN, Fleet Hub publisher and the local model engine completed on `e0402ca5b08a43978dbc8658e1d0ba111c2d0c45` (tree `106f509adede1b4c1e5eec748da57414aea57d6e`). This stage generated the UniFFI bindings. Later changes `de4c86d7` and `757c894e` address an empty terminal stream and local failure visibility across restarts. The rebuild and preflight for these changes are recorded above. The device run remains open.

@@ -4,6 +4,8 @@
 
 **Source reviewed** at `6a85b5985f349377e719c18ee229e6468630e88a`, tree `2875ea86bf3f1d80a2050e4b188d696be58cc1c4`. [Gradle](../../../mobile/android/app/build.gradle.kts) declares `dev.harw.mobile`, `0.4.20-beta.17` (78), ARM64, minimum API 28. This review adds no execution, publication or device results.
 
+**Subsequent release.** [Beta 78](04c-dod-android-evidence.md#signed-beta-78-and-ota-delivery) passed the mobile Rust and JVM suites, both opt-in Tor cases and the public OTA checks on `27a9919c`. Use Stable 61 and Beta 77 as separate starting points for the signed 78 device checks.
+
 **Earlier execution.** [Beta 77](04c-dod-android-evidence.md#signed-beta-77-and-ota-delivery) records 685 JVM and 392 Linux mobile tests, two separate live Tor runs, signed APK verification and a public Beta download. The directory fixture exercised presentation and reselection without sending a message. The waiting-chat fixture exercised rejection and a structured answer while the sibling chat stayed usable. Neither drove Android controls.
 
 ## Open handset checks
