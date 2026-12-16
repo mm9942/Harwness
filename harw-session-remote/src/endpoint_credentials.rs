@@ -660,7 +660,14 @@ mod tests {
         assert_eq!(reopened.status()?, SealedChildInfoOutboxStatus::Empty);
         assert_eq!(reopened.last_reconciled_receipt()?, Some(receipt));
         let reopened = std::sync::Arc::new(reopened);
-        reopened.stage(&destination, &signer, &info, [0x92; 16], 166, 180)?;
+        // The independently pinned enrollment ends at 175, ahead of the
+        // credential's own deadline. A refused frame must not spend sequence 2.
+        assert_eq!(
+            reopened.stage(&destination, &signer, &info, [0x92; 16], 166, 180),
+            Err(SealedDeliveryError::NotAdmitted)
+        );
+        assert_eq!(reopened.status()?, SealedChildInfoOutboxStatus::Empty);
+        reopened.stage(&destination, &signer, &info, [0x92; 16], 166, 175)?;
         let final_frame = reopened.ready_frame()?;
         let frame = harw_protocol::e2ee::SealedControlFrame::decode(&final_frame)
             .map_err(|_| "post-reconciliation sequence")?;
