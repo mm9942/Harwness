@@ -129,16 +129,20 @@ pub(super) async fn launch(
         paths.source.join("dial/state"),
         paths.source.join("dial/cache"),
     );
-    for dir in [
-        &config.state_dir,
-        &config.cache_dir,
-        &dial.state_dir,
-        &dial.cache_dir,
-    ] {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    }
-    let locator = OnionServer::provision_identity(&config)?;
-    config.expected_locator = Some(locator.clone());
+    let (config, dial, locator) = tokio::task::spawn_blocking(move || -> TestResult<_> {
+        for dir in [
+            &config.state_dir,
+            &config.cache_dir,
+            &dial.state_dir,
+            &dial.cache_dir,
+        ] {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        let locator = OnionServer::provision_identity(&config)?;
+        config.expected_locator = Some(locator.clone());
+        Ok((config, dial, locator))
+    })
+    .await??;
     let version = LocatorVersion::new(LocatorGeneration::FIRST, locator);
 
     // The intake requires separate Client and fixed peer identities. Neither

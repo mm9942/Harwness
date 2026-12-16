@@ -124,25 +124,27 @@ async fn workspace_policy_file_removal_during_read_suppresses_payload_in_reply_a
 }
 
 async fn exercise() -> TestResult {
-    let root = tempfile::tempdir()?;
-    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
-    let policy_file = root.path().join(POLICY);
-    let original = r#"tools = ["fs.read"]"#;
-    fixture_key(&policy_file, original.as_bytes())?;
-    let policy = Arc::new(PublishedPolicy::new(root.path(), original));
+    const ORIGINAL: &str = r#"tools = ["fs.read"]"#;
+    let (root, tenant, workspace, registry) = tokio::task::spawn_blocking(|| -> TestResult<_> {
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        fixture_key(&root.path().join(POLICY), ORIGINAL.as_bytes())?;
+        let tenant = TenantId::try_from_str("fixture")?;
+        let workspace = WorkspaceId::try_from_str("docs")?;
+        fs::create_dir(root.path().join("docs"))?;
+        let registry = WorkspaceRegistry::build(
+            root.path(),
+            [WorkspaceRegistration {
+                tenant: tenant.clone(),
+                workspace: workspace.clone(),
+                root: "docs".into(),
+            }],
+        )?;
+        Ok((root, tenant, workspace, registry))
+    })
+    .await??;
+    let policy = Arc::new(PublishedPolicy::new(root.path(), ORIGINAL));
     let monitor = Arc::clone(&policy);
-
-    let tenant = TenantId::try_from_str("fixture")?;
-    let workspace = WorkspaceId::try_from_str("docs")?;
-    fs::create_dir(root.path().join("docs"))?;
-    let registry = WorkspaceRegistry::build(
-        root.path(),
-        [WorkspaceRegistration {
-            tenant: tenant.clone(),
-            workspace: workspace.clone(),
-            root: "docs".into(),
-        }],
-    )?;
     // The test backend serves only the gated, in-memory reader below.
     let sandbox = WorkspaceGatewaySandbox::new(
         WorkspaceSandboxConfig {
@@ -224,7 +226,7 @@ async fn exercise() -> TestResult {
         _ = &mut running => return Err("read ended before withdrawal".into()),
     }
     assert_eq!(host.tool_host().in_flight(), 1);
-    fs::remove_file(&policy_file)?;
+    tokio::fs::remove_file(root.path().join(POLICY)).await?;
     // Nothing else checks the file. The result check must detect the withdrawal.
     read.finish.notify_one();
     let reply = running.await?;
@@ -252,8 +254,11 @@ async fn exercise() -> TestResult {
             break;
         }
     }
-    fixture_key(&policy_file, original.as_bytes())?;
-    assert_eq!(read_private_policy(root.path())?, original);
-    assert!(!policy.current());
-    Ok(())
+    tokio::task::spawn_blocking(move || -> TestResult {
+        fixture_key(&root.path().join(POLICY), ORIGINAL.as_bytes())?;
+        assert_eq!(read_private_policy(root.path())?, ORIGINAL);
+        assert!(!policy.current());
+        Ok(())
+    })
+    .await?
 }
