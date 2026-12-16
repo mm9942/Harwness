@@ -752,13 +752,26 @@ where
     let mut send_polled = false;
     let result = {
         let mut send = std::pin::pin!(ws.send(message));
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut deferred: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let timed_out = || ConnectionEnd::Transport("session transport write timed out".into());
         let write = poll_fn(|cx| {
+            if let Some(wait) = &mut deferred {
+                std::task::ready!(wait.as_mut().poll(cx));
+                deferred = None;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Poll::Ready(Err(timed_out()));
+            }
             if let Err(reason) = admit_carrier(retirement, || {
                 admission.map_or(Ok(()), |scope| scope.admit_reply())
             }) {
                 return Poll::Ready(Err(ConnectionEnd::Closed(reason)));
             }
             let mut poll_send = || {
+                if tokio::time::Instant::now() >= deadline {
+                    return Poll::Ready(Err(timed_out()));
+                }
                 send_polled = true;
                 send.as_mut()
                     .poll(cx)
@@ -767,8 +780,19 @@ where
             let Some(guard) = guard else {
                 return poll_send();
             };
-            match guard.poll(poll_send) {
-                Ok(outcome) => outcome,
+            match guard.try_poll(poll_send) {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => {
+                    // try_lock has no waker. Resume the same pinned send,
+                    // under fresh admission, within the original timeout.
+                    let mut wait = Box::pin(tokio::time::sleep(Duration::from_millis(2)));
+                    if wait.as_mut().poll(cx).is_ready() {
+                        cx.waker().wake_by_ref();
+                    } else {
+                        deferred = Some(wait);
+                    }
+                    Poll::Pending
+                }
                 Err(_) => {
                     // Refuse to flush anything else, even a close frame that
                     // would flush private bytes already staged by tungstenite.
@@ -782,9 +806,8 @@ where
             // Dropping the socket on interruption prevents a close handshake
             // from flushing private bytes still buffered by tungstenite.
             reason = shutdown => Err(ConnectionEnd::Closed(reason)),
-            written = tokio::time::timeout(timeout, write) => {
-                written.map_err(|_| ConnectionEnd::Transport("session transport write timed out".into()))?
-            }
+            _ = tokio::time::sleep_until(deadline) => Err(timed_out()),
+            written = write => written,
         }
     };
     // A revocation racing an unstarted ordinary write can still report

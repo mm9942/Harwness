@@ -107,7 +107,7 @@ impl AssistantPresentationPort for Reader {
                 .map_err(read_error)?;
             Ok(PrivateResponse {
                 value,
-                guard: PrivateResponseGuard::new(move |transmit| held.release(transmit)),
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
             })
         })
     }
@@ -132,7 +132,7 @@ impl AssistantPresentationPort for Reader {
                 .map_err(read_error)?;
             Ok(PrivateResponse {
                 value,
-                guard: PrivateResponseGuard::new(move |transmit| held.release(transmit)),
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
             })
         })
     }
@@ -326,7 +326,7 @@ impl AssistantPresentationPort for Reader {
             Ok(AssistantSubmissionResponse::Completed {
                 user_message,
                 assistant_message,
-                guard: PrivateResponseGuard::new(move |transmit| held.release(transmit)),
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
             })
         })
     }

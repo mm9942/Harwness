@@ -292,3 +292,78 @@ async fn history_parts_fence_send_rewrites_oversize_and_catalog_changes() -> Tes
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn history_part_poll_retries_both_host_locks_and_rechecks_revocation() -> TestResult {
+    use std::{cell::Cell, sync::TryLockError, task::Poll};
+
+    let fx = fixture()?;
+    let root = tempfile::tempdir()?;
+    let record = create_record(root.path())?;
+    let readers = [member("tablet", "owner", "tenant", 41)?];
+    let gate: AssistantSendGate = Arc::new(|effect| effect());
+    let (_, _, grants) = mount(&fx.host, root.path(), &record, gate.clone(), &readers).await?;
+    let mut revision = grants.grant(&readers[0], None, Timestamp::MAX, &[ReadConversation])?;
+    let reader = visit(&fx.host, &readers[0], 835, gate).await?;
+    let store = TranscriptStore::new(&root.path().join("transcript"));
+    append(&store, &record, 0, reply(&"x".repeat(LIMIT + 1)))?;
+
+    let host = &fx.host.inner;
+    for lock in [&host.human_decision, &host.owner_epoch_effect] {
+        let page = reader.read_persistent_uia_history(history(&record)).await?;
+        let cursors = page.part_cursors();
+        let [cursor] = cursors.as_slice() else {
+            return Err("missing continuation".into());
+        };
+        let part = reader.read_persistent_uia_history_part(cursor).await?;
+        reader.revalidate_persistent_uia_history_part(&part).await?;
+        let guard = reader.persistent_uia_delivery_guard(
+            part.submit_horizon(),
+            AssistantDeliveryScope::History,
+        )?;
+        let polls = Cell::new(0);
+        let mut transmit = || {
+            polls.set(polls.get() + 1);
+            for held in [&host.human_decision, &host.owner_epoch_effect] {
+                assert!(matches!(held.try_lock(), Err(TryLockError::WouldBlock)));
+            }
+            Ok(())
+        };
+
+        // Hold one real lock at a time, without sleeps or scheduler races.
+        {
+            let _busy = lock.try_lock().map_err(|_| "unexpected lock contention")?;
+            assert_eq!(guard.try_release(&mut transmit)?, Poll::Pending);
+            assert!(matches!(
+                guard.release(&mut transmit),
+                Err(PortError::Revoked)
+            ));
+            assert_eq!(polls.get(), 0);
+        }
+        assert_eq!(guard.try_release(&mut transmit)?, Poll::Ready(()));
+        assert_eq!(polls.get(), 1);
+
+        // A later poll of this same write must acquire fresh authority.
+        {
+            let _busy = lock.try_lock().map_err(|_| "unexpected lock contention")?;
+            assert_eq!(guard.try_release(&mut transmit)?, Poll::Pending);
+        }
+        let revoked = grants.revoke(&readers[0].device, revision)?;
+        assert!(matches!(
+            guard.try_release(&mut transmit),
+            Err(PortError::Revoked)
+        ));
+        revision = grants.grant(
+            &readers[0],
+            Some(revoked),
+            Timestamp::MAX,
+            &[ReadConversation],
+        )?;
+        assert!(matches!(
+            guard.try_release(&mut transmit),
+            Err(PortError::Revoked)
+        ));
+        assert_eq!(polls.get(), 1);
+    }
+    Ok(())
+}

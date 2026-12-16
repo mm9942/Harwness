@@ -5,7 +5,7 @@ use std::task::Poll;
 use harw_protocol::PortError;
 
 type Release =
-    dyn Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<(), PortError> + Send + Sync;
+    dyn Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<Poll<()>, PortError> + Send + Sync;
 
 /// Holds the exact private response authority around one synchronous socket
 /// write poll. The callback must release all its guards before returning.
@@ -19,20 +19,44 @@ impl PrivateResponseGuard {
         + Sync
         + 'static,
     ) -> Self {
+        Self::new_polling(move |transmit| release(transmit).map(Poll::Ready))
+    }
+
+    /// A busy authority may defer this poll only if it never entered the
+    /// socket callback. Errors always retire this delivery, including Busy.
+    #[must_use]
+    pub fn new_polling(
+        release: impl Fn(&mut dyn FnMut() -> Result<(), PortError>) -> Result<Poll<()>, PortError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         Self(Box::new(release))
     }
 
-    /// Do not start or resume this write unless the authority admits it.
-    /// No lock or authority guard survives a Pending result.
-    pub(crate) fn poll<T>(&self, effect: impl FnOnce() -> Poll<T>) -> Result<Poll<T>, PortError> {
+    /// None means the authority was busy. Some(Pending) means the socket
+    /// registered its own waker. Neither keeps a lock across the wait.
+    pub(crate) fn try_poll<T>(
+        &self,
+        effect: impl FnOnce() -> Poll<T>,
+    ) -> Result<Option<Poll<T>>, PortError> {
         let mut effect = Some(effect);
         let mut outcome = None;
-        (self.0)(&mut || {
+        let decision = (self.0)(&mut || {
             let effect = effect.take().ok_or(PortError::Revoked)?;
             outcome = Some(effect());
             Ok(())
         })?;
-        outcome.ok_or(PortError::Revoked)
+        match (decision, outcome) {
+            (Poll::Pending, None) => Ok(None),
+            (Poll::Ready(()), Some(sent)) => Ok(Some(sent)),
+            _ => Err(PortError::Revoked),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll<T>(&self, effect: impl FnOnce() -> Poll<T>) -> Result<Poll<T>, PortError> {
+        self.try_poll(effect)?.ok_or(PortError::Revoked)
     }
 }
 
@@ -46,6 +70,32 @@ pub struct PrivateResponse<T> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn only_a_pre_callback_deferral_is_safe_to_retry() {
+        let paused = PrivateResponseGuard::new_polling(|_| Ok(Poll::Pending));
+        let mut calls = 0;
+        assert!(matches!(
+            paused.try_poll(|| Poll::Ready(calls += 1)),
+            Ok(None)
+        ));
+        assert_eq!(calls, 0);
+        let invalid = PrivateResponseGuard::new_polling(|write| {
+            write()?;
+            Ok(Poll::Pending)
+        });
+        assert!(matches!(
+            invalid.try_poll(|| Poll::Ready(calls += 1)),
+            Err(PortError::Revoked)
+        ));
+        assert_eq!(calls, 1);
+        let missing = PrivateResponseGuard::new_polling(|_| Ok(Poll::Ready(())));
+        assert!(matches!(
+            missing.try_poll(|| Poll::Ready(calls += 1)),
+            Err(PortError::Revoked)
+        ));
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn pending_releases_the_held_authority_and_a_later_denial_never_polls() {

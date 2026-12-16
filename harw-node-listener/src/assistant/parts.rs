@@ -67,9 +67,14 @@ impl<C: Clone> Read<C> {
 
 impl<C: Send + Sync + 'static> Read<C> {
     pub(super) fn guard(self, held: AssistantDeliveryGuard) -> PrivateResponseGuard {
-        PrivateResponseGuard::new(move |transmit| {
-            // Re-enter the exact History authority on every socket poll.
-            self.record_release(held.release(transmit))
+        PrivateResponseGuard::new_polling(move |transmit| {
+            // A deferred authority check has not advanced the visible page.
+            self.released.store(false, Ordering::Release);
+            let decision = held.try_release(transmit)?;
+            if decision.is_ready() {
+                self.record_release(Ok(()))?;
+            }
+            Ok(decision)
         })
     }
 

@@ -1,6 +1,9 @@
 //! Held authority for releasing one already authorized personal response.
 
-use std::{sync::Arc, sync::atomic::Ordering};
+use std::{
+    sync::{Arc, TryLockError, atomic::Ordering},
+    task::Poll,
+};
 
 use harw_protocol::{PortError, uia::AssistantCapability};
 use jiff::Timestamp;
@@ -130,16 +133,42 @@ impl AssistantDeliveryGuard {
         &self,
         transmit: &mut dyn FnMut() -> Result<(), PortError>,
     ) -> Result<(), PortError> {
-        self.with_bound_authority(|| match &self.work_driver_origin {
+        match self.try_release(transmit)? {
+            Poll::Ready(()) => Ok(()),
+            Poll::Pending => Err(PortError::Revoked),
+        }
+    }
+
+    /// Check the entire authority chain for this single send poll. Only
+    /// contention on an in-process policy mutex may defer the callback.
+    /// The caller must arrange a bounded wake and re-enter from the start.
+    pub fn try_release(
+        &self,
+        transmit: &mut dyn FnMut() -> Result<(), PortError>,
+    ) -> Result<Poll<()>, PortError> {
+        match self.try_with_bound_authority(|| match &self.work_driver_origin {
             Some(origin) => origin.with_current(&self.connection.host.revoked_devices, transmit),
             None => Ok(transmit()),
-        })?
+        })? {
+            Poll::Pending => Ok(Poll::Pending),
+            Poll::Ready(result) => result.map(Poll::Ready),
+        }
     }
 
     pub(super) fn with_bound_authority<T>(
         &self,
         action: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
+        match self.try_with_bound_authority(action)? {
+            Poll::Pending => Err(HostError::Revoked),
+            Poll::Ready(value) => Ok(value),
+        }
+    }
+
+    fn try_with_bound_authority<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<Poll<T>, HostError> {
         let connection = &self.connection;
         let admission = &self.admission;
         let capability = self.scope.capability();
@@ -152,10 +181,11 @@ impl AssistantDeliveryGuard {
             .as_ref()
             .ok_or(HostError::Revoked)?;
         let host = &connection.host;
-        let _decision = host
-            .human_decision
-            .try_lock()
-            .map_err(|_| HostError::Revoked)?;
+        let _decision = match host.human_decision.try_lock() {
+            Ok(held) => held,
+            Err(TryLockError::WouldBlock) => return Ok(Poll::Pending),
+            Err(TryLockError::Poisoned(_)) => return Err(HostError::Revoked),
+        };
         if !connection.identity_is_current() || host.is_draining() {
             return Err(HostError::Revoked);
         }
@@ -172,10 +202,14 @@ impl AssistantDeliveryGuard {
                 admission.expires_at,
                 capability,
                 &mut || {
-                    let _owner = host
-                        .owner_epoch_effect
-                        .try_lock()
-                        .map_err(|_| HostError::Revoked)?;
+                    let _owner = match host.owner_epoch_effect.try_lock() {
+                        Ok(held) => held,
+                        Err(TryLockError::WouldBlock) if outcome.is_none() => {
+                            outcome = Some(Ok(Poll::Pending));
+                            return Ok(());
+                        }
+                        Err(_) => return Err(HostError::Revoked),
+                    };
                     mount.confirm_directory()?;
                     host.records
                         .with_stable_epoch(admission.instance.coordinator.epoch.get(), || {
@@ -187,7 +221,10 @@ impl AssistantDeliveryGuard {
                                         return Err(HostError::Revoked);
                                     }
                                     let action = action.take().ok_or(HostError::Revoked)?;
-                                    outcome = Some(action());
+                                    if outcome.is_some() {
+                                        return Err(HostError::Revoked);
+                                    }
+                                    outcome = Some(action().map(Poll::Ready));
                                     Ok(())
                                 },
                             )

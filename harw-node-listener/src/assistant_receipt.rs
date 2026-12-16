@@ -41,6 +41,6 @@ pub(super) async fn read(
             request_id: request.request_id,
             status,
         },
-        guard: PrivateResponseGuard::new(move |transmit| held.release(transmit)),
+        guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
     })
 }

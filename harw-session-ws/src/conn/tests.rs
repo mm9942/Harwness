@@ -1111,6 +1111,179 @@ async fn stale_private_reply_never_flushes_retained_payload() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn contended_private_reply_rechecks_authority_and_sends_once() -> TestResult {
+    use std::task::Poll;
+
+    for (capacity, conflict_at) in [(1024, 0), (8, 1)] {
+        // With a small buffer, the first authorized write stalls partway
+        // through a frame. The next check must resume that exact send.
+        let (server, client) = tokio::io::duplex(capacity);
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let checks = Arc::new(AtomicUsize::new(0));
+        let observed = checks.clone();
+        let guard = super::PrivateResponseGuard::new_polling(move |transmit| {
+            if observed.fetch_add(1, Ordering::SeqCst) == conflict_at {
+                return Ok(Poll::Pending);
+            }
+            transmit()?;
+            Ok(Poll::Ready(()))
+        });
+        let (retirement, retired) = watch::channel(None);
+        let mut shutdown = std::pin::pin!(std::future::pending());
+        let reply = Message::text("private receipt");
+        let writing = super::send_with_guard(
+            &mut server,
+            Ok(reply.clone()),
+            Duration::from_secs(2),
+            None,
+            &retirement,
+            shutdown.as_mut(),
+            Some(&guard),
+        );
+        let (result, first) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(writing, client.next())
+        })
+        .await?;
+        assert_eq!(result, Ok(()));
+        assert!(checks.load(Ordering::SeqCst) >= conflict_at + 2);
+        assert_eq!(*retired.borrow(), None);
+        assert_eq!(first.transpose()?, Some(reply));
+        tokio::time::timeout(Duration::from_secs(1), server.close(None)).await??;
+        assert!(matches!(client.next().await, Some(Ok(Message::Close(_)))));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn contended_private_reply_stops_on_revocation_even_after_socket_pending() -> TestResult {
+    use std::future::{Future as _, poll_fn};
+    use std::task::Poll;
+    use tokio::io::AsyncReadExt as _;
+
+    for (staged, conflict_at) in [(false, 0), (true, 1)] {
+        let (server, mut peer) = tokio::io::duplex(1);
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let checks = Arc::new(AtomicUsize::new(0));
+        let observed = checks.clone();
+        let guard = super::PrivateResponseGuard::new_polling(move |transmit| {
+            match observed.fetch_add(1, Ordering::SeqCst) {
+                0 if staged => {
+                    // The socket stalls after one byte. Its authority was granted.
+                    transmit()?;
+                    Ok(Poll::Ready(()))
+                }
+                n if n == conflict_at => Ok(Poll::Pending),
+                _ => Err(PortError::Revoked),
+            }
+        });
+        let (retirement, retired) = watch::channel(None);
+        let result = {
+            let mut shutdown = std::pin::pin!(std::future::pending());
+            let mut writing = std::pin::pin!(super::send_with_guard(
+                &mut server,
+                Ok(Message::text("private receipt")),
+                Duration::from_secs(2),
+                None,
+                &retirement,
+                shutdown.as_mut(),
+                Some(&guard),
+            ));
+            if staged {
+                poll_fn(|cx| {
+                    assert!(writing.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                // Make the socket writable before the next authority decision.
+                tokio::time::timeout(Duration::from_secs(1), peer.read_u8()).await??;
+            }
+            writing.await
+        };
+        assert_eq!(result, Err(ConnectionEnd::Closed(CloseReason::Revoked)));
+        assert_eq!(*retired.borrow(), Some(CloseReason::Revoked));
+        assert_eq!(checks.load(Ordering::SeqCst), conflict_at + 2);
+        drop(server);
+        assert_eq!(peer.read(&mut [0]).await?, 0, "flushed after revocation");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn contended_private_reply_keeps_one_write_deadline() -> TestResult {
+    use std::task::Poll;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::time::{Instant, timeout};
+
+    let (server, mut peer) = tokio::io::duplex(1024);
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let observed = checks.clone();
+    let guard = super::PrivateResponseGuard::new_polling(move |_| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Ok(Poll::Pending)
+    });
+    let (retirement, _retired) = watch::channel(None);
+    let mut shutdown = std::pin::pin!(std::future::pending());
+    let budget = Duration::from_millis(15);
+    let start = Instant::now();
+    let writing = super::send_with_guard(
+        &mut server,
+        Ok(Message::text("private receipt")),
+        budget,
+        None,
+        &retirement,
+        shutdown.as_mut(),
+        Some(&guard),
+    );
+    let result = timeout(Duration::from_secs(1), writing).await?;
+    assert!(matches!(
+        result,
+        Err(ConnectionEnd::Transport(reason)) if reason.contains("timed out")
+    ));
+    // A 2 ms retry timer must wake the writer before the absolute deadline.
+    assert!((2..=8).contains(&checks.load(Ordering::SeqCst)));
+    assert!((budget..=budget + Duration::from_millis(1)).contains(&start.elapsed()));
+    drop(server);
+    assert_eq!(peer.read(&mut [0]).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_private_reply_waiting_for_authority() -> TestResult {
+    use std::task::Poll;
+    use tokio::io::AsyncReadExt as _;
+
+    let (server, mut peer) = tokio::io::duplex(1024);
+    let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let stop = Arc::new(Notify::new());
+    let signal = stop.clone();
+    let guard = super::PrivateResponseGuard::new_polling(move |_| {
+        signal.notify_one();
+        Ok(Poll::Pending)
+    });
+    let (retirement, _retired) = watch::channel(None);
+    let mut shutdown = std::pin::pin!(async {
+        stop.notified().await;
+        CloseReason::Draining
+    });
+    let result = super::send_with_guard(
+        &mut server,
+        Ok(Message::text("private receipt")),
+        Duration::from_secs(2),
+        None,
+        &retirement,
+        shutdown.as_mut(),
+        Some(&guard),
+    )
+    .await;
+    assert_eq!(result, Err(ConnectionEnd::Closed(CloseReason::Draining)));
+    drop(server);
+    assert_eq!(peer.read(&mut [0]).await?, 0);
+    Ok(())
+}
+
 /// A temporary synchronous denial restores the next authority check, while
 /// the carrier's permanent retirement future deliberately remains pending.
 struct DriverDenial {
