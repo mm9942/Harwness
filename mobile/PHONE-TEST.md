@@ -1,5 +1,7 @@
 # Harw Android phone test
 
+[Beta 77 auf dem Android-Handy testen (Deutsch)](PHONE-TEST-BETA-77-DE.md)
+
 The arm64 debug APK uses the same pinned node handshake and hosted-session wire protocol as the Harw gateway. Android Keystore protects the phone identity. The gateway runs with a dedicated home and its own AuthHub. It listens on `127.0.0.1` for USB tests or on its assigned Tailscale address when started with `--tailnet`. The phone's enrollment and the server profile are public JSON documents. Verify the source of the profile before importing it because it supplies the server identity pin. [Public file formats](INTERFACE.md)
 
 ## Build and check the APK
