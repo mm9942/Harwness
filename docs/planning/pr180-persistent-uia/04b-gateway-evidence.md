@@ -143,6 +143,22 @@ The [regular Client Onion test](../../../harw-cli/src/session_serve_remote/tests
 
 The model returned a fixed reply in these checks. The test separately compared another completed pair for two authorized readers and denied history to a different owner. Repeat the full test on the landing candidate and retain redacted provider observations and message IDs for [AC-07](20a-acceptance.md#ac-07) and [AC-09](20a-acceptance.md#ac-09).
 
+### Independent readers and Internal proof recovery on 6c6a1508
+
+Linux build `6c6a150811868c3073d47e28ae75cca0ffc853a8`, tree `5c70d1a64cea750005b17f5e97863eaed44a3650`, used the product CLI with the Onion agent tools, Internal probe and ChildInfo broker features. These isolated tests ran over real Tor with temporary local identities, controlled fixtures and no production authority. Elapsed times include startup and teardown.
+
+| Case | Outcome on 16 December |
+| --- | --- |
+| [Read-only attempt receipt](../../../harw-cli/src/session_listener_internal_probe/child_info_recipient/authorized_read.rs) | 34.020 s, passed. Two separately rooted nodes shared an authenticated Internal channel for each request. The target had one live job and two committed, compacted results. The source retained one ciphertext. Only that frame returned a verified signature. New delivery and the valid sibling were denied. Another channel and a reopened recipient recovered the identical bytes. Cancelling the target attempt ended access. The archive retained exactly two rows. |
+| [Installed Internal rotation](../../../harw-cli/src/onion_rollover/internal/live.rs) | 104.755 s, passed. Client and two Internal publications used one manager. The Client kept one job and cursor while Internal switched to its signed successor. The controller reopened at generation two. |
+| [Two Persona readers](../../../harw-cli/src/session_serve_remote/tests/recall_tests/persona_revision.rs) | 94.825 s, passed. Two separately authorized clients saw revisions 0, 1, 1 after restart, 2 after restoring the original name and 3 after a private change. Neither saw the private fields. Withdrawing one revision grant denied that reader while the other retained revision 3. |
+| [Regular personal recall](../../../harw-cli/src/session_serve_remote/tests/recall_tests.rs) | First connection timed out before initial presentation at 83.512 s. A fresh run passed in 132.605 s. Keep the failed initial dial in the network reliability record. |
+| [Foreground turn during an approval](../../../harw-cli/src/personal_uia_cycle/launch/approval_process.rs) | 71.315 s, passed with the matching CLI subprocess. The user received a normal reply while the Goal remained parked. Restart and explicit approval permitted one continuation. |
+| [Workspace and Chat](../../../harw-cli/src/session_serve_remote/agent_tools/live.rs) | 105.917 s, passed. One admitted `fs.read` returned the synthetic file while the other chat stayed attached. Withdrawal stopped Workspace. Restoring the file did not revive the old publication. |
+| [Owner preparation and lost start reply](../../../harw-cli/src/session_serve_remote/personal_uia/cycle_admission.rs) | Both tests passed in 243.125 s with the matching CLI subprocess. They exercised an original device's explicit request and reconciliation of the running and completed cycle after a lost reply. |
+
+The read-only receipt test staged the completed items at the target. It does not establish distributed worker admission, process-kill recovery or exactly-once external effects. The [checkpoint procedure](../onion-dual-plane/09-rotation-integration.md) covers upgrade and backup isolation. The Internal controller test used a fixture peer and supplied checkpoint. Independent recipient persistence across a process crash is a separate acceptance item.
+
 ## Transport and channel acceptance
 
 | ID | Disposition and implemented evidence | What remains for closeout |

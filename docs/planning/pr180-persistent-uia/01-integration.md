@@ -151,6 +151,16 @@ The local counts exclude separately launched process, PTY and real network tests
 
 The [signed Beta 78](04c-dod-android-evidence.md#signed-beta-78-and-ota-delivery) and [static Owner check](04b-gateway-evidence.md#static-owner-deployment-on-16-december) use earlier commits. Each entry names its own tested artifact.
 
+### Linux, direct xAI and live network checks on 6c6a1508
+
+The [hosted analysis](https://github.com/mm9942/Harwness/runs/153401062115) passed on `47746be4` before the next code changes. On that earlier revision 73 script tests passed and the architecture gates checked 3,782 dependency edges, 3,156 architecture items and 2,513 spawn sites.
+
+The Linux matrix at `6c6a1508` compiled 17 library suites, the CLI and four integration test binaries. The initial compiler exceeded the isolated build group's memory limit. A single-job retry with a larger memory allowance completed. Of the ordinary library tests, 6,824 passed, three failed and 30 were ignored. The three failures were the host overview test's incomplete private launch and two CLI activity tests expecting a fresh claim following cancellation and retry. The [follow-up](https://github.com/mm9942/Harwness/commit/991a107520319fbf3f10ad88e02c78fda656d0f0) retains refusal of a missing private route and stale retries.
+
+The four integration binaries passed 33 tests and skipped nine opt-in tests. Five separately enabled subprocess cases and all three WorkDriver PTY checks passed. The [eight live Tor cases](04b-gateway-evidence.md#independent-readers-and-internal-proof-recovery-on-6c6a1508) include one successful repeat after a failed initial dial.
+
+The 511 passing HTTP provider tests include `device_chat_grok_46_omits_output_limits_only_on_direct_foreground_requests`. A test-only transport inspected serialized Chat and Responses bodies before dispatch. Direct xAI foreground requests omitted all three output limit fields with streaming enabled or disabled, including custom route names. Other destinations, child requests and summaries retained their budgets. No provider account, billable request or physical Android device was used.
+
 ### Automatic merge review
 
 On `f5993e8a9b9e3af7daec937feb2cd473429cc97b` (tree `a5cb8b2e43e96f1fece90109fbedf38428fb2f9d`), compare the [inventory](integration-paths.tsv) with the pinned bases, both parents, merge `e4ad06ee` and initial review `3d5200d1`. The 67 automatically merged paths include 59 plain merges and eight with recorded adjustments. In the merge, 42 combined both parents, 17 matched the second parent and eight matched the first. On this checkpoint 41 remained identical to the merge and 26 had since changed. All 67 were compared at the source level using entries, declarations and lines added by the parents. The separate [conflict decisions](01a-merge-decisions.md) cover the 185 conflicts.

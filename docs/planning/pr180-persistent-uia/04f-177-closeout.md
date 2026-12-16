@@ -8,6 +8,8 @@ Source review of `6a85b5985f349377e719c18ee229e6468630e88a`, tree `2875ea86bf3f1
 - **R1.** On `e96da2e6`, the [two-publisher Tor run](04b-gateway-evidence.md#reviewed-device-start-and-lost-reply) passed [`live_workspace_backup_and_static_chat_share_initial_dispatch`](../../../harw-cli/src/session_serve_remote/agent_tools/live.rs). It authenticated both routes, listed `fs.read` without invoking it and withdrew Workspace while Chat stayed live.
 - **Approvals.** The [mobile Tor run](04c-dod-android-evidence.md#mobile-core-execution-on-7f965f91) on `7f965f91` reopened synthetic questions and permission requests with the sibling chat attached. It used a static route. Signed rotation and handset behavior need separate results.
 
+On [6c6a1508](04b-gateway-evidence.md#independent-readers-and-internal-proof-recovery-on-6c6a1508), R1 exercised the authorized read and separate chat over Tor. The local withdrawal test removed the policy during an admitted read and checked both reply and event. R2 exercised SDK and TUI reads outside model history. The T3 desktop renderer exercised split UTF-8, remote escapes and reattachment. H23 exercised the personal chat while the Goal waited for an explicit answer. The separate device and kernel checks remain open.
+
 ## Terminal, commands and tools
 
 | Gate | Implementation and exact fixtures | Pending acceptance |

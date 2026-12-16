@@ -31,7 +31,7 @@ The ignored [CLI test](../../../harw-cli/src/onion_rollover/internal/live.rs) `i
 - [Recipient](../../../harw-cli/src/onion_rollover/internal/live/recipient.rs) checks pinned candidate proof, staging, retirement of the old channel while the publisher still lives, generation-two readiness, denial of a repeated stage, ACK miss, write and readback after promotion.
 - [Fixture](../../../harw-cli/src/onion_rollover/internal/live/fixture.rs) checks registry and anchor mismatch separately. It reopens the controller journal after shutdown with a supplied checkpoint. The peer stages its pin and saves separate handover and receipt files.
 
-Run this fixture separately from the earlier test controller. Add full recipient Commit and independent floor persistence before ACK, interrupt each write and reopen both peers in fresh processes. Hold real Internal work across Client rotation and test both queued proposals with old mutations fenced. Record [cutover](20a-acceptance.md#ac-13) and [job continuity](20a-acceptance.md#ac-14) independently.
+The [installed controller run on 6c6a1508](04b-gateway-evidence.md#independent-readers-and-internal-proof-recovery-on-6c6a1508) passed separately from the earlier test controller. Add full recipient Commit and independent floor persistence before ACK, interrupt each write and reopen both peers in fresh processes. Hold real Internal work across Client rotation and test both queued proposals with old mutations fenced. Record [cutover](20a-acceptance.md#ac-13) and [job continuity](20a-acceptance.md#ac-14) independently.
 
 ## Signed continuity · ROT-01–10
 
