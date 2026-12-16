@@ -347,7 +347,9 @@ pub(super) async fn exercise_signed_cutover(
         &base.path().join("client-pin"), enrollment, Arc::new(TestFloor::default()), PinMount::ProvisionIfAbsent,
     )?);
     let cancel = ConnectCancellation::new();
-    let old = chat_port(&owner, &cancel).await?;
+    let old = chat_port(&owner, &cancel)
+        .await
+        .map_err(|e| format!("initial Chat channel: {e}"))?;
     assert_eq!(old.connection().authenticated_node(), Some(&gateway.id));
     // Retain an authenticated Session carrier without the SDK's managed
     // generation guard, so this fixture also observes the listener fence.
@@ -455,7 +457,10 @@ pub(super) async fn exercise_signed_cutover(
     let successor_publication = successor.wait_published(NETWORK).await.ok_or("successor publication")?;
     let deadline = tokio::time::Instant::now() + NETWORK;
     loop {
-        let staged = owner.synchronize_before(deadline, &cancel).await?;
+        let staged = owner
+            .synchronize_before(deadline, &cancel)
+            .await
+            .map_err(|e| format!("signed candidate staging: {e}"))?;
         assert_eq!(staged.active_generation, LocatorGeneration::FIRST);
         if let Some(observation) = probe.staged()
             && observation.receipt(offer_digest, &successor_publication).await.is_some()
@@ -521,7 +526,10 @@ pub(super) async fn exercise_signed_cutover(
         handover: Some(handover.clone()),
         completed: Arc::from([handover]),
     });
-    let committed = owner.synchronize_before(tokio::time::Instant::now() + NETWORK, &cancel).await?;
+    let committed = owner
+        .synchronize_before(tokio::time::Instant::now() + NETWORK, &cancel)
+        .await
+        .map_err(|e| format!("signed Client commit and confirmation: {e}"))?;
     assert_eq!(committed.active_generation, successor_generation);
     assert!(committed.commit_confirmed);
     assert!(primary_publication.is_live(), "the old publisher may still be draining");
@@ -538,6 +546,11 @@ pub(super) async fn exercise_signed_cutover(
         Some(retired),
         "the retired Session carrier must reject requests locally"
     );
+    // The managed attachment and its port are retired. Release their
+    // background monitor before attaching again. Keep the independent raw
+    // predecessor open to verify the server's own refusal below.
+    drop(old_frames);
+    drop(old);
     let stale_create = tokio::time::timeout(
         RPC,
         predecessor_wire.create(CreateParams {
@@ -557,7 +570,9 @@ pub(super) async fn exercise_signed_cutover(
     assert!(primary_publication.is_live());
 
     append_message(&transcripts, &session, 1, "unseen during cutover")?;
-    let new = chat_port(&owner, &cancel).await?;
+    let new = chat_port(&owner, &cancel)
+        .await
+        .map_err(|e| format!("successor Chat channel: {e}"))?;
     assert_eq!(new.connection().authenticated_node(), Some(&gateway.id));
     let sessions = new.list().await?;
     let [retained] = sessions.as_slice() else {
@@ -608,7 +623,10 @@ pub(super) async fn exercise_signed_cutover(
         .ok_or("missing successor replay cursor")?;
     assert_eq!(saved.generation, next.generation);
     assert_eq!(saved.durable, next.durable);
-    let cached = tokio::time::timeout(RPC, chat_port(&owner, &cancel)).await??;
+    let cached = tokio::time::timeout(RPC, chat_port(&owner, &cancel))
+        .await
+        .map_err(|_| "cached successor Chat lookup expired")?
+        .map_err(|e| format!("cached successor Chat channel: {e}"))?;
     assert!(
         std::ptr::eq(new.connection(), cached.connection()),
         "the refused status visit displaced the successor Chat connection"
@@ -624,7 +642,6 @@ pub(super) async fn exercise_signed_cutover(
     }
     drop(new);
     drop(predecessor_wire);
-    drop(old);
     drop(owner);
     successor.stop_and_join().await;
     primary.stop_and_join().await;
