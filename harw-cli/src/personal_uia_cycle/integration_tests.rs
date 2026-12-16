@@ -92,17 +92,17 @@ const DEFAULT_MODEL: &str = "cycle-fixture-default-model";
 const PINNED_ENDPOINT: &str = "http://127.0.0.1:39101/v1";
 const REPLACEMENT_ENDPOINT: &str = "http://127.0.0.1:39102/v1";
 
-struct OwnerFixture {
-    home: PathBuf,
-    profile: PathBuf,
-    remote: PathBuf,
-    authhub: tokio::runtime::Runtime,
+pub(super) struct OwnerFixture {
+    pub(super) home: PathBuf,
+    pub(super) profile: PathBuf,
+    pub(super) remote: PathBuf,
+    pub(super) authhub: tokio::runtime::Runtime,
     personal_provider_file: PathBuf,
     registry: Arc<Registry>,
-    record: PersonalUiaRecord,
+    pub(super) record: PersonalUiaRecord,
 }
 
-fn owner_fixture(root: &Path) -> TestResult<OwnerFixture> {
+pub(super) fn owner_fixture(root: &Path) -> TestResult<OwnerFixture> {
     let home = root.join("home");
     let profile = harw_home::profile_dir(&home, &harw_home::active_profile_name(&home))?;
     let remote = profile.join(STATE_DIR_NAME).join("remote");
@@ -673,7 +673,7 @@ fn workbench_reads_known_jobs_after_restart_only_under_exact_observation_grant()
     Ok(())
 }
 
-fn cycle_spec(workspace: &Path, now: Timestamp, expiry: Timestamp) -> TestResult<Value> {
+pub(super) fn cycle_spec(workspace: &Path, now: Timestamp, expiry: Timestamp) -> TestResult<Value> {
     Ok(json!({
         "trigger_id": TRIGGER,
         "workspace": workspace,
@@ -987,19 +987,23 @@ fn followed_workdriver_rechecks_the_effective_endpoint_role_and_signer() -> Test
     Ok(())
 }
 
-fn commit_outbox_before_job(
+pub(super) fn commit_outbox_before_job(
     home: &Path,
     target: &Target,
     jobs: &JobStore,
     source: &AssistantOwnerWorkReference,
     payload: Value,
-) -> TestResult {
+) -> TestResult<(
+    harw_session_store::TriggerSchedule,
+    harw_session_store::TriggerOccurrence,
+    harw_job_runtime::StoredJob,
+)> {
     let request: TriggerCycleRequest = serde_json::from_value(payload["request"].clone())?;
     let workspace_path = payload["canonical_root"]
         .as_str()
         .ok_or("missing approved workspace")?;
     let owner = local_owner();
-    target.with_current_catalog(|catalog, record| {
+    let committed = target.with_current_catalog(|catalog, record| {
         let directory = target.instance_dir();
         let receipt = read_persistent_uia_completed_receipt(
             catalog,
@@ -1057,12 +1061,12 @@ fn commit_outbox_before_job(
         binding.persist(jobs, schedule, &work)?;
         let triggers = TriggerAdmissionStore::new(&directory);
         triggers.create_or_verify(schedule).map_err(as_host_error)?;
-        triggers
+        let occurrence = triggers
             .commit_due(schedule, &job, now)
             .map_err(as_host_error)?;
-        Ok(())
+        Ok((schedule.clone(), occurrence, job))
     })?;
-    Ok(())
+    Ok(committed)
 }
 
 const RESULT_FACT: &str = "completed-work";
