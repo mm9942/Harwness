@@ -312,6 +312,8 @@ Repeat the list request in a **server Personal UIA** bound directly to xAI
 using the setup below. Compare the received ending with the reopened transcript.
 A short answer alone cannot establish an output limit. A Personal UIA history
 row marked **Message excerpt** shows only part of the stored message.
+For a candidate with **Read more**, [check the stored ending](#read-a-long-server-personal-uia-message)
+separately from the provider request.
 
 For a conclusive check, use a test build that inspects the final JSON field
 names before HTTPS dispatch. Keep only the presence or absence of the fields.
@@ -471,6 +473,41 @@ keeps a one-time selection. Use such an instance as a comparison.
   A decision already made elsewhere must disappear on refresh. On an incomplete
   replay, requests remain read-only until **Reload** restores the missing
   details. A device without Approve must never submit a decision.
+
+## Read a long server Personal UIA message
+
+Use a candidate APK with matching Kotlin bindings and native library. Record
+the APK and gateway revisions separately from the Beta 76 checks. Connect
+over **Onion only** and use a test UIA with conversation read access. Have
+the staging provider return a synthetic reply longer than 32 KiB of UTF-8
+text with a distinctive ending. Keep message text out of the report.
+
+1. Open **Menu → Personal UIA → On the server**, select the UIA and tap
+   **Read latest messages**. The first section contains up to 16 KiB.
+   Scroll to **Read more** below the reply. Tap it once and check
+   **Assistant · Continued** and **Section 2** in the protected dialog.
+2. Tap **Back to conversation**. The first section stays in the history.
+   **Reopen last section** shows the last section read for this message
+   without contacting the gateway. Each tap on **Read more** replaces the
+   section in the dialog. Check the section numbers, ending and
+   **End of message**. Reading must never send a prompt.
+3. To start over, tap **Read latest messages**. Use **Read older messages**
+   to find an earlier entry. Changing pages discards the previous page’s
+   sections. If the gateway accepts basic history without section reads,
+   expect **Message excerpt** without **Read more**. Paging back cannot
+   retrieve the missing ending.
+4. If **This page has expired** appears, the page can no longer load sections
+   or older messages. With the same selection still open, check that the
+   last verified section can still be reopened. For read-only access, tap
+   **Read latest messages** to refresh. If you have an unsent draft, check
+   that it is read-only on the expired page, then tap **Open conversation
+   for writing**. Verify the draft becomes editable only after the gateway
+   confirms permission to send again. Leave it unsent. Pausing the app
+   or changing the selection clears this draft.
+
+Use the [candidate walkthrough](../docs/planning/pr180-persistent-uia/android-walkthrough.md#long-message-checks-on-a-candidate-build)
+for controlled failure and compatibility checks. Mark any unobserved case
+**untested**.
 
 ## Stop the test
 
