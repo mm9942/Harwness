@@ -37,8 +37,12 @@ other nicknames are invalid.
 Keep the chat Onion directory and its backup separate from both Workspace
 directories and their backups. Leave the existing chat pins and `onion_dir`
 unchanged. In one gateway process, chat reserves up to 40 circuits and 40
-streams and the paired Workspace reserves 24 of each. Keep Fleet workers
-and separate Internal publishers out of the same gateway process. The
+streams and the paired Workspace reserves 24 of each. This leaves no space
+for Fleet or the fixed Internal service. A separately sized Internal probe
+can share the gateway if its limits plus the Client limits total at most
+40 circuits and 40 streams. In that case the three services occupy all
+publisher slots, so neither the Client nor the probe can stage a rotation.
+Without the probe the Client can still rotate inside its allocation. The
 `harw admin onion-rotate` and `harw admin onion-internal-identity` commands
 manage other identities. Neither is part of Workspace setup or recovery.
 

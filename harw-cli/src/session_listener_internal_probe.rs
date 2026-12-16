@@ -74,9 +74,14 @@ fn validate_extra_capacity(
     internal_candidate: bool,
     additional: bool,
 ) -> Result<(), String> {
-    // The pair leaves at most one more physical publisher in the process.
-    if u8::from(client_candidate) + u8::from(internal_candidate) + u8::from(additional) > 1 {
-        return Err("only one Client candidate, Internal candidate or additional publisher fits alongside this Onion pair".into());
+    // Client and Internal candidates already serialize their physical
+    // launches via wait_candidate_turn. A permanent third service, however,
+    // would leave neither of them a slot.
+    if additional && (client_candidate || internal_candidate) {
+        return Err(
+            "a configured Onion rollover needs the publisher slot reserved for Fleet or workspace"
+                .into(),
+        );
     }
     let remaining = crate::onion_internal::MANAGED_CLIENT_LIMIT;
     if additional
@@ -673,6 +678,7 @@ mod inventory_tests {
         assert!(validate_extra_capacity(client, internal, false, false, true).is_err());
         validate_extra_capacity(client, internal, true, false, false)?;
         validate_extra_capacity(client, internal, false, true, false)?;
+        validate_extra_capacity(client, internal, true, true, false)?;
         client.max_circuits = 24;
         client.max_streams = 24;
         internal.max_circuits = 16;
@@ -687,7 +693,7 @@ mod inventory_tests {
                     mask & 4 != 0
                 )
                 .is_ok(),
-                mask.count_ones() <= 1,
+                mask <= 0b100,
             );
         }
         client.max_circuits += 1;
