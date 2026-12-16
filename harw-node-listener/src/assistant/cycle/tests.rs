@@ -1,3 +1,5 @@
+mod websocket;
+
 use std::num::{NonZeroU32, NonZeroU64};
 
 use harw_protocol::uia::{
