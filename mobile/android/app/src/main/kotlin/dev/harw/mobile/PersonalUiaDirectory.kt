@@ -74,12 +74,15 @@ internal class PersonalUiaDirectoryRows<T : Any> {
     }
 }
 
+/** Compare visible names only. Selection and presentation still use the original values. */
+internal fun personalUiaNameKey(name: String): String = Normalizer.normalize(name.trim(), Normalizer.Form.NFC)
+
 /** Number equal names within one source. Moving the active profile to the top
  * must not swap the numbers. IDs only order the group and never enter a label. */
 internal fun personalUiaNameOrdinals(names: List<String>, ids: List<String>): List<Int?> {
     require(names.size == ids.size)
     val ordinals = MutableList<Int?>(names.size) { null }
-    val groups = names.indices.groupBy { Normalizer.normalize(names[it].trim(), Normalizer.Form.NFC) }
+    val groups = names.indices.groupBy { personalUiaNameKey(names[it]) }
     for (group in groups.values) {
         if (group.size < 2) continue
         group.sortedBy { ids[it] }.forEachIndexed { index, row -> ordinals[row] = index + 1 }

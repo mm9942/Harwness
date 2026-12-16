@@ -684,6 +684,7 @@ private fun PersonalUiaSavedSelections(
     selections: PersonalUiaSelections,
     outstanding: PersonalUiaReceiptEntry?,
 ) {
+    val nameCounts = selections.entries.mapNotNull { it.nameFor(source) }.groupingBy(::personalUiaNameKey).eachCount()
     selections.entries.forEachIndexed { index, entry ->
         val name = entry.nameFor(source)
         val idle = state.conversationIdle()
@@ -706,10 +707,10 @@ private fun PersonalUiaSavedSelections(
                     }
                 },
             ) {
-                val sharesName = name != null && selections.entries.count { it.nameFor(source) == name } > 1
                 Text(when {
                     name == null -> stringResource(R.string.personal_uia_verify_saved, index + 1)
-                    sharesName -> stringResource(R.string.personal_uia_distinct_saved, name, index + 1)
+                    nameCounts.getValue(personalUiaNameKey(name)) > 1 ->
+                        stringResource(R.string.personal_uia_distinct_saved, name, index + 1)
                     else -> name
                 })
             }
