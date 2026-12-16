@@ -2,6 +2,8 @@
 //! requiring an Onion connection. The test supplies the transcript lease and
 //! the already-verified sender. All storage watches start after provisioning.
 
+mod account_isolation;
+
 use std::{
     fs,
     net::SocketAddr,

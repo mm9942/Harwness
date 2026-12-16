@@ -292,8 +292,8 @@ impl Fixture {
 // Observe the exact allowed file for a real read, and each denied facts
 // directory for either an open (including a scan) or a read of any entry.
 // Synchronous filesystem operations enqueue these events before returning.
-fn observed<T>(
-    all: [&Fixture; 3],
+fn observed<T, const N: usize>(
+    all: [&Fixture; N],
     allowed: Option<&Fixture>,
     query: impl FnOnce() -> TestResult<T>,
 ) -> TestResult<T> {
