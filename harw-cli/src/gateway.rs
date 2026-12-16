@@ -601,7 +601,7 @@ pub fn run(
             ingress.shutdown().await;
         }
         if let Some(remote) = remote {
-            remote.shutdown().await;
+            remote.shutdown_gateway().await;
         }
         #[cfg(all(unix, feature = "onion"))]
         if let Some(internal) = internal_only {

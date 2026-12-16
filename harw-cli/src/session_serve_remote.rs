@@ -928,6 +928,17 @@ impl RemoteIngress {
         }
     }
 
+    /// A gateway stop retires the entire host. Closing a listener alone
+    /// can leave other listeners and reconnectable turns on the same host.
+    pub(crate) async fn shutdown_gateway(self) {
+        if !self.host.is_draining() {
+            // Match the Unix daemon's client retry hint when no shared
+            // socket has already drained this host.
+            self.host.drain(1_000);
+        }
+        self.shutdown().await;
+    }
+
     /// Stops accepting, closes live connections and waits for the listener
     /// and any in-flight profile reconciliation.
     pub async fn shutdown(self) {
@@ -1771,6 +1782,7 @@ mod tests {
     mod approval_route;
     #[cfg(all(unix, feature = "direct-owner-placement"))]
     mod four_reports;
+    mod gateway_shutdown;
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
     mod managed_status_live;
     #[cfg(all(target_os = "linux", feature = "onion"))]
