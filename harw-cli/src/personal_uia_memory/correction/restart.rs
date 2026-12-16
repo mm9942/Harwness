@@ -289,3 +289,143 @@ fn corrected_fact_and_reviewed_feedback_reopen_once_for_the_originating_instance
     );
     Ok(())
 }
+
+#[test]
+fn fact_revocation_fences_pending_correction_and_feedback_across_restart() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home,
+        remote,
+        authhub,
+        registry,
+        record,
+        ..
+    } = owner_fixture(root.path())?;
+    let host = remote.join("host");
+    let epoch = NonZeroU64::new(RecordStore::new(&host).next_epoch()?).ok_or("initial epoch")?;
+    let device = DeviceId::try_from_str(ORIGIN)?;
+    let member = registry.owner_provisioning_membership(&device)?;
+    drop(registry);
+    let now = Timestamp::now();
+    let open = || authhub.block_on(Target::open(&home, &device, Some(INSTANCE)));
+    let (directory, send_revision) = {
+        let owner = open()?;
+        let ttl = now.checked_add(SignedDuration::from_secs(3600))?;
+        (owner.instance_dir(), owner.apply_fixture_grant(ttl, SEND)?)
+    };
+    let expiry = now
+        .checked_add(SignedDuration::from_secs(1800))?
+        .to_string();
+    let seed = seed_fact(&home, INSTANCE, &expiry, OLD)?;
+    let code = seed["correction_code"].as_str().ok_or("missing code")?;
+    let submit = |name: &str, text: &str| -> TestResult<std::path::PathBuf> {
+        let receipt =
+            write_completed_message(&directory, &record, instance(&record, epoch), &member, text)?;
+        let path = root.path().join(name);
+        fs::write(&path, receipt.encode_document()?)?;
+        Ok(path)
+    };
+    let review = |action: &str, file: &Path, text: &str, confirm: Option<&str>| {
+        let command = [
+            action,
+            "--source",
+            file.to_str().ok_or("fixture receipt")?,
+            "--allow-canonical-readership",
+        ];
+        memory(&home, INSTANCE, &command, text, confirm)
+    };
+    let inspect = || memory(&home, INSTANCE, &["inspect", "--fact", FACT], "", None);
+    let head = || {
+        harw_session_store::head(
+            &TranscriptStore::new(&directory.join("transcripts")),
+            &record.canonical_session,
+        )
+    };
+
+    let edit = format!("/correct {FACT} {code} {NEW}");
+    let first = submit("first.json", &edit)?;
+    let initial_head = head()?;
+    let preview = review("correct", &first, &edit, None)?;
+    let applied = review("correct", &first, &edit, Some(token(&preview)?))?;
+    assert_eq!(applied["state"], "applied");
+    assert_eq!(applied["revision"], 2);
+    assert_eq!(head()?, initial_head);
+    let corrected = load_fact(&directory, &device)?;
+    let generation = open_fact_store(&directory, &corrected)?.path_for(FACT)?;
+    let inode = fs::metadata(&generation)?.ino();
+
+    // Two completed turns can independently be reviewed against revision 2.
+    let feedback = format!("/fact-feedback {FACT} {code} 2 useful");
+    let rating = submit("rating.json", &feedback)?;
+    let replacement = format!("/correct {FACT} {code} Wednesday");
+    let update = submit("update.json", &replacement)?;
+    let before = head()?;
+    let proposed_rating = review("feedback", &rating, &feedback, None)?;
+    let proposed_edit = review("correct", &update, &replacement, None)?;
+    let pending = [
+        ("feedback", &rating, &feedback, proposed_rating),
+        ("correct", &update, &replacement, proposed_edit),
+    ];
+    let revoke = ["revoke", "--fact", FACT];
+    let withdrawal = memory(&home, INSTANCE, &revoke, "", None)?;
+    assert!(load_fact(&directory, &device)? == corrected);
+
+    // Reopening alone leaves both previews valid. The prior correction can
+    // still replay and supplies the next recall without another user turn.
+    let successor = RecordStore::new(&host).next_epoch()?;
+    assert!(successor > epoch.get());
+    for (action, path, text, proposed) in &pending {
+        let reopened = review(action, path, text, None)?;
+        assert!(token(&reopened)? == token(proposed)?);
+    }
+    let retry = review("correct", &first, &edit, Some(token(&preview)?))?;
+    assert_eq!(retry["state"], "already_observed");
+    assert!(load_fact(&directory, &device)? == corrected);
+    check_recall(&home, &open()?, &corrected)?;
+    assert_eq!(head()?, before);
+
+    // Revoke only the fact. Keep the device grant, receipts and local file.
+    let result = memory(&home, INSTANCE, &revoke, "", Some(token(&withdrawal)?))?;
+    assert_eq!(result["state"], "applied");
+    let retired = load_fact(&directory, &device)?;
+    assert!(retired.revoked);
+    assert_eq!(retired.revision.get(), 3);
+    assert!(json!(retired).get("correction").is_none());
+    let generations = || {
+        fs::read_dir(directory.join("memory-disclosures"))?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<std::collections::BTreeSet<_>>>()
+    };
+    let files = generations()?;
+    let denied = || -> TestResult {
+        let owner = open()?;
+        let send = owner.with_current_catalog(|_, _| owner.current_send_grant())?;
+        assert_eq!(send.revision, send_revision);
+        assert!(check_recall(&home, &owner, &corrected).is_err());
+        drop(owner);
+        assert!(matches!(
+            open_fact_store(&directory, &corrected),
+            Err(HostError::Revoked)
+        ));
+        assert!(review("correct", &first, &edit, Some(token(&preview)?)).is_err());
+        for (action, path, text, proposed) in &pending {
+            assert!(review(action, path, text, None).is_err());
+            assert!(review(action, path, text, Some(token(proposed)?)).is_err());
+        }
+        let status = inspect()?;
+        assert_eq!(status["authorization"], "revoked");
+        assert_eq!(status["local_artifacts"], "present");
+        assert_eq!(status["corrections_opted_in"], false);
+        for key in ["correction_sequence", "feedback_sequence", "feedback"] {
+            assert!(status.get(key).is_none());
+        }
+        assert!(load_fact(&directory, &device)? == retired);
+        assert_eq!(generations()?, files);
+        assert_eq!(fs::metadata(&generation)?.ino(), inode);
+        assert_eq!(head()?, before);
+        Ok(())
+    };
+    denied()?;
+    assert!(RecordStore::new(&host).next_epoch()? > successor);
+    denied()
+}
