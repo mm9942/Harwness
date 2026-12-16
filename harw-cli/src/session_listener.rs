@@ -1170,8 +1170,10 @@ async fn start_onion(
     };
     let (locator, supervisor) = if let Some((manager, id)) = managed {
         let supervisor = manager.start(id, on_progress, handler).map_err(|error| error.to_string())?;
-        let publication = supervisor.wait_published(std::time::Duration::from_secs(600)).await
-            .ok_or("client Onion service could not publish")?;
+        let Some(publication) = supervisor.wait_published(ONION_STARTUP_TIMEOUT).await else {
+            supervisor.stop_and_join().await;
+            return Err("client Onion service could not publish".into());
+        };
         (publication.locator().clone(), supervisor)
     } else {
         let config = prepare_client_onion(dir)?;
@@ -1180,7 +1182,10 @@ async fn start_onion(
         let locator = server.locator().clone();
         (locator, OnionSupervisor::start_verified(server, config, on_progress, handler))
     };
-    write_locator(&dir.join(ONION_LOCATOR_FILE), &locator)?;
+    if let Err(error) = write_locator(&dir.join(ONION_LOCATOR_FILE), &locator) {
+        supervisor.stop_and_join().await;
+        return Err(error);
+    }
     match crate::onion_identity::backup_now(dir) {
         Ok(true) => eprintln!("  session onion  : Identität gesichert ({})", crate::onion_identity::backup_dir(dir).display()),
         Ok(false) => {}

@@ -379,32 +379,50 @@ impl ConfiguredAgentTools {
         };
         let supervisor = manager.start(&id, |_| {}, handler)
             .map_err(|error| format!("agent Onion publication: {error}"))?;
-        let publication = supervisor.wait_published(ONION_STARTUP_TIMEOUT).await
-            .ok_or("workspace agent Onion service could not publish")?;
-        self.publication.record(&dir, publication.locator())?;
-        if !self.policy.current() {
-            return Err("workspace agent policy changed during publication".into());
+        let published: Result<(), String> = async {
+            let publication = supervisor
+                .wait_published(ONION_STARTUP_TIMEOUT)
+                .await
+                .ok_or("workspace agent Onion service could not publish")?;
+            self.publication.record(&dir, publication.locator())?;
+            if !self.policy.current() {
+                return Err("workspace agent policy changed during publication".into());
+            }
+            publication
+                .with_live(|| ready.store(true, Ordering::Release))
+                .ok_or("workspace agent Onion publisher retired during startup")?;
+            Ok(())
         }
-        publication.with_live(|| ready.store(true, Ordering::Release))
-            .ok_or("workspace agent Onion publisher retired during startup")?;
+        .await;
+        if let Err(error) = published {
+            intake.retire();
+            supervisor.stop_and_join().await;
+            return Err(error);
+        }
         let policy = Arc::clone(&self.policy);
         let active = Arc::clone(&intake);
         let status = supervisor.status();
+        let (stop, mut shutdown) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let _supervisor = supervisor;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => break,
+                    _ = tick.tick() => {}
+                }
                 if !policy.current() {
-                    active.retire();
                     tracing::warn!("workspace agent publication retired after owner policy changed");
-                    return;
+                    break;
                 }
             }
+            active.retire();
+            supervisor.stop_and_join().await;
         });
         Ok(AgentToolsPublication {
             intake,
             task,
+            stop: Some(stop),
             status,
             policy: Arc::clone(&self.policy),
         })
@@ -415,10 +433,25 @@ pub(super) struct AgentToolsPublication {
     status: crate::session_listener::OnionPublicationStatus,
     policy: Arc<PublishedPolicy>,
     intake: Arc<AgentToolIntake>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
 
 impl AgentToolsPublication {
+    fn retire(&mut self) {
+        self.intake.retire();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    pub(super) async fn stop_and_join(mut self) {
+        self.retire();
+        if (&mut self.task).await.is_err() {
+            tracing::warn!("workspace publisher shutdown could not be confirmed");
+        }
+    }
+
     pub(super) fn initial_status(&self) -> Option<crate::session_listener::OnionPublicationStatus> {
         (!self.task.is_finished() && self.policy.current()).then(|| self.status.clone())
     }
@@ -426,8 +459,9 @@ impl AgentToolsPublication {
 
 impl Drop for AgentToolsPublication {
     fn drop(&mut self) {
-        self.intake.retire();
-        self.task.abort();
+        // The policy task owns the supervisor and continues its teardown if
+        // this guard is dropped or an explicit join is cancelled.
+        self.retire();
     }
 }
 

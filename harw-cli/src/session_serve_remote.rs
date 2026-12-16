@@ -968,6 +968,14 @@ impl RemoteIngress {
         }
         // Release legacy identity fences after their publishers are stopped.
         for guard in guards {
+            #[cfg(all(unix, feature = "onion-agent-tools"))]
+            let guard = match guard.downcast::<agent_tools::AgentToolsPublication>() {
+                Ok(publisher) => {
+                    (*publisher).stop_and_join().await;
+                    continue;
+                }
+                Err(guard) => guard,
+            };
             #[cfg(all(target_os = "linux", feature = "onion"))]
             let guard = match guard.downcast::<crate::onion_rollover::RunningRollover>() {
                 Ok(controller) => {
@@ -1425,10 +1433,10 @@ async fn start_remote_composed(
         .scan_bounded(POLICY_MAX_BYTES)
         .map_err(|error| format!("remote device policy: {error}"))?;
     #[cfg(all(unix, feature = "onion-agent-tools"))]
-    let agent_publication = match &config.agent_tools {
-        Some(agent) => Some(agent.publish(Arc::clone(&host), &local, &pins, &devices).await?),
-        None => None,
-    };
+    let agent_owner = config
+        .agent_tools
+        .as_ref()
+        .map(|agent| (agent, local.clone()));
     let authenticated_local_node = local.node_id().clone();
     let server = NodeTransportServer::new(local, verifier, ServerOptions::default())
         .map_err(|error| format!("node transport: {error}"))?;
@@ -1577,6 +1585,17 @@ async fn start_remote_composed(
         Some(listener) => node_listener.activate_tcp(listener),
         None => node_listener.activate_accepted(),
     }.map_err(|error| format!("remote session listener activation: {error}"))?;
+    // Finish validating and activating the shared host first. Once the
+    // workspace publisher starts, the ingress takes ownership of its join.
+    #[cfg(all(unix, feature = "onion-agent-tools"))]
+    let agent_publication = match agent_owner {
+        Some((agent, local)) => Some(
+            agent
+                .publish(Arc::clone(&host), &local, &pins, &devices)
+                .await?,
+        ),
+        None => None,
+    };
     let intake = node_listener.intake();
     let revoker = node_listener.revoker().with_registry(&remote_dir);
     let (shutdown, mut rx) = watch::channel(false);
