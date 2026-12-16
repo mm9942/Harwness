@@ -11,7 +11,7 @@ use harw_session_store::trigger::{TriggerJobState, TriggerJobStatus, TriggerKey}
 use harw_types::WorkId;
 
 use super::super::{HostConnection, SessionHost, unavailable};
-use super::{AssistantDeliveryGuard, AssistantDeliveryScope};
+use super::AssistantDeliveryGuard;
 use crate::{HostError, membership::VerifiedUserMembership};
 
 /// Read a known trigger occurrence without admitting, reconciling or
@@ -75,74 +75,56 @@ impl HostConnection {
             .get()
             .cloned()
             .ok_or(HostError::NotFound)?;
-        let mount = authority
-            .writer_for(&admission.instance)
-            .cloned()
-            .ok_or(HostError::NotFound)?;
-        let connection = Arc::clone(self);
-
         static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let permit = READERS
             .try_acquire()
             .map_err(|_| HostError::Busy("Assistant activity read busy".into()))?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let binding = mount
-                .catalog
-                .read_for_coordinator(&admission.instance)?
-                .filter(|binding| binding.config_revision == request.config_revision)
-                .ok_or(HostError::NotFound)?;
-            let key = TriggerKey {
-                tenant: admission.instance.key.scope.tenant.clone(),
-                instance: WorkId::try_from_str(admission.instance.key.instance_id.as_str())
-                    .map_err(|_| unavailable())?,
-                trigger: request.trigger_id.clone(),
-            };
-            let witness = connection.delivery_guard(
-                admission.clone(),
-                binding,
-                AssistantDeliveryScope::Activity,
-            )?;
-            let (status, result) = witness
-                .with_bound_authority(|| {
-                    provider.read_job_status(
-                        &admission.instance,
+        let key = TriggerKey {
+            tenant: admission.instance.key.scope.tenant.clone(),
+            instance: WorkId::try_from_str(admission.instance.key.instance_id.as_str())
+                .map_err(|_| unavailable())?,
+            trigger: request.trigger_id.clone(),
+        };
+        let work = request.work_id.clone();
+        let ((status, result), witness) = self
+            .read_activity_with_authority(admission, request.config_revision, permit, move |bound| {
+                provider
+                    .read_job_status(
+                        &bound.instance,
                         &key,
-                        &request.work_id,
-                        &admission.member,
-                        admission.grant_revision,
-                    )
-                })?
-                .filter(|(status, _)| status.work_id == request.work_id)
-                .ok_or(HostError::NotFound)?;
-            let state = match (status.state, status.disposition) {
-                (TriggerJobState::Pending, JobDisposition::Active) => AssistantJobState::Pending,
-                (TriggerJobState::Ready, JobDisposition::Active) => AssistantJobState::Ready,
-                (TriggerJobState::Running, JobDisposition::Active) => AssistantJobState::Running,
-                (TriggerJobState::OutcomeUnknown, JobDisposition::Active) => {
-                    AssistantJobState::OutcomeUnknown
-                }
-                (TriggerJobState::Blocked, JobDisposition::Blocked) => AssistantJobState::Blocked,
-                (TriggerJobState::Completed, JobDisposition::Succeeded) => AssistantJobState::Completed,
-                (TriggerJobState::Failed, JobDisposition::Failed) => AssistantJobState::Failed,
-                (TriggerJobState::Failed, JobDisposition::TimedOut) => AssistantJobState::TimedOut,
-                (TriggerJobState::Cancelled, JobDisposition::Cancelled) => AssistantJobState::Cancelled,
-                _ => return Err(unavailable()),
-            };
-            let reply = AssistantJobStatusReply {
-                instance: request.instance.clone(),
-                config_revision: request.config_revision,
-                trigger_id: request.trigger_id.clone(),
-                work_id: request.work_id.clone(),
-                job_revision: status.revision,
-                state,
-                updated_at: status.updated_at,
-                result,
-            };
-            reply.validate_for(&request).map_err(|_| unavailable())?;
-            Ok((reply, witness))
-        })
-        .await
-        .map_err(|_| unavailable())?
+                        &work,
+                        &bound.member,
+                        bound.grant_revision,
+                    )?
+                    .filter(|(status, _)| status.work_id == work)
+                    .ok_or(HostError::NotFound)
+            })
+            .await?;
+        let state = match (status.state, status.disposition) {
+            (TriggerJobState::Pending, JobDisposition::Active) => AssistantJobState::Pending,
+            (TriggerJobState::Ready, JobDisposition::Active) => AssistantJobState::Ready,
+            (TriggerJobState::Running, JobDisposition::Active) => AssistantJobState::Running,
+            (TriggerJobState::OutcomeUnknown, JobDisposition::Active) => {
+                AssistantJobState::OutcomeUnknown
+            }
+            (TriggerJobState::Blocked, JobDisposition::Blocked) => AssistantJobState::Blocked,
+            (TriggerJobState::Completed, JobDisposition::Succeeded) => AssistantJobState::Completed,
+            (TriggerJobState::Failed, JobDisposition::Failed) => AssistantJobState::Failed,
+            (TriggerJobState::Failed, JobDisposition::TimedOut) => AssistantJobState::TimedOut,
+            (TriggerJobState::Cancelled, JobDisposition::Cancelled) => AssistantJobState::Cancelled,
+            _ => return Err(unavailable()),
+        };
+        let reply = AssistantJobStatusReply {
+            instance: request.instance.clone(),
+            config_revision: request.config_revision,
+            trigger_id: request.trigger_id.clone(),
+            work_id: request.work_id.clone(),
+            job_revision: status.revision,
+            state,
+            updated_at: status.updated_at,
+            result,
+        };
+        reply.validate_for(&request).map_err(|_| unavailable())?;
+        Ok((reply, witness))
     }
 }

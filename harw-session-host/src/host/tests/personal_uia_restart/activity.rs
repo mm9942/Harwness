@@ -1,6 +1,8 @@
 //! A coordinator restart preserves the job. A change back to the original
 //! model still leaves old activity replies bound to an obsolete revision.
 
+mod pending;
+
 use std::num::NonZeroU32;
 
 use harw_job_core::JobDisposition;
@@ -28,6 +30,7 @@ struct Jobs {
     driver: AssistantWorkDriverStatusRequest,
     cycle: AssistantJobStatusRequest,
     updated_at: Timestamp,
+    reads: Arc<AtomicUsize>,
 }
 
 impl AssistantWorkDriverStatusProvider for Jobs {
@@ -36,6 +39,7 @@ impl AssistantWorkDriverStatusProvider for Jobs {
         request: &AssistantWorkDriverStatusRequest,
         viewer: &VerifiedUserMembership,
     ) -> Result<(AssistantWorkDriverStatusReply, AssistantWorkDriverOrigin), HostError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         if viewer != &self.viewer || request.work_id != self.driver.work_id {
             return Err(HostError::NotFound);
         }
@@ -65,6 +69,7 @@ impl AssistantJobStatusProvider for Jobs {
         viewer: &VerifiedUserMembership,
         _grant_revision: NonZeroU64,
     ) -> Result<Option<(TriggerJobStatus, Option<AssistantCycleResult>)>, HostError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         if viewer != &self.viewer
             || instance != &self.cycle.instance
             || key.tenant != viewer.tenant
@@ -92,6 +97,33 @@ impl AssistantJobStatusProvider for Jobs {
 }
 
 impl Jobs {
+    fn new(
+        instance: AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        origin: VerifiedUserMembership,
+        viewer: VerifiedUserMembership,
+    ) -> TestResult<Self> {
+        Ok(Self {
+            origin,
+            viewer,
+            driver: AssistantWorkDriverStatusRequest {
+                version: AssistantWorkDriverStatusRequest::VERSION,
+                instance: instance.clone(),
+                config_revision,
+                work_id: WorkId::try_from_str("work-driver-appointment")?,
+                admission: ContentDigest::of(b"approved launch"),
+            },
+            cycle: AssistantJobStatusRequest {
+                instance,
+                config_revision,
+                trigger_id: WorkId::try_from_str("appointment")?,
+                work_id: WorkId::try_from_str("trigger-appointment")?,
+            },
+            updated_at: Timestamp::now(),
+            reads: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
     fn install(&self, host: &SessionHost) -> TestResult {
         let jobs = Arc::new(self.clone());
         host.install_persistent_uia_work_driver_status(jobs.clone())?;
@@ -168,24 +200,12 @@ async fn restart_preserves_work_and_checkpoint_but_profile_return_fences_old_rep
         .admit_persistent_uia(first.key.instance_id.clone(), SendMessage)
         .await?;
     grants.grant(&readers[0], None, Timestamp::MAX, &[ObserveActivity])?;
-    let jobs = Jobs {
-        origin: origin.member().clone(),
-        viewer: readers[0].clone(),
-        driver: AssistantWorkDriverStatusRequest {
-            version: AssistantWorkDriverStatusRequest::VERSION,
-            instance: first.clone(),
-            config_revision: record.config_revision,
-            work_id: WorkId::try_from_str("work-driver-appointment")?,
-            admission: ContentDigest::of(b"approved launch"),
-        },
-        cycle: AssistantJobStatusRequest {
-            instance: first.clone(),
-            config_revision: record.config_revision,
-            trigger_id: WorkId::try_from_str("appointment")?,
-            work_id: WorkId::try_from_str("trigger-appointment")?,
-        },
-        updated_at: Timestamp::now(),
-    };
+    let jobs = Jobs::new(
+        first.clone(),
+        record.config_revision,
+        origin.member().clone(),
+        readers[0].clone(),
+    )?;
     jobs.install(&fx.host)?;
     let reader = visit(&fx.host, &readers[0], 835, gate.clone()).await?;
     let (running, completed, pending) = jobs.observe(&reader).await?;

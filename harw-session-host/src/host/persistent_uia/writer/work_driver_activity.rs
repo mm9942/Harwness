@@ -11,7 +11,7 @@ use harw_protocol::uia::{
 use harw_types::DeviceId;
 
 use super::super::{HostConnection, SessionHost, unavailable};
-use super::{AssistantDeliveryGuard, AssistantDeliveryScope};
+use super::AssistantDeliveryGuard;
 use crate::{HostError, membership::VerifiedUserMembership, uia_grants::AssistantMembershipGate};
 
 /// The exact source membership verified against the durable work approval.
@@ -109,45 +109,29 @@ impl HostConnection {
             .get()
             .cloned()
             .ok_or(HostError::NotFound)?;
-        let mount = authority
-            .writer_for(&admission.instance)
-            .cloned()
-            .ok_or(HostError::NotFound)?;
         let connection = Arc::clone(self);
         static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let permit = READERS
             .try_acquire()
             .map_err(|_| HostError::Busy("Assistant activity read busy".into()))?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let binding = mount
-                .catalog
-                .read_for_coordinator(&admission.instance)?
-                .filter(|binding| binding.config_revision == request.config_revision)
-                .ok_or(HostError::NotFound)?;
-            let witness = connection.delivery_guard(
-                admission.clone(),
-                binding,
-                AssistantDeliveryScope::Activity,
-            )?;
-            let (reply, origin) = witness.with_bound_authority(|| {
+        let selector = request.clone();
+        let ((reply, origin), witness) = self
+            .read_activity_with_authority(admission, request.config_revision, permit, move |bound| {
                 let (reply, origin) =
-                    provider.read_work_driver_status(&request, &admission.member)?;
-                if origin.member.tenant != admission.member.tenant
-                    || origin.member.user_id != admission.member.user_id
+                    provider.read_work_driver_status(&selector, &bound.member)?;
+                if origin.member.tenant != bound.member.tenant
+                    || origin.member.user_id != bound.member.user_id
                 {
                     return Err(HostError::NotFound);
                 }
                 origin.with_current(&connection.host.revoked_devices, || ())?;
                 Ok((reply, origin))
-            })?;
-            reply
-                .validate_for(&request)
-                .map_err(|_| HostError::NotFound)?;
-            Ok((reply, witness.with_work_driver_origin(origin)))
-        })
-        .await
-        .map_err(|_| unavailable())?
+            })
+            .await?;
+        reply
+            .validate_for(&request)
+            .map_err(|_| HostError::NotFound)?;
+        Ok((reply, witness.with_work_driver_origin(origin)))
     }
 }
 

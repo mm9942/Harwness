@@ -1,6 +1,7 @@
 //! Held authority for releasing one already authorized personal response.
 
 mod cycle;
+mod status;
 
 use std::{
     sync::{Arc, TryLockError, atomic::Ordering},
