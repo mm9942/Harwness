@@ -133,6 +133,8 @@ The Linux runs used the locked graph, debug symbols and incremental state disabl
 | `fa1a30f3001ff828ca9b11237a6657cae5dc1a06` / `d0292ec628f9b9590ab81515c2519fed5617df87` | Two failures in the extended local suite. The SDK accepted a malformed work identifier. A listener test tore down a connection before its shutdown finished. `448e3124` validates the work key separately from display text. `144edade` awaits the HTTP close after the expected refusal. |
 | `0de711910f08b627a9322189e8c4b84ad2adc3fb` / `a27e77401aa83a2af304f2c2edd207ce903acfaa` | Local architecture gates passed for 3,782 edges, 7 privilege checks, 55 Warden dependencies, 3,156 architecture checks, 2,482 spawn checks and 186 operator decisions. Release, notification, owner provisioning and mobile scripts passed 70 tests. The inventory verified 185 conflict paths, 20 decisions and all 29 acceptance links. |
 
+At `0de71191`, 4,829 tests passed and 19 were ignored in twelve libraries. The set extends the nine at `90417624` with Node Listener, Session WS and the SDK. Another 30 integration tests passed across the public history API, SDK node session, listener identity and the cold personal setup, with eight ignored. Three isolated worker cases and all three PTY scenarios passed. [SonarCloud passed](https://github.com/mm9942/Harwness/runs/153110937600). [The separate Tor runs](04b-gateway-evidence.md#recovery-checks-on-0de71191) include one failing desktop replay.
+
 The local counts exclude separately launched process, PTY and real network tests. A passing inventory verifies the presence and consistency of the tracked decisions. Each acceptance chain still needs its own outcome.
 
 ### Automatic merge review

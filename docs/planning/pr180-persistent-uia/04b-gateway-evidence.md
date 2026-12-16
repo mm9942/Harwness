@@ -72,7 +72,21 @@ The [Linux matrix](01-integration.md#integrated-checks-on-16-december) identifie
 | `fa1a30f3` | `desktop_chat_replays_only_unseen_transcript_after_signed_cutover` | 102.651 s | Cancelled during connection setup. The Client replay gate remains open. |
 | `fa1a30f3` | `lost_submit_ack_recovers_the_same_pair_after_reauthorization` | 0.167 s | SDK publisher exited before the visit. The installed Tor rejected a device file as its config. `4d46b927` supplies a private regular file. |
 
-Two further cases failed at all three checkpoints. The managed Owner Status fixture did not establish the entire sequence through withdrawal and restart. On `fa1a30f3` Client recovery timed out during setup. In the recall case, the receipt read after restart did not complete reliably when both devices were active. `1568d9da` distinguishes temporary contention on the host's decision or epoch mutex from denial. The socket can resume its existing write only within the original timeout and under fresh authorization. `1f315ce1` observes authenticated transport readiness before the managed phone visit. Neither change establishes the corresponding live result.
+Two further cases failed at all three checkpoints. The managed Owner Status fixture did not establish the entire sequence through withdrawal and restart. On `fa1a30f3` Client recovery timed out during setup. In the recall case, the receipt read after restart did not complete reliably when both devices were active. `1568d9da` distinguishes temporary contention on the host's decision or epoch mutex from denial. The socket can resume its existing write only within the original timeout and under fresh authorization. `1f315ce1` observes authenticated transport readiness before the managed phone visit. The following runs exercise those changes on one revision.
+
+### Recovery checks on 0de71191
+
+The [integrated build](01-integration.md#integrated-checks-on-16-december) used the same locked Linux profile for the following opt-in Tor runs.
+
+| Live test | Wall time | Finding |
+| --- | ---: | --- |
+| [Personal recall and restart](../../../harw-cli/src/session_serve_remote/tests/recall_tests.rs) | 70.673 s | `live_onion_personal_submit_only_discloses_the_exact_approved_recall` passed. Two devices could read the same committed pair. The long reply could be read by section without another model call. The other scope received no history. After restart the devices could reselect and check their own receipts. |
+| [Managed status](../../../harw-cli/src/session_serve_remote/tests/managed_status_live.rs) | 198.695 s | `live_managed_owner_status_checks_signed_floors_without_reconnecting_chat` passed, including authenticated transport readiness, withdrawal, reopening the same checkpoint in a restarted Hub listener task and continued Chat. It starts with a signed successor already committed. |
+| [Lost acknowledgment](../../../harwness-sdk/tests/node_session/assistant_recovery.rs) | 27.343 s | `lost_submit_ack_recovers_the_same_pair_after_reauthorization` passed with a disposable Tor publisher. The SDK resolved the original pair after reauthorization without submitting another request. |
+| [Internal attempt receipt](../../../harw-node-listener/tests/listener_identity/live_internal_receipt.rs) | 60.584 s | `actual_internal_receipt_requires_the_registered_running_attempt` passed. Completing an attempt while the read was in flight withheld the response. No submission occurred. |
+| [Desktop Client cutover](../../../harw-node-listener/tests/listener_identity/live_desktop_chat_cutover.rs) | 210.839 s | `desktop_chat_replays_only_unseen_transcript_after_signed_cutover` failed with a dial timeout. The earlier cancellation and this timeout do not identify a common cause. |
+
+The network fixtures use test identities, stores and a synthetic HTTP model. They exercise neither the installed phone nor a live xAI account. The managed test does not perform an operator service restart or replace the signed observer checkpoint with a newer one.
 
 ## Transport and channel acceptance
 
