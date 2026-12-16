@@ -88,6 +88,30 @@ The [integrated build](01-integration.md#integrated-checks-on-16-december) used 
 
 The network fixtures use test identities, stores and a synthetic HTTP model. They exercise neither the installed phone nor a live xAI account. The managed test does not perform an operator service restart or replace the signed observer checkpoint with a newer one.
 
+### Paired cutover checks on 0223f844
+
+The same [Linux build](01-integration.md#integrated-checks-on-16-december) passed both signed cutover fixtures, including desktop replay after the earlier timeouts. Each row represents a separate isolated Tor run with disposable credentials. The first three ran at `0223f844`. The rest used identical archived executables built at that commit with the checkout at `d2fc3ffd`. Only four planning documents differed. Times are wall time per successful run, including setup.
+
+| Passing fixture | Duration | Scope |
+| --- | ---: | --- |
+| `desktop_chat_replays_only_unseen_transcript_after_signed_cutover` | 166.393 s | Desktop Chat replays only unseen messages on the signed Client successor. |
+| `live_managed_owner_status_checks_signed_floors_without_reconnecting_chat` | 92.810 s | The managed Hub withdraws stale access and restarts its listener task while Chat stays attached. |
+| `live_onion_personal_submit_only_discloses_the_exact_approved_recall` | 56.781 s | The authorized fact reaches the selected synthetic provider. The earlier publication attempt failed at 247.780 s. |
+| `actual_internal_signed_cutover_preserves_independent_client_chat` | 71.903 s | An Internal signed cutover preserves the independent Client Chat. |
+| `real_detached_cycle_retains_its_lease_through_signed_client_cutover` | 109.517 s | The detached Intent Cycle holds its lease through a signed Client cutover. |
+| `real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_restart` | 130.087 s | Another personal turn succeeds during the detached cycle. Two authorized clients can follow its result after host restart. |
+| `real_goal_worker_continues_through_parallel_personal_onion_chat` | 149.806 s | An active Goal overlaps a personal conversation. |
+| `live_onion_follow_profile_rebinds_history_and_refuses_changed_destination` | 64.600 s | The profile change retains history and refuses an unreviewed destination. |
+| `live_chat_and_status_hub_use_independent_onion_routes` | 72.916 s | The static Chat and Hub use separate Onion routes. |
+| `live_onion_owner_hub_returns_authorized_status` | 56.912 s | The static Hub returns the authorized Owner status. |
+| `lost_submit_ack_recovers_the_same_pair_after_reauthorization` | 55.067 s | The SDK resolves the original pair after reauthorization and loss of the submit acknowledgment. |
+| `actual_internal_receipt_requires_the_registered_running_attempt` | 45.626 s | Only a registered, running attempt receives the Internal receipt. |
+| `actual_internal_upgrade_owner_drop_retires_held_work` | 62.661 s | Dropping the Internal upgrade owner retires held work. The first publication attempt timed out at 300.155 s. |
+
+Two tests needed fresh publishers. Their initial failures remain recorded above. The separate `actual_candidate_checks_authenticated_member_and_sealed_ingress_before_reply` test failed after 93.074 s with HTTP 403. The fixture had registered a candidate without publishing its matching signed handover. [The corrected test](../../../harw-node-listener/tests/listener_identity/live_rollover.rs) first requires a refusal in this state, then supplies the pending offer before attempting the positive proof.
+
+These runs cover separate Client and Internal transitions, a test controller and synthetic model responses. Simultaneous traffic across both planes under the shared publisher limit, production Hub service recovery, physical Android reconnection and the terminal VM remain independent gates.
+
 ## Transport and channel acceptance
 
 | ID | Disposition and implemented evidence | What remains for closeout |
