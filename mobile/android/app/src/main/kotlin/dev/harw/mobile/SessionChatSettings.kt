@@ -216,7 +216,8 @@ private fun ScopedChatSettings(
     var page by remember { mutableStateOf<ChatSettingsPage?>(null) }
     val ownerStatusTarget = remember(
         connection, sessionId, state.profile, state.deviceNodeId, state.activeRoute,
-        state.sessionResetEpoch, generation, active, chatWindow?.snapshot?.sessionId, page,
+        state.sessionResetEpoch, generation, active, chatWindow?.snapshot?.sessionId,
+        chatWindow?.snapshot?.approvalVisit, page,
     ) {
         if (active && page == ChatSettingsPage.Overview) connection.ownerStatusTarget(sessionId)
         else null

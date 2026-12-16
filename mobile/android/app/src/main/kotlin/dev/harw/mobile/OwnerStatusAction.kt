@@ -31,6 +31,8 @@ internal class OwnerStatusTarget(
     val resetEpoch: Long,
     val deviceNodeId: String,
     val sessionId: String,
+    // Renewed on every attach, including for observers without approval rights.
+    private val attachmentVisit: String?,
 ) {
     fun currentFor(state: WorkspaceState): Boolean {
         val chat = state.windows[sessionId] ?: return false
@@ -39,7 +41,7 @@ internal class OwnerStatusTarget(
             profile.onion != null && profile.ownerStatusHub != null && state.profile == profile &&
             state.deviceNodeId == deviceNodeId && state.generation == generation &&
             state.sessionResetEpoch == resetEpoch && chat.generation == generation &&
-            snapshot.sessionId == sessionId && snapshot.online
+            snapshot.sessionId == sessionId && snapshot.online && snapshot.approvalVisit == attachmentVisit
     }
 
     fun verificationFor(state: WorkspaceState, stillSelected: Boolean): OwnerStatusHubVerification? =

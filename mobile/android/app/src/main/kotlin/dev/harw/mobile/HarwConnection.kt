@@ -2813,6 +2813,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val device = before.deviceNodeId ?: return null
         val target = OwnerStatusTarget(
             profile.copy(ownerStatusHub = hub.copy()), generation, before.sessionResetEpoch, device, sessionId,
+            before.windows[sessionId]?.snapshot?.approvalVisit,
         )
         return target.takeIf(::ownerStatusTargetCurrent)
     }

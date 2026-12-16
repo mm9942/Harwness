@@ -147,7 +147,10 @@ class ConnectionRouteTest {
                 nodeId = "status-hub", publicKeyHex = "02".repeat(1952), onion = "hub.onion:443",
             ),
         )
-        val target = OwnerStatusTarget(saved, generation = 4L, resetEpoch = 8L, deviceNodeId = "phone", sessionId = "session-a")
+        fun targetFor(visit: String?) = OwnerStatusTarget(
+            saved, generation = 4L, resetEpoch = 8L, deviceNodeId = "phone", sessionId = "session-a",
+            attachmentVisit = visit,
+        )
         val chat = SessionSnapshot(
             approvalVisit = "attachment-1", sessionId = "session-a", head = null, online = true,
             canSubmit = true, canApprove = false, canInterrupt = false, runningTurnId = null,
@@ -161,8 +164,17 @@ class ConnectionRouteTest {
             generation = 4L, sessionResetEpoch = 8L, deviceNodeId = "phone",
             windows = mapOf("session-a" to WindowState(chat, 4L)),
         )
+        val target = targetFor(chat.approvalVisit)
         val verification = target.verificationFor(connected, stillSelected = true)
         assertTrue(verification?.currentFor(connected) == true)
+        // The same chat can reattach without a new connection generation or a visible offline frame.
+        for (visit in listOf("attachment-2", null)) {
+            val next = connected.copy(windows = mapOf("session-a" to WindowState(chat.copy(approvalVisit = visit), 4L)))
+            assertFalse(target.currentFor(next))
+            assertNull(target.verificationFor(next, stillSelected = true))
+            // The token is only compared for freshness. Native Observe checks still decide availability.
+            assertTrue(targetFor(visit).currentFor(next))
+        }
         // The previous window can remain attached after selecting another chat.
         assertNull(target.verificationFor(connected, stillSelected = false))
         for (changed in listOf(
