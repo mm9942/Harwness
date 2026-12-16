@@ -41,6 +41,9 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "live_desktop_chat_approval.rs"]
+mod approval;
+
 const NETWORK: Duration = Duration::from_secs(500);
 const RPC: Duration = Duration::from_secs(20);
 
@@ -200,11 +203,36 @@ async fn desktop_chat_replays_only_unseen_transcript_after_signed_cutover() -> T
     exercise_signed_cutover(#[cfg(feature = "live-onion-terminal-rollover")] None).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Tor reachability and two temporary real Arti publishers"]
+async fn desktop_chat_keeps_the_parked_approval_actor_across_signed_cutover() -> TestResult {
+    run_cutover(
+        true,
+        #[cfg(feature = "live-onion-terminal-rollover")]
+        None,
+    )
+    .await
+}
+
 pub(super) async fn exercise_signed_cutover(
     #[cfg(feature = "live-onion-terminal-rollover")] launcher: Option<terminal::Launcher>,
 ) -> TestResult {
+    run_cutover(
+        false,
+        #[cfg(feature = "live-onion-terminal-rollover")]
+        launcher,
+    )
+    .await
+}
+
+async fn run_cutover(
+    with_approval: bool,
+    #[cfg(feature = "live-onion-terminal-rollover")] launcher: Option<terminal::Launcher>,
+) -> TestResult {
     let base = tempfile::tempdir()?;
-    DeviceRegistry::new(base.path()).enroll(&record("node-a", "dev-1", PermissionTier::Operator))?;
+    let mut device = record("node-a", "dev-1", PermissionTier::Operator);
+    device.approve_optin = with_approval;
+    DeviceRegistry::new(base.path()).enroll(&device)?;
     let gateway = test_node("gateway", 1)?;
     let desktop = test_node("node-a", 2)?;
     let member = VerifiedUserMembership {
@@ -220,12 +248,24 @@ pub(super) async fn exercise_signed_cutover(
         member: member.clone(),
     });
     let transcripts = Arc::new(MemoryTranscripts::new());
-    let host = Arc::new(SessionHost::open(
-        HostConfig::new(base.path().join("host")),
-        Arc::new(IdleDriver),
-        transcripts.clone(),
-        Arc::new(MemoryApprovals::new()),
-    )?);
+    let approval =
+        with_approval.then(|| Arc::new(approval::QuestionTurn::new(base.path(), &member)));
+    let config = HostConfig::new(base.path().join("host"));
+    let host = Arc::new(if let Some(driver) = &approval {
+        SessionHost::open(
+            config,
+            driver.clone(),
+            transcripts.clone(),
+            Arc::new(harw_session_host::DurableApprovals::open(base.path())?),
+        )?
+    } else {
+        SessionHost::open(
+            config,
+            Arc::new(IdleDriver),
+            transcripts.clone(),
+            Arc::new(MemoryApprovals::new()),
+        )?
+    });
     host.install_user_memberships(mapper.clone())?;
     let mut server_pins = PinnedPeers::new();
     server_pins.pin_identity(&desktop.identity)?;
@@ -498,6 +538,13 @@ pub(super) async fn exercise_signed_cutover(
         Some(probe) => Some(probe.open(&owner, &cancel).await?),
         None => None,
     };
+    // Park only after publication and staging. The same turn must survive
+    // the signed decision, retirement of its submitter and the next HELLO.
+    let pending = if let Some(driver) = &approval {
+        Some(driver.park(&old, &first, &mut *old_frames).await?)
+    } else {
+        None
+    };
     // The unmanaged wire must still answer immediately before the decision.
     let before = tokio::time::timeout(RPC, predecessor_wire.list()).await??;
     assert!(
@@ -505,6 +552,22 @@ pub(super) async fn exercise_signed_cutover(
             .iter()
             .any(|entry| entry.session_id == session.session_id)
     );
+    let resume = if pending.is_some() {
+        assert!(before.iter().any(|entry| {
+            entry.session_id == session.session_id
+                && entry.state == harw_protocol::HostedState::WaitingForApproval
+        }));
+        let latest = old.attach_with_resume(AttachParams {
+            from: None,
+            ..resume
+        });
+        let cursor = latest.from.ok_or("lost predecessor cursor while parked")?;
+        assert_eq!(cursor.generation, shown.generation);
+        assert_eq!(cursor.durable, shown.durable);
+        latest
+    } else {
+        resume
+    };
     let decided_at_ms = now_ms()?;
     let drain_until_ms = decided_at_ms + 120_000;
     let decision = RouteDecision {
@@ -541,6 +604,15 @@ pub(super) async fn exercise_signed_cutover(
         Some(retired.clone()),
         "the retired attachment must fail before releasing any queued frame"
     );
+    if let Some(pending) = &pending {
+        assert_eq!(
+            tokio::time::timeout(RPC, old.respond(pending.reply()))
+                .await?
+                .err(),
+            Some(retired.clone()),
+            "the retired submitter must not answer the pending question"
+        );
+    }
     assert_eq!(
         tokio::time::timeout(RPC, old.list()).await?.err(),
         Some(retired),
@@ -608,6 +680,9 @@ pub(super) async fn exercise_signed_cutover(
     let next = next_message(&mut *frames, &session.session_id, "unseen during cutover").await?;
     assert_eq!(next.durable, 2);
     assert_eq!(next.generation, shown.generation);
+    if let Some(pending) = pending {
+        pending.finish(&new, &resumed, &mut *frames).await?;
+    }
     // RemotePort sends this RPC on the same connection used for attach.
     let listed = tokio::time::timeout(RPC, new.list()).await??;
     assert!(
