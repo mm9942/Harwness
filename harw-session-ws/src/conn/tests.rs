@@ -1424,6 +1424,7 @@ async fn driver_drop_fences_queued_effects_without_shutdown_signal() -> TestResu
     driver_denial_fences_queued_hello(true, false).await
 }
 
+mod assistant_cycle;
 mod assistant_discovery;
 mod legacy_background;
 

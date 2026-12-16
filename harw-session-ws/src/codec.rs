@@ -9,7 +9,10 @@
 use bytes::Bytes;
 use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::channel::MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES;
-use harw_protocol::methods::{METHOD_ASSISTANT_DISCOVERY, NOTIF_EVENT_FRAME};
+use harw_protocol::methods::{
+    METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START, METHOD_ASSISTANT_DISCOVERY,
+    NOTIF_EVENT_FRAME,
+};
 use harw_protocol::{
     FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope, WireError,
     SessionEvent, SessionFrame, WireMessage,
@@ -227,8 +230,12 @@ pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError
                 // A submission-capable listener can have a larger generic limit.
                 // Count the original request, including JSON whitespace.
                 WireMessage::Request(request)
-                    if request.method == METHOD_ASSISTANT_DISCOVERY
-                        && text.len() > MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES =>
+                    if matches!(
+                        request.method.as_str(),
+                        METHOD_ASSISTANT_DISCOVERY
+                            | METHOD_ASSISTANT_CYCLE_PREVIEW
+                            | METHOD_ASSISTANT_CYCLE_START
+                    ) && text.len() > MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES =>
                 {
                     return Err(CodecError::TooBig);
                 }

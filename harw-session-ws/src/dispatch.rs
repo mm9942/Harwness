@@ -71,19 +71,22 @@ use harw_protocol::{
     SessionPort, ToolPort,
 };
 use harw_protocol::channel::{
-    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE,
+    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_CYCLE_START_FEATURE, ASSISTANT_HISTORY_FEATURE,
+    ASSISTANT_HISTORY_PART_FEATURE,
     ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
     ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE,
     AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
 use harw_protocol::methods::{
+    METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START,
     METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART, METHOD_ASSISTANT_JOB_STATUS,
     METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
     METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS, METHOD_ASSISTANT_DISCOVERY,
 };
 use harw_protocol::uia::{
-    AssistantCapability, AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartRequest,
+    AssistantCapability, AssistantCyclePreview, AssistantCycleStartReply, AssistantOwnerWorkReference,
+    AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartRequest,
     AssistantHistoryRequest, AssistantInstanceId,
     AssistantJobStatusReply, AssistantJobStatusRequest,
     AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
@@ -97,6 +100,8 @@ use serde_json::Value;
 
 use crate::codec::{error_response, ok_response};
 use crate::response_guard::{PrivateResponse, PrivateResponseGuard};
+
+mod cycle;
 
 /// Outcome of one dispatched request.
 pub enum Dispatched {
@@ -142,7 +147,7 @@ pub struct Ports {
     pub dod_carrier: Option<Arc<dyn Fn(CarrierDecisionGate) + Send + Sync>>,
 }
 
-/// Application read operations on an authenticated dedicated Assistant carrier.
+/// Application operations on an authenticated dedicated Assistant carrier.
 pub trait AssistantPresentationPort: Send + Sync {
     fn presentation(
         &self,
@@ -189,6 +194,25 @@ pub trait AssistantPresentationPort: Send + Sync {
 
     fn historical_receipt_available(&self) -> bool {
         false
+    }
+
+    /// One preview and confirmation on a dedicated, ordered Assistant carrier.
+    fn cycle_start_available(&self) -> bool {
+        false
+    }
+
+    fn cycle_preview(
+        &self,
+        _source: AssistantOwnerWorkReference,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantCyclePreview>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
+    fn cycle_start(
+        &self,
+        _preview: AssistantCyclePreview,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantCycleStartReply>> {
+        Box::pin(async { Err(PortError::NotFound) })
     }
 
     fn job_status_available(&self) -> bool {
@@ -246,6 +270,7 @@ pub enum AssistantSubmissionResponse {
 pub struct AssistantCarrier {
     reader: Arc<dyn AssistantPresentationPort>,
     features: std::sync::OnceLock<AssistantFeatures>,
+    cycle: cycle::Visit,
     bind_gate: Option<Arc<CarrierBinder>>,
 }
 
@@ -259,6 +284,7 @@ struct AssistantFeatures {
     historical_receipt: bool,
     job_status: bool,
     work_driver_status: bool,
+    cycle_start: bool,
     submit: bool,
 }
 
@@ -358,6 +384,7 @@ impl Ports {
             assistant_presentation: Some(Arc::new(AssistantCarrier {
                 reader: presentation,
                 features: std::sync::OnceLock::new(),
+                cycle: cycle::Visit::default(),
                 bind_gate,
             })),
             ..Self::session_only(session)
@@ -501,6 +528,9 @@ async fn dispatch_assistant(
         METHOD_SESSION_HELLO => {
             Dispatched::Response(decoded_call(id, params, |mut params: HelloParams| async move {
                 let requested = |feature| params.features.iter().any(|offered| offered == feature);
+                if requested(ASSISTANT_CYCLE_START_FEATURE) {
+                    return cycle::hello(session, carrier, params).await;
+                }
                 let discovery = requested(ASSISTANT_DISCOVERY_FEATURE);
                 if discovery
                     && (params.features.len() != 2
@@ -537,6 +567,7 @@ async fn dispatch_assistant(
                         && carrier.bind_gate.is_some()
                         && carrier.reader.job_status_available(),
                     work_driver_status,
+                    cycle_start: false,
                     historical_receipt: false,
                     submit: false,
                 };
@@ -580,6 +611,14 @@ async fn dispatch_assistant(
                 ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
                 Ok(ack)
             }).await)
+        }
+        METHOD_ASSISTANT_CYCLE_PREVIEW | METHOD_ASSISTANT_CYCLE_START
+            if negotiated.cycle_start && granted == ASSISTANT_SUBMIT_CAPS =>
+        {
+            carrier
+                .cycle
+                .dispatch(carrier.reader.as_ref(), id, &method, params)
+                .await
         }
         METHOD_ASSISTANT_DISCOVERY
             if granted == ClientCaps::OBSERVE
@@ -811,7 +850,8 @@ async fn dispatch_assistant(
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
-        METHOD_ASSISTANT_DISCOVERY | METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY
+        METHOD_ASSISTANT_CYCLE_PREVIEW | METHOD_ASSISTANT_CYCLE_START
+        | METHOD_ASSISTANT_DISCOVERY | METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY
         | METHOD_ASSISTANT_HISTORY_PART | METHOD_ASSISTANT_SUBMIT
         | METHOD_ASSISTANT_SUBMIT_STATUS | METHOD_ASSISTANT_JOB_STATUS | METHOD_ASSISTANT_WORK_DRIVER_STATUS => {
             rejected(id, error_codes::DENIED, "Assistant method unavailable")
@@ -872,6 +912,7 @@ async fn dispatch_agent_tools(
     let RequestEnvelope { id, method, params, .. } = request;
     if method == METHOD_SESSION_HELLO {
         return match decode::<HelloParams>(&id, params) {
+            Ok(params) if cycle::offered(&params) => cycle::unavailable(id),
             Ok(params) => encode(id, port.hello_agent_tools(params).await),
             Err(response) => *response,
         };
@@ -1015,7 +1056,11 @@ async fn dispatch_with_background_results(
     } = request;
     let response = match method.as_str() {
         METHOD_SESSION_HELLO => {
-            decoded_call(id, params, |params: HelloParams| port.hello(params)).await
+            match decode::<HelloParams>(&id, params) {
+                Ok(params) if cycle::offered(&params) => cycle::unavailable(id),
+                Ok(params) => encode(id, port.hello(params).await),
+                Err(response) => *response,
+            }
         }
         harw_protocol::methods::METHOD_RESERVE_OWNER_OBSERVATION
         | harw_protocol::methods::METHOD_DIRECT_OWNER_STATUS_FENCED
