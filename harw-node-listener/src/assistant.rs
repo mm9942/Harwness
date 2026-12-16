@@ -1,5 +1,7 @@
 //! Discover authorized personal UIAs and read an exact selection through an authenticated carrier.
 
+mod parts;
+
 use std::{collections::VecDeque, sync::{Arc, Mutex, OnceLock}};
 
 use harw_protocol::{
@@ -7,6 +9,7 @@ use harw_protocol::{
     uia::{
         AssistantCapability, DiscoveryPage, DiscoveryRequest,
         AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
+        AssistantHistoryPart, AssistantHistoryPartRequest,
         AssistantHistoryToken, AssistantInstanceId, AssistantPresentationSnapshot,
         AssistantJobStatusReply, AssistantJobStatusRequest,
         AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
@@ -14,7 +17,8 @@ use harw_protocol::{
     },
 };
 use harw_session_host::{
-    AssistantDeliveryScope, AssistantHistoryCursor, AssistantHistoryRequest as HostHistoryRequest,
+    AssistantDeliveryScope, AssistantHistoryCursor, AssistantHistoryPartCursor,
+    AssistantHistoryRequest as HostHistoryRequest,
     AssistantHistoryRole as HostHistoryRole, HostConnection, HostError, SessionHost,
 };
 use harw_session_ws::{
@@ -31,6 +35,7 @@ pub(super) struct Reader {
     connection: Arc<HostConnection>,
     host: Arc<SessionHost>,
     cursors: Mutex<VecDeque<(AssistantHistoryToken, AssistantHistoryCursor)>>,
+    parts: parts::Window<AssistantHistoryPartCursor>,
     submission: Option<Mount>,
     delivery: Option<Arc<OnceLock<CarrierDecisionGate>>>,
     submit_proof: SubmitProofSlot,
@@ -47,6 +52,7 @@ impl Reader {
             connection,
             host,
             cursors: Mutex::new(VecDeque::with_capacity(MAX_HISTORY_CURSORS)),
+            parts: parts::Window::default(),
             submission,
             delivery,
             submit_proof: SubmitProofSlot::default(),
@@ -164,6 +170,7 @@ impl AssistantPresentationPort for Reader {
         include_submit_proof: bool,
     ) -> PortFuture<'_, PrivateResponse<AssistantHistoryPage>> {
         Box::pin(async move {
+            let mut parts = self.parts.begin()?;
             let newest = request.before.is_none();
             let before = request.before.map(|token| self.resolve_cursor(token)).transpose()?;
             let mut page = self.connection.read_persistent_uia_history(HostHistoryRequest {
@@ -185,6 +192,7 @@ impl AssistantPresentationPort for Reader {
             } else {
                 None
             };
+            parts.staged = page.part_cursors();
             let messages = std::mem::take(&mut page.messages).into_iter().map(|message| {
                 AssistantHistoryMessage {
                     id: message.id,
@@ -219,7 +227,58 @@ impl AssistantPresentationPort for Reader {
             ).map_err(read_error)?;
             Ok(PrivateResponse {
                 value: response,
-                guard: PrivateResponseGuard::new(move |transmit| held.release(transmit)),
+                guard: parts.guard(held),
+            })
+        })
+    }
+
+    fn history_part_available(&self) -> bool {
+        self.history_available()
+    }
+
+    fn history_part(
+        &self,
+        request: AssistantHistoryPartRequest,
+    ) -> PortFuture<'_, PrivateResponse<AssistantHistoryPart>> {
+        Box::pin(async move {
+            if !self.history_part_available() {
+                return Err(PortError::Revoked);
+            }
+            let mut parts = self.parts.begin()?;
+            let cursor = parts.select(|cursor| cursor.matches(&request))?;
+            let page = self
+                .connection
+                .read_persistent_uia_history_part(&cursor)
+                .await
+                .map_err(read_error)?;
+            let part = &page.part;
+            if part.validate().is_err()
+                || !part.matches(&request)
+                || part.has_more != page.next.is_some()
+            {
+                return Err(PortError::Revoked);
+            }
+            if let Some(next) = &page.next {
+                let offset = parts::end_offset(part.offset, &part.text)?;
+                if !next.matches(&AssistantHistoryPartRequest { offset, ..request }) {
+                    return Err(PortError::Revoked);
+                }
+            }
+            self.connection
+                .revalidate_persistent_uia_history_part(&page)
+                .await
+                .map_err(read_error)?;
+            let held = self
+                .connection
+                .persistent_uia_delivery_guard(
+                    page.submit_horizon(),
+                    AssistantDeliveryScope::History,
+                )
+                .map_err(read_error)?;
+            parts.staged.extend(page.next);
+            Ok(PrivateResponse {
+                value: page.part,
+                guard: parts.guard(held),
             })
         })
     }
