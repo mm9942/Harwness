@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -24,20 +24,22 @@ use harw_node_transport::{UpgradedIo, node_key_fingerprint, owner_process_channe
 use harw_protocol::{
     channel::{
         ASSISTANT_DISCOVERY_FEATURE, ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_HISTORY_FEATURE,
-        ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
-        AssistantPresentationRequest, CLIENT_ASSISTANT_PATH, CLIENT_ASSISTANT_SUBPROTOCOL,
-        CLIENT_ONION_SERVICE, ONION_LOCATOR_GENERATION_HEADER, ONION_PUBLICATION_GENERATION_HEADER,
-        ONION_SERVICE_HEADER,
+        ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+        ASSISTANT_SUBMIT_STATUS_FEATURE, AssistantPresentationRequest, CLIENT_ASSISTANT_PATH,
+        CLIENT_ASSISTANT_SUBPROTOCOL, CLIENT_ONION_SERVICE, ONION_LOCATOR_GENERATION_HEADER,
+        ONION_PUBLICATION_GENERATION_HEADER, ONION_SERVICE_HEADER,
     },
     methods::{
-        METHOD_ASSISTANT_DISCOVERY, METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_PRESENTATION,
-        METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_SESSION_HELLO,
+        METHOD_ASSISTANT_DISCOVERY, METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART,
+        METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT, METHOD_ASSISTANT_SUBMIT_STATUS,
+        METHOD_SESSION_HELLO,
     },
     session_wire::{ClientCaps, HelloAck, HelloParams, SESSION_WIRE_MINOR},
     uia::{
-        AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
-        AssistantHistoryRole, AssistantPresentationSnapshot, AssistantSubmitProof,
-        AssistantSubmitRequest, AssistantSubmitStatusReply, AssistantSubmitStatusRequest,
+        AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPart as WirePart,
+        AssistantHistoryPartRequest, AssistantHistoryRequest, AssistantHistoryRole,
+        AssistantPresentationSnapshot, AssistantSubmitProof, AssistantSubmitRequest,
+        AssistantSubmitStatusReply, AssistantSubmitStatusRequest, MAX_ASSISTANT_HISTORY_TEXT_BYTES,
     },
 };
 use harw_session_ws::{
@@ -47,8 +49,9 @@ use harw_session_ws::{
 };
 use harw_types::ContentDigest;
 use harwness_sdk::{
-    AssistantSubmitOutcome, AssistantSubmitStatus, DiscoveryLimit, DiscoveryPage, DiscoveryRequest,
-    PersonalUiaSelection, RemoteCallErrorKind, SdkError,
+    AssistantHistoryPart, AssistantHistoryPartCursor, AssistantSubmitOutcome,
+    AssistantSubmitStatus, DiscoveryLimit, DiscoveryPage, DiscoveryRequest, PersonalUiaSelection,
+    RemoteCallErrorKind, SdkError,
 };
 use http_body_util::Full;
 use hyper::{
@@ -65,6 +68,13 @@ const SERVER: &str = "sdk-recovery";
 const MESSAGE: &str = "One fixture turn";
 const REPLY: &str = "One fixture answer";
 
+fn long_reply() -> String {
+    // Two full UTF-8 segments followed by a short final segment.
+    let first = "ü".repeat(MAX_ASSISTANT_HISTORY_TEXT_BYTES / 2);
+    let second = "λ".repeat(MAX_ASSISTANT_HISTORY_TEXT_BYTES / 2);
+    format!("{first}{second}{REPLY}")
+}
+
 type Pair = [AssistantHistoryMessage; 2];
 type Record = (String, ContentDigest, Pair);
 
@@ -75,6 +85,8 @@ struct Owner {
     submits: AtomicUsize,
     model_calls: AtomicUsize,
     status_reads: AtomicUsize,
+    offer_parts: AtomicBool,
+    part_reads: AtomicUsize,
 }
 
 impl Owner {
@@ -105,7 +117,9 @@ impl Owner {
             Vec::new(),
         );
         self.model_calls.fetch_add(1, Ordering::SeqCst);
-        let response = EchoModelProvider::new(REPLY).respond(request).await?;
+        let response = EchoModelProvider::new(long_reply())
+            .respond(request)
+            .await?;
         let text = response.message.ok_or("missing fixture answer")?;
         let pair = [
             AssistantHistoryMessage {
@@ -140,8 +154,14 @@ impl Owner {
         assert_eq!(hello.method, METHOD_SESSION_HELLO);
         let params: HelloParams = serde_json::from_value(hello.params)?;
         let features = &params.features;
-        let chat = features.as_slice() == [ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_FEATURE];
-        let reader = features.as_slice() == [ASSISTANT_HISTORY_FEATURE];
+        let chat = features.as_slice()
+            == [
+                ASSISTANT_HISTORY_FEATURE,
+                ASSISTANT_SUBMIT_FEATURE,
+                ASSISTANT_HISTORY_PART_FEATURE,
+            ];
+        let reader =
+            features.as_slice() == [ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE];
         let discovery =
             features.as_slice() == [ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_DISCOVERY_FEATURE];
         let status = features.as_slice()
@@ -156,12 +176,20 @@ impl Owner {
         };
         assert_eq!(params.requested_caps, Some(granted));
         let view = self.view()?;
-        let ack = HelloAck {
+        let parts = (chat || reader) && self.offer_parts.load(Ordering::SeqCst);
+        let mut ack = HelloAck {
             wire_minor: SESSION_WIRE_MINOR,
             features: params.features,
             host_epoch: view.instance.coordinator.epoch.get(),
             granted,
         };
+        if (chat || reader) && !parts {
+            // A legacy peer acknowledges only the exact original feature set.
+            assert_eq!(
+                ack.features.pop().as_deref(),
+                Some(ASSISTANT_HISTORY_PART_FEATURE)
+            );
+        }
         ws.send(encode_response(&ok_response(
             hello.id,
             serde_json::to_value(ack)?,
@@ -193,7 +221,10 @@ impl Owner {
                     assert_eq!(query.config_revision, view.config_revision);
                     assert!(query.before.is_none() && query.limit.get() >= 2);
                     let messages = if self.record.is_file() {
-                        self.load()?.2.to_vec()
+                        let [user, mut assistant] = self.load()?.2;
+                        assistant.text.truncate(MAX_ASSISTANT_HISTORY_TEXT_BYTES);
+                        assistant.truncated = true;
+                        vec![user, assistant]
                     } else {
                         Vec::new()
                     };
@@ -208,6 +239,28 @@ impl Owner {
                         messages,
                         next: None,
                         submit_proof: proof,
+                    })?
+                }
+                METHOD_ASSISTANT_HISTORY_PART if parts => {
+                    self.part_reads.fetch_add(1, Ordering::SeqCst);
+                    let query: AssistantHistoryPartRequest = serde_json::from_value(call.params)?;
+                    let [_, assistant] = self.load()?.2;
+                    assert!(query.instance_id == view.instance.key.instance_id);
+                    assert_eq!(query.config_revision, view.config_revision);
+                    assert_eq!(query.item_id, assistant.id);
+                    assert_eq!(query.role, assistant.role);
+                    let start = usize::try_from(query.offset)?;
+                    let size = MAX_ASSISTANT_HISTORY_TEXT_BYTES;
+                    assert!(start == size || start == 2 * size);
+                    let end = (start + size).min(assistant.text.len());
+                    serde_json::to_value(WirePart {
+                        instance: view.instance.clone(),
+                        config_revision: view.config_revision,
+                        item_id: query.item_id,
+                        role: query.role,
+                        offset: query.offset,
+                        text: assistant.text[start..end].to_owned(),
+                        has_more: end < assistant.text.len(),
                     })?
                 }
                 METHOD_ASSISTANT_SUBMIT => {
@@ -340,6 +393,8 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
         submits: AtomicUsize::new(0),
         model_calls: AtomicUsize::new(0),
         status_reads: AtomicUsize::new(0),
+        offer_parts: AtomicBool::new(false),
+        part_reads: AtomicUsize::new(0),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let mut publisher = Publisher::launch([listener.local_addr()?])?;
@@ -386,6 +441,7 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
     let mut chat = client.open_conversation(&selection).await?;
     let empty = chat.page(None, limit).await?;
     assert!(empty.can_submit && empty.history.messages.is_empty());
+    assert!(empty.history.continuations.is_empty());
     let intent = chat.prepare_submit(MESSAGE)?;
     let mut receipt = intent.receipt_handle();
     let stale = receipt.clone();
@@ -447,12 +503,59 @@ async fn lost_submit_ack_recovers_the_same_pair_after_reauthorization() -> TestR
     assert_eq!(user.role, AssistantHistoryRole::User);
     assert_eq!(assistant.role, AssistantHistoryRole::Assistant);
     assert_eq!(user.text, MESSAGE);
-    assert_eq!(assistant.text, REPLY);
+    assert!(assistant.truncated);
+    assert_eq!(assistant.text.len(), MAX_ASSISTANT_HISTORY_TEXT_BYTES);
+    assert!(matches!(page.continuations.as_slice(), [None, None]));
+    assert_eq!(owner.part_reads.load(Ordering::SeqCst), 0);
+    drop(history);
+
+    // Only new visits negotiate parts. The original submit remains consumed.
+    owner.offer_parts.store(true, Ordering::SeqCst);
+    let history = client.open_history(&selection).await?;
+    let extended = history.page(None, limit).await?;
+    assert!(extended.messages == page.messages && extended.next.is_none());
+    let [None, Some(cursor)] = extended.continuations.as_slice() else {
+        return Err("only the truncated reply may have a continuation".into());
+    };
+    let cursor: &AssistantHistoryPartCursor = cursor;
+    let middle: AssistantHistoryPart = history.history_part(cursor).await?;
+    assert_eq!(middle.message.id, assistant_message);
+    assert_eq!(middle.message.role, assistant.role);
+    assert!(middle.message.truncated);
+    let last = history
+        .history_part(middle.next.as_ref().ok_or("tail")?)
+        .await?;
+    assert!(!last.message.truncated && last.next.is_none());
+    assert_eq!(last.message.id, assistant_message);
+    assert_eq!(last.message.text, REPLY);
+    assert_eq!(
+        format!(
+            "{}{}{}",
+            assistant.text, middle.message.text, last.message.text
+        ),
+        long_reply()
+    );
+    drop(history);
+
+    let mut chat = client.open_conversation(&selection).await?;
+    let latest = chat.page(None, limit).await?;
+    assert!(!latest.can_submit && !chat.can_submit());
+    assert!(matches!(
+        chat.history_part(cursor).await,
+        Err(SdkError::RemoteCall(RemoteCallErrorKind::AuthorityDenied))
+    ));
+    let [None, Some(own)] = latest.history.continuations.as_slice() else {
+        return Err("missing conversation cursor".into());
+    };
+    let segment = chat.history_part(own).await?;
+    assert!(segment.message == middle.message && segment.next.is_some());
+    assert!(!chat.can_submit());
+    assert_eq!(owner.part_reads.load(Ordering::SeqCst), 3);
+    drop(chat);
     assert_eq!(owner.submits.load(Ordering::SeqCst), 1);
     assert_eq!(owner.model_calls.load(Ordering::SeqCst), 1);
     assert_eq!(owner.status_reads.load(Ordering::SeqCst), 2);
     assert_eq!(fs::read(&owner.record)?, before);
-    drop(history);
     let mut changed = owner.view()?;
     changed.definition.digest = ContentDigest::of(b"replacement definition");
     selection.select(changed)?;

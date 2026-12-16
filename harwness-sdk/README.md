@@ -94,6 +94,37 @@ Zwei Dinge, die die SDK nicht verstecken kann:
   Sitzung fährt. Eine verlorene Verbindung beendet `send` mit einem Fehler;
   eine automatische Wiederverbindung gibt es noch nicht.
 
+## Lange persönliche Nachrichten lesen (Feature `onion`)
+
+`AssistantHistoryReader::page` liefert zu jeder Nachricht einen Eintrag in
+`page.continuations`. Bei `AssistantConversation::page` steht die Liste unter
+`page.history.continuations`. Ein vorhandener Cursor lädt auf derselben
+Verbindung mit `history_part` genau einen weiteren Textabschnitt.
+
+```rust,no_run
+use harwness_sdk::{AssistantHistoryPage, AssistantHistoryPartCursor, AssistantHistoryReader};
+
+async fn nachladen(
+    reader: &AssistantHistoryReader<'_>,
+    page: &AssistantHistoryPage,
+    index: usize,
+    anzeige: &mut String,
+) -> harwness_sdk::Result<Option<AssistantHistoryPartCursor>> {
+    let Some(Some(cursor)) = page.continuations.get(index) else {
+        return Ok(None);
+    };
+    let part = reader.history_part(cursor).await?;
+    anzeige.push_str(&part.message.text);
+    Ok(part.next)
+}
+```
+
+Für weitere Abschnitte dient der zurückgegebene Cursor, bis `part.next`
+den Wert `None` hat. Pro Seite gelten weiterhin höchstens acht Nachrichten,
+pro Textabschnitt 16 KiB. Bei älteren Servern kann `truncated` trotz fehlendem
+Cursor gesetzt sein. `page.next` führt zu älteren Nachrichten. Nachladen
+erteilt keine Sendeberechtigung.
+
 ## Beispiele
 
 ```text

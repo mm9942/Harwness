@@ -8,7 +8,8 @@ use crate::{AssistantPresentationSnapshot, RemoteCallErrorKind, SdkError};
 
 pub use harw_protocol::uia::MAX_ASSISTANT_HISTORY_PAGE_MESSAGES;
 pub use harw_session_remote::{
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRole,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPart,
+    AssistantHistoryPartCursor, AssistantHistoryRole,
 };
 
 /// One history connection and the presentation revision that selected it.
@@ -42,6 +43,37 @@ impl<'selection> AssistantHistoryReader<'selection> {
             limit,
             &self.cancellation,
         ).await.map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
+    /// Fetch one more bounded text segment from this same history visit.
+    /// Use the entry in `page.continuations` at the message's index,
+    /// then `part.next` for each further read.
+    /// Older coordinators may return a truncated message without a cursor.
+    ///
+    /// # Errors
+    /// Returns [`SdkError::RemoteCall`] if the cursor belongs to another visit,
+    /// authorization has changed or the read cannot be completed.
+    ///
+    /// A page cursor cannot be used to continue a message.
+    /// ```compile_fail,E0308
+    /// use harwness_sdk::{AssistantHistoryCursor, AssistantHistoryReader};
+    /// async fn wrong(reader: &AssistantHistoryReader<'_>, page: &AssistantHistoryCursor) {
+    ///     let _ = reader.history_part(page).await;
+    /// }
+    /// ```
+    pub async fn history_part(
+        &self,
+        cursor: &AssistantHistoryPartCursor,
+    ) -> crate::Result<AssistantHistoryPart> {
+        self.channel
+            .history_part(
+                &self.selection.instance,
+                self.selection.config_revision,
+                cursor,
+                &self.cancellation,
+            )
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
     /// Cancel this history visit and any in-flight read.

@@ -132,8 +132,9 @@ pub use assistant_conversation::{
 };
 #[cfg(feature = "onion")]
 pub use assistant_history::{
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryReader,
-    AssistantHistoryRole, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPart,
+    AssistantHistoryPartCursor, AssistantHistoryReader, AssistantHistoryRole,
+    MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
 };
 #[cfg(feature = "onion")]
 pub use assistant_presentation::AssistantPresentationClient;

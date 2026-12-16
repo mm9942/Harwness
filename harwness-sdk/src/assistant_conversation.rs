@@ -5,8 +5,9 @@ use std::num::NonZeroU16;
 use harw_session_remote::{AssistantConversationConnection, ConnectCancellation};
 
 use crate::{
-    AssistantHistoryCursor, AssistantPresentationSnapshot, AssistantSubmitIntent, RemoteCallErrorKind,
-    SdkError, assistant_submit_receipt::AssistantReceiptSelection,
+    AssistantHistoryCursor, AssistantHistoryPart, AssistantHistoryPartCursor,
+    AssistantPresentationSnapshot, AssistantSubmitIntent, RemoteCallErrorKind, SdkError,
+    assistant_submit_receipt::AssistantReceiptSelection,
 };
 
 pub use harw_session_remote::{
@@ -47,6 +48,44 @@ impl<'selection> AssistantConversation<'selection> {
             limit,
             &self.cancellation,
         ).await.map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
+    }
+
+    /// Read one more bounded text segment from a message on this conversation.
+    /// Use `page.history.continuations` or `part.next` from this visit.
+    /// A part read never issues or renews permission to submit.
+    ///
+    /// # Errors
+    /// Returns [`SdkError::RemoteCall`] if the cursor belongs to another visit,
+    /// authorization has changed or the read cannot be completed.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use harwness_sdk::{AssistantConversation, AssistantConversationPage, AssistantHistoryPart};
+    ///
+    /// async fn read_more(
+    ///     chat: &AssistantConversation<'_>,
+    ///     page: &AssistantConversationPage,
+    ///     index: usize,
+    /// ) -> harwness_sdk::Result<Option<AssistantHistoryPart>> {
+    ///     match page.history.continuations.get(index) {
+    ///         Some(Some(cursor)) => chat.history_part(cursor).await.map(Some),
+    ///         _ => Ok(None),
+    ///     }
+    /// }
+    /// ```
+    pub async fn history_part(
+        &self,
+        cursor: &AssistantHistoryPartCursor,
+    ) -> crate::Result<AssistantHistoryPart> {
+        self.channel
+            .history_part(
+                &self.selection.instance,
+                self.selection.config_revision,
+                cursor,
+                &self.cancellation,
+            )
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))
     }
 
     /// Whether this live visit currently has its one-use newest-page proof.
