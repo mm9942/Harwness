@@ -173,7 +173,11 @@ async fn run_fixture(carrier: FixtureCarrier) -> TestResult {
         )
         .await?)
     };
-    let mut ingress = Some(Box::pin(start()).await?);
+    let dispatch = owner_recall::Dispatch::default();
+    let mut ingress = Some(match carrier {
+        FixtureCarrier::Onion => Box::pin(dispatch.mount(start())).await?,
+        FixtureCarrier::Loopback => Box::pin(start()).await?,
+    });
     let result = async {
         let epoch = RecordStore::new(&remote.join("host")).durable_epoch()?;
         let running = ingress.as_ref().ok_or("missing fixture ingress")?;
@@ -252,6 +256,7 @@ async fn run_fixture(carrier: FixtureCarrier) -> TestResult {
             &TranscriptStore::new(&state.join("transcripts")),
             mock.requests,
             mock.reply_gate,
+            dispatch,
             || {
                 let store = open_fact_store(&state, &grant)?;
                 let mut changed = store.read(FACT)?.ok_or("fixture approved fact missing")?;
@@ -462,6 +467,7 @@ async fn exercise_ingress(
     transcripts: &TranscriptStore,
     mut requests: mpsc::Receiver<Value>,
     reply_gate: ReplyGate,
+    dispatch: owner_recall::Dispatch,
     change_fact_and_make_peer_read_only: impl FnOnce() -> TestResult,
     restart: impl AsyncFnOnce() -> TestResult<RemoteIngress>,
 ) -> TestResult {
@@ -596,6 +602,7 @@ async fn exercise_ingress(
             revision,
             &mut authorized,
             &mut requests,
+            &dispatch,
             &reply_gate,
             &cancel,
         ))

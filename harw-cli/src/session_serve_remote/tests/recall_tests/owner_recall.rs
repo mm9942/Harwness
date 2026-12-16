@@ -53,8 +53,8 @@ pub(super) fn command(
 }
 
 enum Change {
-    Grant,
-    Revoke,
+    Grant(u64),
+    Revoke(u64),
 }
 
 async fn change(
@@ -80,8 +80,8 @@ async fn change(
         ];
         let revoke = ["revoke", "--fact", FACT];
         let (action, body, revision, expected) = match change {
-            Change::Grant => (grant.as_slice(), MARKER, 1, "matches"),
-            Change::Revoke => (revoke.as_slice(), "", 2, "revoked"),
+            Change::Grant(revision) => (grant.as_slice(), MARKER, revision, "matches"),
+            Change::Revoke(revision) => (revoke.as_slice(), "", revision, "revoked"),
         };
         let run = |token| command(&home, &device, &instance, action, body, token);
         let preview = run(None)?;
@@ -126,6 +126,63 @@ fn assert_disclosed(payload: &Value) -> TestResult {
     Ok(())
 }
 
+type Observer = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+pub(super) struct Dispatch(Arc<Mutex<Option<Observer>>>);
+
+impl Dispatch {
+    pub(super) async fn mount<F: std::future::Future>(&self, mount: F) -> F::Output {
+        crate::session_serve_remote::personal_uia::MountedServices::with_test_dispatch(
+            Arc::clone(&self.0),
+            mount,
+        )
+        .await
+    }
+
+    // The exact HTTP admission check runs on a blocking worker, after the
+    // request has been prepared but before the composer's final grant checks.
+    async fn pause(
+        &self,
+        submit: impl std::future::Future<Output = TestResult<AssistantSubmitOutcome>>,
+        action: impl std::future::Future<Output = TestResult>,
+    ) -> TestResult<AssistantSubmitOutcome> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (entered, wait) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        let stop = Mutex::new(Some((entered, paused)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        let probe: Observer = Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            if let Some((entered, paused)) = stop.lock().ok().and_then(|mut slot| slot.take()) {
+                let _ = entered.send(());
+                let _ = paused.blocking_recv();
+            }
+        });
+        let previous = self
+            .0
+            .lock()
+            .map_err(|_| "dispatch probe poisoned")?
+            .replace(probe);
+        assert!(previous.is_none());
+
+        let control = async move {
+            tokio::time::timeout(TOR_STEP, wait).await??;
+            action.await?;
+            resume
+                .send(())
+                .map_err(|_| "HTTP worker left the barrier")?;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (outcome, ()) = tokio::try_join!(submit, control)?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        Ok(outcome)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn exercise(
     home: &Path,
     owner: &NodeId,
@@ -133,26 +190,67 @@ pub(super) async fn exercise(
     revision: NonZeroU64,
     chat: &mut AssistantConversationConnection,
     requests: &mut mpsc::Receiver<Value>,
+    dispatch: &Dispatch,
     reply_gate: &ReplyGate,
     cancel: &ConnectCancellation,
 ) -> TestResult {
-    change(home, owner, instance, Change::Grant).await?;
-    assert!(matches!(
-        submit(chat, instance, revision, QUESTION, cancel).await?,
-        AssistantSubmitOutcome::Completed { .. }
-    ));
+    change(home, owner, instance, Change::Grant(1)).await?;
+    let AssistantSubmitOutcome::Completed {
+        assistant_message: previous_answer,
+        ..
+    } = submit(chat, instance, revision, QUESTION, cancel).await?
+    else {
+        return Err("ordinary owner question failed".into());
+    };
     assert!(!next_request(requests).await?.to_string().contains(MARKER));
 
+    // Withdraw only this fact while the authorized request is at HTTP
+    // dispatch. The HTTP server must see nothing and only the user item
+    // may follow the previous answer in the authenticated history.
+    let denied = dispatch
+        .pause(
+            submit(chat, instance, revision, EXPLICIT, cancel),
+            change(home, owner, instance, Change::Revoke(2)),
+        )
+        .await?;
+    assert!(matches!(denied, AssistantSubmitOutcome::RefreshRequired));
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let limit = NonZeroU16::new(2).ok_or("fixture page size")?;
+    let page = chat
+        .history(instance, revision, None, limit, cancel)
+        .await?;
+    let [previous, last] = page.history.messages.as_slice() else {
+        return Err("pre-send withdrawal lost the committed user message".into());
+    };
+    assert!(page.can_submit);
+    assert_eq!(previous.id, previous_answer);
+    assert_eq!(last.role, AssistantHistoryRole::User);
+    assert!(last.text == EXPLICIT);
+
+    // Regrant the same fact, then cross the identical barrier with no change.
+    change(home, owner, instance, Change::Grant(3)).await?;
     let AssistantSubmitOutcome::Completed {
         user_message,
         assistant_message,
-    } = submit(chat, instance, revision, EXPLICIT, cancel).await?
+    } = dispatch
+        .pause(submit(chat, instance, revision, EXPLICIT, cancel), async {
+            Ok(())
+        })
+        .await?
     else {
         return Err("approved marker recall was refused".into());
     };
+    assert_ne!(user_message, last.id);
     assert_disclosed(&next_request(requests).await?)?;
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 
-    // This second request has already reached the model. Revoke exactly
+    // This next request has already reached the model. Revoke exactly
     // this disclosure before allowing the HTTP reply back to the composer.
     let (release, pause) = oneshot::channel();
     let previous = reply_gate
@@ -167,7 +265,7 @@ pub(super) async fn exercise(
             .await?
             .ok_or("loopback model stopped")?;
         assert_disclosed(&payload)?;
-        change(home, owner, instance, Change::Revoke).await?;
+        change(home, owner, instance, Change::Revoke(4)).await?;
         release.send(()).map_err(|_| "model response gate closed")?;
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     };

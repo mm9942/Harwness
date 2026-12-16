@@ -27,7 +27,29 @@ use crate::{personal_uia_memory::RecallDirectory, personal_uia_recall::Processor
 
 const HISTORY_BYTES: NonZeroU64 = NonZeroU64::new(16 * 1024 * 1024).unwrap();
 
+// Capture the fixture's optional observer only while mounting this server.
+// WebSocket upgrades run in new tasks and cannot inherit an outer HTTP scope.
+#[cfg(test)]
+type DispatchSlot = Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_DISPATCH: DispatchSlot;
+}
+
+#[cfg(test)]
+impl super::MountedServices {
+    pub(in crate::session_serve_remote) async fn with_test_dispatch<F: std::future::Future>(
+        slot: DispatchSlot,
+        mount: F,
+    ) -> F::Output {
+        TEST_DISPATCH.scope(slot, mount).await
+    }
+}
+
 pub(super) struct Submission {
+    #[cfg(test)]
+    dispatch: Option<DispatchSlot>,
     composer: Mutex<PersonalUiaComposer>,
     catalog: Arc<PersonalUiaCatalog>,
     record: PersonalUiaRecord,
@@ -95,6 +117,8 @@ impl Submission {
             }
         }
         Ok(Some(Self {
+            #[cfg(test)]
+            dispatch: TEST_DISPATCH.try_with(Arc::clone).ok(),
             composer: Mutex::new(composer),
             catalog,
             record: record.clone(),
@@ -188,6 +212,25 @@ impl PersonalUiaSubmitPort for Submission {
                 CancelToken::new(),
                 PersonalForegroundDisclosure { recall, persona },
             );
+            #[cfg(test)]
+            let turn = async {
+                let probe = self
+                    .dispatch
+                    .as_ref()
+                    .and_then(|slot| slot.lock().ok()?.take());
+                if let Some(probe) = probe {
+                    harw_provider_http::ExactRequestAdmission::with_scope(
+                        move || {
+                            probe();
+                            true // Only the inner production checks can refuse the send.
+                        },
+                        turn,
+                    )
+                    .await
+                } else {
+                    turn.await
+                }
+            };
             let result = if let Some(guard) = self.follow.clone() {
                 let processor = Arc::clone(&self.processor);
                 let record = self.record.clone();
