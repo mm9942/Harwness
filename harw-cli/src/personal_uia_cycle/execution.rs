@@ -189,6 +189,10 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn matches(&self, schedule: &TriggerSchedule, binding: &Binding) -> bool {
+        &self.schedule == schedule && &self.binding == binding
+    }
+
     fn validate(&self, work_id: &WorkId) -> Result<(), HostError> {
         let instance = &self.binding.instance;
         if self.schedule.occurrence_id().as_ref() != Some(work_id)

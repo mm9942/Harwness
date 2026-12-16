@@ -94,7 +94,7 @@ impl AssistantPresentationPort for Reader {
     fn cycle_start_available(&self) -> bool {
         self.connection.identity_is_current()
             && cycle::eligible(self.connection.identity())
-            && self.delivery.as_ref().is_some_and(|gate| gate.get().is_some())
+            && self.job_status_available()
             && self.submission.as_ref().is_some_and(|mount| mount.port.cycle_start_available())
     }
 

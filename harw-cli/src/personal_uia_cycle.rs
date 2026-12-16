@@ -49,6 +49,7 @@ use crate::{
     runtime_jobs::{JobEntry, job_sandbox},
 };
 
+pub(crate) mod device;
 pub(crate) mod execution;
 pub(crate) mod launch;
 mod pending;
@@ -132,7 +133,7 @@ pub(crate) fn run(global: &GlobalArgs, args: UiaCycleArgs) -> Result<(), String>
 }
 
 #[cfg(test)]
-fn run_json(global: &GlobalArgs, args: UiaCycleArgs) -> Result<Value, String> {
+pub(crate) fn run_json(global: &GlobalArgs, args: UiaCycleArgs) -> Result<Value, String> {
     run_json_with_launcher(global, args, |_, _, _, _, _, _| {
         Ok(launch::LaunchOutcome::NotRequested)
     })

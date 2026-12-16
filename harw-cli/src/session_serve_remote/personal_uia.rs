@@ -30,12 +30,13 @@ use harw_protocol::{
     PortError, PortFuture,
     uia::{
         AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceRef,
+        AssistantCycleOffer, AssistantCycleStartReply, AssistantOwnerWorkReference,
         AssistantScope, AssistantSubmitOutcome, AssistantSubmitRequest, CoordinatorRef,
     },
 };
 use harw_registry_defaults::ConfigAgents;
 use harw_session_host::{
-    AssistantDeviceGrant, AssistantGrantAuthority, AssistantSubmitHorizon, AssistantTrust,
+    AssistantDeliveryGuard, AssistantDeviceGrant, AssistantGrantAuthority, AssistantSubmitHorizon, AssistantTrust,
     HostConnection, HostError, SessionHost,
     membership::VerifiedUserMembership,
     uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord},
@@ -206,7 +207,7 @@ pub(super) fn mount_services(
         tracing::warn!("Personal UIA WorkDriver activity could not be mounted");
     }
 
-    let submissions = Arc::new(FleetSubmissions::new(&instances, history_available));
+    let submissions = Arc::new(FleetSubmissions::new(&instances, history_available, home, remote_dir));
     let follow = if history_available {
         let routes = Arc::downgrade(&submissions);
         catalog.install_profile_route_guard(move |record| {
@@ -343,29 +344,57 @@ impl MountedInstance {
     }
 }
 
-type Slot = std::sync::RwLock<Option<Arc<submission::Submission>>>;
+struct Slot {
+    publication: std::sync::RwLock<Option<Arc<submission::Submission>>>,
+    instance_state: Arc<File>,
+}
 
-struct FleetSubmissions(HashMap<AssistantInstanceRef, Slot>);
+struct FleetSubmissions {
+    slots: HashMap<AssistantInstanceRef, Arc<Slot>>,
+    home: PathBuf,
+    remote_dir: PathBuf,
+}
 
 impl FleetSubmissions {
-    fn new(instances: &[MountedInstance], history: bool) -> Self {
-        Self(
-            instances
-                .iter()
-                .filter(|_| history)
-                .map(|entry| (entry.instance.clone(), Slot::default()))
-                .collect(),
-        )
+    fn new(instances: &[MountedInstance], history: bool, home: &Path, remote_dir: &Path) -> Self {
+        let slots = instances.iter().filter(|_| history)
+            .map(|entry| (entry.instance.clone(), Arc::new(Slot {
+                publication: std::sync::RwLock::default(),
+                instance_state: Arc::clone(&entry.instance_state),
+            })))
+            .collect();
+        Self { slots, home: home.to_owned(), remote_dir: remote_dir.to_owned() }
+    }
+
+    fn cycle_mount(
+        &self, source: &AssistantOwnerWorkReference,
+    ) -> Result<crate::personal_uia_cycle::device::Mount, PortError> {
+        let slot = Arc::clone(self.slots.get(&source.instance).ok_or(PortError::Revoked)?);
+        let selected = self.get(&source.instance).ok_or(PortError::Revoked)?;
+        if !selected.ready(source.config_revision) {
+            return Err(PortError::Revoked);
+        }
+        Ok(crate::personal_uia_cycle::device::Mount {
+            home: self.home.clone(),
+            remote_dir: self.remote_dir.clone(),
+            instance_state: Arc::clone(&slot.instance_state),
+            current: Box::new(move |record| {
+                selected.current(record) && selected.destination_current()
+                    && slot.publication.read().is_ok_and(|value| {
+                        value.as_ref().is_some_and(|now| Arc::ptr_eq(now, &selected))
+                    })
+            }),
+        })
     }
 
     fn has_active(&self) -> bool {
-        self.0
+        self.slots
             .values()
-            .any(|slot| slot.read().is_ok_and(|value| value.is_some()))
+            .any(|slot| slot.publication.read().is_ok_and(|value| value.is_some()))
     }
 
     fn get(&self, instance: &AssistantInstanceRef) -> Option<Arc<submission::Submission>> {
-        self.0.get(instance)?.read().ok()?.clone()
+        self.slots.get(instance)?.publication.read().ok()?.clone()
     }
 
     // Only the coordinator writes the slots. Never hold a slot lock while
@@ -375,9 +404,9 @@ impl FleetSubmissions {
         instance: &AssistantInstanceRef,
         next: Option<submission::Submission>,
     ) -> Result<(), HostError> {
-        let slot = self.0.get(instance).ok_or(HostError::Revoked)?;
+        let slot = self.slots.get(instance).ok_or(HostError::Revoked)?;
         let previous = std::mem::replace(
-            &mut *slot.write().map_err(|_| HostError::Revoked)?,
+            &mut *slot.publication.write().map_err(|_| HostError::Revoked)?,
             next.map(Arc::new),
         );
         drop(previous);
@@ -385,7 +414,7 @@ impl FleetSubmissions {
     }
 
     fn current(&self, record: &PersonalUiaRecord) -> bool {
-        self.0
+        self.slots
             .keys()
             .find(|instance| instance.key == record.instance)
             .and_then(|instance| self.get(instance))
@@ -394,6 +423,30 @@ impl FleetSubmissions {
 }
 
 impl PersonalUiaSubmitPort for FleetSubmissions {
+    fn cycle_start_available(&self) -> bool {
+        self.has_active()
+    }
+
+    fn cycle_preview(
+        &self,
+        connection: Arc<HostConnection>,
+        source: AssistantOwnerWorkReference,
+    ) -> PortFuture<'_, (AssistantCycleOffer, AssistantDeliveryGuard)> {
+        Box::pin(async move {
+            self.cycle_mount(&source)?.preview(connection, source).await
+        })
+    }
+
+    fn cycle_start(
+        &self,
+        connection: Arc<HostConnection>,
+        offer: AssistantCycleOffer,
+    ) -> PortFuture<'_, (AssistantCycleStartReply, AssistantDeliveryGuard)> {
+        Box::pin(async move {
+            self.cycle_mount(&offer.source)?.start(connection, offer).await
+        })
+    }
+
     fn submit(
         &self,
         connection: Arc<HostConnection>,
