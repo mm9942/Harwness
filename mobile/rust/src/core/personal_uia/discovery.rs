@@ -284,24 +284,47 @@ mod tests {
     fn opaque_digest_ids_and_cursors_survive_distinct_pages() -> TestResult {
         let first = ContentDigest::of(b"instance-a").to_string();
         let second = ContentDigest::of(b"instance-b").to_string();
+        let third = ContentDigest::of(b"instance-c").to_string();
         let cursor = ContentDigest::of(b"visible membership").to_string();
         let pin = snapshot(&first)?.instance.coordinator;
         let mut pages = Pages::default();
-        let mut request = DiscoveryRequest::default();
-        request.cursor = pages.push(&pin, &request, page(&first, Some(&cursor))?)?;
+        let mut request = DiscoveryRequest {
+            cursor: None,
+            limit: 2u16.try_into()?,
+        };
+        let mut initial = page(&first, Some(&cursor))?;
+        initial.entries.push(snapshot(&second)?);
+        let mut last = page(&third, None)?;
+        let mut expected = Vec::new();
+        let rows = initial.entries.iter_mut().chain(&mut last.entries);
+        for (revision, row) in (1u64..).zip(rows) {
+            let id = format!("fixture.agent.variant-{revision}@1");
+            row.definition.digest = ContentDigest::of(id.as_bytes());
+            row.definition.id = id;
+            row.config_revision = NonZeroU64::new(revision).ok_or("revision")?;
+            expected.push(row.clone());
+        }
+        request.cursor = pages.push(&pin, &request, initial)?;
         assert_eq!(
             request.cursor.as_ref().map(DiscoveryCursor::as_str),
             Some(cursor.as_str())
         );
-        assert!(pages.push(&pin, &request, page(&second, None)?)?.is_none());
+        assert!(pages.push(&pin, &request, last)?.is_none());
         let choices = pages.choices(
             &profile()?,
             ContentDigest::of(b"source"),
             ContentDigest::of(b"device"),
             Weak::new(),
         );
-        assert_eq!(choices[0].instance_id, first);
-        assert_eq!(choices[1].instance_id, second);
+        assert_eq!(choices.len(), 3);
+        for (choice, row) in choices.iter().zip(expected) {
+            assert_eq!(choice.instance_id, row.instance.key.instance_id.as_str());
+            assert_eq!(choice.display_name, "Same name");
+            assert!(choice.availability == MobilePersonalUiaAvailability::Available);
+            assert!(choice.selection.expected == row.instance);
+            assert!(choice.selection.definition == row.definition);
+            assert_eq!(choice.selection.config_revision, row.config_revision);
+        }
         Ok(())
     }
 

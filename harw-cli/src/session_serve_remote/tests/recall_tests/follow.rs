@@ -6,6 +6,8 @@ use harw_protocol::uia::AssistantAvailability;
 
 use super::*;
 
+mod multiple;
+
 const SECOND: &str = "fixture-follow-second";
 const ROLLBACK_TEXT: &str = "Hold this reply across a provider rollback.";
 const FIRST_TEXT: &str = "Keep this synthetic message across model changes.";
@@ -121,6 +123,7 @@ async fn run(carrier: FixtureCarrier) -> TestResult {
     let (pins, text) = enroll_devices(&remote, &tenant, &[(&phone, device.clone(), OWNER, 1)])?;
     serve.peer_pins_digest = Some(*blake3::hash(text.as_bytes()).as_bytes());
     let _socket = persona::owner_socket(&home, &gateway)?;
+    multiple::install(&home, &profile)?;
     let created =
         crate::personal_uia_provision::provision_fixture(&home, &device, DEFINITION).await?;
     let state = remote.join(STORE);
@@ -154,6 +157,10 @@ async fn run(carrier: FixtureCarrier) -> TestResult {
     assert_eq!(route.provider.as_str(), PROVIDER);
     assert_eq!(route.model.as_str(), MODEL);
 
+    let siblings = Box::pin(multiple::Siblings::configure(
+        &home, &device, &first, &registry,
+    ))
+    .await?;
     let listener = match carrier {
         FixtureCarrier::Loopback => Some(TcpListener::bind("127.0.0.1:0").await?),
         FixtureCarrier::Onion => None,
@@ -196,6 +203,7 @@ async fn run(carrier: FixtureCarrier) -> TestResult {
             profile: &profile,
             catalog: &catalog,
             first: &first,
+            siblings: &siblings,
             instance: &instance,
         };
         match carrier {
@@ -270,6 +278,7 @@ struct Binding<'a> {
     profile: &'a Path,
     catalog: &'a PersonalUiaCatalog,
     first: &'a PersonalUiaRecord,
+    siblings: &'a multiple::Siblings,
     instance: &'a AssistantInstanceRef,
 }
 
@@ -292,7 +301,9 @@ impl Binding<'_> {
                 if row != *self.first {
                     // The coordinator, session, definition and reviewed destination stay fixed.
                     assert!(row == expected);
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(row);
+                    if self.siblings.followed(self.catalog)? {
+                        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(row);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -457,6 +468,7 @@ impl Binding<'_> {
         let selection = connector
             .connect_assistant_presentation(profile, &cancel)
             .await?;
+        Box::pin(self.siblings.discover(&selection, self.first, &cancel)).await?;
         let a = discover_and_open(&selection, self.instance, self.first, &cancel).await?;
         assert!(a.availability == AssistantAvailability::Available);
         let mut old = connector
