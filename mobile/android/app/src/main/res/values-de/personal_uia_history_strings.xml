@@ -2,4 +2,14 @@
 <resources>
     <string name="personal_uia_history_partial">Du siehst nur den Anfang der Nachricht. Den Rest kannst du in diesem Verlauf nicht laden.</string>
     <string name="personal_uia_history_partial_with_older">Hier ist nur der Anfang der Nachricht verfügbar. Über ältere Nachrichten lässt sich der Rest nicht laden.</string>
+    <string name="personal_uia_history_more_available">Das ist der Anfang der Nachricht. Unten kannst du weiterlesen.</string>
+    <string name="personal_uia_history_read_more">Weiterlesen</string>
+    <string name="personal_uia_history_reopen_part">Letzten Abschnitt erneut anzeigen</string>
+    <string name="personal_uia_history_continuation">%1$s · Fortsetzung</string>
+    <string name="personal_uia_history_section">Abschnitt %1$d</string>
+    <string name="personal_uia_history_part_loading">Nächster Abschnitt wird geladen…</string>
+    <string name="personal_uia_history_part_failed">Der nächste Abschnitt konnte nicht bestätigt werden. Öffne den Verlauf erneut, um von vorn zu beginnen.</string>
+    <string name="personal_uia_history_part_unavailable">Der Rest der Nachricht ist hier nicht verfügbar.</string>
+    <string name="personal_uia_history_end">Ende der Nachricht</string>
+    <string name="personal_uia_history_return">Zurück zum Verlauf</string>
 </resources>

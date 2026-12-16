@@ -13,7 +13,7 @@ class PersonalUiaScreenStatusTest {
         // A UTF-8 character may have crossed the server boundary, leaving a shorter prefix.
         val prefix = "x".repeat(16 * 1024 - 1)
         for (role in listOf(MobilePersonalUiaMessageRole.ASSISTANT, MobilePersonalUiaMessageRole.USER)) {
-            val message = MobilePersonalUiaMessage(role, prefix, truncated = true)
+            val message = MobilePersonalUiaMessage(role, prefix, truncated = true, continuation = null)
             assertEquals(
                 R.string.personal_uia_history_partial_with_older,
                 personalUiaHistoryNotice(message, hasOlder = true),
@@ -28,6 +28,7 @@ class PersonalUiaScreenStatusTest {
             MobilePersonalUiaMessageRole.ASSISTANT,
             "x".repeat(16 * 1024),
             truncated = false,
+            continuation = null,
         )
         assertNull(personalUiaHistoryNotice(reply, hasOlder = true))
         assertNull(personalUiaHistoryNotice(reply, hasOlder = false))

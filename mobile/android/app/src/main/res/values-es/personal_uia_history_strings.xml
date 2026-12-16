@@ -2,4 +2,14 @@
 <resources>
     <string name="personal_uia_history_partial">Solo se muestra el inicio del mensaje. No puedes cargar el resto en este historial.</string>
     <string name="personal_uia_history_partial_with_older">Aquí solo se muestra el inicio del mensaje. Leer los mensajes anteriores no mostrará el resto.</string>
+    <string name="personal_uia_history_more_available">Este es el inicio del mensaje. Puedes seguir leyendo más abajo.</string>
+    <string name="personal_uia_history_read_more">Seguir leyendo</string>
+    <string name="personal_uia_history_reopen_part">Volver a ver la última sección</string>
+    <string name="personal_uia_history_continuation">%1$s · Continuación</string>
+    <string name="personal_uia_history_section">Sección %1$d</string>
+    <string name="personal_uia_history_part_loading">Cargando la siguiente sección…</string>
+    <string name="personal_uia_history_part_failed">No se pudo verificar la siguiente sección. Vuelve a abrir la conversación para empezar de nuevo.</string>
+    <string name="personal_uia_history_part_unavailable">El resto del mensaje no está disponible aquí.</string>
+    <string name="personal_uia_history_end">Fin del mensaje</string>
+    <string name="personal_uia_history_return">Volver a la conversación</string>
 </resources>

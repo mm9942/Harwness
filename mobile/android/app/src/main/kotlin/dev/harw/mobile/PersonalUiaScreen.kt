@@ -1,5 +1,6 @@
 package dev.harw.mobile
 
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -25,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -40,7 +42,6 @@ import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
-import uniffi.harw_mobile_ffi.MobilePersonalUiaHistoryPage
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessage
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
 import uniffi.harw_mobile_ffi.MobilePersonalUiaPendingSend
@@ -83,7 +84,7 @@ internal class PersonalUiaAccess(
     suspend fun activity(reference: MobilePersonalUiaActivityReference) =
         if (current()) visit.readActivity(reference).takeIf { current() } else null
 
-    suspend fun history(older: Boolean, interactive: Boolean): PersonalUiaHistoryView? {
+    suspend fun history(older: Boolean, interactive: Boolean, slot: Any): PersonalUiaHistoryView? {
         var succeeded = false
         try {
             if (!current()) return null
@@ -91,16 +92,21 @@ internal class PersonalUiaAccess(
                 val page = visit.history(older)
                 if (!current() || visit.presentation() == null) return null
                 succeeded = true
-                return PersonalUiaHistoryView(page, interactive, null)
+                return PersonalUiaHistoryView(page, interactive, null, slot)
             }
             val page = visit.conversation(older)
             if (!current() || visit.presentation() == null) return null
             val permit = if (!older && page.canSubmit && canSubmitNow()) PersonalUiaComposerPermit() else null
             succeeded = true
-            return PersonalUiaHistoryView(page.history, interactive, permit)
+            return PersonalUiaHistoryView(page.history, interactive, permit, slot)
         } finally {
             if (!succeeded) retire()
         }
+    }
+
+    suspend fun historyPart(continuation: String, interactive: Boolean): MobilePersonalUiaMessage? {
+        if (!current()) return null
+        return visit.historyPart(continuation, interactive).takeIf { current() && visit.presentation() != null }
     }
 
     fun canSubmitNow(): Boolean = current() && visit.canSubmit()
@@ -111,14 +117,13 @@ internal class PersonalUiaAccess(
     fun retire() = visit.retire()
 }
 
-internal class PersonalUiaHistoryView(
-    val page: MobilePersonalUiaHistoryPage,
-    val interactive: Boolean,
-    val permit: PersonalUiaComposerPermit?,
-)
-
 private class PersonalUiaRead(val source: PersonalUiaSource, val load: suspend () -> PersonalUiaAccess?)
-private data class PersonalUiaHistoryRead(val access: PersonalUiaAccess, val older: Boolean, val interactive: Boolean)
+private class PersonalUiaHistoryRead(
+    val access: PersonalUiaAccess,
+    val older: Boolean,
+    val interactive: Boolean,
+    val slot: Any,
+)
 private class PersonalUiaSend(
     val access: PersonalUiaAccess,
     val attempt: MobilePersonalUiaPendingSend,
@@ -143,6 +148,7 @@ internal fun personalUiaHistoryUnavailable(interactive: Boolean): Int = if (inte
 
 internal fun personalUiaHistoryNotice(message: MobilePersonalUiaMessage, hasOlder: Boolean): Int? = when {
     !message.truncated -> null
+    message.hasNextPart() -> R.string.personal_uia_history_more_available
     hasOlder -> R.string.personal_uia_history_partial_with_older
     else -> R.string.personal_uia_history_partial
 }
@@ -176,7 +182,7 @@ private class PersonalUiaScreenState(
     val scope: CoroutineScope,
 ) {
     fun selectionIdle(): Boolean = !requests.deleting && requests.read == null &&
-        conversation.send == null && selection.receiptRead == null
+        conversation.send == null && selection.receiptRead == null && conversation.history?.opened == null
 
     fun conversationIdle(): Boolean = selectionIdle() && conversation.historyRead == null
 }
@@ -419,7 +425,9 @@ private fun PersonalUiaHistoryEffect(
 ) {
     LaunchedEffect(lifecycle, source, selected, state.conversation.historyRead) {
         val pending = state.conversation.historyRead ?: return@LaunchedEffect
-        if (selected !== pending.access || lifecycle.currentState != Lifecycle.State.RESUMED) {
+        if (pending.slot !== connection.personalUiaSelections.value.selectedSlot ||
+            selected !== pending.access || lifecycle.currentState != Lifecycle.State.RESUMED
+        ) {
             if (state.conversation.historyRead === pending) state.conversation.historyRead = null
             return@LaunchedEffect
         }
@@ -438,9 +446,10 @@ private fun PersonalUiaHistoryEffect(
             }
         }
         try {
-            val result = pending.access.history(pending.older, pending.interactive)
+            val result = pending.access.history(pending.older, pending.interactive, pending.slot)
             if (result == null) abandonRead()
-            else if (ownsRead() && lifecycle.currentState == Lifecycle.State.RESUMED &&
+            else if (ownsRead() && result.selected(connection.personalUiaSelections.value.selectedSlot) &&
+                lifecycle.currentState == Lifecycle.State.RESUMED &&
                 pending.access.presentation() != null
             ) {
                 state.conversation.history = result
@@ -788,17 +797,51 @@ private fun PersonalUiaConversationControls(
             refreshRequired = stringResource(R.string.personal_uia_submit_refresh_required),
         )
     }
+    val view = state.conversation.history
+    fun current() = source != null && view != null && state.conversation.history === view &&
+        state.selection.access === selected && view.selected(connection.personalUiaSelections.value.selectedSlot) &&
+        lifecycle.currentState == Lifecycle.State.RESUMED && connection.personalUiaSourceCurrent(source) &&
+        selected.presentation() != null
+    if (view != null && !view.selected(connection.personalUiaSelections.value.selectedSlot)) {
+        LaunchedEffect(view) {
+            if (state.conversation.history === view && state.selection.access === selected) {
+                selected.retire()
+                state.conversation.history = null
+                state.selection.access = null
+            }
+        }
+        return
+    }
+    val doubleTapMillis = LocalViewConfiguration.current.doubleTapTimeoutMillis
+    val read = view?.pending
+    if (view != null && read != null) {
+        LaunchedEffect(lifecycle, connection, source, selected, view, read) {
+            view.load(read, ::current, selected::historyPart)
+        }
+    }
     PersonalUiaHistory(
-        view = state.conversation.history,
+        view = view,
         loading = state.conversation.historyRead != null,
-        sending = state.conversation.send != null,
+        enabled = state.conversationIdle(),
+        onReopen = { row, section ->
+            if (view != null && current() && state.conversationIdle()) {
+                onProtectHistory()
+                view.openLatest(row, section, SystemClock.uptimeMillis())
+            }
+        },
+        onPart = { row, section ->
+            if (view != null && current() && (state.conversationIdle() || view.opened === row) &&
+                view.request(row, section, SystemClock.uptimeMillis(), doubleTapMillis)
+            ) onProtectHistory()
+        },
         onRead = { older, interactive ->
-            requestPersonalUiaHistory(lifecycle, state, onProtectHistory, older, interactive)
+            requestPersonalUiaHistory(connection, lifecycle, state, onProtectHistory, older, interactive)
         },
     )
     state.conversation.history?.permit?.takeIf { outstanding == null }?.let { permit ->
         PersonalUiaComposer(
             permit = permit,
+            readingPart = { state.conversation.history?.opened != null },
             label = stringResource(R.string.personal_uia_submit_message),
             sendLabel = stringResource(R.string.personal_uia_submit_send),
             limitLabel = stringResource(R.string.personal_uia_submit_limit),
@@ -813,6 +856,7 @@ private fun PersonalUiaConversationControls(
 }
 
 private fun requestPersonalUiaHistory(
+    connection: HarwConnection,
     lifecycle: Lifecycle,
     state: PersonalUiaScreenState,
     onProtectHistory: () -> Unit,
@@ -820,6 +864,7 @@ private fun requestPersonalUiaHistory(
     interactive: Boolean,
 ) {
     val expected = state.selection.access ?: return
+    val slot = connection.personalUiaSelections.value.selectedSlot ?: return
     if (!state.conversationIdle() ||
         expected.presentation() == null ||
         lifecycle.currentState != Lifecycle.State.RESUMED
@@ -827,7 +872,7 @@ private fun requestPersonalUiaHistory(
     onProtectHistory()
     state.conversation.history = null
     state.selection.unavailableHistory = null
-    state.conversation.historyRead = PersonalUiaHistoryRead(expected, older, interactive)
+    state.conversation.historyRead = PersonalUiaHistoryRead(expected, older, interactive, slot)
 }
 
 private fun submitPersonalUiaMessage(
@@ -873,10 +918,11 @@ private fun submitPersonalUiaMessage(
 private fun PersonalUiaHistory(
     view: PersonalUiaHistoryView?,
     loading: Boolean,
-    sending: Boolean,
+    enabled: Boolean,
+    onReopen: (PersonalUiaHistoryRow, PersonalUiaHistoryRow.Section) -> Unit,
+    onPart: (PersonalUiaHistoryRow, PersonalUiaHistoryRow.Section) -> Unit,
     onRead: (older: Boolean, interactive: Boolean) -> Unit,
 ) {
-    val enabled = !loading && !sending
     OutlinedButton(enabled = enabled, onClick = { onRead(false, false) }) {
         Text(stringResource(R.string.personal_uia_history_recent))
     }
@@ -885,14 +931,13 @@ private fun PersonalUiaHistory(
     }
     if (loading) Text(stringResource(R.string.personal_uia_history_loading))
     val shown = view ?: return
-    val page = shown.page
-    if (page.messages.isEmpty()) Text(stringResource(R.string.personal_uia_history_empty))
-    if (page.hasOlder) {
+    if (shown.rows.isEmpty()) Text(stringResource(R.string.personal_uia_history_empty))
+    if (shown.hasOlder) {
         OutlinedButton(enabled = enabled, onClick = { onRead(true, shown.interactive) }) {
             Text(stringResource(R.string.personal_uia_history_older))
         }
     }
-    for (message in page.messages) {
+    for (message in shown.rows) {
         Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, tonalElevation = 1.dp) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val label = when (message.role) {
@@ -900,7 +945,8 @@ private fun PersonalUiaHistory(
                     MobilePersonalUiaMessageRole.ASSISTANT -> R.string.personal_uia_history_assistant
                 }
                 Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
-                val notice = personalUiaHistoryNotice(message, page.hasOlder)
+                val section = message.section
+                val notice = if (message.failed) R.string.personal_uia_history_part_failed else message.notice
                 if (notice != null) {
                     Text(
                         stringResource(notice),
@@ -909,8 +955,25 @@ private fun PersonalUiaHistory(
                     )
                 }
                 Text(message.text, style = MaterialTheme.typography.bodyMedium)
-                if (notice != null) {
+                if (section.number > 1) {
+                    OutlinedButton(enabled = enabled, onClick = { onReopen(message, section) }) {
+                        Text(stringResource(R.string.personal_uia_history_reopen_part))
+                    }
+                } else if (section.message.hasNextPart()) {
+                    OutlinedButton(enabled = enabled, onClick = { onPart(message, section) }) {
+                        Text(stringResource(R.string.personal_uia_history_read_more))
+                    }
+                } else if (notice != null) {
                     Text(stringResource(R.string.personal_uia_history_excerpt), style = MaterialTheme.typography.labelSmall)
+                }
+                if (shown.opened === message) {
+                    PersonalUiaPartDialog(
+                        role = stringResource(label),
+                        row = message,
+                        loading = shown.pending != null,
+                        onMore = { onPart(message, section) },
+                        onClose = shown::close,
+                    )
                 }
             }
         }

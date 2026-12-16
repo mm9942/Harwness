@@ -49,14 +49,18 @@ internal fun PersonalUiaComposer(
     sendLabel: String,
     limitLabel: String,
     canSubmitNow: () -> Boolean,
+    readingPart: () -> Boolean,
     onSubmit: (String) -> Unit,
 ) {
     val currentProof by rememberUpdatedState(canSubmitNow)
     var expired by remember(permit) { mutableStateOf(false) }
-    if (permit.used || expired || !canSubmitNow()) return
+    // A continuation temporarily borrows the native connection. Keep the draft
+    // while the dialog blocks submission, then recheck the original proof.
+    val paused by rememberUpdatedState(readingPart)
+    if (permit.used || expired || (!paused() && !canSubmitNow())) return
     LaunchedEffect(permit) {
         // This only reads a local native flag. It never renews authority or contacts the server.
-        while (currentProof()) delay(500)
+        while (paused() || currentProof()) delay(500)
         expired = true
     }
     // Drafts belong to this proof and this composition. Android never saves them.
@@ -73,10 +77,10 @@ internal fun PersonalUiaComposer(
         modifier = Modifier.fillMaxWidth(),
     )
     Button(
-        enabled = valid,
+        enabled = valid && !paused(),
         onClick = {
             val text = draft
-            if (validPersonalUiaMessage(text) && canSubmitNow() && permit.consume()) {
+            if (!paused() && validPersonalUiaMessage(text) && canSubmitNow() && permit.consume()) {
                 draft = ""
                 onSubmit(text)
             }

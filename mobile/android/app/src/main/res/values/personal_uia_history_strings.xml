@@ -2,4 +2,14 @@
 <resources>
     <string name="personal_uia_history_partial">Only the beginning of this message is available. You can’t load the rest in this view.</string>
     <string name="personal_uia_history_partial_with_older">Only the beginning of this message is available here. Reading older messages won’t show the rest.</string>
+    <string name="personal_uia_history_more_available">This is the beginning of the message. You can read on below.</string>
+    <string name="personal_uia_history_read_more">Read more</string>
+    <string name="personal_uia_history_reopen_part">Reopen last section</string>
+    <string name="personal_uia_history_continuation">%1$s · Continued</string>
+    <string name="personal_uia_history_section">Section %1$d</string>
+    <string name="personal_uia_history_part_loading">Loading next section…</string>
+    <string name="personal_uia_history_part_failed">The next section could not be verified. Open the conversation again to start over.</string>
+    <string name="personal_uia_history_part_unavailable">The rest of the message is unavailable here.</string>
+    <string name="personal_uia_history_end">End of message</string>
+    <string name="personal_uia_history_return">Back to conversation</string>
 </resources>
