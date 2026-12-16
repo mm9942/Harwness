@@ -203,7 +203,9 @@ impl PersonalUiaSubmitPort for Submission {
                 }
                 None => None,
             };
-            let turn = compose_personal_message_with_horizon_and_disclosure(
+            // Keep the full turn loop out of the nested task-local admission
+            // futures. Poll it on this task so every dispatch check still runs.
+            let turn = Box::pin(compose_personal_message_with_horizon_and_disclosure(
                 &mut composer,
                 Arc::clone(&connection),
                 horizon,
@@ -211,7 +213,7 @@ impl PersonalUiaSubmitPort for Submission {
                 HISTORY_BYTES,
                 CancelToken::new(),
                 PersonalForegroundDisclosure { recall, persona },
-            );
+            ));
             #[cfg(test)]
             let turn = async {
                 let probe = self
