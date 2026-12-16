@@ -476,10 +476,8 @@ mod tests {
     use super::*;
     use harw_session_remote::terminal::{TerminalHandle, TerminalState};
 
-    #[test]
-    fn switching_away_discards_the_suffix_of_an_outstanding_input_block() -> Result<(), String> {
-        let size = TerminalSize { rows: 24, cols: 80 };
-        let snapshot = TerminalSnapshot {
+    fn attached(size: TerminalSize) -> TerminalSnapshot {
+        TerminalSnapshot {
             handle: TerminalHandle {
                 id: "11111111111111111111111111111111".into(),
                 epoch: 1,
@@ -493,7 +491,121 @@ mod tests {
             output_end: 0,
             exit_code: None,
             signal: None,
+        }
+    }
+
+    #[test]
+    fn chunked_link_text_stays_visible_until_a_gap_or_reattach() -> Result<(), String> {
+        use harw_protocol::terminal::TerminalBlock;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        fn output(surface: &mut Surface, bytes: &[u8]) -> Result<(), String> {
+            let offset = surface.parsed_offset;
+            let block = TerminalBlock {
+                offset,
+                bytes: bytes.to_vec(),
+            };
+            assert!(
+                surface
+                    .on_remote(TerminalEvent::Output(block), &mut None)?
+                    .is_none()
+            );
+            assert_eq!(surface.parsed_offset, offset + bytes.len() as u64);
+            Ok(())
+        }
+
+        let size = TerminalSize { rows: 2, cols: 80 };
+        let mut snapshot = attached(size);
+        let mut surface = Surface::new(&snapshot, size, "node", 128, 0);
+        // Keep the same backend across redraws so stale cells remain observable.
+        let mut terminal = Terminal::new(TestBackend::new(size.cols, size.rows + 2))
+            .map_err(|error| error.to_string())?;
+        let mut draw = |surface: &Surface| -> Result<[String; 4], String> {
+            terminal
+                .draw(|frame| surface.draw(frame))
+                .map_err(|error| error.to_string())?;
+            let buffer = terminal.backend().buffer();
+            Ok([0_u16, 1, 2, 3].map(|row| {
+                let text: String = (0..size.cols)
+                    .map(|col| buffer[(col, row)].symbol())
+                    .collect();
+                text.trim_end().to_owned()
+            }))
         };
+
+        // Force a redraw at every split in the OSC commands and the UTF-8 label.
+        output(&mut surface, b"old\r\n")?;
+        let open = "\x1b]8;;https://metadata.invalid\x1b\\";
+        let label = "Grüße €";
+        let close = "\x1b]8;;\x1b\\\x1b]52;c;clip\x07";
+        let mut visible = "";
+        for (index, byte) in format!("{open}{label}{close}").bytes().enumerate() {
+            output(&mut surface, &[byte])?;
+            // Partial code points and trailing controls leave the last full prefix visible.
+            if let Some(prefix) = label.get(..(index + 1).saturating_sub(open.len())) {
+                visible = prefix;
+            }
+            let [_, first, second, _] = draw(&surface)?;
+            assert_eq!(first, "old");
+            assert_eq!(second, visible.trim_end(), "byte {index}");
+        }
+        output(&mut surface, b"\r\nhttps://visible.invalid")?;
+        surface.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT));
+        output(&mut surface, b"/new")?;
+        let [_, first, second, notice] = draw(&surface)?;
+        assert_eq!(first, "old");
+        assert_eq!(second, label);
+        assert!(notice.starts_with("Scrollback"));
+        surface.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT));
+        let [_, first, second, _] = draw(&surface)?;
+        assert_eq!(first, label);
+        assert_eq!(second, "https://visible.invalid/new");
+
+        // A gap while scrolled discards history and an incomplete UTF-8 sequence.
+        surface.scroll(1, true);
+        output(&mut surface, b"\xe2\x82")?;
+        let from = surface.parsed_offset;
+        let to = from + 10;
+        let gap = TerminalEvent::OutputGap { from, to };
+        assert!(surface.on_remote(gap, &mut None)?.is_none());
+        assert_eq!(surface.parsed_offset, to);
+        surface.scroll(1, true);
+        let [_, first, second, notice] = draw(&surface)?;
+        assert!(first.is_empty() && second.is_empty());
+        assert!(notice.starts_with(&format!("Output gap {from}…{to}")));
+        output(
+            &mut surface,
+            b"after gap\r\nnext\r\nprompt\x1b]8;;https://unfinished.invalid",
+        )?;
+        surface.scroll(1, true);
+        let [_, first, second, _] = draw(&surface)?;
+        assert_eq!(first, "after gap");
+        assert_eq!(second, "next");
+
+        // Reattach at the drawn byte offset while the previous OSC is still open.
+        snapshot.output_start = to;
+        snapshot.output_end = surface.parsed_offset;
+        surface.queue(b"queued");
+        drop(surface);
+        let mut resumed = Surface::new(&snapshot, size, "node", 128, snapshot.output_end);
+        assert_eq!(resumed.parsed_offset, snapshot.output_end);
+        assert!(resumed.next_action().is_none());
+        let [_, first, second, notice] = draw(&resumed)?;
+        assert!(first.is_empty() && second.is_empty());
+        assert_eq!(notice, initial_notice(snapshot.output_end));
+        assert!(notice.contains("Fresh screen"));
+        output(&mut resumed, b"new")?;
+        resumed.scroll(1, true);
+        let [_, first, second, _] = draw(&resumed)?;
+        assert_eq!(first, "new");
+        assert!(second.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn switching_away_discards_the_suffix_of_an_outstanding_input_block() -> Result<(), String> {
+        let size = TerminalSize { rows: 24, cols: 80 };
+        let snapshot = attached(size);
         let mut screen = Surface::new(&snapshot, size, "node", 128, 0);
         screen.queue(b"before switching");
         let mut pending = screen.next_action().map(|(pending, _)| pending);
