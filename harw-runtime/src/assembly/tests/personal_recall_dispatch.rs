@@ -321,20 +321,11 @@ async fn exercise(withdrawal: Withdrawal) -> Result {
     exercise_question(withdrawal, "/recall selected What is the approved marker?").await
 }
 
-async fn exercise_question(withdrawal: Withdrawal, question: &str) -> Result {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let fixture = build_fixture_with_default_provider_effort("low")?;
-    let provider_file = fixture
-        .home
-        .join("profiles/default/providers/fixture-provider.toml");
-    std::fs::write(
-        &provider_file,
-        format!(
-            "name = 'fixture-provider'\napi = 'openai-chat'\nbase_url = 'http://{}/v1'\nauth_header = 'none'\n",
-            listener.local_addr()?,
-        ),
-    )?;
-    let builder = fixture_builder(EntryKind::OneShot, &fixture);
+fn configured_personal_assembly(
+    fixture: &super::BuildFixture,
+    model: &str,
+) -> Result<(crate::RuntimeAssembly, PersonalUiaBinding)> {
+    let builder = fixture_builder(EntryKind::OneShot, fixture);
     let (_, definitions, _) = load_config_with_agents(&builder.spec)?;
     let id = "harwness.agent.fixture-uia@1";
     let snapshot = definitions
@@ -375,9 +366,134 @@ async fn exercise_question(withdrawal: Withdrawal, question: &str) -> Result {
         .personal_compose(
             binding.clone(),
             ProviderId::from("fixture-provider"),
-            ModelId::from("fixture-model"),
+            ModelId::from(model),
         )
         .build()?;
+    Ok((assembly, binding))
+}
+
+#[tokio::test]
+async fn personal_grok_preserves_long_replies_and_keeps_non_xai_limits() -> Result {
+    use harw_core::{ModelFuture, ModelProvider, ModelRequest, ModelResponse};
+    use harw_protocol::{items::ContentPart, uia::MAX_ASSISTANT_HISTORY_TEXT_BYTES};
+
+    const MODEL: &str = "grok-4.6";
+    const QUESTION: &str = "Erkläre die Schritte ausführlich und mit Beispielen.";
+
+    struct Reply {
+        expected_limit: Option<u32>,
+        text: String,
+        calls: AtomicUsize,
+    }
+
+    impl ModelProvider for Reply {
+        fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+            assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+            assert_eq!(
+                request.provider_id.as_ref().map(ProviderId::as_str),
+                Some("fixture-provider")
+            );
+            assert_eq!(request.model_id.as_ref().map(ModelId::as_str), Some(MODEL));
+            assert_eq!(request.history.last_user_text(), Some(QUESTION));
+            assert_eq!(request.max_output_tokens, self.expected_limit);
+            assert!(request.tools.is_empty());
+            assert!(request.identity.is_none() && request.stream.is_none());
+            Box::pin(async move { Ok(ModelResponse::text(self.text.clone())) })
+        }
+
+        fn pinned_provider_id(&self) -> Option<String> {
+            Some("fixture-provider".to_owned())
+        }
+
+        fn pinned_model_id(&self) -> Option<String> {
+            Some(MODEL.to_owned())
+        }
+    }
+
+    for (api, url, expected_limit) in [
+        ("openai-chat", "https://api.x.ai/v1", None),
+        ("openai-responses", "https://api.x.ai/v1/", None),
+        ("openai-chat", "http://127.0.0.1:11434/v1", Some(128)),
+    ] {
+        let fixture = build_fixture_with_default_provider_effort("low")?;
+        let profile = fixture.home.join("profiles/default");
+        std::fs::write(
+            profile.join("providers/fixture-provider.toml"),
+            format!(
+                "name = 'fixture-provider'\napi = '{api}'\n\
+                 base_url = '{url}'\nauth_header = 'none'\n"
+            ),
+        )?;
+        std::fs::write(
+            profile.join(format!("models/{MODEL}.toml")),
+            format!(
+                "id = '{MODEL}'\nprovider = 'fixture-provider'\n\
+                 context_window = 128000\nmax_tokens = 128\n"
+            ),
+        )?;
+        // Keep the installed route and the real composer. Replace the model
+        // before any turn so the fixture never sends a network request.
+        let (mut assembly, binding) = configured_personal_assembly(&fixture, MODEL)?;
+        let text = if expected_limit.is_none() {
+            let text = format!(
+                "{}Ende. 🧭",
+                "Ein Schritt mit einem Beispiel.\n".repeat(640)
+            );
+            assert!(text.len() > MAX_ASSISTANT_HISTORY_TEXT_BYTES);
+            text
+        } else {
+            "Kurze Vergleichsantwort.".to_owned()
+        };
+        let reply = Arc::new(Reply {
+            expected_limit,
+            text,
+            calls: AtomicUsize::new(0),
+        });
+        assembly.model = reply.clone();
+        let mut composer = assembly.new_personal_composer(binding)?;
+        let transcript = Transcript::default();
+        let outcome = composer
+            .compose(
+                &transcript,
+                Cursor::start(1),
+                PersonalTurnPurpose::Converse,
+                PersonalTurnMessage {
+                    id: ItemId::new(),
+                    text: QUESTION.into(),
+                },
+                CancelToken::new(),
+            )
+            .await?;
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        assert_eq!(reply.calls.load(Ordering::SeqCst), 1);
+        // The smaller history page is a projection. The original turn must
+        // survive in full, including a multibyte character beyond that page.
+        let history = transcript.load_history().await?;
+        let [TurnItem::UserMessage(_), TurnItem::AssistantMessage(answer)] = history.items() else {
+            return Err("expected one complete personal conversation turn".into());
+        };
+        assert!(matches!(
+            answer.content.as_slice(),
+            [ContentPart::Text { text }] if text == &reply.text
+        ));
+    }
+    Ok(())
+}
+
+async fn exercise_question(withdrawal: Withdrawal, question: &str) -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fixture = build_fixture_with_default_provider_effort("low")?;
+    let provider_file = fixture
+        .home
+        .join("profiles/default/providers/fixture-provider.toml");
+    std::fs::write(
+        &provider_file,
+        format!(
+            "name = 'fixture-provider'\napi = 'openai-chat'\nbase_url = 'http://{}/v1'\nauth_header = 'none'\n",
+            listener.local_addr()?,
+        ),
+    )?;
+    let (assembly, binding) = configured_personal_assembly(&fixture, "fixture-model")?;
     let mut composer = assembly.new_personal_composer(binding.clone())?;
     let live = Arc::new(AtomicBool::new(true));
     let approval = Arc::new(Approval {
