@@ -104,6 +104,8 @@ struct PreparedProofTransport {
     started: Instant,
     generation: Arc<()>,
     transport: tokio::sync::oneshot::Receiver<NodeTransportClient>,
+    listener_live: Arc<AtomicBool>,
+    ready: tokio::sync::watch::Receiver<Option<OwnerProcessChannelBinding>>,
 }
 
 #[cfg(feature = "hub-owner-onion")]
@@ -145,6 +147,51 @@ impl PinnedOwnerPlacementProofExchange {
     pub fn new_onion(local: LocalNode, client: std::sync::Arc<harw_onion::OnionClient>) -> Self {
         Self { local, route: ProofRoute::Onion(client), prepared: Arc::default() }
     }
+
+    /// Wait for the current reporter dial without consuming the one-use client.
+    /// This local readiness hint neither requests a proof nor authorizes a
+    /// status read. The exact plan and channel are checked again by open().
+    #[cfg(feature = "hub-owner-onion")]
+    pub async fn wait_prepared(
+        &self,
+        node: &str,
+        deadline: Instant,
+    ) -> Result<(), HubIngressError> {
+        use HubIngressError::{Expired, Unavailable};
+
+        if Instant::now() >= deadline {
+            return Err(Expired);
+        }
+        let (generation, mut signal, until) = {
+            let slots = self.prepared.lock().map_err(|_| Unavailable)?;
+            let slot = slots.get(node).ok_or(Unavailable)?;
+            (
+                Arc::clone(&slot.generation),
+                slot.ready.clone(),
+                deadline.min(slot.started + PREPARATION_LIFETIME),
+            )
+        };
+        let channel = tokio::time::timeout_at(until.into(), signal.wait_for(Option::is_some))
+            .await
+            .map_err(|_| Expired)?
+            .map_err(|_| Unavailable)?
+            .as_ref()
+            .cloned()
+            .ok_or(Unavailable)?;
+        let slots = self.prepared.lock().map_err(|_| Unavailable)?;
+        let slot = slots.get(node).ok_or(Unavailable)?;
+        if Instant::now() >= until {
+            return Err(Expired);
+        }
+        if !Arc::ptr_eq(&slot.generation, &generation)
+            || !slot.listener_live.load(Ordering::Acquire)
+            || slot.transport.is_empty()
+            || !channel.is_live()
+        {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
 }
 
 struct FixedProofLink {
@@ -162,6 +209,7 @@ impl OwnerPlacementProofExchange for PinnedOwnerPlacementProofExchange {
         }
         let node = identity.node_id.as_str().to_owned();
         let (send, receive) = tokio::sync::oneshot::channel();
+        let (ready_tx, ready) = tokio::sync::watch::channel(None);
         let started = Instant::now();
         let generation = Arc::new(());
         {
@@ -177,6 +225,7 @@ impl OwnerPlacementProofExchange for PinnedOwnerPlacementProofExchange {
             }
             prepared.insert(node.clone(), PreparedProofTransport {
                 link: Arc::clone(&link), started, generation: Arc::clone(&generation), transport: receive,
+                listener_live: Arc::clone(&listener_live), ready,
             });
         }
         let prepared = Arc::downgrade(&self.prepared);
@@ -192,9 +241,17 @@ impl OwnerPlacementProofExchange for PinnedOwnerPlacementProofExchange {
                     ).await.ok()
                 };
                 if let Ok(Some(client)) = tokio::time::timeout(PREPARATION_DIAL, dial).await
+                    && let Some(key) = node_key_fingerprint(&identity.public_key)
+                    && let Some(binding) = client.owner_process_channel_binding()
+                    && binding.is_dialer()
+                    && binding.peer().node_id == identity.node_id
+                    && binding.verified_peer_key_fingerprint() == Some(key)
+                    && binding.is_live()
                     && listener_live.load(Ordering::Acquire)
                     && send.send(client).is_ok()
                 {
+                    // A weak witness cannot keep a retired connection alive.
+                    ready_tx.send_replace(Some(binding));
                     tokio::time::sleep_until(tokio::time::Instant::from_std(
                         started + PREPARATION_LIFETIME,
                     )).await;

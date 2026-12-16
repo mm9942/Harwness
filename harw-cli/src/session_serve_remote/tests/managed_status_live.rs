@@ -8,14 +8,14 @@ use std::{
     num::NonZeroU64,
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use aws_lc_rs::signature::ML_DSA_87_SIGNING;
 use harw_cloud_gateway::{
-    owner_direct_link::OwnerDirectLinks,
+    owner_direct_link::{ConfiguredOwnerDirectLink, DirectOwnerStatusPlan, OwnerDirectLinks},
     owner_directory::{InitialOwner, OwnerDirectory},
     owner_ingress::{
         GrantFuture, HubIngressError, HubSessionGrants, HubTransportIngress, ManagedStatusEvidence,
@@ -23,7 +23,9 @@ use harw_cloud_gateway::{
     },
     owner_liveness::HubOwnerRoutes,
     owner_placement::{OwnerPlacementLookupClient, OwnerPlacementLookupError},
-    owner_placement_listener::serve_owner_placement_onion,
+    owner_placement_listener::{
+        OwnerPlacementProofExchange, OwnerPlacementProofLink, serve_owner_placement_onion,
+    },
     owner_process_proof::{DestinationProcessKeyPin, OwnerProcessTrustSet},
     owner_proof_exchange::PinnedOwnerPlacementProofExchange,
     route_admission::{AttachKind, CallerGrant, OwnerFence},
@@ -59,6 +61,8 @@ use harw_session_remote::{
 
 const RPC: Duration = Duration::from_secs(30);
 const BUILD: Duration = Duration::from_secs(120);
+// Match ConfiguredOwnerReporter::run across setup and the actual phone visit.
+const REPORT_PERIOD: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct FixtureClientFloor(Mutex<Option<PinCheckpoint>>);
@@ -173,6 +177,99 @@ impl HubSessionGrants for ExactGrant {
     }
 }
 
+// The listener must prepare and consume the same one-use transport. Observe
+// only its real open calls. A cancelled open has no completed outcome.
+struct ObservedExchange {
+    pinned: PinnedOwnerPlacementProofExchange,
+    attempts: AtomicUsize,
+    opened: AtomicUsize,
+    errors: AtomicUsize,
+}
+
+type ProofOpen<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<Box<dyn OwnerPlacementProofLink>, HubIngressError>>
+            + Send
+            + 'a,
+    >,
+>;
+
+impl OwnerPlacementProofExchange for ObservedExchange {
+    fn prepare_reporter(&self, link: Arc<ConfiguredOwnerDirectLink>, live: Arc<AtomicBool>) {
+        self.pinned.prepare_reporter(link, live);
+    }
+
+    fn open<'a>(&'a self, plan: &'a DirectOwnerStatusPlan) -> ProofOpen<'a> {
+        Box::pin(async move {
+            self.attempts.fetch_add(1, Ordering::Release);
+            let result = self.pinned.open(plan).await;
+            let counter = if result.is_ok() {
+                &self.opened
+            } else {
+                &self.errors
+            };
+            counter.fetch_add(1, Ordering::Release);
+            result
+        })
+    }
+}
+
+// A 204 starts the independent Hub-to-Owner dial. Wait for its authenticated
+// transport before spending the single phone visit. A failed preparation can
+// only be replaced by a scheduled report within the original setup budget.
+async fn visit_after_preparation<T>(
+    until: tokio::time::Instant,
+    mut report: impl AsyncFnMut() -> Result<(), OwnerPlacementLookupError>,
+    mut wait: impl AsyncFnMut(std::time::Instant) -> Result<(), HubIngressError>,
+    visit: impl AsyncFnOnce(tokio::time::Instant) -> TestResult<T>,
+) -> TestResult<T> {
+    let setup_start = tokio::time::Instant::now();
+    let mut attempts = 0_usize;
+    let mut accepted = 0_usize;
+    let mut last_report = None;
+    let mut last_preparation = None;
+    let setup = tokio::time::timeout_at(until, async {
+        while tokio::time::Instant::now() < until {
+            attempts += 1;
+            let started = tokio::time::Instant::now();
+            if let Err(error) = report().await {
+                last_report = Some(error);
+                if accepted == 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    tokio::time::sleep_until(started + REPORT_PERIOD).await;
+                }
+                continue;
+            }
+            accepted += 1;
+            let next_report = tokio::time::Instant::now() + REPORT_PERIOD;
+            match wait(until.into_std()).await {
+                Ok(()) if tokio::time::Instant::now() < until => return Ok(next_report),
+                Ok(()) => break,
+                Err(error @ (HubIngressError::Unavailable | HubIngressError::Expired)) => {
+                    last_preparation = Some(error);
+                    tokio::time::sleep_until(next_report).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(HubIngressError::Expired)
+    })
+    .await
+    .unwrap_or(Err(HubIngressError::Expired));
+    let elapsed = setup_start.elapsed();
+    let next_report = setup.map_err(|error| {
+        format!(
+            "proof preparation failed after {elapsed:?} ({error}, \
+             {attempts} reports, {accepted} accepted, \
+             last report error {last_report:?}, last preparation error {last_preparation:?})"
+        )
+    })?;
+    visit(next_report).await.map_err(|error| {
+        format!("{error}, proof ready after {elapsed:?}, {accepted} setup reports accepted").into()
+    })
+}
+
 // Keep the real Owner report current while the phone opens two isolated
 // Onion connections. The Hub's observation expires after 30 seconds, and
 // the prepared proof and lookup transports have even shorter lifetimes.
@@ -182,15 +279,12 @@ async fn read_while_reporting(
     reporter: &OwnerPlacementLookupClient,
     placement: &OwnerFence,
     checks: &AtomicUsize,
-    floor: &ObservedFloor,
-    provision: bool,
+    next_report: tokio::time::Instant,
 ) -> TestResult<OwnerObservationStatus> {
-    // Match ConfiguredOwnerReporter::run. Setup just sent the first report.
-    const PERIOD: Duration = Duration::from_secs(10);
     let initial = checks.load(Ordering::Acquire);
     let (finished, mut stop) = tokio::sync::oneshot::channel();
     let reports = async {
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PERIOD, PERIOD);
+        let mut tick = tokio::time::interval_at(next_report, REPORT_PERIOD);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut renewed = 0_usize;
         let mut last_error = None;
@@ -225,13 +319,9 @@ async fn read_while_reporting(
     );
     let checked = checks.load(Ordering::Acquire) - initial;
     let status = result.map_err(|error| {
-        let phase = if provision { "first start" } else { "restart" };
-        let current = floor.current_reads.load(Ordering::Acquire);
-        let rejected = floor.forbidden_reads.load(Ordering::Acquire);
         format!(
-            "managed Owner status on {phase} failed ({error}, {checked} exact grant checks, \
-             {renewed} renewed reports, last report error {last_error:?}, \
-             {current} current floors, {rejected} rejected)"
+            "{error}, {checked} exact grant checks, {renewed} renewed reports, \
+             last report error {last_error:?}"
         )
     })?;
     assert!(checked > 0, "the Hub did not check the exact status grant");
@@ -748,10 +838,16 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         let (stop, shutdown) = tokio::sync::oneshot::channel();
         let hub_config = onion.hub_config.clone();
         let hub_locator = onion.hub_locator.clone();
-        let exchange = Arc::new(PinnedOwnerPlacementProofExchange::new_onion(
-            hub.local.clone(),
-            Arc::clone(&onion.proof),
-        ));
+        let proof = Arc::new(ObservedExchange {
+            pinned: PinnedOwnerPlacementProofExchange::new_onion(
+                hub.local.clone(),
+                Arc::clone(&onion.proof),
+            ),
+            attempts: AtomicUsize::new(0),
+            opened: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+        });
+        let exchange = Arc::clone(&proof);
         let task = tokio::spawn(async move {
             serve_owner_placement_onion(
                 transport,
@@ -765,7 +861,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             )
             .await
         });
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((stop, task))
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((stop, task, proof))
     };
     // Each call must use a fresh deadline and read the current floor. Pin
     // the network future separately from the already large fixture.
@@ -794,54 +890,47 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             current_reads: AtomicUsize::new(0),
             forbidden_reads: AtomicUsize::new(0),
         });
-        let (stop, task) = start_hub(link, floor.clone())?;
+        let (stop, task, proof) = start_hub(link, floor.clone())?;
         drop(wait_for_fixture_onion(&onion.phone, &onion.hub_locator).await?);
-        // A phone-side readiness dial does not bootstrap the Owner's
-        // independent outbound Tor client. Only retry fixture setup reports.
-        let report_deadline = tokio::time::Instant::now() + BUILD;
-        let mut last_error = None;
-        let mut attempts = 0_usize;
         let mut authenticated = 0_usize;
-        tokio::time::timeout_at(report_deadline, async {
-            loop {
-                attempts += 1;
-                // This gate runs after verification of the pinned Hub and
-                // immediately before the report POST. Emit only counters
-                // and the typed error category, never any address or proof.
-                let result = reporter
+        let status = Box::pin(visit_after_preparation(
+            deadline(),
+            async || {
+                reporter
                     .fixture_client()
                     .publish_owner_report_once(&placement, || {
                         authenticated += 1;
                         std::future::ready(true)
                     })
-                    .await;
-                match result {
-                    Ok(()) => break,
-                    Err(error) => last_error = Some(error),
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-        })
-        .await
-        .map_err(|_| {
+                    .await
+            },
+            async |until| proof.pinned.wait_prepared(&placement.node_id, until).await,
+            async |next_report| {
+                Box::pin(read_while_reporting(
+                    read_status(deadline()),
+                    reporter.fixture_client(),
+                    &placement,
+                    &checks,
+                    next_report,
+                ))
+                .await
+            },
+        ))
+        .await;
+        let attempts = proof.attempts.load(Ordering::Acquire);
+        let opened = proof.opened.load(Ordering::Acquire);
+        let errors = proof.errors.load(Ordering::Acquire);
+        let status = status.map_err(|error| {
             let phase = if provision { "first start" } else { "restart" };
             let current = floor.current_reads.load(Ordering::Acquire);
             let rejected = floor.forbidden_reads.load(Ordering::Acquire);
             format!(
-                "managed Owner report unavailable on {phase} ({attempts} attempts, \
-                 {authenticated} authenticated, {current} current floors, {rejected} rejected, \
-                 last error {last_error:?})"
+                "managed Owner status on {phase} failed ({error}, \
+                 {authenticated} authenticated setup reports, {current} current floors, \
+                 {rejected} rejected, {attempts} proof opens, {opened} successful, {errors} errors)"
             )
         })?;
-        let status = Box::pin(read_while_reporting(
-            read_status(deadline()),
-            reporter.fixture_client(),
-            &placement,
-            &checks,
-            &floor,
-            provision,
-        ))
-        .await?;
+        assert_eq!((attempts, opened, errors), (1, 1, 0));
         assert_eq!(status, OwnerObservationStatus::Idle);
         assert!(
             phone_port
@@ -902,6 +991,11 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
                 harw_fsutil::AtomicWriteOptions::private(),
             )?;
             check_withdrawn_floor(read_status(until), &checks, &floor).await?;
+            assert_eq!(
+                proof.attempts.load(Ordering::Acquire),
+                attempts,
+                "a withdrawn floor must refuse the visit before opening a proof"
+            );
 
             // This later denied report needs its own independent floor read.
             let forbidden = floor.forbidden_reads.load(Ordering::Acquire);
@@ -962,6 +1056,118 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
     drop(attachment);
     drop(phone_port);
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_fixture_waits_for_a_prepared_transport_before_its_only_visit() -> TestResult {
+    use tokio::time::{Instant, sleep};
+
+    for missing in [HubIngressError::Unavailable, HubIngressError::Expired] {
+        let until = deadline();
+        let mut reports = Vec::new();
+        let mut waits = 0;
+        let mut visits = 0;
+        let (visited, next) = visit_after_preparation(
+            until,
+            async || {
+                reports.push(Instant::now());
+                Ok(())
+            },
+            async |budget| {
+                assert_eq!(budget, until.into_std());
+                waits += 1;
+                if waits == 1 {
+                    sleep(Duration::from_secs(8)).await;
+                    return Err(missing);
+                }
+                sleep(Duration::from_secs(3)).await;
+                Ok(())
+            },
+            async |next| {
+                visits += 1;
+                Ok((Instant::now(), next))
+            },
+        )
+        .await?;
+        assert_eq!((reports.len(), waits, visits), (2, 2, 1));
+        // A slow failed preparation uses part of the ten-second period.
+        let renewal = reports[0] + REPORT_PERIOD;
+        assert!(reports[1] >= renewal && reports[1] < renewal + Duration::from_secs(1));
+        assert!(visited >= reports[1] + Duration::from_secs(3) && visited < next);
+        assert_eq!(next, reports[1] + REPORT_PERIOD);
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_fixture_never_replays_a_visit_or_outlives_the_setup_budget() {
+    use tokio::time::Instant;
+
+    for (preparation, expected_visits) in [
+        (Err(HubIngressError::Forbidden), 0),
+        (Err(HubIngressError::Unavailable), 0),
+        (Ok(()), 1),
+    ] {
+        let start = Instant::now();
+        let until = start + Duration::from_secs(5);
+        let mut reports = 0;
+        let mut visits = 0;
+        let result: TestResult = visit_after_preparation(
+            until,
+            async || {
+                reports += 1;
+                Ok(())
+            },
+            async |_| preparation,
+            async |_| {
+                visits += 1;
+                Err("phone exchange failed".into())
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!((reports, visits), (1, expected_visits));
+        if preparation == Err(HubIngressError::Unavailable) {
+            assert!(Instant::now() >= until && Instant::now() < start + REPORT_PERIOD);
+        } else {
+            assert_eq!(Instant::now(), start);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_fixture_requires_an_ack_and_readiness_before_the_deadline() {
+    use tokio::time::Instant;
+
+    let start = Instant::now();
+    let until = start + Duration::from_secs(5);
+    let mut reports = 0;
+    let mut waits = Vec::new();
+    let mut visits = 0;
+    let result: TestResult = visit_after_preparation(
+        until,
+        async || {
+            reports += 1;
+            if reports == 1 {
+                return Err(OwnerPlacementLookupError::Unavailable);
+            }
+            Ok(())
+        },
+        async |budget| {
+            assert_eq!(budget, until.into_std());
+            waits.push(Instant::now());
+            tokio::time::sleep_until(until).await;
+            Ok(())
+        },
+        async |_| {
+            visits += 1;
+            Ok(())
+        },
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!((reports, waits.len(), visits), (2, 1, 0));
+    assert!(waits[0] >= start + Duration::from_secs(2) && waits[0] < until);
 }
 
 #[tokio::test]
