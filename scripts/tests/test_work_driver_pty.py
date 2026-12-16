@@ -17,6 +17,23 @@ def pane(body, *, title="LIVE · WorkDriver", chat="", width=35):
     return "\n".join(prefix + row for row in rows)
 
 
+class WorkDriverCaseTests(unittest.TestCase):
+    def test_only_canonical_case_names_reach_the_fixture(self):
+        launcher = runpy.run_path(str(Path(__file__).parents[1] / "verify-work-driver-pty.py"))
+        selected = launcher["selected_cases"]
+        cases = launcher["CASES"]
+        self.assertEqual(selected(None), ("decline", "goal", "plan"))
+        class RequestedName(str):
+            pass
+
+        for case in cases:
+            requested = RequestedName(case)
+            self.assertIs(selected(requested)[0], case)
+        for invalid in ("", "PLAN", "unknown", "goal plan"):
+            with self.assertRaises(ValueError):
+                selected(invalid)
+
+
 class WorkDriverDisplayTests(unittest.TestCase):
     def test_running_phase_must_be_inside_the_named_live_pane(self):
         for screen in [pane(["phase: running"], chat="chat"), pane(["phase: running"], width=68)]:

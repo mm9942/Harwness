@@ -76,11 +76,13 @@ class PhoneFileTest(unittest.TestCase):
         self.assertEqual(json.loads(self.source.read_bytes()), self.profile)
 
     def test_normal_pairing_remains_separate_and_an_optional_direct_route_is_dropped(self):
+        paired = self.source.read_bytes()
         with self.assertRaises(ValueError):
-            parse_profile(self.source.read_bytes())
+            parse_profile(paired)
         public = {k: v for k, v in self.profile.items() if k != "owner_status_hub"}
+        no_endpoint = json.dumps(public).encode()
         with self.assertRaises(ValueError):
-            parse_profile(json.dumps(public).encode())
+            parse_profile(no_endpoint)
         for direct in ("", "127.0.0.1:8412"):
             self.write(dict(self.profile, endpoint=direct))
             TOOL["export_phone_file"](self.source, self.phone)

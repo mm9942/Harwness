@@ -116,6 +116,16 @@ def exercise(args, cli, digest, case, stream):
     return verified
 
 
+def selected_cases(requested):
+    """Use the option as a filter. Only the fixed fixture names enter the command."""
+    if requested is None:
+        return CASES
+    for case in CASES:
+        if case == requested:
+            return (case,)
+    raise ValueError("unknown WorkDriver fixture")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="already built local Linux harw CLI")
@@ -144,7 +154,7 @@ def main():
         with cli.open("rb") as source:
             for block in iter(lambda: source.read(1024 * 1024), b""):
                 sha.update(block)
-        for case in (options.case,) if options.case else CASES:
+        for case in selected_cases(options.case):
             if not exercise(args, cli, sha.hexdigest(), case, options.stream_foreground):
                 return 1
     return 0

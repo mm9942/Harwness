@@ -78,12 +78,15 @@ owned by the operator with mode `0600` and no other hard links. The export
 accepts the static fields shown above and an optional direct endpoint.
 Leave out admin URLs, unrelated settings, enrollment data and private keys.
 
-From the repository root, choose unused output paths and run the first
-command. The second command is optional and requires `python3-segno`.
+Use lowercase Onion addresses and keep the input at or below 16 KiB.
+Work in that private directory outside the checkout. Set `tool` to the
+absolute script path in your checkout and choose unused output names.
+Creating the QR code is optional and requires `python3-segno`.
 
 ```sh
-mobile/scripts/status-hub-qr --phone-file private-owner-with-hub.json harw-status-hub.json
-mobile/scripts/status-hub-qr harw-status-hub.json harw-status-hub.svg
+tool=/absolute/path/to/checkout/mobile/scripts/status-hub-qr
+"$tool" --phone-file private-owner-with-hub.json harw-status-hub.json
+"$tool" harw-status-hub.json harw-status-hub.svg
 ```
 
 The first command binds the Hub to the existing Owner node, the SHA-256
