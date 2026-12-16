@@ -1,6 +1,6 @@
 //! Local subprocess proof for the personal WorkDriver approval wait.
 
-use std::process::Child;
+use std::{os::unix::process::ExitStatusExt as _, process::Child};
 
 use harw_ops::work_driver::read_state_sidecar;
 
@@ -23,12 +23,14 @@ impl Drop for Worker {
 pub(super) fn run(
     runtime: &tokio::runtime::Runtime,
     binary: &Path,
+    ending: WorkerEnding,
     home: &Path,
-    profile: &Path,
     workspace: &Path,
     admission: goal_fixture::Admission,
     model: goal_worker::ModelBarrier,
 ) -> TestResult {
+    let profile = &harw_home::profile_dir(home, PROCESS_PROFILE)?;
+    let restart_worker = matches!(ending, WorkerEnding::Kill);
     let remote = profile.join(STATE_DIR_NAME).join("remote");
     let records = HostRecords::new(&remote.join("host"));
     let open = || -> TestResult<onion_overlap::FixtureHost> {
@@ -72,14 +74,17 @@ pub(super) fn run(
                 (release.note.as_deref() == Some(ANSWER)).then_some(ANSWER)
             }))
             .map_err(|_| "duplicate approval script")?;
-        let mut command = isolated_process(binary, home);
-        command
-            .current_dir(workspace)
-            .args(["__local-work-driver", work.as_str()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        detach_command(&mut command);
-        let mut worker = Worker(Some(command.spawn()?));
+        let spawn_worker = || {
+            let mut command = isolated_process(binary, home);
+            command
+                .current_dir(workspace)
+                .args(["__local-work-driver", work.as_str()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            detach_command(&mut command);
+            command.spawn()
+        };
+        let mut worker = Worker(Some(spawn_worker()?));
         model.entered.recv_timeout(PROCESS_TIMEOUT)?;
         assert_eq!(jobs.get(work)?.lease_epoch, 1);
         model
@@ -123,6 +128,15 @@ pub(super) fn run(
         let requests = model.probe.requests.load(Ordering::SeqCst);
         assert_eq!(model.probe.first_requests.load(Ordering::SeqCst), 1);
 
+        if restart_worker {
+            // This child already surrendered its lease and the profile lane.
+            // Kill only our own handle and reap it before starting recovery.
+            let child = worker.0.as_mut().ok_or("missing parked worker")?;
+            assert!(child.try_wait()?.is_none());
+            child.kill()?;
+            assert!(child.wait()?.signal().is_some());
+            worker.0 = None;
+        }
         close(gateway.take().ok_or("missing first gateway")?)?;
         gateway = Some(open()?);
         assert!(records.durable_epoch()? > epoch);
@@ -134,30 +148,87 @@ pub(super) fn run(
         );
         assert_eq!(model.probe.requests.load(Ordering::SeqCst), requests);
 
-        let approve = isolated_process(binary, home)
-            .current_dir(workspace)
-            .args(["jobs", "approve", work.as_str(), "--note", ANSWER])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        assert!(
-            goal_worker::wait_child(approve)
-                .map_err(|e| e.to_string())?
-                .success()
-        );
-        let child = worker.0.take().ok_or("missing original worker")?;
-        assert!(
-            goal_worker::wait_child(child)
-                .map_err(|e| e.to_string())?
-                .success()
-        );
-
+        let recoverable = || {
+            goal_worker::recoverable_goals(&JobStore::new(profile), workspace, &admission.filter)
+        };
+        assert!(recoverable()?.is_empty());
+        let approve = |note: &str| -> TestResult<bool> {
+            // Discard the response text. Recovery must use the durable release.
+            let child = isolated_process(binary, home)
+                .current_dir(workspace)
+                .args(["jobs", "approve", work.as_str(), "--note", note])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            Ok(goal_worker::wait_child(child)
+                .map_err(|error| error.to_string())?
+                .success())
+        };
+        assert!(approve(ANSWER)?);
         let approval = reopened
             .get_approval(work)?
             .ok_or("missing durable approval")?;
         assert_eq!(approval.work_id, *work);
         assert_eq!(approval.unblocked_lease_epoch, Some(1));
         assert_eq!(approval.note.as_deref(), Some(ANSWER));
+        if restart_worker {
+            let ready = reopened.get(work)?;
+            assert_eq!(ready.job.state, JobState::Ready);
+            assert_eq!(ready.lease_epoch, 1);
+            assert_eq!(ready.revision, approval.revision);
+            assert_eq!(
+                crate::chat_work_driver::released_pause(&reopened, &ready, &checkpoint).as_ref(),
+                Some(&approval)
+            );
+            let approved_epoch = records.durable_epoch()?;
+            close(gateway.take().ok_or("missing approving gateway")?)?;
+            gateway = Some(open()?);
+            assert!(records.durable_epoch()? > approved_epoch);
+            let restored = JobStore::new(profile);
+            assert!(!approve(ANSWER)?);
+            assert_eq!(restored.get(work)?, ready);
+            assert_eq!(restored.get_approval(work)?.as_ref(), Some(&approval));
+            assert_eq!(
+                read_state_sidecar(&restored, work)?.as_ref(),
+                Some(&checkpoint)
+            );
+            assert_eq!(model.probe.requests.load(Ordering::SeqCst), requests);
+
+            // Two reopeners can both have observed the same Ready revision.
+            // Exercise the child's real launch lock and exact claim in both.
+            for _ in 0..2 {
+                assert_eq!(recoverable()?, vec![work.clone()]);
+            }
+            let (entered, resumed) = mpsc::sync_channel(1);
+            let (_, release) = model
+                .probe
+                .resume_gate
+                .get_or_init(|| (entered, tokio::sync::Notify::new()));
+            worker.0 = Some(spawn_worker()?);
+            resumed.recv_timeout(PROCESS_TIMEOUT)?;
+            let active = restored.get(work)?;
+            assert_eq!(active.job.state, JobState::Running);
+            assert_eq!(active.lease_epoch, 2);
+            let nonce = active.lease.ok_or("missing resumed lease")?.nonce;
+            let duplicate = spawn_worker()?;
+            assert!(
+                goal_worker::wait_child(duplicate)
+                    .map_err(|error| error.to_string())?
+                    .success()
+            );
+            let after = restored.get(work)?;
+            assert_eq!(after.lease_epoch, 2);
+            assert_eq!(after.lease.ok_or("lost resumed lease")?.nonce, nonce);
+            assert_eq!(model.probe.first_requests.load(Ordering::SeqCst), 2);
+            release.notify_one();
+        }
+        let child = worker.0.take().ok_or("missing Goal worker")?;
+        assert!(
+            goal_worker::wait_child(child)
+                .map_err(|error| error.to_string())?
+                .success()
+        );
+
         let finished = reopened.get(work)?;
         assert_eq!(reopened.list(&JobListQuery::default())?.jobs.len(), 1);
         assert_eq!(finished.job.id, admitted.job.id);
@@ -181,6 +252,19 @@ pub(super) fn run(
         };
         assert_eq!(done.worker_id, paused.worker_id);
         assert_eq!(model.probe.first_requests.load(Ordering::SeqCst), 2);
+        if restart_worker {
+            let completed_requests = model.probe.requests.load(Ordering::SeqCst);
+            assert!(!approve("late answer")?);
+            assert!(recoverable()?.is_empty());
+            let final_store = JobStore::new(profile);
+            assert_eq!(final_store.get(work)?, finished);
+            assert_eq!(final_store.get_approval(work)?.as_ref(), Some(&approval));
+            assert_eq!(read_state_sidecar(&final_store, work)?.as_ref(), Some(&end));
+            assert_eq!(
+                model.probe.requests.load(Ordering::SeqCst),
+                completed_requests
+            );
+        }
         assert!(
             FileGoalStore::new(&admission.goals)?
                 .current()?
@@ -194,4 +278,138 @@ pub(super) fn run(
         close(host)?;
     }
     result
+}
+
+/// Exercise the ledger without a subprocess. Keep the abandoned lease and
+/// delayed writes so the test can replay them at exact recovery boundaries.
+pub(super) fn check_release(
+    profile: &Path,
+    workspace: &Path,
+    admission: &goal_fixture::Admission,
+) -> TestResult {
+    use harw_ops::work_driver::{
+        WORK_DRIVER_STATE_SCHEMA_VERSION, WorkDriverState, write_state_sidecar,
+    };
+    use harw_session_store::{ClaimRequest, CompleteRequest, JobEventSink, JobLifecycleEvent};
+    use harw_types::ApprovalActor;
+
+    struct Events(mpsc::Sender<JobLifecycleEvent>);
+    impl JobEventSink for Events {
+        fn publish(&self, event: JobLifecycleEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    let work = &admission.work;
+    let (sender, events) = mpsc::channel();
+    let reopen = || JobStore::new_with_event_sink(profile, Arc::new(Events(sender.clone())));
+    let recoverable = || goal_worker::recoverable_goals(&reopen(), workspace, &admission.filter);
+    let request = || ClaimRequest {
+        worker_id: "fixture-goal".into(),
+        lease_ttl: SignedDuration::from_secs(60),
+        now: Timestamp::now(),
+    };
+    let original = reopen();
+    let first_ready = original.get(work)?;
+    let first = original.claim_exact(&first_ready, &request())?;
+    let mut state: WorkDriverState = serde_json::from_value(json!({
+        "schema_version": WORK_DRIVER_STATE_SCHEMA_VERSION,
+        "work_id": work,
+        "iteration": 1,
+        "updated_at": Timestamp::now(),
+        "paused_lease_epoch": first.token.epoch,
+    }))?;
+    write_state_sidecar(&original, &first.token, &state)?;
+    let pause = CompleteRequest {
+        token: first.token.clone(),
+        completed_at: Timestamp::now(),
+        outcome: JobOutcome::Blocked {
+            reason: goal_worker::APPROVAL_QUESTION.into(),
+        },
+    };
+    original.complete(work, &pause)?;
+    drop(original);
+    assert!(recoverable()?.is_empty());
+
+    let approve = |jobs: &JobStore| {
+        jobs.unblock(
+            work,
+            Timestamp::now(),
+            ApprovalActor::Operator {
+                id: "fixture-owner".into(),
+            },
+            Some(ANSWER.into()),
+        )
+    };
+    // Discard the first response and read the actual commitment on reopen.
+    approve(&reopen())?;
+    let current = reopen();
+    let ready = current.get(work)?;
+    let release = current.get_approval(work)?.ok_or("missing release")?;
+    assert_eq!(release.unblocked_lease_epoch, Some(first.token.epoch));
+    assert_eq!(release.revision, ready.revision);
+    assert!(approve(&current).is_err());
+    assert!(current.claim_exact(&first_ready, &request()).is_err());
+    assert_eq!(recoverable()?, vec![work.clone()]);
+    let second = current.claim_exact(&ready, &request())?;
+    let running = current.get(work)?;
+    assert_eq!(running.lease_epoch, 2);
+    assert_eq!(running.job.attempts, 0);
+    assert_eq!(
+        crate::chat_work_driver::released_pause(&current, &running, &state).as_ref(),
+        Some(&release)
+    );
+    let late = reopen();
+    assert!(late.claim_exact(&ready, &request()).is_err());
+    assert!(late.complete(work, &pause).is_err());
+    let stale_success = CompleteRequest {
+        token: first.token.clone(),
+        completed_at: Timestamp::now(),
+        outcome: JobOutcome::Succeeded { result: json!({}) },
+    };
+    assert!(late.complete(work, &stale_success).is_err());
+    assert_eq!(current.get(work)?, running);
+
+    let abandoned = state.clone();
+    state.paused_lease_epoch = None;
+    state.updated_at = Timestamp::now();
+    write_state_sidecar(&current, &second.token, &state)?;
+    assert!(write_state_sidecar(&late, &first.token, &abandoned).is_err());
+    assert_eq!(read_state_sidecar(&current, work)?.as_ref(), Some(&state));
+    let done = CompleteRequest {
+        token: second.token,
+        completed_at: Timestamp::now(),
+        outcome: JobOutcome::Succeeded { result: json!({}) },
+    };
+    current.complete(work, &done)?;
+    let finished = current.get(work)?;
+    assert_eq!(finished.job.state, JobState::Completed);
+    assert!(late.complete(work, &done).is_err());
+    assert!(late.complete(work, &pause).is_err());
+    assert!(approve(&late).is_err());
+    assert!(recoverable()?.is_empty());
+    assert_eq!(late.get(work)?, finished);
+    assert_eq!(late.get_approval(work)?.as_ref(), Some(&release));
+    assert_eq!(read_state_sidecar(&late, work)?.as_ref(), Some(&state));
+
+    let events = events.try_iter().collect::<Vec<_>>();
+    assert_eq!(
+        events.iter().map(|event| event.state).collect::<Vec<_>>(),
+        [
+            JobState::Running,
+            JobState::Blocked,
+            JobState::Ready,
+            JobState::Running,
+            JobState::Completed,
+        ]
+    );
+    assert!(events.iter().all(|event| &event.work_id == work));
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| pair[0].revision < pair[1].revision)
+    );
+    assert_eq!(events[2].revision, release.revision);
+    assert_eq!(events[4].revision, finished.revision);
+    Ok(())
 }

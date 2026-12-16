@@ -147,6 +147,23 @@ fn real_personal_goal_waits_for_owner_approval_across_gateway_restart() -> TestR
 }
 
 #[test]
+fn personal_goal_recovery_fences_stale_writes_and_emits_one_completion() -> TestResult {
+    run_overlap_fixture(None, Some(LiveWork::GoalApproval), WorkerEnding::Complete)
+}
+
+#[test]
+#[ignore = "requires HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
+fn real_personal_goal_resumes_once_after_waiter_death_and_gateway_restart() -> TestResult {
+    let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
+        .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
+    run_overlap_fixture(
+        Some(&PathBuf::from(binary).canonicalize()?),
+        Some(LiveWork::GoalApproval),
+        WorkerEnding::Kill,
+    )
+}
+
+#[test]
 #[ignore = "requires live Tor and HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
 fn real_goal_worker_continues_through_parallel_personal_onion_chat() -> TestResult {
     let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
@@ -331,11 +348,14 @@ fn run_overlap_fixture_with_origin(
         // The approval case uses the real remote ingress without publishing
         // an Onion, connecting to external services or granting observation.
         if matches!(live, Some(LiveWork::GoalApproval)) {
+            let Some(binary) = binary else {
+                return approval_process::check_release(&profile, &workspace, &admitted);
+            };
             return approval_process::run(
                 &authhub,
-                binary.ok_or("missing Goal worker CLI")?,
+                binary,
+                worker_ending,
                 &home,
-                &profile,
                 &workspace,
                 admitted,
                 goal_model.ok_or("missing loopback model")?,

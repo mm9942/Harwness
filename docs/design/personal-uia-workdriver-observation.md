@@ -30,11 +30,35 @@ harw --home "$STAGE_HOME" --json uia workbench --device "$PHONE_A" \
     --instance "$INSTANCE" --work-id "$WORK_ID" --work-id "$CYCLE_WORK_ID"
 ```
 
-Supply one to eight distinct IDs. The owner command resolves each original launch or trigger binding and reads its durable job status again after restart. Each entry in `activities` contains only `kind`, `state`, `revision` and `updated_at`, in argument order. The rows are successive observations. If any selection or authorization fails, the command withholds the entire list.
+Supply one to eight distinct IDs. The owner command resolves each original launch or trigger binding and reads its durable job status again after restart. Each entry in `activities` contains only `kind`, `state`, `revision` and `updated_at`, in argument order. The rows are successive observations. If any selection or authorization fails, the command withholds the entire list. Reading the workbench starts no work, creates no reminders and copies no result into memory.
 
-For a controlled pause, observe `blocked`, review the exact request on the Owner and approve only that pending work. A resumed claim receives a new lease fence. The status continues to identify logical attempt 1. The approval record must bind the job and the exact fence it released. An older sidecar without this evidence cannot establish a resumed completion. A retry or stale lease cannot inherit a reviewed success receipt. Reopen the store and confirm that the original admission still resolves, then separately test missing, stale and foreign approvals. The registry stores the latest unblock, so this check establishes the latest release only.
+## Recover a parked Goal on the Owner
 
-`outcome_unknown` leaves the attempt unresolved. `completed` describes job execution and grants no approval or publication. This read starts no work, creates no reminders and copies no result into memory.
+In the original trusted workspace, inspect the current request privately. The local review may include lease and completion details. Keep its output off the observing device.
+
+```bash
+harw --home "$STAGE_HOME" jobs show "$WORK_ID"
+```
+
+Check the exact Goal and the question in the blocking completion. A parked job has state `Blocked`, no active lease and a durable checkpoint for its last lease epoch. The waiting process releases the profile worker lane. If you choose to approve, answer the current question once. The note is stored and may be sent to the approved model.
+
+```bash
+harw --home "$STAGE_HOME" jobs approve "$WORK_ID" --note "$REVIEWED_ANSWER"
+```
+
+If the reply is lost, inspect the job again before taking any action. Approval addresses the Work ID and the current blocked state. It has no client-supplied revision or acknowledgment token. A repeat fails while the job is `Ready`, running or completed. Another pause of that same job needs a fresh review because a delayed command could answer its new question.
+
+A surviving waiter can continue after a gateway restart. If it died while parked, approval can leave the job `Ready`. Reopen the original personal work session after approval to run its recovery scan.
+
+```bash
+harw --home "$STAGE_HOME" uia work --device "$PHONE_A" --instance "$INSTANCE"
+```
+
+The scan checks eligible work in the selected workspace and Personal UIA. A replacement must match the admitted launch, original device membership, route, checkpoint and operator release within the original time budget. It keeps the Work ID and logical attempt 1, with a new lease epoch. A lost running lease can leave `outcome_unknown`. A retry cannot inherit the original personal approval.
+
+The Owner writes the `Ready` row and the approval record separately. A failure between those writes can leave a row that cannot resume. Missing, stale or foreign evidence prevents continuation. Only the latest release is recorded. Do not edit the records, resend the decision or create replacement work to resolve an uncertain state. Completion alone grants no permission to share a result.
+
+The [Goal approval fixtures](../../harw-cli/src/personal_uia_cycle/launch/approval_process.rs) distinguish two checks. `personal_goal_recovery_fences_stale_writes_and_emits_one_completion` uses synthetic worker outcomes to count durable lifecycle events. `real_personal_goal_resumes_once_after_waiter_death_and_gateway_restart` needs the matching Linux CLI with Onion support in `HARW_DETACHED_TEST_BIN`. It restarts the in-process gateway, discards the CLI reply text and starts two competing worker processes after the same recovery selection. It holds the loopback model response until the competing process exits and checks that the original resumed lease remains active. The worker runs the real claim and verification paths. This leaves handset approvals, a gateway process crash and interruption between the two approval writes as separate checks.
 
 ## Read on a device
 

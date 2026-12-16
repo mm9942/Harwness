@@ -401,6 +401,8 @@ pub(crate) struct ModelProbe {
     pub(crate) requests: AtomicUsize,
     pub(crate) after_work: OnceLock<ReviewedReply>,
     pub(crate) approval_note: OnceLock<Box<dyn Fn() -> Option<&'static str> + Send + Sync>>,
+    /// Hold a verified continuation while the fixture starts a competing child.
+    pub(crate) resume_gate: OnceLock<(mpsc::SyncSender<()>, tokio::sync::Notify)>,
 }
 
 #[derive(Clone, Copy)]
@@ -564,6 +566,9 @@ async fn model_response(
             tokio::time::timeout(script.barrier_timeout, release).await??;
         } else if index != 1 || !has_approved_answer(round, approval.and_then(|read| read())) {
             return Err("expected the exact approved continuation".into());
+        } else if let Some((entered, release)) = probe.resume_gate.get() {
+            entered.try_send(())?;
+            tokio::time::timeout(script.barrier_timeout, release.notified()).await?;
         }
         let (call, report) = if index == 0 && approval.is_some() {
             (
@@ -658,4 +663,25 @@ fn approval_worker_rejects_missing_release_or_an_inexact_answer() {
     assert!(!has_approved_answer(actual, None));
     assert!(!has_approved_answer(actual, Some("Yes")));
     assert!(!has_approved_answer(WorkerRound::Initial, Some("Yes")));
+}
+
+/// Use the personal TUI's Ready scan and the admitted Goal's current
+/// membership and route filter. Let the fixture control the child handles.
+#[cfg(feature = "onion")]
+pub(crate) fn recoverable_goals(
+    jobs: &JobStore,
+    workspace: &Path,
+    filter: &harw_ops::work_driver::WorkDriverLaunchFilter,
+) -> Result<Vec<WorkId>, String> {
+    let mut found = Vec::new();
+    super::recover_ready_matching(
+        jobs,
+        workspace,
+        |id, route| route.is_some() && filter(jobs, id),
+        |id| {
+            found.push(id.clone());
+            Ok(())
+        },
+    )?;
+    Ok(found)
 }
