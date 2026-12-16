@@ -1786,10 +1786,35 @@ fn telegram_http_client(request_timeout: Duration) -> Result<reqwest::Client, St
 /// [`start_telegram_binding`] übergibt.
 enum RunningTelegramIngress {
     /// Eigener Long-Poll-Thread; endet mit einem `TransportResult`.
-    LongPoll(std::thread::JoinHandle<TransportResult<()>>),
+    LongPoll(RunningLongPoll),
     /// Fertig konfigurierter Webhook-Listener; läuft, bis
     /// [`run_webhook_server_with_shutdown`] zurückkehrt oder der Future verworfen wird.
     Webhook(WebhookConfig),
+}
+
+/// Keep the stop signal on the supervisor side. Dropping the Tokio handle
+/// alone leaves runtime shutdown waiting for the blocking thread join.
+struct RunningLongPoll {
+    shutdown: LongPollShutdown,
+    joined: tokio::task::JoinHandle<std::thread::Result<TransportResult<()>>>,
+}
+
+impl RunningLongPoll {
+    fn new(
+        handle: std::thread::JoinHandle<TransportResult<()>>,
+        shutdown: LongPollShutdown,
+    ) -> Self {
+        Self {
+            shutdown,
+            joined: tokio::task::spawn_blocking(move || handle.join()),
+        }
+    }
+}
+
+impl Drop for RunningLongPoll {
+    fn drop(&mut self) {
+        self.shutdown.request_shutdown();
+    }
 }
 
 /// Zugangsdaten, um den Webhook einer Bindung beim Shutdown abzumelden.
@@ -2177,17 +2202,20 @@ async fn start_telegram_binding(
                 &plan.binding.id,
             ));
             let poll_http = telegram_http_client(TELEGRAM_LONG_POLL_REQUEST_TIMEOUT)?;
+            let shutdown = LongPollShutdown::default();
             let long_poll = LongPollConfig::new(
                 TelegramClient::with_http_client(poll_http, plan.bot_token.expose_secret()),
                 channel_id.as_str(),
                 bot,
                 offset_store,
                 ingress_tx,
-                LongPollShutdown::default(),
+                shutdown.clone(),
             )
             .with_callback_consumer(callback_consumer);
             spawn_long_poll_thread(long_poll)
-                .map(RunningTelegramIngress::LongPoll)
+                .map(|handle| {
+                    RunningTelegramIngress::LongPoll(RunningLongPoll::new(handle, shutdown))
+                })
                 .map_err(|_| "Telegram long-poll thread could not start".to_owned())
         }
         TelegramTransportPlan::Webhook(webhook) => Ok(RunningTelegramIngress::Webhook(
@@ -2247,10 +2275,8 @@ async fn supervise_telegram_binding(
         )
         .await
         {
-            Ok(RunningTelegramIngress::LongPoll(handle)) => {
-                // Das blockierende `JoinHandle::join()` gehört nicht auf die
-                // Tokio-Event-Loop dieser Task.
-                match tokio::task::spawn_blocking(move || handle.join()).await {
+            Ok(RunningTelegramIngress::LongPoll(mut runner)) => {
+                match (&mut runner.joined).await {
                     Ok(Ok(Ok(()))) => {
                         tracing::warn!(binding = %binding_id, "Telegram long-poll runner stopped cleanly; restarting with backoff");
                     }
@@ -2631,6 +2657,42 @@ pinned_identities = [123456789]
         assert!(is_telegram_pairing_command(" /PAIR@LinLinBot Y2GQ-DEYE "));
         assert!(!is_telegram_pairing_command("/pairing Y2GQ-DEYE"));
         assert!(!is_telegram_pairing_command("hey /pair Y2GQ-DEYE"));
+    }
+
+    #[tokio::test]
+    async fn dropping_telegram_supervision_stops_the_runner_waiting_in_join() -> TestResult {
+        let shutdown = LongPollShutdown::default();
+        let worker_stop = shutdown.clone();
+        let (polling, started) = tokio::sync::oneshot::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let worker = std::thread::spawn(move || -> TransportResult<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            // Bound the worker itself so a missing stop cannot hang runtime drop.
+            let stopped = runtime.block_on(async {
+                let _ = polling.send(());
+                tokio::time::timeout(Duration::from_secs(3), worker_stop.cancelled())
+                    .await
+                    .is_ok()
+            });
+            let _ = done.send(stopped);
+            Ok(())
+        });
+        let mut runner = RunningLongPoll::new(worker, shutdown);
+        let binding: TelegramBindingTask = Box::pin(async move {
+            let _ = (&mut runner.joined).await;
+            std::future::pending::<Infallible>().await
+        });
+        // Poll the binding, then discard the whole supervisor just as
+        // the gateway does when its shutdown branch wins.
+        tokio::select! {
+            biased;
+            never = drive_telegram_bindings(vec![binding]) => match never {},
+            result = started => result.map_err(ctx("long-poll runner startup"))?,
+        }
+        assert!(finished.await.map_err(ctx("long-poll runner completion"))?);
+        Ok(())
     }
 
     #[test]
