@@ -1082,7 +1082,7 @@ async fn supervise(
     }
     // Der `channels`-Zweig (und damit jeder Webhook-Listener) ist hier
     // bereits verworfen; erst jetzt den Webhook bei Telegram abmelden.
-    teardown_telegram_webhooks(&webhook_teardowns).await;
+    teardown_telegram_webhooks(webhook_teardowns, delete_telegram_webhook).await;
     Ok(())
 }
 
@@ -1445,9 +1445,8 @@ const TELEGRAM_ALLOWED_UPDATES: [&str; 3] = ["message", "edited_message", "callb
 /// Von Telegram für Webhooks akzeptierte Ports (Bot-API `setWebhook`).
 const TELEGRAM_WEBHOOK_PORTS: [u16; 4] = [443, 80, 88, 8443];
 
-/// Obergrenze für einen einzelnen `deleteWebhook`-Aufruf beim Shutdown: der
-/// Client wiederholt Serverfehler mit Backoff, der Shutdown darf daran aber
-/// nicht beliebig lange hängen.
+/// Gemeinsame Frist für alle `deleteWebhook`-Aufrufe beim Shutdown,
+/// einschließlich der Wartezeit nach Serverfehlern.
 const TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Mindestlaufzeit eines gestarteten Transports, ab der er als „stabil"
@@ -2326,36 +2325,48 @@ fn telegram_attempt_after_run(attempt: u32, ran_for: Duration) -> u32 {
     }
 }
 
-/// Meldet beim Shutdown den Webhook jeder Webhook-Bindung ab.
-///
-/// `drop_pending_updates = false`: Telegram puffert ausstehende Updates und
-/// liefert sie nach dem nächsten `setWebhook` (oder an einen Long-Poll)
-/// aus. Jeder Aufruf ist durch [`TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT`]
-/// begrenzt; Fehler werden nur geloggt — der Shutdown läuft weiter.
-async fn teardown_telegram_webhooks(teardowns: &[TelegramWebhookTeardown]) {
-    for teardown in teardowns {
-        let http = match telegram_http_client(TELEGRAM_CLIENT_REQUEST_TIMEOUT) {
-            Ok(http) => http,
-            Err(error) => {
-                tracing::warn!(binding = %teardown.binding_id, error = %error, "Telegram webhook could not be removed on shutdown");
-                continue;
-            }
-        };
-        let client = TelegramClient::with_http_client(http, teardown.bot_token.expose_secret());
-        match tokio::time::timeout(
-            TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT,
-            client.delete_webhook(false),
-        )
+/// Bei `drop_pending_updates = false` puffert Telegram ausstehende Updates
+/// bis zum nächsten `setWebhook` oder Long-Poll.
+async fn delete_telegram_webhook(bot_token: SecretString) -> Result<(), String> {
+    let http = telegram_http_client(TELEGRAM_CLIENT_REQUEST_TIMEOUT)?;
+    TelegramClient::with_http_client(http, bot_token)
+        .delete_webhook(false)
         .await
-        {
+        .map_err(|error| error.to_string())
+}
+
+/// Meldet alle Webhooks gleichzeitig ab. Ein langsamer Bot darf weder die
+/// übrigen Abmeldungen aufhalten noch die Wartezeit bis zum geordneten
+/// Herunterfahren des Session-Hosts je Bindung verlängern.
+async fn teardown_telegram_webhooks<F>(
+    teardowns: Vec<TelegramWebhookTeardown>,
+    delete: impl Fn(SecretString) -> F,
+) where
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT;
+    let mut pending = tokio::task::JoinSet::new();
+    for teardown in teardowns {
+        let request = delete(teardown.bot_token);
+        pending.spawn(async move {
+            let result = tokio::time::timeout_at(deadline, request).await;
+            (teardown.binding_id, result)
+        });
+    }
+    while let Some(joined) = pending.join_next().await {
+        let Ok((binding_id, result)) = joined else {
+            tracing::warn!("Telegram webhook removal task failed on shutdown");
+            continue;
+        };
+        match result {
             Ok(Ok(())) => {
-                tracing::info!(binding = %teardown.binding_id, "Telegram webhook removed on shutdown");
+                tracing::info!(binding = %binding_id, "Telegram webhook removed on shutdown");
             }
             Ok(Err(error)) => {
-                tracing::warn!(binding = %teardown.binding_id, error = %error, "Telegram webhook could not be removed on shutdown");
+                tracing::warn!(binding = %binding_id, error = %error, "Telegram webhook could not be removed on shutdown");
             }
             Err(_) => {
-                tracing::warn!(binding = %teardown.binding_id, "Telegram webhook removal timed out on shutdown");
+                tracing::warn!(binding = %binding_id, "Telegram webhook removal timed out on shutdown");
             }
         }
     }
@@ -2692,6 +2703,46 @@ pinned_identities = [123456789]
             result = started => result.map_err(ctx("long-poll runner startup"))?,
         }
         assert!(finished.await.map_err(ctx("long-poll runner completion"))?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn webhook_shutdown_shares_one_deadline_and_joins_every_request() -> TestResult {
+        let bindings = (0..12)
+            .map(|index| TelegramWebhookTeardown {
+                binding_id: format!("bot-{index}"),
+                bot_token: SecretString::from(format!("fixture-{index}")),
+            })
+            .collect();
+        let start = tokio::time::Instant::now();
+        let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let shutdown = teardown_telegram_webhooks(bindings, move |token| {
+            let events = events.clone();
+            async move {
+                let _ = events.send("started");
+                match token.expose_secret() {
+                    "fixture-10" => Err("fixture error".into()),
+                    "fixture-11" => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let _ = events.send("finished");
+                        Ok(())
+                    }
+                    _ => std::future::pending().await,
+                }
+            }
+        });
+        tokio::time::timeout(
+            TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT + Duration::from_secs(1),
+            shutdown,
+        )
+        .await
+        .map_err(ctx("webhook removal exceeded shared deadline"))?;
+        assert!(start.elapsed() >= TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT);
+        for _ in 0..12 {
+            assert_eq!(observed.try_recv(), Ok("started"));
+        }
+        assert_eq!(observed.try_recv(), Ok("finished"));
+        assert!(observed.is_closed());
         Ok(())
     }
 
