@@ -8,6 +8,9 @@ use harw_session_host::uia_grants::PersonalUiaGrantState;
 use super::*;
 use crate::personal_uia_memory::RecallDirectory;
 
+#[path = "reflection_evidence_tests.rs"]
+mod evidence;
+
 fn token(preview: &Value) -> TestResult<&str> {
     assert_eq!(preview["state"], "preview");
     Ok(preview["confirmation"].as_str().ok_or("missing review")?)
