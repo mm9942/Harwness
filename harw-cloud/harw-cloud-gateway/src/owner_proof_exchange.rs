@@ -111,6 +111,19 @@ const PREPARATION_DIAL: Duration = Duration::from_secs(8);
 #[cfg(feature = "hub-owner-onion")]
 const PREPARATION_LIFETIME: Duration = Duration::from_secs(18);
 
+// An Owner renews every ten seconds. Do not trade a ready, one-use
+// connection for a cold dial just as a phone finishes connecting. Holding
+// the slot never renews its age, and open() still checks the exact plan,
+// process channel and key before it can use the transport.
+#[cfg(feature = "hub-owner-onion")]
+fn keep_preparation<T>(
+    age: Duration,
+    same_link: bool,
+    transport: &tokio::sync::oneshot::Receiver<T>,
+) -> bool {
+    age < PREPARATION_DIAL || (same_link && age < PREPARATION_LIFETIME && !transport.is_empty())
+}
+
 enum ProofRoute {
     Tcp,
     #[cfg(feature = "hub-owner-onion")]
@@ -153,7 +166,13 @@ impl OwnerPlacementProofExchange for PinnedOwnerPlacementProofExchange {
         let generation = Arc::new(());
         {
             let Ok(mut prepared) = self.prepared.lock() else { return };
-            if prepared.get(&node).is_some_and(|slot| slot.started.elapsed() < PREPARATION_DIAL) {
+            if prepared.get(&node).is_some_and(|slot| {
+                keep_preparation(
+                    slot.started.elapsed(),
+                    Arc::ptr_eq(&slot.link, &link),
+                    &slot.transport,
+                )
+            }) {
                 return;
             }
             prepared.insert(node.clone(), PreparedProofTransport {
@@ -500,5 +519,24 @@ impl ReservedObserveSigner for PinnedReservedObserveSigner {
             claim.mark_signed().map_err(|_| HubIngressError::Forbidden)?;
             Ok(signature)
         })
+    }
+}
+
+#[cfg(all(test, feature = "hub-owner-onion"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_renewal_retains_only_a_ready_matching_unexpired_proof_transport() {
+        let (send, mut receive) = tokio::sync::oneshot::channel();
+        let renewal = Duration::from_secs(10);
+        assert!(keep_preparation(Duration::ZERO, true, &receive));
+        assert!(!keep_preparation(PREPARATION_DIAL, true, &receive));
+        assert!(send.send(7_u8).is_ok());
+        assert!(keep_preparation(renewal, true, &receive));
+        assert!(!keep_preparation(renewal, false, &receive));
+        assert!(!keep_preparation(PREPARATION_LIFETIME, true, &receive));
+        assert_eq!(receive.try_recv(), Ok(7));
+        assert!(!keep_preparation(renewal, true, &receive));
     }
 }
