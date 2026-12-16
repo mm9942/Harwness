@@ -22,6 +22,16 @@ For [published Beta 75](04c-dod-android-evidence.md#signed-beta-75-and-ota-deliv
 - Defer one release, resume, open an update notification twice and switch channels. Check for no stale dialog, no downgrade, a manual check despite deferral, and an offer when the next version appears.
 - Interrupt a download and repeat with a wrong digest and with a short body. Android must receive no partial package. Grant install access after a valid download, return and tap again. Require another digest check and no second download for valid cached bytes. Replacing cached bytes must force a fresh verified copy. A changed offer while downloading must never open the previous installer.
 
+### Upgrade from Stable 61 and Beta 75 to Beta 76
+
+Use independent installations for each upgrade, with a saved profile, local conversation, PIN and model selection. Compare the [APK and certificate digests](04c-dod-android-evidence.md#signed-beta-76-and-ota-delivery) to the downloaded archive. Retain the earlier manifests and signed APKs for the offline check.
+
+```sh
+python3 mobile/scripts/verify-ota-release.py --apk "$APK" --commit 2829e87cd6f78aeee10e226a67e6c32bb22f88a5 --ota-root "$OTA_BEFORE_76"
+```
+
+Check the installed version code, original data and preserved model route after restarting. Continue with the [Beta 76 device guide](../../../mobile/PHONE-TEST.md#beta-76-handover-checks). Record the real phone result independently of the server event.
+
 ## 2. First on-device chat with xAI direct Grok 4.6
 
 1. Privately sign in to a paid staging xAI API account with access to Grok 4.6 and create a disposable scoped API credential. The handset's xAI route takes this API key. In **Provider → API → Provider hinzufügen** select **xAI** (the **Custom (OpenAI-compatible)** family), verify `https://api.x.ai/v1`, set **Modell-ID oder Deployment-Name** to `grok-4.6` in place of the preset suggestion and enter **API-Schlüssel**. Tap **Prüfen und speichern**. Keep the staging key on the intended route and revoke it after testing.
@@ -38,7 +48,7 @@ For [published Beta 75](04c-dod-android-evidence.md#signed-beta-75-and-ota-deliv
 
 5. For Beta 75 or newer, repeat on the default phone persona and on a user-edited persona. Request a long explanation with a distinct end marker. On the fixture verify that normal xAI requests omit `max_tokens`, `max_completion_tokens` and `max_output_tokens` even after selecting an imported model with a low reserve. Check the end marker after reopening. Keep application limits, model behavior and explicit user preferences separate in the report.
 
-### Personal UIA selection in the successor to Beta 75
+### Personal UIA selection on Beta 76
 
 - After onboarding, start offline with no server profile and a network provider selected so the local host stays idle. Open **Personal UIA** from Home. Check the names under **On this device** and tap the second of two identically named entries. No file browser should open. Check the unsent draft and use Back to verify the prior project and tab. Select the same row again, restore provider access and start the host if needed. Verify the chosen persona on first send.
 - Repeat offline after a cold start with a saved server profile and automatic connection enabled. Unlock if required. Open **Personal UIA** from the initial **Connection** screen before the server responds. Restore connectivity while browsing. Reconnection must leave the directory open without selecting or sending anything. Once connected, switch from a local draft to a cloud draft and verify no local text, UIA, files or images carry over.

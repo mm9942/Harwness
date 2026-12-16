@@ -129,6 +129,19 @@ The Linux host tests for `mobile/rust` at commit `2829e87cd6f78aeee10e226a67e6c3
 
 The [handset procedure](../../../mobile/PHONE-TEST.md#beta-76-handover-checks) covers the Android UI, actual installed upgrade, direct xAI requests and optional Hub setup. Both network fixtures ran on Linux. An independent status read and a physical handset run each need their own evidence.
 
+## Signed Beta 76 and OTA delivery
+
+At 00:24 UTC on 16 December 2026 the Beta feed published [0.4.20-beta.15](https://upd.harw.dev/apk/harw-beta-76.apk), package `dev.harw.mobile`, version code 76. The release includes the local and server UIA picker, independent Status Hub setup and approval recovery. The [mobile core runs](#mobile-candidate-on-2829e87c) used the same clean Git revision `2829e87cd6f78aeee10e226a67e6c32bb22f88a5`.
+
+| Check | Result |
+| --- | --- |
+| Rust and Kotlin | ARM64, NDK 28.2.13676358, default features plus `local-llama,android-vpn,fleet-hub-publisher,vault-uia-chat`. The packaged library matches the native output after `llvm-strip --strip-unneeded`. The generated UniFFI bindings match the build record. |
+| Android | `:app:testDebugUnitTest :app:assembleDebug :app:assembleRelease` passed. All 671 JVM tests ran without errors, failures or skips. Both APKs passed `mobile/scripts/verify-apk --require-local-uia`. |
+| Signing | An initial run selected the local debug certificate. `verify-ota-release.py` refused it before publication. Both variants were rebuilt with the release configuration. The verified release signer SHA-256 `515c54bff3dc692a5c90c7f54fab3c17a30bd19f96bff6510ff149aa4ec518ea` matches Stable 61 and Beta 75. |
+| Delivery | The Beta event stream opened on version 75 and received 76. A fresh event stream and the public manifest matched the complete 120,811,462-byte download, SHA-256 `987e98bb957003bad78dbcd7af019a267ac5059f8047a28fac21a14ce5c91de7`. The Stable manifest stayed byte-identical at version 61. |
+
+The public channel check ends at the download. The [phone checks](../../../mobile/PHONE-TEST.md#beta-76-handover-checks) still require an enrolled physical device, installation confirmation, a configured provider, and an independently enabled Gateway and Hub.
+
 ## Beta 74 and inherited Android device acceptance
 
 The [handset procedure](android-walkthrough.md) pins the published source and the two upgrade paths. The earlier **native** ARM64 build with local UIA, VPN, Fleet Hub publisher and the local model engine completed on `e0402ca5b08a43978dbc8658e1d0ba111c2d0c45` (tree `106f509adede1b4c1e5eec748da57414aea57d6e`). This stage generated the UniFFI bindings. Later changes `de4c86d7` and `757c894e` address an empty terminal stream and local failure visibility across restarts. The rebuild and preflight for these changes are recorded above. The device run remains open.

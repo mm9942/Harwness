@@ -1,6 +1,6 @@
 # PR 180 — Runtime, transport, Android and the persistent personal UIA
 
-**Draft integration, 2026-12-15.** All three selected source heads are ancestors of the reviewed PR snapshot `0338a78e`. The branch still targets `dev`. Source integration, functional acceptance and release are tracked separately.
+**Draft integration, 2026-12-16.** All three selected source heads are ancestors of the reviewed PR snapshot `0338a78e`. The branch still targets `dev`. Source integration, functional acceptance and release are tracked separately.
 
 Start with [the outstanding work for #177–#179](04-source-closeout.md), [the conflict decisions](01a-merge-decisions.md) and [the delivery ledger](20-unified-delivery-ledger.md). The [29 acceptance chains](20a-acceptance.md) require evidence on the integrated revision. [The first working-assistant milestone](v0-walkthrough.md) is a normal conversation with explicitly authorized recall, one independently approved background job, conversation during execution, restart recovery and review of the same result from two authorized clients.
 
@@ -8,9 +8,9 @@ The [hosted gate history](01-integration.md#integrated-checkpoint-9ef55019) and 
 
 The goal is one or more independently persistent, user-defined personal UIAs visible by selected name in the APK, configurable in Settings, capable of long-horizon thinking, authorized cross-server and cross-session monitoring, delegation and durable execution. Preserve private local/cloud/shared rooms as distinct trust boundaries.
 
-[Beta 75](04c-dod-android-evidence.md#signed-beta-75-and-ota-delivery) shipped from `3c0ab06f` on 2026-12-13. Its release evidence includes 620 Android JVM tests, 365 Linux mobile-core tests, a separate live Tor approval replay and a complete public download. [Device and server UIA discovery](04c-dod-android-evidence.md#uia-directory-after-beta-75) passed both [mobile-core Tor fixtures](04c-dod-android-evidence.md#mobile-directory-tests-on-1d854b55) on a later source revision. [Physical upgrade and handset checks](android-walkthrough.md) remain open.
+[Beta 76](04c-dod-android-evidence.md#signed-beta-76-and-ota-delivery) shipped on 16 December 2026 from `2829e87c` with selection of device and server UIAs without a file. The signed release passed 671 JVM tests, 385 Linux mobile-core tests, two real Tor fixtures and a public Beta download. The update event moved from 75 to 76 while Stable stayed at 61. [Physical upgrade and handset checks](android-walkthrough.md) remain open.
 
-The [15 December CLI run](04-source-closeout.md#repeated-on-15-december) exercised three PTYs. [Live Tor runs](04b-gateway-evidence.md#personal-gateway-runs-on-15-december) covered profile changes, recall, Goal overlap and signed Client cutover. The [mobile candidate](04c-dod-android-evidence.md#mobile-candidate-on-2829e87c) passed both Tor fixtures and [SonarCloud](https://github.com/mm9942/Harwness/runs/153011051563). Managed status, physical installs and privileged VM tests remain separate gates.
+The [15 December CLI run](04-source-closeout.md#repeated-on-15-december) exercised three PTYs. [Live Tor runs](04b-gateway-evidence.md#personal-gateway-runs-on-15-december) covered profile changes, recall, Goal overlap and signed Client cutover. The [Beta 76 source](04c-dod-android-evidence.md#mobile-candidate-on-2829e87c) passed both Tor fixtures and [SonarCloud](https://github.com/mm9942/Harwness/runs/153011051563). Managed status, physical installs and privileged VM tests remain separate gates.
 
 ## Source pins rechecked on 2026-12-13
 | Ref | exact inspected head | role |
