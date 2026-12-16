@@ -1,0 +1,279 @@
+//! Exercise the reviewed cursors and the next local recall against reopened files.
+
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+use harw_core::turn_loop::PersonalTurnPurpose;
+use harw_memory::FactScope;
+use harw_protocol::Cursor;
+use harw_runtime::{
+    PersonalTurnCheck, PersonalUiaBinding,
+    personal_recall::{
+        CurrentFactAccess, MemorySpaceRef, MemoryStorageScope, PersonalFactNamespace,
+        PersonalRecallMount, PersonalRecallRoute, ProcessorDestination, processor_route_for_config,
+    },
+};
+
+use super::*;
+use crate::{
+    personal_uia_memory::{MemoryRecord, open_fact_store},
+    personal_uia_recall::ProcessorRoutePolicy,
+};
+
+fn load_fact(directory: &Path, device: &DeviceId) -> TestResult<MemoryRecord> {
+    let mounted = RecallDirectory::new(directory.to_owned(), Arc::new(open_private(directory)?));
+    Ok(mounted.with_current_disclosure(device, FACT, |_| Ok(()))?)
+}
+
+// Read the next question's dedicated memory fragment, independently of any
+// occurrence of the correction in conversation history. No inference is needed.
+fn check_recall(home: &Path, target: &Target, expected: &MemoryRecord) -> TestResult {
+    let profile = harw_home::profile_dir(home, target.profile_name())?;
+    target.with_current_work_directory_at_live_epoch(|directory, _, record, epoch| {
+        let send = target.current_send_grant()?;
+        target.with_current_recall_grant(&send, || {
+            let model = record.model_route.as_ref().ok_or(HostError::Revoked)?;
+            let processor = processor_route_for_config(
+                &ProcessorRoutePolicy::new(home, &profile)?.load()?,
+                &model.provider,
+                &model.model,
+                record.config_revision,
+            )
+            .map_err(|_| HostError::Revoked)?;
+            let binding = PersonalUiaBinding {
+                instance: instance(record, epoch),
+                canonical_session: record.canonical_session.clone(),
+                definition: record.definition.clone(),
+                config_revision: record.config_revision,
+            };
+            let namespace = PersonalFactNamespace::from_instance(&record.instance);
+            let space = MemorySpaceRef {
+                owner: &namespace.owner,
+                space: &namespace.space,
+                scope: MemoryStorageScope::LegacyFacts(FactScope::Project),
+                storage_node: record.coordinator_node.as_str(),
+            };
+            let route = PersonalRecallRoute {
+                route: &processor,
+                provider: &model.provider,
+                model: &model.model,
+                destination: ProcessorDestination::InProcess,
+            };
+            let transcripts = TranscriptStore::new(&target.instance_dir().join("transcripts"));
+            let head = harw_session_store::head(&transcripts, &record.canonical_session)?;
+            let question = format!("/recall {FACT} Which day is my appointment?");
+            let turn = PersonalTurnCheck {
+                binding: &binding,
+                expected_head: Cursor {
+                    durable: head.next_sequence,
+                    ..Cursor::start(1)
+                },
+                message_id: &ItemId::new(),
+                message_digest: ContentDigest::of(question.as_bytes()),
+                provider: &model.provider,
+                model: &model.model,
+                purpose: PersonalTurnPurpose::Converse,
+            };
+            let mounted =
+                RecallDirectory::new(target.instance_dir(), Arc::new(directory.try_clone()?));
+            mounted.with_exact_recall_disclosure(expected, |current| {
+                let store = mounted.open_facts(current)?;
+                let recall = PersonalRecallMount::from_verified_mount(&binding, space, &store)
+                    .map_err(|_| HostError::Revoked)?;
+                let fragment = recall
+                    .read_for_processing(&turn, route, FACT, |_, source, name, requested| {
+                        (source == space
+                            && name == current.fact_name.as_str()
+                            && requested == route
+                            && current.permits(
+                                record,
+                                target.member(),
+                                send.revision,
+                                send.expires_at,
+                                &processor,
+                                Timestamp::now(),
+                            ))
+                        .then_some(CurrentFactAccess { processor: None })
+                    })
+                    .map_err(|_| HostError::Revoked)?
+                    .ok_or(HostError::NotFound)?;
+                assert_eq!(fragment.digest, current.fact_digest);
+                assert!(fragment.body.ends_with(&format!("\n{NEW}\n")));
+                assert!(!fragment.body.contains(OLD));
+                assert!(!fragment.body.contains("Friday"));
+                Ok(())
+            })
+        })
+    })?;
+    Ok(())
+}
+
+#[test]
+fn corrected_fact_and_reviewed_feedback_reopen_once_for_the_originating_instance() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let OwnerFixture {
+        home,
+        remote,
+        authhub,
+        registry,
+        record,
+        ..
+    } = owner_fixture(root.path())?;
+    let host = remote.join("host");
+    let epoch = NonZeroU64::new(RecordStore::new(&host).next_epoch()?).ok_or("initial epoch")?;
+    let device = DeviceId::try_from_str(ORIGIN)?;
+    let member = registry.owner_provisioning_membership(&device)?;
+    drop(registry);
+    let now = Timestamp::now();
+    let ttl = now.checked_add(SignedDuration::from_secs(3600))?;
+    let expiry = now
+        .checked_add(SignedDuration::from_secs(1800))?
+        .to_string();
+    let sibling_id = add_instance_with_grant(&remote, &record, &member, epoch, ttl)?;
+    let sibling = sibling_id.as_str();
+    let open = |slot: &str| authhub.block_on(Target::open(&home, &device, Some(slot)));
+    let directory = {
+        let owner = open(INSTANCE)?;
+        owner.apply_fixture_grant(ttl, SEND)?;
+        owner.instance_dir()
+    };
+    let other = open(sibling)?.instance_dir();
+    DirBuilder::new()
+        .mode(0o700)
+        .create(other.join("transcripts"))?;
+    let seed = seed_fact(&home, INSTANCE, &expiry, OLD)?;
+    let code = seed["correction_code"].as_str().ok_or("missing code")?;
+    seed_fact(&home, sibling, &expiry, "Friday")?;
+    let sibling_before = load_fact(&other, &device)?;
+
+    // Persist the original receipt documents. Retries read those same files.
+    let submit = |slot: &str, file: &Path, text: &str| -> TestResult {
+        let target = open(slot)?;
+        let current = RecordStore::new(&host).durable_epoch()?;
+        let source = write_completed_message(
+            &target.instance_dir(),
+            target.record(),
+            instance(target.record(), current),
+            target.member(),
+            text,
+        )?;
+        fs::write(file, source.encode_document()?)?;
+        Ok(())
+    };
+    let review = |action: &str, file: &Path, text: &str, confirm: Option<&str>| {
+        let command = [
+            action,
+            "--source",
+            file.to_str().ok_or("fixture receipt")?,
+            "--allow-canonical-readership",
+        ];
+        memory(&home, INSTANCE, &command, text, confirm)
+    };
+    let edit = root.path().join("correction.json");
+    let message = format!("/correct {FACT} {code} {NEW}");
+    submit(INSTANCE, &edit, &message)?;
+    let change = review("correct", &edit, &message, None)?;
+    let applied = review("correct", &edit, &message, Some(token(&change)?))?;
+    assert_eq!(applied["state"], "applied");
+    assert_eq!(applied["revision"], 2);
+    let corrected = load_fact(&directory, &device)?;
+    let (generation, inode, usage) = {
+        let store = open_fact_store(&directory, &corrected)?;
+        let generation = store.path_for(FACT)?;
+        let inode = fs::metadata(&generation)?.ino();
+        // One prior delivery is independent of the Owner's explicit rating.
+        store.record_usage(&[FACT])?;
+        let usage = store.feedback(FACT).ok_or("missing delivery")?;
+        assert_eq!((usage.delivered, usage.used, usage.corrected), (1, 0, 0));
+        (generation, inode, usage)
+    };
+
+    let rating = root.path().join("feedback.json");
+    let useful = format!("/fact-feedback {FACT} {code} 2 useful");
+    submit(INSTANCE, &rating, &useful)?;
+    let proposal = review("feedback", &rating, &useful, None)?;
+    assert!(load_fact(&directory, &device)? == corrected);
+    let observed = review("feedback", &rating, &useful, Some(token(&proposal)?))?;
+    assert_eq!(observed["state"], "observed");
+    let saved = load_fact(&directory, &device)?;
+    assert_eq!(saved.revision, corrected.revision);
+    assert_eq!(saved.fact_digest, corrected.fact_digest);
+    assert_eq!(saved.expires_at, corrected.expires_at);
+
+    // Every Target, transcript reader, disclosure directory and FactStore
+    // above has been dropped. Only value snapshots survive this epoch change.
+    let successor = RecordStore::new(&host).next_epoch()?;
+    assert!(successor > epoch.get());
+    let reopened = load_fact(&directory, &device)?;
+    assert!(reopened == saved);
+    let row = json!(reopened);
+    let evidence = &row["correction"];
+    assert_eq!(applied["source"]["sequence"], 0);
+    assert_eq!(observed["source"]["sequence"], 3);
+    assert_ne!(applied["source"]["witness"], observed["source"]["witness"]);
+    assert_eq!(evidence["last"], applied["source"]);
+    assert_eq!(evidence["feedback"]["source"], observed["source"]);
+    assert_eq!(evidence["feedback"]["outcome"], "useful");
+    let head = || {
+        harw_session_store::head(
+            &TranscriptStore::new(&directory.join("transcripts")),
+            &record.canonical_session,
+        )
+    };
+    let before = head()?;
+    check_recall(&home, &open(INSTANCE)?, &reopened)?;
+
+    // Even the original correction may be retried after feedback. It must
+    // leave the rating in place, without another delivery or correction.
+    for (action, path, text, preview, result) in [
+        ("correct", &edit, &message, &change, &applied),
+        ("feedback", &rating, &useful, &proposal, &observed),
+    ] {
+        let replay = review(action, path, text, Some(token(preview)?))?;
+        assert_eq!(replay["state"], "already_observed");
+        assert_eq!(replay["source"], result["source"]);
+        assert!(replay["confirmation"].is_null());
+        assert!(load_fact(&directory, &device)? == saved);
+    }
+
+    assert_eq!(head()?, before);
+    let after_replay = open_fact_store(&directory, &saved)?;
+    assert_eq!(after_replay.feedback(FACT), Some(usage));
+    drop(after_replay);
+
+    // Match the exact bytes, code, sender and transcript position of a
+    // valid, still pending review. Only the instance and its evidence differ.
+    let pending = root.path().join("pending.json");
+    submit(INSTANCE, &pending, &useful)?;
+    let confirm = review("feedback", &pending, &useful, None)?;
+    assert_eq!(confirm["source"]["sequence"], before.next_sequence);
+    let invalid = root.path().join("invalid.json");
+    submit(sibling, &invalid, "Which day is my appointment?")?;
+    submit(sibling, &invalid, "Thanks.")?;
+    submit(sibling, &invalid, &useful)?;
+    assert!(review("feedback", &invalid, &useful, None).is_err());
+    assert!(review("feedback", &invalid, &useful, Some(token(&confirm)?)).is_err());
+
+    // A genuinely newer message still cannot rate a superseded revision.
+    let stale = format!("/fact-feedback {FACT} {code} 1 unhelpful");
+    submit(INSTANCE, &invalid, &stale)?;
+    assert!(review("feedback", &invalid, &stale, None).is_err());
+
+    let active = load_fact(&directory, &device)?;
+    assert!(active == saved);
+    assert!(load_fact(&other, &device)? == sibling_before);
+    let store = open_fact_store(&directory, &active)?;
+    assert_eq!(store.path_for(FACT)?, generation);
+    assert_eq!(fs::metadata(&generation)?.ino(), inode);
+    assert_eq!(store.feedback(FACT), Some(usage));
+    assert!(store.outcomes_all().is_empty());
+    assert_eq!(
+        store.read(FACT)?.ok_or("corrected fact")?.body,
+        format!("{NEW}\n")
+    );
+    let sibling_store = open_fact_store(&other, &sibling_before)?;
+    assert_eq!(
+        sibling_store.read(FACT)?.ok_or("sibling fact")?.body,
+        "Friday\n"
+    );
+    Ok(())
+}

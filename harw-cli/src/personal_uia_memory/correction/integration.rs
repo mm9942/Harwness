@@ -8,6 +8,9 @@ use clap::Parser as _;
 use super::*;
 use crate::personal_uia_memory::{RecallDirectory, memory_command_fixture};
 
+#[path = "restart.rs"]
+mod restart;
+
 const FACT: &str = "fixture-calendar";
 const OLD: &str = "Monday";
 const NEW: &str = "Tuesday";
@@ -61,6 +64,20 @@ fn memory(
     )?)
 }
 
+fn seed_fact(home: &Path, slot: &str, expiry: &str, body: &str) -> TestResult<Value> {
+    let grant = [
+        "grant",
+        "--fact",
+        FACT,
+        "--expires-at",
+        expiry,
+        "--allow-canonical-readership",
+        "--allow-corrections",
+    ];
+    let preview = memory(home, slot, &grant, body, None)?;
+    memory(home, slot, &grant, body, Some(token(&preview)?))
+}
+
 #[test]
 fn incremental_correction_tracks_completed_turns_across_restart_and_forget() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -95,19 +112,7 @@ fn incremental_correction_tracks_completed_turns_across_restart_and_forget() -> 
     let expiry = now
         .checked_add(SignedDuration::from_secs(1800))?
         .to_string();
-    let seed = |slot: &str| -> TestResult<Value> {
-        let grant = [
-            "grant",
-            "--fact",
-            FACT,
-            "--expires-at",
-            &expiry,
-            "--allow-canonical-readership",
-            "--allow-corrections",
-        ];
-        let preview = memory(&home, slot, &grant, OLD, None)?;
-        memory(&home, slot, &grant, OLD, Some(token(&preview)?))
-    };
+    let seed = |slot: &str| seed_fact(&home, slot, &expiry, OLD);
     let initial = seed(INSTANCE)?;
     let code = initial["correction_code"].as_str().ok_or("missing code")?;
     let other = seed(sibling_id.as_str())?;
