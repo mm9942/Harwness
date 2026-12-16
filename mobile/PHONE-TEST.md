@@ -1,6 +1,7 @@
 # Harw Android phone test
 
-[Beta 77 auf dem Android-Handy testen (Deutsch)](PHONE-TEST-BETA-77-DE.md)
+[Beta 78 auf dem Android-Handy testen (Deutsch)](PHONE-TEST-BETA-78-DE.md)
+· [Beta 77 (Deutsch)](PHONE-TEST-BETA-77-DE.md)
 
 The arm64 debug APK uses the same pinned node handshake and hosted-session wire protocol as the Harw gateway. Android Keystore protects the phone identity. The gateway runs with a dedicated home and its own AuthHub. It listens on `127.0.0.1` for USB tests or on its assigned Tailscale address when started with `--tailnet`. The phone's enrollment and the server profile are public JSON documents. Verify the source of the profile before importing it because it supplies the server identity pin. [Public file formats](INTERFACE.md)
 
@@ -279,6 +280,41 @@ On the gateway host, open a second terminal and run `harw attach --socket "$STAT
 4. Leave and reopen the app while the foreground notification is active. Confirm the sessions are available and any running turn was submitted only once. Disconnect from the connection screen or stop the connection from its notification, then connect again.
 5. To exercise a failed pin on the phone, create a copy of the valid profile and replace only its `server_public_key_hex` with the `public_key_hex` from the phone's enrollment. Push and import this altered profile while disconnected. Connection should fail before session access. Push and import the original profile to recover.
 6. To check **Interrupt**, use a turn long enough to cancel while running. To check **Approve** and **Reject**, use an authorized real-provider setup with a harmless action that parks for approval and start the launcher with `--allow-approval`. The text-only smoke fixture cannot trigger an approval.
+
+## Beta 78 handover checks
+
+Use the [German handset steps](PHONE-TEST-BETA-78-DE.md) with a staged
+profile, synthetic messages and a matching test server. Record each
+physical check as passed, failed or untested. Keep identifiers, addresses,
+QR codes, message contents and reference files out of the report.
+
+1. Upgrade **0.4.20-beta.16 (77)** in place using **Einstellungen →
+   Update-Kanal → Beta → App-Updates**. Check **0.4.20-beta.17 (78)** under
+   **Cloud-Verbindung** and verify the existing chat, profile and PIN.
+2. Check chat over **Nur Onion**. For an eligible disconnected profile
+   without a Hub or saved UIA, use **Status-Hub-QR-Code scannen**. Verify
+   the Hub address, node ID and key fingerprint independently before saving.
+   Compare both saved addresses and use **Chat-Einstellungen → Host-Status
+   verifizieren** in an authorized Cloud chat.
+3. Return to a slow ordinary reply. Once idle, use **Antwort nachladen**.
+   Require a single prompt. Test **Antwort stoppen** on a separate live turn.
+4. With only `Discover`, `ReadConversation` and `SendMessage`, check chat
+   and denial of job access and admission. For a separate active Owner
+   device test with approval enabled, require explicit `ObserveActivity`
+   and `DelegateTasks` on the same grant. Export only the work reference
+   for the confirmed message. The Owner reviews and confirms the
+   `prepare-for-device` subcommand of `uia cycle-personal`
+   for that exact source and read-only spec. Expect `prepared_for_device`
+   with no launch.
+5. On the originating phone, reopen the same UIA with **Gespräch zum
+   Schreiben öffnen**. Check the original last pair. In **Jobstatus und
+   Arbeitsreferenzen**, cancel one preview, then request a new one and
+   confirm once. A changed pair or missing live receipt must block the start.
+6. In a separate prepared case, suppress the acknowledgment after admission.
+   Force-stop only the Android app. Reconnect and use **Auswahl erneut
+   prüfen → Jobstatus und Arbeitsreferenzen → Jobstatus prüfen**. Verify one
+   occurrence and one launch against the Owner’s status. Never resend or
+   relaunch to resolve uncertainty.
 
 ## Beta 76 handover checks
 
