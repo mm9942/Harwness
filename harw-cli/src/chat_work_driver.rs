@@ -378,8 +378,8 @@ fn drive_detached(
                 if record.lease_epoch != fence || record.job.attempts != 0 {
                     return Ok(());
                 }
-                // unblock publishes Ready before the approval sidecar. An
-                // older approval cannot release this wait or a later pause.
+                // A legacy writer could publish Ready before its approval.
+                // Waiting never authorizes a missing or stale decision.
                 let publishing = record.job.state == JobState::Ready
                     && jobs
                         .get_approval(work_id)
@@ -527,40 +527,12 @@ pub(crate) fn try_worker_owner(jobs: &JobStore) -> Result<Option<RecordLock>, St
     }
 }
 
-/// The profile-wide poll honors exact roots for new local launches. WorkDriver
-/// records without local launch metadata keep their existing serve path.
+/// Keep the profile poll and the final locked claim on the same rules
+/// for distinguishing direct jobs from interrupted personal launches.
 pub(crate) fn serve_can_claim(jobs: &JobStore, cwd: Option<&Path>, work_id: &WorkId) -> bool {
-    if validate_proposal_id(work_id.as_str()).is_err() {
-        return true;
-    }
-    let result = launch_store(jobs).and_then(|store| {
-        if store
-            .read_sidecar(PERSONAL_ROUTES, work_id.as_str())
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            return Err("catalog-bound work requires its exact detached personal launcher".into());
-        }
-        let binding = store
-            .read_sidecar(LAUNCHES, work_id.as_str())
-            .map_err(|error| error.to_string())?;
-        let record = store
-            .load(work_id.as_str())
-            .map_err(|error| error.to_string())?;
-        if record.job.id != *work_id
-            || !admitted_launch_matches(&record, binding.as_deref().map(ContentDigest::of))
-        {
-            return Err("WorkDriver launch binding is missing or changed".into());
-        }
-        Ok(binding)
-    });
-    match result {
-        Ok(None) => true,
-        Ok(Some(binding)) => cwd
-            .and_then(|path| std::fs::canonicalize(path).ok())
-            .is_some_and(|canonical| {
-                binding.as_slice() == workspace_digest(&canonical).as_bytes().as_slice()
-            }),
+    let canonical = cwd.and_then(|path| std::fs::canonicalize(path).ok());
+    match jobs.work_driver_ready_for_serve(work_id, canonical.as_deref()) {
+        Ok(eligible) => eligible,
         Err(error) => {
             tracing::debug!(%work_id, %error, "could not validate the WorkDriver workspace binding");
             false
@@ -1549,6 +1521,21 @@ mod tests {
         let released = reopen(true)?;
         assert_eq!(released.job.attempts, 0);
         assert_eq!(released.lease_epoch, claim.lease.epoch);
+        // A withdrawal of the current membership or route still gates the
+        // recovery scan, even with a fully durable personal decision.
+        let mut unauthorized_starts = 0;
+        super::recover_ready_matching(
+            &jobs,
+            cwd,
+            |_, _| false,
+            |_| {
+                unauthorized_starts += 1;
+                Ok(())
+            },
+        )
+        .map_err(TestError::Unexpected)?;
+        assert_eq!(unauthorized_starts, 0);
+        assert_eq!(jobs.get(id).map_err(ctx("withheld start"))?, released);
         // A delayed command must not answer the next question of this same job.
         let prior = jobs.get_approval(id).map_err(ctx("prior approval"))?;
         let resumed = jobs
@@ -1580,12 +1567,34 @@ mod tests {
         let released = reopen(true)?;
         let approval = some_or(jobs.get_approval(id).map_err(ctx("approval"))?, "approval")?;
         let metadata = super::launch_store(&jobs).map_err(TestError::Unexpected)?;
+        // A pre-pin release must never fall back to serve if its launch
+        // metadata is lost. Reproduce the legacy flat sidecar as well.
+        assert!(released.input.get("admitted_launch_digest").is_none());
         let replace = |release: &super::JobApproval| -> TestResult {
             let bytes = serde_json::to_vec(release).map_err(ctx("encode approval"))?;
             metadata
                 .write_sidecar("approvals", id.as_str(), &bytes)
                 .map_err(ctx("replace approval"))
         };
+        replace(&approval)?;
+        for kind in [super::LAUNCHES, super::PERSONAL_ROUTES] {
+            std::fs::remove_file(jobs.root().join(kind).join(format!("{id}.json")))
+                .map_err(ctx("lose legacy launch metadata"))?;
+            assert!(!super::serve_can_claim(&jobs, Some(cwd), id));
+            assert!(jobs.claim_exact(&released, &request()).is_err());
+            assert!(jobs.claim(id, &request()).is_err());
+            assert_eq!(jobs.get(id).map_err(ctx("keep legacy release"))?, released);
+        }
+        metadata
+            .write_sidecar(super::PERSONAL_ROUTES, id.as_str(), route)
+            .map_err(ctx("restore fixture route"))?;
+        metadata
+            .write_sidecar(
+                super::LAUNCHES,
+                id.as_str(),
+                &super::launch_binding(cwd, Some(route)),
+            )
+            .map_err(ctx("restore fixture binding"))?;
         let mut stale = approval.clone();
         stale.unblocked_lease_epoch = Some(released.lease_epoch + 1);
         replace(&stale)?;
@@ -1643,7 +1652,7 @@ mod tests {
                     // Identical question text, different parked lease.
                     assert!(answer(next_id).is_err());
                     assert!(answer(&current.approval_id).is_ok());
-                    // Expose the Ready row before publishing its new sidecar.
+                    // Reproduce the old publication order for compatibility.
                     publishing = gateway.get_approval(id).ok().flatten();
                     assert!(publishing.is_some());
                     assert!(replace(&approval).is_ok());

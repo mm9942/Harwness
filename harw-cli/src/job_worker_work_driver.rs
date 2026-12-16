@@ -6406,8 +6406,29 @@ mod tests {
 
     #[tokio::test]
     async fn personal_resume_requires_the_released_checkpoint_after_claim() -> TestResult {
+        use harw_job_runtime::StoredJob;
+        use harw_job_store::RecordStore;
+        use harw_session_store::job_store::{
+            WORK_DRIVER_LAUNCHES, WORK_DRIVER_PERSONAL_ROUTES, work_driver_workspace_digest,
+        };
+
         for lost in [false, true] {
             let harness = harness()?;
+            let metadata = RecordStore::<StoredJob>::create_ambient(harness.store.root())
+                .map_err(ctx("fixture store"))?;
+            let origin = b"fixture origin";
+            let mut launch = work_driver_workspace_digest(harness._dir.path())
+                .as_bytes()
+                .to_vec();
+            launch.extend_from_slice(harw_types::ContentDigest::of(origin).as_bytes());
+            for (kind, bytes) in [
+                (WORK_DRIVER_LAUNCHES, launch.as_slice()),
+                (WORK_DRIVER_PERSONAL_ROUTES, origin.as_slice()),
+            ] {
+                metadata
+                    .write_sidecar(kind, JOB, bytes)
+                    .map_err(ctx("fixture launch"))?;
+            }
             let mut fakes = Fakes::new(goal(vec![command_criterion("fixture", "verify")]));
             fakes.spawner = FakeSpawner::with_replies(vec![blocked_reply("Which version?")]);
             let input = input(10);
@@ -6429,9 +6450,15 @@ mod tests {
             assert_eq!(state_of(&harness)?.paused_lease_epoch, Some(1));
             park_job(&harness, outcome)?;
             let gateway = JobStore::new(harness._dir.path());
+            let blocked = gateway.get(&work_id()).map_err(ctx("blocked job"))?;
+            let pause = gateway
+                .work_driver_pause(&blocked)
+                .map_err(ctx("review parked claim"))?
+                .ok_or(TestError::Missing("personal pause"))?;
             gateway
-                .unblock(
+                .unblock_reviewed(
                     &work_id(),
+                    Some(&pause.approval_id),
                     Timestamp::now(),
                     ApprovalActor::Operator {
                         id: "gateway".into(),
