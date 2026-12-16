@@ -6,8 +6,8 @@ use harw_node_listener::{IdentityMapper, ListenerError, MapFuture};
 use harw_node_transport::{AuthenticatedPeer, node_key_fingerprint};
 use harw_protocol::uia::{
     AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,
-    AssistantInstanceRef, AssistantPresentationSnapshot, AssistantScope, CoordinatorRef,
-    DefinitionRef,
+    AssistantInstanceRef, AssistantPresentationSnapshot, AssistantScope,
+    AssistantWorkDriverStatusRequest, CoordinatorRef, DefinitionRef,
 };
 use harw_session_host::{
     AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider, AssistantTrust,
@@ -45,7 +45,7 @@ fn mount(
     phone: &DeviceEnrollment,
     server: &DeviceEnrollment,
     selected: Arc<Selected>,
-) -> TestResult<Arc<dyn IdentityMapper>> {
+) -> TestResult<Arc<Directory>> {
     let member = VerifiedUserMembership {
         user_id: "fixture-owner".into(),
         tenant: TenantId::try_from_str("test-tenant")?,
@@ -212,10 +212,22 @@ async fn live_onion_mobile_discovers_selects_and_reopens_a_personal_uia_without_
         granted_name: Mutex::new(Some(SHARED_NAME)),
         denied: AtomicUsize::new(0),
     });
+    let mut target = None;
     let fixture = HostFixture::start_with_mapper(false, |registry, host, phone, server| {
-        mount(registry, host, phone, server, selected.clone())
+        let directory = mount(registry, host, phone, server, selected.clone())?;
+        target = Some(directory.second.clone());
+        Ok(directory)
     })
     .await?;
+    // The host checks access independently of this selector. This fixture
+    // serves presentation only, so assertions stop at that admission boundary.
+    let work = AssistantWorkDriverStatusRequest {
+        version: AssistantWorkDriverStatusRequest::VERSION,
+        instance: target.ok_or("missing mounted instance")?,
+        config_revision: NonZeroU64::MIN,
+        work_id: WorkId::try_from_str("fixture-work")?,
+        admission: ContentDigest::of(b"fixture-work-selector"),
+    };
     with_live_onion(&fixture, async |profile, _| {
         let core = &fixture.core;
         let choices = core.discover_personal_uias(profile.clone()).await?;
@@ -253,11 +265,28 @@ async fn live_onion_mobile_discovers_selects_and_reopens_a_personal_uia_without_
         let recovery = core.encode_personal_uia_recovery(profile.clone(), saved.clone(), None)?;
         assert!(!recovery.is_empty());
 
+        let document = work.encode_document()?;
+        let activity = visit.import_activity(document.clone())?;
+        let mut wrong = work.clone();
+        wrong.instance.key.instance_id = AssistantInstanceId::parse("alpha")?;
+        assert!(matches!(
+            visit.import_activity(wrong.encode_document()?),
+            Err(MobileError::Denied { .. })
+        ));
+
         // Reconnecting to the very same profile invalidates the picker, even
         // while the prior visit keeps a strong reference to its original link.
         core.reconnect()?;
         assert!(visit.presentation().is_none());
         assert!(visit.selection().is_none());
+        assert!(matches!(
+            visit.read_activity(activity.clone()).await,
+            Err(MobileError::Disconnected)
+        ));
+        assert!(matches!(
+            visit.import_activity(document.clone()),
+            Err(MobileError::Disconnected)
+        ));
         assert!(matches!(
             core.open_discovered_personal_uia_visit(profile.clone(), choice.selection.clone())
                 .await,
@@ -281,13 +310,40 @@ async fn live_onion_mobile_discovers_selects_and_reopens_a_personal_uia_without_
                 .same_reference(saved.clone())
         );
 
-        // Require an actual host denial, so a failed network call cannot pass.
+        // The same reviewed selection and document work on the fresh activity lane.
+        let activity_visit = core
+            .reopen_personal_uia_activity_visit(profile.clone(), saved.clone())
+            .await?;
+        let imported = activity_visit.import_activity(document)?;
+        activity_visit.retire();
+        assert!(matches!(
+            activity_visit.read_activity(imported).await,
+            Err(MobileError::Disconnected)
+        ));
+
+        // Only withdraw the exact instance grant. Each attempt must reach the
+        // host admission check independently, before any job status lookup.
         *selected.granted_name.lock().unwrap() = None;
+        let before = selected.denied.load(Ordering::SeqCst);
+        assert!(matches!(
+            core.reopen_personal_uia_activity_visit(profile.clone(), saved.clone())
+                .await,
+            Err(MobileError::Denied { .. })
+        ));
+        let after_reopen = selected.denied.load(Ordering::SeqCst);
+        assert!(after_reopen > before);
+        assert!(matches!(
+            core.refresh_personal_uia_activity(profile.clone(), activity)
+                .await,
+            Err(MobileError::Denied { .. })
+        ));
+        let after_refresh = selected.denied.load(Ordering::SeqCst);
+        assert!(after_refresh > after_reopen);
         assert!(matches!(
             core.reopen_personal_uia_visit(profile.clone(), saved).await,
             Err(MobileError::Denied { .. })
         ));
-        assert!(selected.denied.load(Ordering::SeqCst) > 0);
+        assert!(selected.denied.load(Ordering::SeqCst) > after_refresh);
         let visible = core.discover_personal_uias(profile).await?;
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].instance_id, "alpha");
