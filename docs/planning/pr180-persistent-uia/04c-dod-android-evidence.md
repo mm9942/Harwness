@@ -1,5 +1,7 @@
 # 04c — DoD and Android integration evidence
 
+See the [Android closeout for #179](04d-android-closeout.md) for Beta 78 source coverage and open handset checks.
+
 This matrix supplements [04 — Source closeout](04-source-closeout.md). The inherited acceptance criteria remain in the [DoD work packages](../dod-onion-terminal/01-dod.md), [VM matrix](../dod-onion-terminal/05-verification.md#mandatory-acceptance), [Android DoD delivery plan](../dod-onion-terminal/06-mobile-dod.md#7-m5m8-implementation-order-and-acceptance) and [phone test guide](../../../mobile/PHONE-TEST.md#exercise-the-app).
 
 The initial integration baseline reviewed here is `3d5200d1995caf57f15e8cf0c68ab80dd451bf35`, tree `7dd9e899116d34d3c4767c78c95d3410035e7b8c`. The Android section also tracks the intermediate `9524952d` candidate and the separate working-tree V0 scope. DoD source anchors were checked at `0338a78e04f62c7a664e89dbddfad1776992de7a`, tree `52da5a1431d563ed9997b3acf44016e55ea7f972`. The two trees have the same Sentinel, Warden, DodWatch and Android DoD projection paths cited below. The selected source tips were #177 `6066f611e657aa2255490c3cec7cdcc481623427` and #179 `bd234d170a3c954be53828e905aa33d5faa4134f`. Named fixtures identify source coverage unless a recorded execution is listed.

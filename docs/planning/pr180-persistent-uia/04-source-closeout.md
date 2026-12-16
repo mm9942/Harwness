@@ -14,6 +14,8 @@ The heads below are ancestors of `0338a78e`. [The path inventory](01-integration
 
 ## #177 — DoD, terminal, remote tools and session/runtime
 
+The [#177 fixture review at `6a85b598`](04f-177-closeout.md) separates earlier runs from current source coverage for Terminal, commands, remote tools, WorkDriver, Jobs, approvals and read-only DoD.
+
 Use [the original work packages](../dod-onion-terminal/README.md), [their VM matrix](../dod-onion-terminal/05-verification.md#mandatory-acceptance), [Wave 2](../tui-context-wave-2/04-ledger.md) and [H23](../../plans/h23-full-plan-workdriver-contract.md). The [DoD evidence matrix](04c-dod-android-evidence.md#177-d1-sensor-truth) records F1/F3/F6/F7/F8, D2/D3/U1 and D4/O10 against the integrated source.
 
 | ID | Implementation gap and acceptance |
