@@ -46,7 +46,7 @@ internal class PersonalUiaEntry(
     fun withActivity(value: MobilePersonalUiaActivityReference?, cycle: ByteArray? = null) =
         PersonalUiaEntry(scope, reference, slot, source, verifiedName, value, completedReceipt, cycle)
 
-    fun withCompletedReceipt(value: PersonalUiaReceiptEntry) =
+    fun withCompletedReceipt(value: PersonalUiaReceiptEntry?) =
         PersonalUiaEntry(scope, reference, slot, source, verifiedName, activity, value, cycleDocument)
 }
 

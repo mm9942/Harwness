@@ -267,7 +267,7 @@ internal fun PersonalUiaScreen(
                         )
                     }
                     PersonalUiaWorkExport(
-                        connection, source, workOwner, state.conversationIdle() && jobFile == null,
+                        connection, source, workOwner, state.conversationIdle() && receipts.isEmpty() && jobFile == null,
                         workExport, chooseWorkFile, workUnlocked,
                     )
                     PersonalUiaActivityPanel(

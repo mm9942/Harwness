@@ -2718,15 +2718,13 @@ internal class HarwConnection(private val context: Context, private val localBac
         val selected = personalUiaSelections.value
         val owner = selected.selected ?: return
         if (!personalUiaActivityCurrent(expected, owner) || owner.slot !== entry.selection || owner.scope != entry.scope) return
-        if (!entry.handle.hasOwnerWorkReference()) {
-            forgetPersonalUiaReceipt(entry)
-            return
-        }
         val receipts = personalUiaReceipts.value
-        if (receipts[entry.selection] !== entry || !mutablePersonalUiaReceipts.compareAndSet(receipts, receipts - entry.selection)) return
-        owner.completedReceipt?.handle?.purge()
+        if (receipts[entry.selection] !== entry) return
+        val hasReference = entry.handle.hasOwnerWorkReference()
+        if (!mutablePersonalUiaReceipts.compareAndSet(receipts, receipts - entry.selection)) return
+        val latest = replacePersonalUiaWorkReceipt(owner.completedReceipt, entry, hasReference) { it.handle.purge() }
         mutablePersonalUiaSelections.value = selected.copy(entries = selected.entries.map {
-            if (it.slot === owner.slot) it.withCompletedReceipt(entry) else it
+            if (it.slot === owner.slot) it.withCompletedReceipt(latest) else it
         })
         persistPersonalUiaSelectionOnly(owner)
     }
@@ -2735,8 +2733,11 @@ internal class HarwConnection(private val context: Context, private val localBac
         val current = state.value
         val selected = personalUiaSelections.value.selected
         return personalUiaSourceCurrent(expected) && current.personalUiaReceiptScope() == entry.scope &&
-            selected?.slot === entry.slot && entry.completedReceipt?.handle?.hasOwnerWorkReference() == true &&
-            selected?.completedReceipt === entry.completedReceipt
+            selected?.slot === entry.slot &&
+            personalUiaWorkReceiptCurrent(
+                entry.completedReceipt, selected?.completedReceipt, pending = personalUiaReceipts.value.isNotEmpty(),
+            ) &&
+            entry.completedReceipt?.handle?.hasOwnerWorkReference() == true
     }
 
     suspend fun exportPersonalUiaWorkReference(expected: PersonalUiaSource, entry: PersonalUiaEntry): ByteArray? {

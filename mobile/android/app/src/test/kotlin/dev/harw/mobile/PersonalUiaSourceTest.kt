@@ -105,6 +105,55 @@ class PersonalUiaSourceTest {
     }
 
     @Test
+    fun unresolvedSendBlocksLateWorkFileUntilCancelledOrRejected() = runBlocking {
+        val source = requireNotNull(personalUiaSource(online))
+        val slot = Any()
+        val previous = Any()
+        val picker = PersonalUiaDocumentPicker<Any, String>()
+        var pending = false
+        fun current() = personalUiaWorkReceiptCurrent(previous, previous, pending)
+        assertTrue(current())
+        assertTrue(picker.begin(source, slot, previous))
+        pending = true
+        picker.finish("file") { it.matches(source, slot, previous) && current() }
+        assertNull(picker.request)
+        assertFalse(writeWorkReference(byteArrayOf(1), { current() }) { error("Unresolved send") })
+        // A send refused or cancelled before dispatch never replaces the confirmed pair.
+        pending = false
+        assertTrue(current())
+        assertNull(picker.request)
+    }
+
+    @Test
+    fun completedLookupWithoutWorkReferenceRetiresBothReceipts() {
+        val previous = Any()
+        val confirmed = Any()
+        val purged = mutableListOf<Any>()
+        val latest = replacePersonalUiaWorkReceipt(previous, confirmed, hasReference = false) { purged.add(it) }
+        assertNull(latest)
+        assertEquals(listOf(previous, confirmed), purged)
+        assertFalse(personalUiaWorkReceiptCurrent(previous, latest, pending = false))
+        assertFalse(personalUiaWorkReceiptCurrent(null, latest, pending = false))
+    }
+
+    @Test
+    fun confirmedWorkReferenceReplacesOnlyThePreviousReceiptAndRejectsItsPicker() {
+        val source = requireNotNull(personalUiaSource(online))
+        val slot = Any()
+        val previous = Any()
+        val confirmed = Any()
+        val picker = PersonalUiaDocumentPicker<Any, String>()
+        assertTrue(picker.begin(source, slot, previous))
+        val purged = mutableListOf<Any>()
+        val latest = replacePersonalUiaWorkReceipt(previous, confirmed, hasReference = true) { purged.add(it) }
+        assertEquals(listOf(previous), purged)
+        assertFalse(personalUiaWorkReceiptCurrent(previous, latest, pending = false))
+        assertTrue(personalUiaWorkReceiptCurrent(confirmed, latest, pending = false))
+        picker.finish("stale") { it.matches(source, slot, latest) }
+        assertNull(picker.request)
+    }
+
+    @Test
     fun lockedWorkspaceNeverOpensTheFileAndRelockDuringOpenPreventsWriting() = runBlocking {
         val payload = byteArrayOf(1, 2, 3)
         val file = ByteArrayOutputStream()
