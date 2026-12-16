@@ -11,12 +11,13 @@ use harw_onion::{OnionClient, OnionClientConfig, OnionPublisherStatus};
 use harw_protocol::{HostedState, ToolPort, session_wire::ToolListParams};
 use harw_session_host::record::HostedSessionRecord;
 use harw_session_remote::{
-    AgentToolTarget, ConnectCancellation, ConnectOptions, OnionConnectBudgets, connect_agent_tools,
+    AgentToolTarget, ConnectCancellation, ConnectFailure, ConnectOptions, ConnectStage,
+    OnionConnectBudgets, connect_agent_tools,
 };
 use harw_types::{DeviceId, PermissionTier};
 use tokio::io::AsyncReadExt as _;
 
-use super::super::tests::{NoopDriver, SeedSigner, fixture_key, pinned, wait_for_fixture_onion};
+use super::super::tests::{NoopDriver, SeedSigner, fixture_key, pinned};
 use super::super::{RemoteServeConfig, start_remote_composed};
 use super::*;
 use crate::session_listener::{self, InitialOnionDispatch};
@@ -140,14 +141,56 @@ tools = ["fs.read"]
     Ok(config)
 }
 
-// Require an established stream. A bootstrap or dial failure is never proof
-// of a closed gate. An admitted idle peer would wait 30s for the handshake.
-async fn expect_closed(client: &OnionClient, pin: &OnionLocator) -> TestResult {
-    let mut stream = wait_for_fixture_onion(client, pin).await?;
+// Wait only for Tor reachability. Never replay a handshake, hello or tool request.
+async fn wait_for_publication<T, F>(
+    phase: &'static str,
+    mut connect: impl FnMut() -> F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, ConnectFailure>>,
+{
+    tokio::time::timeout(Duration::from_secs(170), async {
+        loop {
+            match connect().await {
+                Ok(value) => return Ok(value),
+                Err(error)
+                    if matches!(error.stage(), ConnectStage::TorBootstrap | ConnectStage::Dial)
+                        && error.is_retryable() =>
+                {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                Err(error) => return Err(format!("{phase} failed ({error})")),
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("{phase} timed out"))?
+}
+
+// An accepted Tor stream dropped by a closed handler can report END(MISC)
+// instead of EOF. The pinned Arti error is erased inside std::io::Error.
+// Fail closed on any other cause, even another ErrorKind::Other.
+fn dropped_by_handler(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Other
+        && error.get_ref().is_some_and(|cause| {
+            format!("{cause:?}") == "EndReceived(EndReason(MISC))"
+        })
+}
+
+// Only inspect an already established, untouched stream. A dial failure
+// never proves closure. An admitted idle peer has a 30s handshake deadline.
+async fn expect_closed(
+    phase: &'static str,
+    mut stream: harw_onion::OnionStream,
+) -> Result<(), String> {
     let mut byte = [0u8; 1];
-    let count = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte)).await??;
-    assert_eq!(count, 0, "pre-release Onion stream received a response");
-    Ok(())
+    match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte)).await {
+        Ok(Ok(0)) => Ok(()),
+        Ok(Err(error)) if dropped_by_handler(&error) => Ok(()),
+        Ok(Ok(_)) => Err(format!("{phase} received data before release")),
+        Ok(Err(error)) => Err(format!("{phase} read failed ({error:?})")),
+        Err(_) => Err(format!("{phase} remained open before release")),
+    }
 }
 
 async fn exercise(root: &Path) -> TestResult {
@@ -212,8 +255,21 @@ async fn exercise(root: &Path) -> TestResult {
             root.join("outbound/cache"),
         ))?);
         tokio::try_join!(
-            expect_closed(&client, human.locator()),
-            expect_closed(&client, work.locator()),
+            async {
+                let io = wait_for_publication("pre-release Chat dial", || async {
+                    client.dial_with_retry(human.locator(), Duration::from_secs(25))
+                        .await.map_err(ConnectFailure::from_onion)
+                }).await?;
+                expect_closed("Chat", io).await
+            },
+            async {
+                let io = wait_for_publication("pre-release workspace dial", || async {
+                    client.dial_agent_tools_retaining_client(
+                        work.locator(), Duration::from_secs(25), Duration::from_secs(25),
+                    ).await.map_err(ConnectFailure::from_onion)
+                }).await?;
+                expect_closed("workspace", io).await
+            },
         )?;
         assert!(!gate.is_open());
         ingress.release_additional_publishers(release)?;
@@ -223,38 +279,43 @@ async fn exercise(root: &Path) -> TestResult {
         // Both applications must now admit their own independently pinned peers.
         let mut options = ConnectOptions::new("isolated workspace fixture");
         options.limits.hello_timeout = Duration::from_secs(45);
-        let chat_connection = harw_session_remote::conn::connect_node_over(
-            wait_for_fixture_onion(&client, human.locator()).await?,
-            chat.node_id(),
-            &phone,
-            &TranscriptWrappedVerifier::new(pinned(&chat.identity)?),
-            options,
-            &ClientOptions::default(),
-        )
-        .await?;
-        assert_eq!(chat_connection.authenticated_node(), Some(chat.node_id()));
+        let verifier = TranscriptWrappedVerifier::new(pinned(&chat.identity)?);
+        let transport = ClientOptions::default();
+        let cancellation = ConnectCancellation::new();
         let target = AgentToolTarget::new(
             work.locator().clone(),
             listener.node_id().clone(),
             listener.identity.public_key.clone(),
             session_id.clone(),
         )?;
-        let tools = connect_agent_tools(
-            &target,
-            &agent,
-            &client,
-            OnionConnectBudgets::default(),
-            &ConnectCancellation::new(),
-        )
-        .await?;
-        let available = tools.list_tools(ToolListParams { session_id }).await?;
+        let (chat_connection, tools) = tokio::try_join!(
+            async {
+                let io = wait_for_publication("released Chat dial", || async {
+                    client.dial_with_retry(human.locator(), Duration::from_secs(25))
+                        .await.map_err(ConnectFailure::from_onion)
+                }).await?;
+                harw_session_remote::conn::connect_node_over(
+                    io, chat.node_id(), &phone, &verifier, options, &transport,
+                )
+                .await
+                .map_err(|error| format!("Chat node authentication or hello failed ({error})"))
+            },
+            wait_for_publication("released workspace connection", || {
+                connect_agent_tools(
+                    &target, &agent, &client, OnionConnectBudgets::default(), &cancellation,
+                )
+            }),
+        )?;
+        assert_eq!(chat_connection.authenticated_node(), Some(chat.node_id()));
+        let available = tools.list_tools(ToolListParams { session_id }).await
+            .map_err(|error| format!("workspace tool list failed ({})", error.code()))?;
         assert_eq!(available.tools.len(), 1);
         assert_eq!(available.tools.first().map(|tool| tool.name.as_str()), Some("fs.read"));
         assert!(work.is_live() && human.is_live());
 
         // Rechecking this same pair for an initial commit must fail once
         // the workspace policy has been withdrawn, even before its next tick.
-        std::fs::remove_file(config.remote_dir().join(POLICY))?;
+        tokio::fs::remove_file(config.remote_dir().join(POLICY)).await?;
         let (attempt, unopened) = InitialOnionDispatch::closed();
         assert!(ingress.release_additional_publishers(attempt).is_err());
         assert!(!unopened.wait().await);
