@@ -222,6 +222,10 @@ pub struct JobApproval {
     pub work_id: WorkId,
     pub approved_at: Timestamp,
     pub approved_by: ApprovalActor,
+    /// Fence held by the blocked record when it was released. Older rows
+    /// remain readable but cannot prove a particular resumed claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unblocked_lease_epoch: Option<u64>,
     /// Optional operator free text, e.g. why the job was approved.
     pub note: Option<String>,
     /// The job record revision produced by the unblocking transition, so a
@@ -912,7 +916,7 @@ impl JobStore {
         actor: ApprovalActor,
         note: Option<String>,
     ) -> SessionStoreResult<JobLifecycleEvent> {
-        let event = self.with_locked(work_id, |record| {
+        let (event, unblocked_lease_epoch) = self.with_locked(work_id, |record| {
             if record.job.state != JobState::Blocked {
                 return Err(SessionStoreError::JobNotBlocked {
                     work_id: work_id.clone(),
@@ -924,14 +928,16 @@ impl JobStore {
             record.lease = None;
             record.completion = None;
             record.revision = record.revision.saturating_add(1);
-            Ok(JobLifecycleEvent {
+            let event = JobLifecycleEvent {
                 work_id: work_id.clone(),
                 state: JobState::Ready,
                 revision: record.revision,
-            })
+            };
+            Ok((event, record.lease_epoch))
         })?;
         self.persist_approval(&JobApproval {
             work_id: work_id.clone(),
+            unblocked_lease_epoch: Some(unblocked_lease_epoch),
             approved_at: now,
             approved_by: actor,
             note,
@@ -2172,6 +2178,15 @@ mod tests {
         assert_eq!(approval.work_id, work_id);
         assert_eq!(approval.note.as_deref(), Some("looks fine"));
         assert_eq!(approval.revision, event.revision);
+        assert_eq!(approval.unblocked_lease_epoch, Some(persisted.lease_epoch));
+        let mut legacy = serde_json::to_value(&approval)?;
+        if let Some(fields) = legacy.as_object_mut() {
+            fields.remove("unblocked_lease_epoch");
+        }
+        let prior: JobApproval = serde_json::from_value(legacy)?;
+        assert_eq!(prior.unblocked_lease_epoch, None);
+        assert_eq!(prior.work_id, approval.work_id);
+        assert_eq!(prior.approved_by, approval.approved_by);
         assert!(matches!(
             approval.approved_by,
             ApprovalActor::Operator { ref id } if id == "operator-a"
