@@ -535,7 +535,7 @@ pub(crate) mod tests {
     #[test]
     fn private_and_inconsistent_jobs_are_absent_before_projection_or_control() -> TestResult {
         use harw_session_store::CompleteRequest;
-        use harw_session_store::job_store::WORK_DRIVER_LAUNCHES;
+        use harw_session_store::job_store::{WORK_DRIVER_LAUNCHES, WORK_DRIVER_PERSONAL_ROUTES};
         use harw_types::ContentDigest;
         use serde_json::json;
 
@@ -547,15 +547,22 @@ pub(crate) mod tests {
         let bindings = store.root().join(WORK_DRIVER_LAUNCHES);
         std::fs::create_dir_all(bindings.join("unreadable.json"))?;
         let profile = [9_u8; 32];
-        let private = [7_u8; 64];
+        let route = b"private fixture route";
+        let mut private = [7_u8; 64];
+        private[32..].copy_from_slice(ContentDigest::of(route).as_bytes());
+        let routes = store.root().join(WORK_DRIVER_PERSONAL_ROUTES);
+        std::fs::create_dir_all(&routes)?;
+        std::fs::write(routes.join("private.json"), route)?;
         std::fs::write(bindings.join("profile.json"), profile)?;
         std::fs::write(bindings.join("private.json"), private)?;
+        std::fs::write(bindings.join("no-route.json"), private)?;
         let pinned = |bytes: &[u8]| json!({"admitted_launch_digest": ContentDigest::of(bytes)});
         for (id, kind, input) in [
             ("profile", "work_driver", pinned(&profile)),
             ("direct", "work_driver", json!({})),
             ("trigger-ordinary", "intent_cycle", json!({})),
             ("private", "work_driver", pinned(&private)),
+            ("no-route", "work_driver", pinned(&private)),
             ("unreadable", "work_driver", json!({})),
             (
                 "malformed",
@@ -579,14 +586,18 @@ pub(crate) mod tests {
         }
         let id = WorkId::from_str("private");
         let now = Timestamp::now();
-        let claim = store.claim(
-            &id,
-            &ClaimRequest {
-                worker_id: "private-holder".into(),
-                lease_ttl: SignedDuration::from_secs(60),
-                now,
-            },
-        )?;
+        let request = ClaimRequest {
+            worker_id: "private-holder".into(),
+            lease_ttl: SignedDuration::from_secs(60),
+            now,
+        };
+        let missing = WorkId::from_str("no-route");
+        assert!(matches!(
+            store.claim(&missing, &request),
+            Err(harw_session_store::SessionStoreError::JobApprovalMismatch { work_id })
+                if work_id == missing
+        ));
+        let claim = store.claim(&id, &request)?;
         store.complete(
             &id,
             &CompleteRequest {
@@ -618,6 +629,7 @@ pub(crate) mod tests {
             );
             for hidden in [
                 "private",
+                "no-route",
                 "unreadable",
                 "malformed",
                 "missing",

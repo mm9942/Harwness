@@ -902,8 +902,8 @@ mod tests {
                 assert!(status.follows(&pending));
                 assert_eq!(store.get(&work_id)?, cancelled);
 
-                // A requeued worker can report arbitrary failure text. It
-                // cannot impersonate expiry of the original approved claim.
+                // Requeueing cannot authorize a new claim, even at the exact
+                // timestamp of the original admission or the previous pause.
                 store.retry(
                     &work_id,
                     &harw_session_store::RetryRequest {
@@ -920,25 +920,30 @@ mod tests {
                 if pause_step == SignedDuration::ZERO {
                     assert_eq!(retried.not_before, retried.submitted_at);
                 }
-                let next = store.claim_exact(&retried, &start)?;
-                assert!(recover().is_err());
-                let completion = store.complete(
+                for attempt in [
+                    store.claim_exact(&retried, &start),
+                    store.claim(&work_id, &start),
+                ] {
+                    assert!(matches!(
+                        attempt,
+                        Err(harw_session_store::SessionStoreError::JobApprovalMismatch { work_id: rejected })
+                            if rejected == work_id
+                    ));
+                }
+                // A stale worker cannot turn this retry into a reported
+                // expiry of the approved attempt by reusing the reserved text.
+                assert!(store.complete(
                     &work_id,
                     &CompleteRequest {
-                        token: next.token,
+                        token: claim.token.clone(),
                         completed_at: start.now,
                         outcome: JobOutcome::Failed {
                             reason: LEASE_EXPIRED_EXHAUSTED_REASON.into(),
                         },
                     },
-                )?;
-                let failed = JobStore::new(&profile).get(&work_id)?;
-                assert_eq!(failed.job.state, JobState::Failed);
-                assert_eq!(failed.completion.as_ref(), Some(&completion));
-                assert!(matches!(
-                    completion.outcome,
-                    JobOutcome::Failed { reason } if reason != LEASE_EXPIRED_EXHAUSTED_REASON
-                ));
+                ).is_err());
+                assert_eq!(JobStore::new(&profile).get(&work_id)?, retried);
+                assert!(observed_attempt(&store, &retried).is_none());
                 assert!(recover().is_err());
                 return Ok(());
             }
