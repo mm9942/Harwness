@@ -69,6 +69,13 @@ impl SessionSelection {
         {
             return Err("Owner Hub: invalid session selection version or owner directory".into());
         }
+        // Refresh must retain the original label. Never create an initial
+        // assignment that the Gateway cannot use on its next startup.
+        if !crate::session_serve_remote::DirectOwnerStatusInstance::valid_label(
+            &selection.owner_instance,
+        ) {
+            return Err("Owner Hub: invalid Gateway owner instance".into());
+        }
         if selection.recovery.is_some() && !cfg!(feature = "owner-placement-hub-onion") {
             return Err("Owner Hub: recovery requires owner-placement-hub-onion".into());
         }
@@ -225,6 +232,28 @@ mod tests {
 
     fn number(value: u64) -> TestResult<NonZeroU64> {
         some_or(NonZeroU64::new(value), "nonzero epoch")
+    }
+
+    #[test]
+    fn assignment_requires_an_instance_the_gateway_can_start() -> TestResult {
+        let v2 = SELECTION.replace("version = 1", "version = 2") + REFRESH;
+        let v3 = recovery_source(42, "previous");
+        let mut sources = vec![SELECTION, v2.as_str()];
+        if cfg!(feature = "owner-placement-hub-onion") {
+            sources.push(v3.as_str());
+        }
+        let longest = "x".repeat(255);
+        let too_long = "x".repeat(256);
+        for source in sources {
+            for invalid in ["", "owner a", "owner/a", "ä", too_long.as_str()] {
+                assert!(SessionSelection::parse(&source.replace("owner-a", invalid)).is_err());
+            }
+            for valid in ["owner-a.b_c:1", longest.as_str()] {
+                SessionSelection::parse(&source.replace("owner-a", valid))
+                    .map_err(ctx("startable instance"))?;
+            }
+        }
+        Ok(())
     }
 
     #[test]

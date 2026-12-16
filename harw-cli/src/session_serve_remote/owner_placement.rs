@@ -385,6 +385,24 @@ impl ConfiguredPlacementAuthority {
         }, custody))
     }
 
+    /// Opening a host advances its durable counter and claims the sessions.
+    /// A supervisor retry must never advance that counter towards a future
+    /// pin. Only compose_proof can authorize the epoch of the opened host.
+    pub(super) fn check_before_host_open(&self, host_dir: &Path) -> Result<(), String> {
+        // A fresh store starts at one and has no counter or lock yet.
+        if self.owner_epoch == NonZeroU64::MIN {
+            return Ok(());
+        }
+        let previous = harw_session_host::record::RecordStore::new(host_dir)
+            .durable_epoch()
+            .map_err(|_| "cannot verify the durable host epoch before Owner startup")?;
+        let next = previous.checked_add(1).ok_or("owner epoch exhausted")?;
+        if self.owner_epoch > next {
+            return Err("the configured owner epoch exceeds the next host epoch".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn hub_node(&self) -> &NodeId {
         &self.gate.hub
     }

@@ -175,7 +175,10 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
         }));
     }
     let remote = config.remote_dir();
-    fixture_key(&remote.join("owner-placement-hub.toml"), pin.as_bytes())?;
+    let pin_file = remote.join("owner-placement-hub.toml");
+    let records = harw_session_host::record::RecordStore::new(&remote.join("host"));
+    let ahead = pin.replace("owner_epoch = 2", "owner_epoch = 3");
+    fixture_key(&pin_file, ahead.as_bytes())?;
     let policy_root = root.join("observe");
     private_dir(&policy_root)?;
     let policy = serde_json::to_vec(&serde_json::json!({
@@ -192,6 +195,21 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
 
     config.direct_owner_placement = true;
     config.direct_owner_status_instance = Some(DirectOwnerStatusInstance(INSTANCE.into()));
+    // A bad deployment followed by an automatic retry must leave the
+    // prepared incarnation available to the correctly pinned process.
+    for _ in 0..2 {
+        let refusal = start_owner(&config, &owner, &phone, &hub)
+            .await
+            .err()
+            .ok_or("a future Owner pin started the Gateway")?;
+        assert!(refusal.to_string().contains("exceeds the next host epoch"));
+        assert_eq!(records.durable_epoch()?, NonZeroU64::MIN);
+        for session in &sessions {
+            let row = records.load(session)?.ok_or("missing hosted session")?;
+            assert_eq!(row.host_epoch, 1);
+        }
+    }
+    std::fs::write(&pin_file, pin.as_bytes())?;
     let (mut current, chat) = start_owner(&config, &owner, &phone, &hub).await?;
     assert_eq!(chat.connection().hello_ack().host_epoch, epoch.get());
     let owner_addr = current.addr().ok_or("missing restarted Owner listener")?;
@@ -301,5 +319,22 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
     drop(frames);
     drop(chat);
     current.shutdown().await;
+
+    // An ordinary restart with the old process pin can still attach the
+    // original chat. It must not publish the prior Hub assignments.
+    let (restarted, chat) = start_owner(&config, &owner, &phone, &hub).await?;
+    assert_eq!(chat.connection().hello_ack().host_epoch, 3);
+    assert!(restarted.pending_owner_reporter.is_none());
+    let (_, frames) = chat
+        .attach(AttachParams {
+            session_id: sessions.first().ok_or("missing hosted session")?.clone(),
+            from: None,
+            profile: Default::default(),
+            tail_items: 1,
+        })
+        .await?;
+    drop(frames);
+    drop(chat);
+    restarted.shutdown().await;
     Ok(())
 }

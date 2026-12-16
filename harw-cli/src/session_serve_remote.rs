@@ -272,16 +272,20 @@ pub struct RemoteServeConfig {
 pub(crate) struct DirectOwnerStatusInstance(String);
 
 impl DirectOwnerStatusInstance {
+    pub(crate) fn valid_label(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 255
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+            })
+    }
+
     pub(crate) fn from_gateway_environment() -> Result<Option<Self>, String> {
         const ENV: &str = "HARW_DIRECT_OWNER_STATUS_INSTANCE";
         let Some(raw) = std::env::var_os(ENV) else {
             return Ok(None);
         };
-        let valid = raw.to_str().filter(|value| {
-            !value.is_empty() && value.len() <= 255 && value.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
-            })
-        });
+        let valid = raw.to_str().filter(|value| Self::valid_label(value));
         let Some(value) = valid else {
             return Err(format!("{ENV} must be a nonempty owner instance label (max 255 ASCII letters, digits, -, _, . or :)"));
         };
@@ -1291,6 +1295,10 @@ async fn start_remote_composed(
         Some(leases) => leases.tool_host()?,
         None => tool_host,
     };
+    #[cfg(all(unix, feature = "direct-owner-placement"))]
+    if let Some((authority, _)) = &placement_authority {
+        authority.check_before_host_open(&host_dir)?;
+    }
     let host = SessionHost::open_with_journals(
         HostConfig::new(host_dir),
         driver,
