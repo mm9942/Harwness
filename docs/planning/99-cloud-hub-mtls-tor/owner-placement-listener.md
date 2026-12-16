@@ -104,6 +104,69 @@ process public key in both trust configurations. Supply the matching dedicated
 Owner credential. Restart the Owner and Hub and verify the new report and
 status from the original device. Keep any withdrawn Observe grant withdrawn.
 
+### Restart a static Onion Owner or its Status Hub
+
+A Hub-only restart loses its in-memory observations and prepared connections.
+If the Owner and NetSec activation are unchanged, keep the same authorized
+placement and pins. Chat stays connected. Each session needs a new accepted
+report and a fresh fenced read from its original device.
+
+Each opening of the remote SessionHost advances its durable epoch once for
+all sessions. Count committed epoch increments, including starts that fail
+later. A future pin beyond the next epoch or a mismatched process credential
+blocks startup before this increment. A manual restart and a supervisor retry
+both leave an unchanged, previously current Owner pin stale. If the remaining
+checks pass, Chat can reconnect. The Owner skips proof, reports and both status
+routes for that entire start. A Hub restart cannot repair this mismatch.
+
+A host reboot can also restart NetSec. The writer retains its global high-water
+mark and clears live activation confirmations. A saved Active state alone gives
+no live epoch. Preparation needs an independently confirmed activation for the
+exact next Owner epoch. Any new explicit allocation must exceed the writer's
+high-water mark. If the target cannot be confirmed, pause reconciliation.
+Do not reset counters or use extra starts to move them forward.
+
+### Recover one or two unplanned Owner starts
+
+Fence the stopped Owner against all starts, including supervisor retries.
+Verify the durable stopped epoch and each current, nonterminal session against
+its original enrolled creator and active membership. Compare the stopped
+epoch with the independently authorized previous Owner epoch.
+
+| Intervening epoch increments | Selection for each existing assignment |
+| --- | --- |
+| 0 | Use the planned version 2 refresh above. |
+| 1 or 2 | Use version 3 for the static Onion path below. |
+| More than 2, unknown or inconsistent | Keep status unavailable pending independent reconciliation. |
+
+Version 3 requires `owner-placement-hub-onion`, the active Owner profile and
+the original static Onion configuration. Keep the full version 2 selection
+including its exact `[refresh]` predecessor. Change the top-level `version` to
+`3` and add a `[recovery]` table with both fields.
+
+- Set `stopped_epoch` to the verified durable epoch of the stopped host.
+- Set `owner_pin_blake3` to the 64 hexadecimal digits of the BLAKE3 digest of
+  the complete, independently retained previous Owner-side
+  `session-host/remote/owner-placement-hub.toml`, including whitespace.
+  Keep the original file in place until all selections have succeeded.
+
+Use the same preparation command once per exact assignment. For four sessions
+use four selections with one stopped epoch, one previous file digest and one
+target epoch equal to the stopped epoch plus one. Each successful selection
+advances only that row's generation by one, even across two intervening starts.
+The four writes are separate. A committed version 3 selection cannot be
+replayed. If any result is uncertain, keep the Owner fenced and reconcile
+each durable row against the authorized predecessor and expected successor.
+
+Once all rows agree, use the returned report generations and the common next
+epoch. Provision fresh independent process trust on both sides and its matching
+Owner credential as for version 2. Preserve the separate transport pins and
+all Observe withdrawals. Preparation grants no access. Allow one Owner start
+for this epoch, load the matching Hub configuration and verify each authorized
+session separately.
+
+### Hub Onion publication and identity
+
 In Onion mode, requests are disabled until Arti reports the separately
 configured service locator exactly. A different service identity never opens a
 Hub route. The Hub supervises its own publisher. If the accept loop or service
