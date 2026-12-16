@@ -502,7 +502,19 @@ mod tests {
         }
         // Knowing an optional operation must not change ordinary availability.
         let base = CommandRegistry::built_in().map_err(ctx("base registry"))?;
-        assert_eq!(base.specs().len(), 46);
+        assert_eq!(base.specs().len(), 47);
+        let proactive = base
+            .find("proactive")
+            .ok_or(TestError::Missing("proactive profile policy"))?;
+        assert_eq!(proactive.scope, crate::command::CommandScope::TuiOnly);
+        assert_eq!(
+            proactive.permission,
+            harw_operations::operation::PermissionTier::Operator
+        );
+        assert_eq!(
+            proactive.usage,
+            "/proactive [show|set <revision> <policy-json>|off <revision>]"
+        );
         for optional in [
             "plan",
             "goal",
