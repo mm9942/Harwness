@@ -42,6 +42,8 @@ internal fun FleetSessionProfiles(
     val context = LocalContext.current
     fun hubLabel(row: SavedSessionProfile, profile: ServerProfile?) =
         savedProfileHubLabel(profile, row.worker != null) { context.getString(it) }
+    fun hubReview(row: SavedSessionProfile, profile: ServerProfile?) =
+        savedStatusHubReview(profile, row.worker != null) { context.getString(it) }
     val state by connection.state.collectAsState()
     val catalog = state.profileCatalog
     var pendingImport by remember { mutableStateOf<WorkerImport?>(null) }
@@ -138,7 +140,7 @@ internal fun FleetSessionProfiles(
                 error = null
                 savedRequest = SavedReviewRequest(catalog, row)
             }) { Text("Review and connect") }
-            TextButton(enabled = !busy, onClick = { forget = SavedReviewRequest(catalog, row) }) {
+            TextButton(enabled = !busy && row in profiles, onClick = { forget = SavedReviewRequest(catalog, row) }) {
                 Text("Forget saved profile")
             }
         }
@@ -147,23 +149,28 @@ internal fun FleetSessionProfiles(
 
     forget?.let { request ->
         val selected = request.row.id == request.catalog.activeId
-        AlertDialog(
-            onDismissRequest = { forget = null },
-            title = { Text("Forget this session profile?") },
-            text = {
-                val hub = hubLabel(request.row, profiles[request.row])
-                val message = if (selected) "The app will disconnect this session source and clear its selection."
-                else "The app will remove the saved profile from this phone."
-                Text(listOfNotNull(message, hub).joinToString("\n"))
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    forget = null
-                    connection.forgetSessionProfile(request.catalog, request.row)
-                }) { Text("Forget") }
-            },
-            dismissButton = { TextButton(onClick = { forget = null }) { Text("Cancel") } },
-        )
+        val profile = profiles[request.row]
+        val hub = hubReview(request.row, profile)
+        val message = if (selected) "The app will disconnect this session source and clear its selection."
+        else "The app will remove the saved profile from this phone."
+        val remove = {
+            forget = null
+            connection.forgetSessionProfile(request.catalog, request.row)
+        }
+        if (hub != null) {
+            FleetReviewDialog(
+                "Forget this session profile?", listOf(listOf(message) + hub), "Forget",
+                onDismiss = { forget = null }, privateStatusHub = true, onConfirm = remove,
+            )
+        } else {
+            AlertDialog(
+                onDismissRequest = { forget = null },
+                title = { Text("Forget this session profile?") },
+                text = { Text(listOfNotNull(message, hubLabel(request.row, profile)).joinToString("\n")) },
+                confirmButton = { TextButton(onClick = remove) { Text("Forget") } },
+                dismissButton = { TextButton(onClick = { forget = null }) { Text("Cancel") } },
+            )
+        }
     }
     review?.let { candidate ->
         val profile = candidate.profile
@@ -177,6 +184,7 @@ internal fun FleetSessionProfiles(
             },
             "Full session transport public key", profile.serverPublicKeyHex,
         )
+        val hub = hubReview(candidate.row, profile)
         val pages = if (proof != null) listOf(
             route,
             listOf(
@@ -187,9 +195,9 @@ internal fun FleetSessionProfiles(
                 "Adopted generation ${proof.worker.adoptedGeneration} · Worker epoch ${proof.workerEpoch}",
                 "The session service must authorize this phone's existing enrollment.",
             ),
-        ) else listOf(route)
+        ) else listOfNotNull(route, hub)
         FleetReviewDialog("Verify the session source", pages, "Connect to this profile",
-            onDismiss = { review = null }, onConfirm = {
+            onDismiss = { review = null }, privateStatusHub = hub != null, onConfirm = {
                 review = null
                 if (!connection.selectSessionProfile(candidate, onSelected)) {
                     error = "The saved session selection changed. Review it again."

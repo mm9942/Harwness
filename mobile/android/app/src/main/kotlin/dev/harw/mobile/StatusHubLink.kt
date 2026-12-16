@@ -62,6 +62,24 @@ private fun fingerprint(publicKey: String): String {
     return sha256Hex(raw)
 }
 
+// Only display in a non-selectable secure dialog. The same Owner and Hub
+// node IDs can occur on different saved rows after a key or address change.
+internal fun savedStatusHubReview(
+    profile: ServerProfile?,
+    worker: Boolean,
+    label: (Int) -> String,
+): List<String>? {
+    if (worker) return null
+    val chat = profile?.onion ?: return null
+    val hub = profile.ownerStatusHub ?: return null
+    return listOf(
+        label(R.string.harw_route_onion_address), chat,
+        label(R.string.harw_link_hub_node), hub.nodeId,
+        label(R.string.harw_route_status_hub_address), hub.onion,
+        label(R.string.harw_link_hub_fingerprint), fingerprint(hub.publicKeyHex),
+    )
+}
+
 /** A review is valid only for the exact disconnected visit which opened the picker. */
 internal class StatusHubLink private constructor(
     val source: WorkspaceState,

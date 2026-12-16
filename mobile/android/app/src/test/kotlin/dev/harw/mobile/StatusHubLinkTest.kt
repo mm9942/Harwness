@@ -176,6 +176,28 @@ class StatusHubLinkTest {
     }
 
     @Test
+    fun savedRowsWithTheSameHubNodeShowTheirExactAddressAndKeyBeforeConnectOrRemoval() {
+        val linked = review().profile
+        fun details(profile: ServerProfile?, worker: Boolean = false) =
+            savedStatusHubReview(profile, worker) { it.toString() }
+        val original = checkNotNull(details(linked))
+        assertTrue(original.containsAll(listOf(checkNotNull(owner.onion), pin.nodeId, pin.onion, sha256Hex(otherKey))))
+        assertFalse(original.contains(pin.publicKeyHex))
+        val moved = checkNotNull(details(linked.copy(ownerStatusHub = pin.copy(onion = "new-hub-locator"))))
+        assertTrue(moved.contains("new-hub-locator"))
+        assertFalse(moved.contains(pin.onion))
+        val nextKey = ByteArray(1952) { 3 }
+        val rekeyed = checkNotNull(details(linked.copy(ownerStatusHub = pin.copy(publicKeyHex = nextKey.toHexString()))))
+        assertTrue(rekeyed.contains(sha256Hex(nextKey)))
+        assertFalse(rekeyed.contains(sha256Hex(otherKey)))
+        assertFalse(rekeyed.contains(nextKey.toHexString()))
+        assertNull(details(linked, worker = true))
+        assertNull(details(linked.copy(onion = null)))
+        assertNull(details(owner))
+        assertNull(details(null))
+    }
+
+    @Test
     fun aReviewDoesNotSurviveAReconnectResetOrNewReceipt() {
         val link = review()
         assertTrue(link.current(source, 5L, false))

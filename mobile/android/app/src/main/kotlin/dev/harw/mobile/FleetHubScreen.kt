@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -31,6 +32,8 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -262,7 +265,8 @@ internal fun MobileFleetHubWorker.lines() = listOf(node, pin, onion,
 /** Each exact page must finish drawing before Next or the one-use confirmation. */
 @Composable
 internal fun FleetReviewDialog(
-    title: String, pages: List<List<String>>, confirm: String, onDismiss: () -> Unit, onConfirm: () -> Unit,
+    title: String, pages: List<List<String>>, confirm: String, onDismiss: () -> Unit,
+    privateStatusHub: Boolean = false, onConfirm: () -> Unit,
 ) {
     var page by remember(pages) { mutableIntStateOf(0) }
     var observed by remember(pages) { mutableStateOf(emptySet<Int>()) }
@@ -277,12 +281,20 @@ internal fun FleetReviewDialog(
         AlertDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = {
             Column(Modifier.heightIn(max = 440.dp).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (pages.size > 1) Text("Review ${page + 1} of ${pages.size}")
-                FleetPublicDetails(pages[page])
+                if (privateStatusHub) {
+                    DisableSelection {
+                        for (line in pages[page]) Text(line, style = MaterialTheme.typography.bodyMedium)
+                    }
+                } else FleetPublicDetails(pages[page])
             }
         }, confirmButton = {
             val last = page == pages.lastIndex
             TextButton(enabled = page in observed && (!last || observed.size == pages.size),
                 onClick = { if (last) onConfirm() else page++ }) { Text(if (last) confirm else "Next") }
-        }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+        }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+            properties = DialogProperties(
+                securePolicy = if (privateStatusHub) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
+            ),
+        )
     }
 }
