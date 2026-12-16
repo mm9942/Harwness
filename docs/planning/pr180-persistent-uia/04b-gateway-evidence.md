@@ -165,7 +165,7 @@ The [same product CLI](01-integration.md#repeat-on-991a1075) ran temporary, isol
 
 | Scenario | Observed outcome |
 | --- | --- |
-| [Interrupted handoff](../../../harw-cli/src/personal_uia_cycle/launch/interrupted_admission.rs) | Passed in 121.242 s. A second SDK client distinguished the outbox-only state from a stored job missing its acknowledgment. This revision reopened the host after an orderly stop at each boundary. No worker ran. |
+| [Interrupted handoff](../../../harw-cli/src/personal_uia_cycle/launch/interrupted_admission_tests.rs) | Passed in 121.242 s. A second SDK client distinguished the outbox-only state from a stored job missing its acknowledgment. This revision reopened the host after an orderly stop at each boundary. No worker ran. |
 | [Retained Internal receipt](../../../harw-cli/src/session_listener_internal_probe/child_info_recipient/authorized_read.rs) and [signed Internal rotation](../../../harw-cli/src/onion_rollover/internal/live.rs) | Passed in 19.903 s and 74.754 s respectively. |
 | [Two Persona readers](../../../harw-cli/src/session_serve_remote/tests/recall_tests/persona_revision.rs) and [approved recall](../../../harw-cli/src/session_serve_remote/tests/recall_tests.rs) | Passed in 68.016 s and 117.975 s respectively. |
 | [Workspace alongside Chat](../../../harw-cli/src/session_serve_remote/agent_tools/live.rs) | Passed in 104.522 s, including withdrawal during an outstanding read. |

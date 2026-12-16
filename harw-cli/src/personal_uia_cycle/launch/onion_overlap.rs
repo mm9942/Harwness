@@ -32,7 +32,7 @@ use harw_types::{ItemId, NodeId, SessionId};
 use super::*;
 use crate::session_serve_remote::{RemoteIngress, RemoteServeConfig, start_remote_ingress};
 
-#[path = "interrupted_admission.rs"]
+#[path = "interrupted_admission_tests.rs"]
 mod interrupted_admission;
 
 const TOR_BOOTSTRAP: Duration = Duration::from_secs(240);
