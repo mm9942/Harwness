@@ -551,6 +551,18 @@
     "vi": "Liệt kê hoặc kiểm tra plugin từ cấu hình đã tải",
     "hi": "लोड किए विन्यास से प्लगइन सूचीबद्ध करें या जाँचें"
   },
+  "operations.summary.proactive": {
+    "en": "View, configure or turn off proactive conversations for this profile",
+    "de": "Proaktive Gespräche für dieses Profil anzeigen, einrichten oder ausschalten",
+    "es": "Ver, configurar o desactivar las conversaciones proactivas de este perfil",
+    "fr": "Afficher, configurer ou désactiver les conversations proactives de ce profil",
+    "pt": "Ver, configurar ou desativar conversas proativas deste perfil",
+    "ja": "このプロファイルでアシスタントからの話しかけを確認、設定、無効化する",
+    "zh-CN": "查看、设置或关闭此配置下的主动对话",
+    "ko": "이 프로필에서 먼저 대화를 시작하는 기능을 확인하거나 설정 또는 해제합니다",
+    "vi": "Xem, thiết lập hoặc tắt cuộc trò chuyện chủ động cho hồ sơ này",
+    "hi": "इस प्रोफ़ाइल में सहायक की ओर से बातचीत शुरू करने की सेटिंग देखें, बदलें या बंद करें"
+  },
   "operations.summary.provider": {
     "en": "Show the active provider; list or test configured providers",
     "de": "Aktiven Provider anzeigen; konfigurierte Provider auflisten oder testen",

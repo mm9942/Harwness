@@ -103,6 +103,9 @@ pub(crate) fn planned_commands() -> Vec<(&'static str, &'static str)> {
 
 /// Nutzungszeile aus der Katalogtabelle, falls vorhanden.
 fn usage_for(name: &str) -> Option<&'static str> {
+    if name == "proactive" {
+        return Some("/proactive [show|set <revision> <policy-json>|off <revision>]");
+    }
     if name == "models" {
         return Some(
             "/models [settings|session|uia|show|image [show|reset|target]|set <role> <target> [effort]|reset <role>|pick <role>|worker [<role|all> <uia|target>]]",
