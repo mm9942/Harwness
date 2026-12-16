@@ -76,8 +76,8 @@
     <string name="personal_uia_directory_server">En el servidor</string>
     <string name="personal_uia_directory_phone_empty">No hay UIA personales en este dispositivo. Puedes añadir una en Ajustes.</string>
     <string name="personal_uia_directory_phone_failed">No se pudieron cargar las UIA de este dispositivo.</string>
-    <string name="personal_uia_directory_server_empty">No hay UIA personales compartidas con este dispositivo.</string>
-    <string name="personal_uia_directory_server_failed">No se pudo cargar la lista del servidor. Comprueba la conexión y si la puerta de enlace permite buscar UIA.</string>
+    <string name="personal_uia_directory_server_empty">No hay UIA personales visibles para este dispositivo. Comprueba si hay alguna configurada en este perfil del servidor y compartida con este dispositivo.</string>
+    <string name="personal_uia_directory_server_failed">No se pudo cargar la lista del servidor. Comprueba la conexión y pulsa Actualizar. Si el error persiste, pide que revisen si el servidor permite buscar UIA y si este dispositivo está vinculado a tu cuenta.</string>
     <string name="personal_uia_directory_available">Disponible</string>
     <string name="personal_uia_directory_loading">Cargando UIA…</string>
     <string name="personal_uia_draft_title">¿Usar el borrador local con esta UIA?</string>

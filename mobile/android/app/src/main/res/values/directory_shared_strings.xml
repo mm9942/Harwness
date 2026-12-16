@@ -76,8 +76,8 @@
     <string name="personal_uia_directory_server">On the server</string>
     <string name="personal_uia_directory_phone_empty">No personal UIAs on this device. Add one in Settings.</string>
     <string name="personal_uia_directory_phone_failed">Could not load the UIAs on this device.</string>
-    <string name="personal_uia_directory_server_empty">No personal UIAs are shared with this device.</string>
-    <string name="personal_uia_directory_server_failed">Could not load the server list. Check the connection and whether the gateway supports UIA discovery.</string>
+    <string name="personal_uia_directory_server_empty">No personal UIAs are visible to this device. Check that a UIA is set up in this server profile and shared with this device.</string>
+    <string name="personal_uia_directory_server_failed">Could not load the server list. Check your connection and tap Refresh. If it still fails, ask the server admin to check UIA discovery and whether this device is linked to your account.</string>
     <string name="personal_uia_directory_available">Available</string>
     <string name="personal_uia_directory_loading">Loading UIAs…</string>
     <string name="personal_uia_draft_title">Use the local draft with this UIA?</string>

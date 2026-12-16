@@ -76,8 +76,8 @@
     <string name="personal_uia_directory_server">Auf dem Server</string>
     <string name="personal_uia_directory_phone_empty">Auf diesem Gerät gibt es noch keine persönliche UIA. Du kannst sie in den Einstellungen anlegen.</string>
     <string name="personal_uia_directory_phone_failed">Die UIAs auf diesem Gerät konnten nicht geladen werden.</string>
-    <string name="personal_uia_directory_server_empty">Für dieses Gerät ist keine persönliche UIA freigegeben.</string>
-    <string name="personal_uia_directory_server_failed">Die Serverliste konnte nicht geladen werden. Prüfe die Verbindung und ob das Gateway die UIA-Suche unterstützt.</string>
+    <string name="personal_uia_directory_server_empty">Für dieses Gerät ist keine persönliche UIA sichtbar. Prüfe, ob im Serverprofil eine UIA eingerichtet und für dieses Gerät freigegeben ist.</string>
+    <string name="personal_uia_directory_server_failed">Die Serverliste konnte nicht geladen werden. Prüfe die Verbindung und tippe auf „Aktualisieren“. Lass bei Bedarf auf dem Server prüfen, ob die UIA-Suche aktiv und dieses Gerät mit deinem Konto verknüpft ist.</string>
     <string name="personal_uia_directory_available">Verfügbar</string>
     <string name="personal_uia_directory_loading">UIAs werden geladen…</string>
     <string name="personal_uia_draft_title">Lokalen Entwurf für diese UIA übernehmen?</string>

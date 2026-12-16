@@ -76,8 +76,8 @@
     <string name="personal_uia_directory_server">Sur le serveur</string>
     <string name="personal_uia_directory_phone_empty">Aucune UIA personnelle sur cet appareil. Vous pouvez en ajouter une dans les paramètres.</string>
     <string name="personal_uia_directory_phone_failed">Impossible de charger les UIA de cet appareil.</string>
-    <string name="personal_uia_directory_server_empty">Aucune UIA personnelle n’est partagée avec cet appareil.</string>
-    <string name="personal_uia_directory_server_failed">Impossible de charger la liste du serveur. Vérifiez la connexion et la prise en charge de la recherche d’UIA par la passerelle.</string>
+    <string name="personal_uia_directory_server_empty">Aucune UIA personnelle n’est visible pour cet appareil. Vérifiez qu’une UIA est configurée dans ce profil serveur et partagée avec cet appareil.</string>
+    <string name="personal_uia_directory_server_failed">Impossible de charger la liste du serveur. Vérifiez la connexion et touchez Actualiser. Si le problème persiste, faites vérifier la recherche d’UIA et le rattachement de cet appareil à votre compte sur le serveur.</string>
     <string name="personal_uia_directory_available">Disponible</string>
     <string name="personal_uia_directory_loading">Chargement des UIA…</string>
     <string name="personal_uia_draft_title">Utiliser le brouillon local avec cette UIA ?</string>
