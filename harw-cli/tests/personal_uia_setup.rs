@@ -563,3 +563,167 @@ async fn one_owner_phone_sets_up_three_profile_followers_alongside_shared_sessio
     socket.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn personal_task_delegation_needs_approval_and_rejects_replay_after_revoke() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = &temp.path().join("home");
+    let profile = harw_home::profile_dir(home, "default")?;
+    let remote = profile.join("session-host/remote");
+    enroll(&remote, &[(PHONE, true), (DESK, false)])?;
+    install(&profile)?;
+    select_model(&profile, "offline")?;
+    let socket = coordinator(home, "")?;
+    let host = RecordStore::new(&remote.join("host"));
+    let epoch = host.next_epoch()?;
+    membership(home, "issue", PHONE, None).await?;
+    let provisioned = provision(home, PHONE, STUDIO).await?;
+    let instance = provisioned["instance_id"].as_str().ok_or("instance")?;
+    let owner = provisioned["owner_user_id"].as_str().ok_or("owner")?;
+    membership(home, "issue", DESK, Some(owner)).await?;
+    confirmed(
+        home,
+        &[
+            "configure-personal-model",
+            "--device",
+            PHONE,
+            "--instance",
+            instance,
+            "--follow-profile",
+        ],
+    )
+    .await?;
+    let initial = details(home, PHONE, instance).await?;
+    assert_eq!(initial["device_grant"], "missing");
+    assert_eq!(initial.get("grant"), Some(&Value::Null));
+
+    let until = Timestamp::now().checked_add(SignedDuration::from_secs(3600))?;
+    let expiry = until.to_string();
+    let grant = |device: &'static str| {
+        [
+            "grant-personal",
+            "--device",
+            device,
+            "--instance",
+            instance,
+            "--expires-at",
+            expiry.as_str(),
+        ]
+    };
+    let required = [
+        "--read-conversation",
+        "--send-messages",
+        "--observe-activity",
+    ];
+    let ordinary = [&grant(PHONE)[..], &required].concat();
+    let delegated = [&ordinary[..], &["--delegate-tasks"]].concat();
+    let unapproved = [&grant(DESK)[..], &required, &["--delegate-tasks"]].concat();
+
+    // Both devices belong to the same user. The phone's opt-in is device-local.
+    refused(home, &unapproved, "Owner-Gerät mit approve").await?;
+    let desk = details(home, DESK, instance).await?;
+    assert_eq!(desk.get("grant"), Some(&Value::Null));
+    for missing in required {
+        let incomplete: Vec<_> = delegated
+            .iter()
+            .copied()
+            .filter(|arg| *arg != missing)
+            .collect();
+        refused(home, &incomplete, missing).await?;
+    }
+    let selection = confirmed(home, &grant(PHONE)).await?;
+    assert_eq!(selection["grant_revision"], 1);
+    assert_eq!(selection["capabilities"], json!(["discover"]));
+    let regular = confirmed(home, &ordinary).await?;
+    let permissions = json!([
+        "discover",
+        "read_conversation",
+        "send_message",
+        "observe_activity"
+    ]);
+    assert_eq!(regular["grant_revision"], 2);
+    assert_eq!(regular["capabilities"], permissions);
+    assert!(regular.get("delegation_scope").is_none());
+    let before = details(home, PHONE, instance).await?;
+    assert_eq!(before["grant"]["permissions"], permissions);
+
+    // Compare both reviews over the very same grant revision.
+    let plain = uia(home, &ordinary).await?;
+    let preview = uia(home, &delegated).await?;
+    let scope = preview["delegation_scope"]
+        .as_str()
+        .ok_or("delegation scope")?;
+    assert!(scope.contains("vorab freigegeben"));
+    assert!(scope.contains("rein lesend"));
+    assert!(scope.contains("Intent Cycle"));
+    assert_eq!(plain["expected_grant_revision"], 2);
+    assert_eq!(preview["state"], "preview");
+    assert_eq!(preview["expected_grant_revision"], 2);
+    let plain_token = plain["confirmation"].as_str().ok_or("ordinary review")?;
+    let token = preview["confirmation"]
+        .as_str()
+        .ok_or("delegation review")?;
+    assert_ne!(token, plain_token);
+    let wrong = [&delegated[..], &["--confirm", plain_token]].concat();
+    refused(home, &wrong, "Bestätigung ungültig").await?;
+    let apply = [&delegated[..], &["--confirm", token]].concat();
+    let registry = DeviceRegistry::new(&remote);
+    let phone = DeviceId::try_from_str(PHONE)?;
+    assert!(
+        registry
+            .set_tier(&phone, PermissionTier::Maintainer)?
+            .written
+    );
+    refused(home, &apply, "Owner-Gerät mit approve").await?;
+    assert_eq!(details(home, PHONE, instance).await?, before);
+
+    assert!(registry.set_tier(&phone, PermissionTier::Owner)?.written);
+    let issued = confirmed(home, &delegated).await?;
+    let delegated_permissions = json!([
+        "discover",
+        "read_conversation",
+        "send_message",
+        "observe_activity",
+        "delegate_tasks"
+    ]);
+    assert_eq!(issued["state"], "applied");
+    assert_eq!(issued["grant_revision"], 3);
+    assert_eq!(issued["delegation_scope"], scope);
+    assert_eq!(issued["capabilities"], delegated_permissions);
+    let active = details(home, PHONE, instance).await?;
+    assert_eq!(
+        active["grant"],
+        json!({"revision": 3, "expires_at": until, "permissions": delegated_permissions})
+    );
+
+    // A role downgrade hides the now unusable right without rewriting the grant.
+    assert!(
+        registry
+            .set_tier(&phone, PermissionTier::Maintainer)?
+            .written
+    );
+    let downgraded = details(home, PHONE, instance).await?;
+    assert_eq!(downgraded["grant"]["revision"], 3);
+    assert_eq!(downgraded["grant"]["permissions"], permissions);
+    assert!(registry.set_tier(&phone, PermissionTier::Owner)?.written);
+    assert_eq!(details(home, PHONE, instance).await?, active);
+
+    let renewal = uia(home, &delegated).await?;
+    assert_eq!(renewal["expected_grant_revision"], 3);
+    let renewal_token = renewal["confirmation"].as_str().ok_or("renewal review")?;
+    let revoke = ["revoke-personal", "--device", PHONE, "--instance", instance];
+    let revoked = confirmed(home, &revoke).await?;
+    assert_eq!(revoked["grant_revision"], 4);
+    let replay = [&delegated[..], &["--confirm", renewal_token]].concat();
+    refused(home, &replay, "Bestätigung ungültig").await?;
+    let after = details(home, PHONE, instance).await?;
+    assert_eq!(after["device_grant"], "revoked");
+    assert_eq!(
+        after["grant"],
+        json!({"revision": 4, "expires_at": until, "permissions": []})
+    );
+    assert_eq!(details(home, DESK, instance).await?, desk);
+    assert_eq!(host.durable_epoch()?.get(), epoch);
+    socket.abort();
+    Ok(())
+}
