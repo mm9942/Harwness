@@ -3,6 +3,7 @@
 mod correction;
 mod inspect;
 mod persona;
+mod reflection;
 mod storage;
 
 use std::{
@@ -73,6 +74,9 @@ enum MemoryAction {
         /// Exakte Trigger-ID des zugelassenen Auftrags.
         #[arg(long)]
         trigger: String,
+        /// Erlaubt eine gesondert bestätigte, lokale Reflexion der geprüften Kennzahlen.
+        #[arg(long)]
+        allow_reflection: bool,
         /// Exakte Work-ID mit abgeschlossenem, überprüfbarem Versuch.
         #[arg(long)]
         work: String,
@@ -87,6 +91,8 @@ enum MemoryAction {
         #[command(flatten)]
         grant: GrantArgs,
     },
+    /// Einen ausdrücklich zugelassenen Cycle-Bericht lokal auswerten.
+    ReflectResult(reflection::ReviewArgs),
     /// Einen gespeicherten /correct-Beitrag prüfen. Liest den ursprünglichen Beitrag aus stdin.
     Correct(ObservationArgs),
     /// /fact-feedback für die angegebene Faktrevision lokal prüfen. Liest den Originalbeitrag aus stdin.
@@ -150,7 +156,12 @@ impl GrantArgs {
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum ResultSource {
-    Cycle { trigger: WorkId, work: WorkId },
+    Cycle {
+        trigger: WorkId,
+        work: WorkId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reflection_epoch: Option<NonZeroU64>,
+    },
     WorkDriver { work: WorkId, coordinator_epoch: NonZeroU64 },
 }
 
@@ -164,7 +175,7 @@ impl ResultSource {
 
     fn reference(&self) -> String {
         match self {
-            Self::Cycle { trigger, work } => format!(
+            Self::Cycle { trigger, work, .. } => format!(
                 "\nErgebnis aus Trigger {} / Auftrag {}",
                 trigger.as_str().escape_default(),
                 work.as_str().escape_default(),
@@ -259,6 +270,7 @@ pub(crate) fn publish_fixture(
 enum CommandReport {
     Change(Box<Report>),
     Inspection(inspect::Inspection),
+    Reflection(Box<reflection::Report>),
 }
 
 pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
@@ -272,6 +284,7 @@ pub(crate) fn run(global: &GlobalArgs, args: MemoryArgs) -> Result<(), String> {
     let text = match report {
         CommandReport::Change(report) => report.text(),
         CommandReport::Inspection(report) => report.text(),
+        CommandReport::Reflection(report) => report.text(),
     };
     Printer::new(global.output()).value(&text, json)
 }
@@ -315,6 +328,7 @@ fn run_report(
 ) -> Result<Option<CommandReport>, String> {
     let (fact_name, confirmation) = match &args.action {
         MemoryAction::Inspect { fact } => (fact.as_str(), None),
+        MemoryAction::ReflectResult(review) => (&review.fact[..], review.confirm.as_deref()),
         MemoryAction::Grant(grant) | MemoryAction::GrantResult { grant, .. }
         | MemoryAction::GrantWorkResult { grant, .. } => {
             (grant.fact.as_str(), grant.confirm.as_deref())
@@ -338,14 +352,17 @@ fn run_report(
     }) {
         return Err(INVALID_CONFIRMATION.into());
     }
-    let stdin_grant = if let MemoryAction::Grant(grant) = &args.action {
-        let expires_at = grant.expiry()?;
-        let body = read_grant()?;
-        let mut input = GrantInput::new(body, expires_at, None).map_err(|err| err.to_string())?;
-        input.allow_corrections = grant.allow_corrections;
-        Some(input)
-    } else {
-        None
+    // Never hold the owner, epoch or memory locks while waiting for stdin.
+    let (stdin_grant, candidate) = match &args.action {
+        MemoryAction::Grant(grant) => {
+            let expires_at = grant.expiry()?;
+            let mut input = GrantInput::new(read_grant()?, expires_at, None)
+                .map_err(|error| error.to_string())?;
+            input.allow_corrections = grant.allow_corrections;
+            (Some(input), None)
+        }
+        MemoryAction::ReflectResult(review) if review.candidate_stdin => (None, Some(read_grant()?)),
+        _ => (None, None),
     };
     let home = crate::home::resolve_home(global.home.clone())?;
     let device = DeviceId::try_from_str(args.device.as_str())
@@ -377,15 +394,27 @@ fn run_report(
                 apply(directory, catalog, Some(&input))
             })
         }
-        MemoryAction::GrantResult { trigger, work, grant } => {
+        MemoryAction::GrantResult { trigger, work, grant, allow_reflection } => {
             let trigger = WorkId::try_from_str(trigger.as_str()).map_err(|_| "Ungültige Trigger-ID.")?;
             let (work, expires_at) = reviewed_result(grant, work)?;
-            target.with_current_work_directory(|directory, catalog| {
+            let submit = |directory: &File, catalog: &PersonalUiaRecord, reflection_epoch| {
                 let body = crate::personal_uia_result::fact_body(&home, &target, &trigger, &work)?;
-                let source = ResultSource::Cycle { trigger, work };
+                let source = ResultSource::Cycle { trigger, work, reflection_epoch };
                 let input = GrantInput::new(checked_result_body(body)?, expires_at, Some(source))?;
                 apply(directory, catalog, Some(&input))
-            })
+            };
+            if *allow_reflection {
+                target.with_current_work_directory_at_live_epoch(|directory, _, catalog, epoch| {
+                    submit(directory, catalog, Some(epoch))
+                })
+            } else {
+                target.with_current_work_directory(|directory, catalog| submit(directory, catalog, None))
+            }
+        }
+        MemoryAction::ReflectResult(review) => {
+            let report = reflection::review(&home, &target, review, candidate.as_ref().map(|value| value.as_str()))
+                .map_err(|error| error.to_string())?;
+            return Ok(Some(CommandReport::Reflection(Box::new(report))));
         }
         MemoryAction::Forget { .. } => target.with_current_work_directory(|directory, catalog| {
             review_forget(&target, directory, catalog, fact_name, confirmation)
@@ -450,6 +479,10 @@ fn review(
             .revoke(revision);
         (next, None)
     };
+    if let Some(ResultSource::Cycle { trigger, work, reflection_epoch: Some(_) }) = result_source {
+        let source = reflection::source(&next, trigger, work)?;
+        next.enable_reflection(source)?;
+    }
     let effect = result_source.map_or(ConfirmationEffect::Disclosure, ConfirmationEffect::GrantResult);
     let token = confirmation_token(target, catalog, current.as_ref(), &next, effect, allow_corrections)?;
     let mut correction_code = None;
@@ -586,6 +619,7 @@ enum ConfirmationEffect<'a> {
     Forget,
     Correction,
     Feedback,
+    Reflection(NonZeroU64),
 }
 
 fn confirmation_token(
@@ -623,6 +657,9 @@ fn confirmation_token(
         }
         ConfirmationEffect::Correction => {
             serde_json::to_vec(&("harw.personal-uia.memory-correct/v1", exact))
+        }
+        ConfirmationEffect::Reflection(epoch) => {
+            serde_json::to_vec(&("harw.personal-uia.memory-reflect-result/v1", epoch, exact))
         }
         ConfirmationEffect::Feedback => {
             serde_json::to_vec(&("harw.personal-uia.memory-feedback/v1", exact))
@@ -801,7 +838,12 @@ impl Report {
             .result_source
             .as_ref()
             .map_or_else(String::new, |source| {
-                let reference = source.reference();
+                let mut reference = source.reference();
+                if let ResultSource::Cycle { reflection_epoch: Some(epoch), .. } = source {
+                    reference.push_str(&format!(
+                        "\nLokale Reflexion der Kennzahlen nach separater Bestätigung erlaubt. Koordinator-Epoche {epoch}."
+                    ));
+                }
                 if let Some(preview) = &self.result_preview {
                     format!("{reference}\n{preview}")
                 } else {
@@ -940,7 +982,7 @@ mod tests {
         let parsed = MemoryCommand::try_parse_from(args).map_err(ctx("parse result grant"))?;
         assert!(matches!(
             parsed.args.action,
-            MemoryAction::GrantResult { trigger, work, grant }
+            MemoryAction::GrantResult { trigger, work, grant, allow_reflection: false }
                 if trigger == "trigger-a" && work == "work-a" && grant.fact == "job-result"
         ));
         let without_work = args
@@ -983,6 +1025,7 @@ mod tests {
         let cycle = ResultSource::Cycle {
             trigger: WorkId::try_from_str("trigger-a").map_err(ctx("fixture trigger"))?,
             work: id.clone(),
+            reflection_epoch: None,
         };
         let receipt = ResultSource::WorkDriver { work: id, coordinator_epoch: NonZeroU64::MIN };
         assert_eq!(serde_json::to_string(&cycle).map_err(ctx("cycle wire"))?,

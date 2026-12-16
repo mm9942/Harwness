@@ -29,6 +29,13 @@ enum LocalArtifacts {
     Unknown,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reflection {
+    Enabled,
+    Recorded,
+}
+
 // Keep the projection independent of the change report and the stored row.
 // No content digest, processor fingerprint, correction code or source receipt.
 #[derive(Serialize)]
@@ -48,6 +55,8 @@ pub(super) struct Inspection {
     feedback_sequence: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     feedback: Option<Feedback>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reflection: Option<Reflection>,
     local_artifacts: LocalArtifacts,
 }
 
@@ -122,6 +131,15 @@ pub(super) fn project(
             Authorization::Matches => (record.correction_sequence(), record.feedback()),
             _ => (None, None),
         };
+        let reflection = match authorization {
+            Authorization::Matches if record.reflection_receipt().is_some() => {
+                Some(Reflection::Recorded)
+            }
+            Authorization::Matches if record.reflection_source().is_some() => {
+                Some(Reflection::Enabled)
+            }
+            _ => None,
+        };
         let (feedback_sequence, feedback) = review.unzip();
         Ok(Inspection {
             version: 1,
@@ -136,6 +154,7 @@ pub(super) fn project(
             correction_sequence,
             feedback_sequence,
             feedback,
+            reflection,
             local_artifacts,
         })
     })
@@ -176,13 +195,20 @@ impl Inspection {
             }
             None => String::new(),
         };
+        let reflection = match self.reflection {
+            Some(Reflection::Enabled) => {
+                "\nEine gesondert bestätigte lokale Ergebnisreflexion ist möglich."
+            }
+            Some(Reflection::Recorded) => "\nDie lokale Ergebnisreflexion wurde gespeichert.",
+            None => "",
+        };
         let corrections = if self.corrections_opted_in {
             "ja"
         } else {
             "nein"
         };
         format!(
-            "Personal UIA · Faktfreigabe\nInstanz: {}\nGerät: {}\nFakt: {}\nRevision: {}\nAblauf: {}\nKorrekturfreigabe gespeichert: {corrections}{correction}{feedback}\n{status}\n{files}\nDer Inhalt wurde nicht gelesen. Jeder Abruf wird erneut geprüft.",
+            "Personal UIA · Faktfreigabe\nInstanz: {}\nGerät: {}\nFakt: {}\nRevision: {}\nAblauf: {}\nKorrekturfreigabe gespeichert: {corrections}{correction}{feedback}{reflection}\n{status}\n{files}\nDer Inhalt wurde nicht gelesen. Jeder Abruf wird erneut geprüft.",
             self.instance.escape_default(),
             self.device.escape_default(),
             self.fact,

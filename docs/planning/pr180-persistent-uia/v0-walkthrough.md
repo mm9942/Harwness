@@ -295,6 +295,8 @@ jq -e --slurpfile first "$RUN/admission.json" --slurpfile selector "$RUN/activit
 
 Review the result disclosure on the owner CLI. Choose a future expiry no later than A's current SendMessage grant. This action reads the verified metadata report directly from the exact occurrence.
 
+For [optional local reflection on the verified count and attempt](../../design/personal-uia-cycle-reflection.md), use that guide's opt-in grant in place of the block below. Return here for the recall check. Reflection requires a separate Owner confirmation.
+
 ```bash
 RESULT_EXPIRES=$(date -u -d '15 minutes' +%FT%TZ)
 review uia memory --device "$PHONE_A" --instance "$INSTANCE" grant-result \

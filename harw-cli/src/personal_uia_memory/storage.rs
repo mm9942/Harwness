@@ -66,6 +66,36 @@ pub(crate) struct MemoryRecord {
     pub(crate) revoked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     correction: Option<Correction>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    reflection: Option<CycleReflection>,
+}
+
+/// The owner command verifies the exact cycle and binds the source digest
+/// to the approved result. No text, model output or permissions belong here.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CycleReflection {
+    source: ContentDigest,
+    fact_revision: NonZeroU64,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    receipt: Option<ContentDigest>,
+}
+
+// Legacy rows omit these fields. A present field must contain a valid value.
+fn present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +147,7 @@ impl MemoryRecord {
             allow_canonical_readership: true,
             revoked: false,
             correction: None,
+            reflection: None,
         })
     }
 
@@ -125,8 +156,90 @@ impl MemoryRecord {
             revision,
             revoked: true,
             correction: None,
+            reflection: None,
             ..self.clone()
         }
+    }
+
+    fn valid_reflection(&self) -> bool {
+        self.reflection.as_ref().is_none_or(|review| {
+            !self.revoked
+                && self.correction.is_none()
+                && valid_fact_name(&self.fact_name)
+                && review.source.as_bytes() != &[0; 32]
+                && match review.receipt {
+                    None => review.fact_revision == self.revision,
+                    Some(receipt) => {
+                        receipt.as_bytes() != &[0; 32]
+                            && receipt != review.source
+                            && review.fact_revision.checked_add(1) == Some(self.revision)
+                    }
+                }
+        })
+    }
+
+    /// Only the initial reviewed cycle-result grant may opt in. A new
+    /// disclosure, even of identical bytes, starts without this authority.
+    pub(super) fn enable_reflection(&mut self, source: ContentDigest) -> Result<(), HostError> {
+        if self.revoked
+            || self.correction.is_some()
+            || self.reflection.is_some()
+            || !valid_fact_name(&self.fact_name)
+            || source.as_bytes() == &[0; 32]
+        {
+            return Err(HostError::Revoked);
+        }
+        self.reflection = Some(CycleReflection {
+            source,
+            fact_revision: self.revision,
+            receipt: None,
+        });
+        Ok(())
+    }
+
+    // The source commits to all original disclosure coordinates. Recording
+    // a receipt advances only the parent revision, not this grant identity.
+    pub(super) fn reflection_basis(&self) -> Self {
+        let mut basis = self.clone();
+        if let Some(review) = basis.reflection.take() {
+            basis.revision = review.fact_revision;
+        }
+        basis
+    }
+
+    pub(super) fn reflection_source(&self) -> Option<ContentDigest> {
+        self.reflection.as_ref().map(|review| review.source)
+    }
+
+    pub(super) fn reflection_receipt(&self) -> Option<ContentDigest> {
+        self.reflection.as_ref()?.receipt
+    }
+
+    pub(super) fn with_reflection(
+        &self,
+        source: ContentDigest,
+        receipt: ContentDigest,
+    ) -> Result<Self, HostError> {
+        let review = self.reflection.as_ref().ok_or(HostError::Revoked)?;
+        if review.source != source
+            || review.receipt.is_some()
+            || !self.valid_reflection()
+            || Timestamp::now() >= self.expires_at
+        {
+            return Err(HostError::Revoked);
+        }
+        let next = Self {
+            revision: self.revision.checked_add(1).ok_or_else(storage_error)?,
+            reflection: Some(CycleReflection {
+                receipt: Some(receipt),
+                ..review.clone()
+            }),
+            ..self.clone()
+        };
+        if !next.valid_reflection() {
+            return Err(HostError::Revoked);
+        }
+        Ok(next)
     }
 
     pub(super) fn corrections_opted_in(&self) -> bool {
@@ -134,7 +247,11 @@ impl MemoryRecord {
     }
 
     pub(super) fn enable_corrections(&mut self, code: CorrectionCode) -> Result<(), HostError> {
-        if self.revoked || !valid_fact_name(&self.fact_name) || self.correction.is_some() {
+        if self.revoked
+            || !valid_fact_name(&self.fact_name)
+            || self.correction.is_some()
+            || self.reflection.is_some()
+        {
             return Err(HostError::Revoked);
         }
         self.correction = Some(Correction {
@@ -313,7 +430,13 @@ impl MemoryRecord {
     }
 
     fn generation(&self) -> Result<String, HostError> {
-        Ok(format!("{}-{}", self.slot()?, self.revision))
+        // The reflection advances only the grant revision. Its original
+        // reviewed bytes stay in their exact, validated generation.
+        let revision = self
+            .reflection
+            .as_ref()
+            .map_or(self.revision, |review| review.fact_revision);
+        Ok(format!("{}-{revision}", self.slot()?))
     }
 }
 
@@ -503,7 +626,10 @@ pub(super) fn publish(
 ) -> Result<(), HostError> {
     let revision = expected.map_or(Some(NonZeroU64::MIN), |row| row.revision.checked_add(1));
     let body_required = !next.revoked && next.fact_name != PERSONA_DISCLOSURE_SLOT;
-    if Some(next.revision) != revision || body.is_some() != body_required {
+    if Some(next.revision) != revision
+        || body.is_some() != body_required
+        || next.reflection_receipt().is_some()
+    {
         return Err(HostError::Revoked);
     }
     let data = body.map_or(FactPublication::MetadataOnly, FactPublication::Replace);
@@ -568,6 +694,28 @@ pub(super) fn publish_feedback(
     )
 }
 
+/// Only the exact opted-in row can acquire one reviewed receipt. Validate
+/// the unchanged fact under the same exclusive lock as the metadata CAS.
+pub(super) fn publish_reflection(
+    instance: &File,
+    instance_path: &Path,
+    expected: &MemoryRecord,
+    next: &MemoryRecord,
+) -> Result<(), HostError> {
+    let source = next.reflection_source().ok_or(HostError::Revoked)?;
+    let receipt = next.reflection_receipt().ok_or(HostError::Revoked)?;
+    if expected.with_reflection(source, receipt)? != *next {
+        return Err(HostError::Revoked);
+    }
+    publish_record(
+        instance,
+        instance_path,
+        Some(expected),
+        next,
+        FactPublication::Retain(expected),
+    )
+}
+
 pub(super) fn verify_current_fact(
     instance: &File,
     instance_path: &Path,
@@ -606,6 +754,9 @@ fn publish_record(
     next: &MemoryRecord,
     data: FactPublication<'_>,
 ) -> Result<(), HostError> {
+    if !next.valid_reflection() {
+        return Err(HostError::Revoked);
+    }
     let directory = private_child(instance, DIR)?;
     let _lock = lock_current_update(instance, instance_path, &directory, expected, next)?;
     match data {
@@ -887,6 +1038,7 @@ fn read_record(
         || record.expires_at > record.send_expires_at
         || !record.allow_canonical_readership
         || !record.model.is_valid()
+        || !record.valid_reflection()
         || record.correction.as_ref().is_some_and(|correction| {
             record.revoked
                 || !valid_fact_name(&record.fact_name)
@@ -1119,6 +1271,205 @@ mod tests {
         ));
         assert_eq!(writes, 1);
         Ok(())
+    }
+
+    #[test]
+    fn reflection_cas_retains_the_original_fact_and_records_exactly_one_receipt() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = open_private(&path).map_err(ctx("fixture instance"))?;
+        let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
+        let name = "cycle-result";
+        let body = "Verified cycle report. Owner acceptance remains outstanding.\n";
+        let source = ContentDigest::of(b"reviewed cycle result");
+        let receipt = ContentDigest::of(b"local reflection");
+        let mut row = test_fact_record(&uia, &member, &send, name, body, NonZeroU64::MIN)?;
+        assert!(row.with_reflection(source, receipt).is_err());
+        row.enable_reflection(source).map_err(ctx("opt in"))?;
+        assert!(row.enable_reflection(source).is_err());
+        assert!(
+            row.with_reflection(ContentDigest::of(b"other cycle"), receipt)
+                .is_err()
+        );
+        publish(&instance, &path, None, &row, Some(body)).map_err(ctx("seed report"))?;
+        let next = row
+            .with_reflection(source, receipt)
+            .map_err(ctx("review"))?;
+        assert_eq!(next.revision.get(), 2);
+        assert!(publish(&instance, &path, Some(&row), &next, Some(body)).is_err());
+
+        let write = |update: &MemoryRecord| publish_reflection(&instance, &path, &row, update);
+        let mut forged = next.clone();
+        forged.fact_digest = ContentDigest::of(b"substitute report");
+        assert!(write(&forged).is_err());
+        forged = next.clone();
+        forged.membership_revision += 1;
+        assert!(write(&forged).is_err());
+        let other = tempfile::tempdir().map_err(ctx("other instance"))?;
+        assert!(publish_reflection(&instance, other.path(), &row, &next).is_err());
+        let mounted = RecallDirectory::new(
+            path.clone(),
+            Arc::new(instance.try_clone().map_err(ctx("pin instance"))?),
+        );
+        mounted
+            .with_exact_recall_disclosure(&row, |_| {
+                assert!(matches!(write(&next), Err(HostError::Busy(_))));
+                Ok(())
+            })
+            .map_err(ctx("competing recall"))?;
+
+        let facts = mounted.open_facts(&row).map_err(ctx("open report"))?;
+        let file = facts.path_for(name).map_err(ctx("report path"))?;
+        let bytes = std::fs::read(&file).map_err(ctx("approved bytes"))?;
+        let mut altered = some_or(facts.read(name).map_err(ctx("read report"))?, "report")?;
+        altered.body = "A different result.\n".into();
+        facts.write(&altered).map_err(ctx("substitute report"))?;
+        assert!(write(&next).is_err());
+        std::fs::write(&file, &bytes).map_err(ctx("restore report"))?;
+        let original = File::open(&file).map_err(ctx("pin report"))?;
+        write(&next).map_err(ctx("publish reflection"))?;
+        assert!(write(&next).is_err());
+        assert!(mounted.open_facts(&row).is_err());
+
+        let current = some_or(
+            load(&path, &member.device, name).map_err(ctx("reopen"))?,
+            "row",
+        )?;
+        assert!(current == next);
+        assert_eq!(current.reflection_source(), Some(source));
+        assert_eq!(current.reflection_receipt(), Some(receipt));
+        assert!(current.with_reflection(source, receipt).is_err());
+        assert!(
+            current
+                .with_reflection(source, ContentDigest::of(b"new verdict"))
+                .is_err()
+        );
+        verify_current_fact(&instance, &path, &current).map_err(ctx("retained projection"))?;
+        let reopened = mounted.open_facts(&current).map_err(ctx("reopen report"))?;
+        let retained = reopened.path_for(name).map_err(ctx("retained path"))?;
+        assert_eq!(retained, file);
+        let pinned = File::open(&retained).map_err(ctx("retained file"))?;
+        assert!(same_identity(&original, &pinned).map_err(ctx("same file"))?);
+        assert_eq!(
+            std::fs::read(retained).map_err(ctx("retained bytes"))?,
+            bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reflection_cannot_survive_revoke_forget_or_an_identical_fresh_seed() -> TestResult {
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = open_private(&path).map_err(ctx("fixture instance"))?;
+        let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
+        let body = "An unchanged synthetic report.\n";
+        let source = ContentDigest::of(b"verified result");
+        let receipt = ContentDigest::of(b"reviewed lesson");
+        for name in ["withdrawn", "forgotten", "reseeded"] {
+            let seed = |revision| test_fact_record(&uia, &member, &send, name, body, revision);
+            let mut first = seed(NonZeroU64::MIN)?;
+            first.enable_reflection(source).map_err(ctx("opt in"))?;
+            publish(&instance, &path, None, &first, Some(body)).map_err(ctx("seed"))?;
+            let next = first
+                .with_reflection(source, receipt)
+                .map_err(ctx("review"))?;
+            publish_reflection(&instance, &path, &first, &next).map_err(ctx("publish"))?;
+            let revision = some_or(next.revision.checked_add(1), "replacement revision")?;
+            if name == "reseeded" {
+                publish(&instance, &path, Some(&next), &seed(revision)?, Some(body))
+                    .map_err(ctx("reseed"))?;
+            } else {
+                let revoked = next.revoke(revision);
+                if name == "forgotten" {
+                    forget(&instance, &path, &next, &revoked).map_err(ctx("forget"))?;
+                    let dir = some_or(open_disclosures(&instance).map_err(ctx("open"))?, "root")?;
+                    assert!(!has_fact_artifacts(&dir, &revoked).map_err(ctx("artifacts"))?);
+                } else {
+                    publish(&instance, &path, Some(&next), &revoked, None)
+                        .map_err(ctx("revoke"))?;
+                }
+            }
+            let row = some_or(
+                load(&path, &member.device, name).map_err(ctx("reload"))?,
+                "row",
+            )?;
+            assert_eq!(row.revision, revision);
+            assert_eq!(row.revoked, name != "reseeded");
+            assert!(row.reflection_source().is_none() && row.reflection_receipt().is_none());
+            assert!(row.with_reflection(source, receipt).is_err());
+            assert!(publish_reflection(&instance, &path, &first, &next).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reflection_rejects_mixed_authority_and_malformed_generations() -> TestResult {
+        use serde_json::json;
+
+        let root = tempfile::tempdir().map_err(ctx("fixture directory"))?;
+        let path = root.path().canonicalize().map_err(ctx("fixture path"))?;
+        let instance = open_private(&path).map_err(ctx("fixture instance"))?;
+        let (uia, member, send, _) = fixture().map_err(ctx("fixture authority"))?;
+        let name = "reviewed-result";
+        let body = "Synthetic cycle report.\n";
+        let source = ContentDigest::of(b"reviewed cycle");
+        let receipt = ContentDigest::of(b"reviewed assessment");
+        let mut row = test_fact_record(&uia, &member, &send, name, body, NonZeroU64::MIN)?;
+        assert!(json!(row).get("reflection").is_none());
+        let mut persona = row.clone();
+        persona.fact_name = PERSONA_DISCLOSURE_SLOT.into();
+        assert!(persona.enable_reflection(source).is_err());
+        let code = CorrectionCode::generate().map_err(ctx("code"))?;
+        let mut manual = row.clone();
+        manual
+            .enable_corrections(code.clone())
+            .map_err(ctx("corrections"))?;
+        assert!(manual.enable_reflection(source).is_err());
+        row.enable_reflection(source).map_err(ctx("opt in"))?;
+        assert!(row.enable_corrections(code).is_err());
+        assert!(row.with_reflection(source, source).is_err());
+        let mut expired = row.clone();
+        expired.expires_at = Timestamp::now();
+        assert!(expired.with_reflection(source, receipt).is_err());
+        let mut last = test_fact_record(&uia, &member, &send, name, body, NonZeroU64::MAX)?;
+        last.enable_reflection(source)
+            .map_err(ctx("last revision"))?;
+        assert!(last.with_reflection(source, receipt).is_err());
+        publish(&instance, &path, None, &row, Some(body)).map_err(ctx("seed"))?;
+        let file = path
+            .join(DIR)
+            .join(format!("{}.json", row.slot().map_err(ctx("slot"))?));
+        let reject = |value: serde_json::Value| -> TestResult {
+            std::fs::write(&file, serde_json::to_vec(&value).map_err(ctx("encode"))?)
+                .map_err(ctx("replace metadata"))?;
+            assert!(load(&path, &member.device, name).is_err());
+            Ok(())
+        };
+        for reflection in [
+            json!(null),
+            json!({"source": source, "fact_revision": 1, "receipt": null}),
+            json!({"source": source, "fact_revision": 1, "receipt": receipt}),
+            json!({"source": source, "fact_revision": 2}),
+            json!({"source": "00".repeat(32), "fact_revision": 1}),
+            json!({"source": source, "fact_revision": 1, "allow_tools": true}),
+        ] {
+            let mut value = json!(row);
+            value["reflection"] = reflection;
+            reject(value)?;
+        }
+        let mut completed = json!(
+            row.with_reflection(source, receipt)
+                .map_err(ctx("review"))?
+        );
+        completed["reflection"]["receipt"] = json!("00".repeat(32));
+        reject(completed)?;
+        let mut mixed = json!(manual);
+        mixed["reflection"] = json!(row.reflection);
+        reject(mixed)?;
+        let mut withdrawn = json!(row);
+        withdrawn["revoked"] = json!(true);
+        reject(withdrawn)
     }
 
     #[test]

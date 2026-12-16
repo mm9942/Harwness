@@ -72,6 +72,8 @@ mod memory_corrections;
 mod profile_model;
 #[path = "prepare_for_device_tests.rs"]
 mod prepare_for_device;
+#[path = "reflection_tests.rs"]
+mod reflection;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1075,17 +1077,7 @@ fn review_result(
     token: Option<&str>,
 ) -> Result<Value, String> {
     let deadline = until.to_string();
-    let mut args = vec![
-        "harw",
-        "--home",
-        home.to_str().ok_or("fixture home is not UTF-8")?,
-        "uia",
-        "memory",
-        "--device",
-        device,
-        "--instance",
-        INSTANCE,
-    ];
+    let mut args = Vec::new();
     if let Some(trigger) = trigger {
         args.extend(["grant-result", "--trigger", trigger]);
     } else {
@@ -1100,6 +1092,30 @@ fn review_result(
         deadline.as_str(),
         "--allow-canonical-readership",
     ]);
+    result_command(home, cwd, device, INSTANCE, &args, token, &[])
+}
+
+fn result_command(
+    home: &Path,
+    cwd: &Path,
+    device: &str,
+    slot: &str,
+    action: &[&str],
+    token: Option<&str>,
+    input: &[u8],
+) -> Result<Value, String> {
+    let mut args = vec![
+        "harw",
+        "--home",
+        home.to_str().ok_or("fixture home is not UTF-8")?,
+        "uia",
+        "memory",
+        "--device",
+        device,
+        "--instance",
+        slot,
+    ];
+    args.extend_from_slice(action);
     if let Some(token) = token {
         args.extend(["--confirm", token]);
     }
@@ -1110,7 +1126,7 @@ fn review_result(
     else {
         return Err("expected Personal UIA memory command".into());
     };
-    crate::personal_uia_memory::memory_command_fixture(&cli.global, args, cwd, &[])
+    crate::personal_uia_memory::memory_command_fixture(&cli.global, args, cwd, input)
 }
 
 fn enable_profile_follow(home: &Path) -> TestResult {
@@ -1225,7 +1241,7 @@ pub(super) fn check_followed_cycle_result(
     assert_eq!(applied["state"], "applied");
     assert_eq!(applied["fact_digest"], preview["fact_digest"]);
     assert!(applied.get("result_preview").is_none());
-    Ok(())
+    reflection::check(home, profile, workspace, trigger, work, expiry)
 }
 
 #[test]

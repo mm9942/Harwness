@@ -142,6 +142,17 @@ pub(crate) fn fact_body(
     trigger: &WorkId,
     work: &WorkId,
 ) -> Result<String, HostError> {
+    Ok(reviewed_cycle(home, target, trigger, work)?.0)
+}
+
+/// Return the counts and the authenticated text from the same fenced read.
+/// Neither callers nor reflection candidates get to supply verified counts.
+pub(crate) fn reviewed_cycle(
+    home: &Path,
+    target: &Target,
+    trigger: &WorkId,
+    work: &WorkId,
+) -> Result<(String, AssistantCycleResult), HostError> {
     crate::personal_uia_cycle::require_local_writer(target)?;
     let profile = harw_home::profile_dir(home, target.profile_name()).map_err(|_| unavailable())?;
     let directory = target.instance_dir();
@@ -166,7 +177,7 @@ pub(crate) fn fact_body(
         ))
         .map_err(|_| unavailable())?,
     );
-    Ok(report(reference, result))
+    Ok((report(reference, result), result))
 }
 
 // Only internal rendering and its cross-module disclosure regression test use this.
