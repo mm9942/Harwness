@@ -121,8 +121,14 @@ async fn run_fixture(scenario: FixtureScenario) -> TestResult {
     write_model_profile(&home, &profile_dir, mock.address)?;
 
     let gateway = wrapped_node("recall-gateway", 40)?;
-    let phone = wrapped_node("recall-phone", 41)?;
-    let second_phone = wrapped_node("recall-second-phone", 42)?;
+    // SDK credentials wrap the handshake before calling the phone signer.
+    // The lower-level connectors need the fixture signer to wrap it instead.
+    let make_phone = match scenario {
+        FixtureScenario::PersonaRevision => node,
+        FixtureScenario::SharedProfile | FixtureScenario::Recall => wrapped_node,
+    };
+    let phone = make_phone("recall-phone", 41)?;
+    let second_phone = make_phone("recall-second-phone", 42)?;
     let other_owner = wrapped_node("recall-other-owner", 43)?;
     let tenant = TenantId::try_from_str("recall-fixture-tenant")?;
     let mut serve = RemoteServeConfig::new(

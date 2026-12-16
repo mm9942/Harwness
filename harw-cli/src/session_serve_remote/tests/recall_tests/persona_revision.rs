@@ -28,7 +28,12 @@ pub(super) struct Fixture<'a> {
 }
 
 impl Fixture<'_> {
-    fn grant(&self, device: &TestNode, read_revision: bool) -> TestResult {
+    fn grant(
+        &self,
+        device: &TestNode,
+        previous: Option<NonZeroU64>,
+        read_revision: bool,
+    ) -> TestResult<NonZeroU64> {
         use AssistantCapability::{Discover, ReadPersonaRevision};
 
         let registry = Arc::new(Registry::open(self.remote.to_owned())?);
@@ -40,15 +45,13 @@ impl Fixture<'_> {
             self.instance.clone(),
             registry,
         )?;
-        let previous = store.administrative_state(&id)?.map(|row| row.revision);
         let expiry = Timestamp::now().checked_add(SignedDuration::from_secs(1800))?;
         let caps: &[AssistantCapability] = if read_revision {
             &[Discover, ReadPersonaRevision]
         } else {
             &[Discover]
         };
-        store.grant(&member, previous, expiry, caps)?;
-        Ok(())
+        Ok(store.grant(&member, previous, expiry, caps)?)
     }
 
     async fn select(
@@ -126,8 +129,8 @@ impl Fixture<'_> {
     ) -> TestResult {
         use persona::{PERSONA_NAME, REVISION_ONE_NAME};
 
-        self.grant(self.phone, true)?;
-        self.grant(self.peer, false)?;
+        let phone_grant = self.grant(self.phone, None, true)?;
+        let peer_grant = self.grant(self.peer, None, false)?;
         let initial = ingress.as_ref().ok_or("initial gateway missing")?;
         assert!(initial.host.persistent_uia_persona_revision_available());
         let intake = Arc::new(Mutex::new(Some(initial.intake())));
@@ -175,7 +178,7 @@ impl Fixture<'_> {
             phase = "Discover only";
             let discover_only = self.select(&b, PERSONA_NAME).await?;
             denied(&b, &discover_only).await?;
-            self.grant(self.peer, true)?;
+            self.grant(self.peer, Some(peer_grant), true)?;
             phase = "installed";
             let installed = Box::pin(self.read_pair(&a, &b, PERSONA_NAME, 0)).await?;
 
@@ -231,7 +234,7 @@ impl Fixture<'_> {
             let selected = Box::pin(self.read_pair(&a, &b, PERSONA_NAME, 3)).await?;
 
             phase = "withdraw only the revision grant";
-            self.grant(self.phone, false)?;
+            self.grant(self.phone, Some(phone_grant), false)?;
             denied(&a, &selected).await?;
             let visible = self.select(&a, PERSONA_NAME).await?;
             denied(&a, &visible).await?;
