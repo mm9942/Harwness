@@ -10,6 +10,12 @@
 
 **Next candidate.** The [Beta 79 procedure](../../../mobile/PHONE-TEST-BETA-79-DE.md) adds an optional Persona revision read, distinguishes named choices from the two sources and exercises the new language resources. Repeat the two upgrade runs starting separately from Stable 61 and Beta 78. Record each gate against the actual signed APK.
 
+## Release scope
+
+The [mobile DoD plan](../dod-onion-terminal/06-mobile-dod.md) assigns M1–M5 to the first release. Pair [their device checks](04c-dod-android-evidence.md#179-m1m8) with the disposable Linux node and [V1 release decision](04f-177-closeout.md#v1-release-decision). Answer one question concurrently from the TUI and phone. Drop one reply and require a single durable answer and withdrawal of the question on both clients. Connected alerts exercise M5. M6 push requires a separate deployment decision.
+
+If staging an APK for a GitHub release, follow the [separate admission procedure](../../../mobile/RELEASE-APK.md#stage-an-android-client-for-a-github-release). The [offline verifier](../../../mobile/scripts/admit-release-apk) checks the exact APK against a pinned build and device receipt, the expected signer and the predecessor APK hash. Record clean install, in-place update with retained data, an on-device Assistant reply and Library persistence after restart. Public OTA delivery alone cannot establish those results.
+
 ## Open handset checks
 
 Kotlin anchors use the [app package](../../../mobile/android/app/src/main/kotlin/dev/harw/mobile) and [JVM tests](../../../mobile/android/app/src/test/kotlin/dev/harw/mobile). Rust paths start at [mobile/rust/src](../../../mobile/rust/src). Fixture names identify source coverage. Record pass, fail or untested per action on the signed candidate, with APK hash, server revision, Android version and route. Use disposable profiles and synthetic content. Exclude credentials, messages, locators and reference files from evidence.

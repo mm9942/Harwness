@@ -2,6 +2,12 @@
 
 Source review of `6a85b5985f349377e719c18ee229e6468630e88a`, tree `2875ea86bf3f1d80a2050e4b188d696be58cc1c4`. This supplements the [original gates](../dod-onion-terminal/05-verification.md#mandatory-acceptance) and [source closeout](04-source-closeout.md). No build, test, host inspection or device run accompanied this review. Each fixture below is **source only** for this revision. For each landing run, record the command, commit, tree, features, selected test count, ignored cases and outcome.
 
+## V1 release decision
+
+**Open.** [V1](../dod-onion-terminal/README.md#work-packages) depends on every #177 work package. The [deployment plan](../dod-onion-terminal/04-clients-deployment.md#deployment) places it before APK publication or live deployment. The [Beta releases](04c-dod-android-evidence.md#signed-beta-78-and-ota-delivery) and [static deployment](04b-gateway-evidence.md#static-owner-deployment-on-16-december) establish delivery for their recorded scopes. They do not establish prior V1 clearance. Record the applicable release scope and the Linux VM, physical Android, CI and deployment results. Complete the [mandatory independent security review](../dod-onion-terminal/05-verification.md#mandatory-acceptance) before merge. For any exclusion, link the Owner decision, follow-up and release consequence under the [integration exit criteria](04-source-closeout.md#integration-exit-criteria).
+
+Run the compatibility and rollback checks with Terminal initially disabled. Verify the existing [harw-mobile-term](../../../harw-mobile-term) client against the new server. Verify that clients see no Terminal offer before the service is mounted or when they hold only a Files grant. In the disposable VM, enable the service explicitly, revoke access, uninstall it and verify Chat and Files still work.
+
 ## Recorded runs on earlier trees
 
 - **H23.** The [16 December Linux matrix](01-integration.md#integrated-checks-on-16-december) records the three [WorkDriver PTY scenarios](04-source-closeout.md#foreground-and-detached-tests-on-16-december) and four subprocess cases on `e2d6aea7`, including a personal Goal awaiting approval across gateway restart. These PTYs drove the local TUI. Remote Terminal still needs a VM run.

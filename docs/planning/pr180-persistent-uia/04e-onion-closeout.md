@@ -35,6 +35,8 @@ The [installed controller run on 6c6a1508](04b-gateway-evidence.md#independent-r
 
 ## Signed continuity · ROT-01–10
 
+**Rollout acceptance remains open.** The [rotation plan](../onion-dual-plane/09-rotation-integration.md#acceptance-and-dependency-order) requires DON-01–03 and places [ENC-02 transport enforcement and ENC-03 signing policy](../onion-dual-plane/07-encrypted-communication.md#delivery-sequence) before accepting ROT-04/05. Verify these on both services and record local build, architecture and ROT-10 end-to-end results before enablement. Use disposable identities only. The [verification ledger](../onion-dual-plane/06-verification.md) excludes legacy `onion-rotate` from rollout. Mark clients missing the rotation capability as incompatible. Require an explicit upgrade or retirement decision for required peers.
+
 The [Client](../../../harw-cli/src/onion_rollover/runtime.rs) and [Internal](../../../harw-cli/src/onion_rollover/internal.rs) controllers keep node identity stable, use a dedicated ML-DSA-87 authority for [signed handovers](../../../harw-protocol/src/onion_rollover.rs), consume aborted generations and support one recipient. The [publication fence](../../../harw-cli/src/onion_identity/publication_fence.rs) protects a local managed profile. Signed history queries and [private exports](../../../harw-cli/src/onion_rollover/recovery_export.rs) support catch-up.
 
 Complete the [failure matrix](../onion-dual-plane/09-rotation-integration.md#failure-matrix) on both services.
