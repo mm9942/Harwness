@@ -368,6 +368,18 @@ mod tests {
     async fn submit_consumes_one_exact_proof_and_retires_on_uncorrelated_reply()
         -> Result<(), Box<dyn std::error::Error>>
     {
+        exercise_conversation(true).await
+    }
+
+    #[tokio::test]
+    async fn legacy_history_and_submit_ack_preserves_truncated_text_without_a_part_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        exercise_conversation(false).await
+    }
+
+    async fn exercise_conversation(
+        acknowledge_parts: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let expected = selection()?;
         let selected = expected.clone();
         let revision = NonZeroU64::MIN;
@@ -405,8 +417,13 @@ mod tests {
                 &ack,
                 &connect_options()
             ));
-            ack.features.push(ASSISTANT_HISTORY_PART_FEATURE.into());
-            assert!(crate::assistant_presentation::negotiated(&ack, &connect_options()));
+            if acknowledge_parts {
+                ack.features.push(ASSISTANT_HISTORY_PART_FEATURE.into());
+                assert!(crate::assistant_presentation::negotiated(
+                    &ack,
+                    &connect_options()
+                ));
+            }
             let reply = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "ack")?);
             server.send(encode_response(&reply).map_err(|_| "encode hello ack")?)
                 .await.map_err(|_| "send hello ack")?;
@@ -438,7 +455,8 @@ mod tests {
                 server.send(encode_response(&reply).map_err(|_| "response")?)
                     .await.map_err(|_| "send history page")?;
 
-                if attempt == 0 {
+                // A legacy peer must see submit immediately after the truncated page.
+                if acknowledge_parts && attempt == 0 {
                     let raw = server
                         .next()
                         .await
@@ -507,9 +525,19 @@ mod tests {
 
         let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
         let node = expected.coordinator.node.clone();
-        let remote = crate::conn::start(ws, &connect_options(), Some(node.clone()), false).await?;
+        let options = connect_options();
+        let remote = crate::conn::start(ws, &options, Some(node.clone()), false).await?;
+        assert!(crate::assistant_presentation::negotiated_connection(
+            &remote, &options
+        ));
         let channel = crate::AssistantPresentationConnection::new(
             remote, node, [2; 32], crate::assistant_submit_receipt::AssistantReceiptSource::fixture(),
+        );
+        assert!(channel.has_feature(ASSISTANT_HISTORY_FEATURE));
+        assert!(channel.has_feature(ASSISTANT_SUBMIT_FEATURE));
+        assert_eq!(
+            channel.has_feature(ASSISTANT_HISTORY_PART_FEATURE),
+            acknowledge_parts
         );
         let mut conversation = AssistantConversationConnection::new(AssistantHistoryConnection::new(channel));
         let cancellation = ConnectCancellation::new();
@@ -521,6 +549,17 @@ mod tests {
             .history_with_parts(&expected, revision, None, NonZeroU16::MIN, &cancellation)
             .await?;
         assert!(page.can_submit);
+        let [message] = page.history.messages.as_slice() else {
+            return Err("expected one history message".into());
+        };
+        assert_eq!(message.id.as_str(), "reply");
+        assert_eq!(message.role, crate::AssistantHistoryRole::Assistant);
+        assert!(message.truncated && page.history.next.is_none());
+        assert_eq!(
+            message.text.len(),
+            harw_protocol::uia::MAX_ASSISTANT_HISTORY_TEXT_BYTES
+        );
+        assert!(message.text.bytes().all(|byte| byte == b'a'));
         assert!(matches!(
             conversation.submit(&expected, revision, "", &cancellation).await,
             Err(AssistantSubmissionError::InvalidMessage)
@@ -528,14 +567,18 @@ mod tests {
         assert!(conversation.can_submit());
         let intent = conversation.prepare_submit(&expected, revision, "Hello")?;
         let expires = conversation.proof.as_ref().ok_or("missing proof")?.expires;
-        let [Some(cursor)] = page.history.continuations.as_slice() else {
-            return Err("missing conversation continuation".into());
-        };
-        let part = conversation
-            .history_part(&expected, revision, cursor, &cancellation)
-            .await?;
-        assert_eq!(part.message.text, "tail");
-        assert!(!part.message.truncated && part.next.is_none());
+        if acknowledge_parts {
+            let [Some(cursor)] = page.history.continuations.as_slice() else {
+                return Err("missing conversation continuation".into());
+            };
+            let part = conversation
+                .history_part(&expected, revision, cursor, &cancellation)
+                .await?;
+            assert_eq!(part.message.text, "tail");
+            assert!(!part.message.truncated && part.next.is_none());
+        } else {
+            assert!(matches!(page.history.continuations.as_slice(), [None]));
+        }
         assert_eq!(
             conversation.proof.as_ref().ok_or("lost proof")?.expires,
             expires
