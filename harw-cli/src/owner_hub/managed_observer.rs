@@ -155,7 +155,7 @@ impl ConfiguredObserver {
         let proof = prove_hub_successor(
             context.tor, context.local, pin, &candidate_link, &self.scope,
             &candidate.checkpoint, context.deadline,
-        ).await.map_err(|_| PROOF_ERROR)?;
+        ).await.map_err(|error| format!("{PROOF_ERROR} ({error})"))?;
         if watched.iter().any(|input| !input.is_current()) {
             return Err(SOURCE_ERROR.into());
         }
@@ -171,7 +171,9 @@ impl ConfiguredObserver {
             )?,
         };
         let current = floor.current(&history)?;
-        proof.authorizes(&self.scope, &current).map_err(|_| PROOF_ERROR)?;
+        proof
+            .authorizes(&self.scope, &current)
+            .map_err(|error| format!("{PROOF_ERROR} after floor selection ({error})"))?;
         if watched.iter().any(|input| !input.is_current()) {
             return Err(SOURCE_ERROR.into());
         }

@@ -8,7 +8,7 @@ use harw_node_transport::{
     ClientOptions, LocalNode, ML_DSA_65_SIGNATURE_LEN, NodeTransportClient,
     OwnerProcessChannelBinding, node_key_fingerprint,
 };
-use harw_onion::{IsolationScope, OnionClient};
+use harw_onion::{IsolationScope, OnionClient, OnionError, OnionFailureKind};
 use harw_protocol::onion_rollover::{
     Digest, hub_observer::{HubObserverCheckpoint, HubObserverScope},
 };
@@ -99,6 +99,40 @@ impl VerifiedHubSuccessor<'_> {
     }
 }
 
+// Only retry a transient pre-authentication rendezvous failure. In
+// particular, no error from authentication or a proof POST can re-enter
+// this loop. Each attempt uses the same pinned isolation scope, the
+// existing dial cap and the original selection deadline.
+async fn dial_successor<T, F>(
+    deadline: Instant,
+    mut dial: impl FnMut(Duration) -> F,
+) -> Result<(T, Instant), HubIngressError>
+where
+    F: std::future::Future<Output = Result<T, OnionError>>,
+{
+    let mut retried = false;
+    loop {
+        let until =
+            limited_deadline(deadline, DIAL_BUDGET).map_err(|_| HubIngressError::Expired)?;
+        let budget = until.saturating_duration_since(Instant::now());
+        let error = match tokio::time::timeout_at(until.into(), dial(budget)).await {
+            Ok(Ok(stream)) => return Ok((stream, until)),
+            Ok(Err(err)) => match err.failure_kind() {
+                OnionFailureKind::Timeout => HubIngressError::Expired,
+                OnionFailureKind::Unavailable => HubIngressError::Unavailable,
+                _ => return Err(HubIngressError::Forbidden),
+            },
+            Err(_) => HubIngressError::Expired,
+        };
+        let pause = Duration::from_millis(250);
+        if retried || deadline.saturating_duration_since(Instant::now()) <= pause {
+            return Err(error);
+        }
+        retried = true;
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// Dial the exact Tor locator selected by trusted Client/observer history
 /// verification, then authenticate the independently enrolled process on it.
 ///
@@ -130,15 +164,16 @@ pub async fn prove_hub_successor<'a>(
     label.extend_from_slice(&candidate.scope);
     label.extend_from_slice(&checkpoint);
     let isolation = IsolationScope::from_label(&label).map_err(|_| HubIngressError::Forbidden)?;
-    let dial_deadline = limited_deadline(deadline, DIAL_BUDGET).map_err(|_| HubIngressError::Unavailable)?;
-    let dial_budget = dial_deadline.saturating_duration_since(Instant::now());
-    let mut client = tokio::time::timeout_at(dial_deadline.into(), async {
-        let stream = tor.dial_isolated(locator, isolation, dial_budget).await.map_err(|_| HubIngressError::Unavailable)?;
-        NodeTransportClient::connect_over(stream, local, &identity.node_id, verifier, &ClientOptions::default())
-            .await.map_err(|_| HubIngressError::Unavailable)
+    let (stream, dial_deadline) = dial_successor(deadline, |budget| {
+        tor.dial_isolated(locator, isolation, budget)
     })
-    .await
-    .map_err(|_| HubIngressError::Unavailable)??;
+    .await?;
+    pin.ensure_live().map_err(refused)?;
+    ensure_before(dial_deadline).map_err(|_| HubIngressError::Expired)?;
+    let mut client = tokio::time::timeout_at(dial_deadline.into(),
+        NodeTransportClient::connect_over(stream, local, &identity.node_id, verifier, &ClientOptions::default()))
+        .await.map_err(|_| HubIngressError::Expired)?
+        .map_err(|_| HubIngressError::Unauthenticated)?;
     let channel = client.owner_process_channel_binding().ok_or(HubIngressError::Unauthenticated)?;
     let binding = peer_binding(&channel, true, &scope.owner_node, scope.owner_transport_key).map_err(refused)?;
     let mut nonce = [0; 32];
@@ -322,6 +357,47 @@ mod tests {
     use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
     use harw_protocol::onion_rollover::hub_observer::HUB_OBSERVER_VERSION;
     use std::num::NonZeroU64;
+
+    #[tokio::test]
+    async fn successor_retries_only_transient_dials_under_one_deadline() {
+        let mut calls = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let got = dial_successor(deadline, |budget| {
+            calls += 1;
+            assert!(budget <= DIAL_BUDGET);
+            std::future::ready(if calls == 1 {
+                Err(OnionError::ConnectTimeout(budget))
+            } else {
+                Ok(42)
+            })
+        })
+        .await;
+        assert!(matches!(got, Ok((42, end)) if end <= deadline));
+        assert_eq!(calls, 2);
+        calls = 0;
+        let refused = dial_successor(Instant::now() + Duration::from_secs(5), |_| {
+            calls += 1;
+            std::future::ready(Err::<(), _>(OnionError::InvalidLocator("fixture")))
+        })
+        .await;
+        assert_eq!(refused, Err(HubIngressError::Forbidden));
+        assert_eq!(calls, 1);
+        let expired = dial_successor(Instant::now(), |_| {
+            calls += 1;
+            std::future::ready(Ok(()))
+        })
+        .await;
+        assert_eq!(expired, Err(HubIngressError::Expired));
+        assert_eq!(calls, 1);
+        calls = 0;
+        let timed_out = dial_successor(Instant::now() + Duration::from_secs(5), |budget| {
+            calls += 1;
+            std::future::ready(Err::<(), _>(OnionError::ConnectTimeout(budget)))
+        })
+        .await;
+        assert_eq!(timed_out, Err(HubIngressError::Expired));
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn successor_signature_commits_to_nonce_channel_scope_and_candidate() -> Result<(), ProcessProofError> {

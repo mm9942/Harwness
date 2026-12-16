@@ -750,7 +750,11 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             process_pin: &process_pin,
         }
         .select()
-        .await?;
+        .await
+        .map_err(|error| {
+            let phase = if provision { "first start" } else { "restart" };
+            format!("managed observer selection on {phase}: {error}")
+        })?;
         let floor = Arc::new(ObservedFloor {
             source,
             current_reads: AtomicUsize::new(0),
