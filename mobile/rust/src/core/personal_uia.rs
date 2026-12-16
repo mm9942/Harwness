@@ -5,19 +5,18 @@ use std::sync::Arc;
 use crate::{MobileCore, MobileError, ServerProfile};
 
 #[cfg(feature = "onion")]
-use std::{future::Future, num::{NonZeroU16, NonZeroU64}, sync::Mutex, time::Duration};
+use std::{future::Future, num::NonZeroU64, sync::Mutex, time::Duration};
 #[cfg(feature = "onion")]
 use harw_node_transport::LocalNode;
 #[cfg(feature = "onion")]
 use harw_protocol::uia::{
-    AssistantAvailability, AssistantHistoryMessage, AssistantHistoryRole, AssistantInstanceRef,
-    AssistantJobState, AssistantJobStatusReply, AssistantJobStatusRequest, AssistantSubmitOutcome,
-    DefinitionRef, MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
+    AssistantAvailability, AssistantInstanceRef, AssistantJobState, AssistantJobStatusReply,
+    AssistantJobStatusRequest, AssistantSubmitOutcome, DefinitionRef,
 };
 #[cfg(feature = "onion")]
 use harw_session_remote::{
-    AssistantConversationConnection, AssistantHistoryConnection, AssistantHistoryCursor,
-    AssistantReceiptRecoveryScope, AssistantSubmitIntent, AssistantSubmitReceiptHandle,
+    AssistantConversationConnection, AssistantReceiptRecoveryScope,
+    AssistantSubmitIntent, AssistantSubmitReceiptHandle,
     AssistantSubmitStatus, ConnectCancellation,
 };
 #[cfg(feature = "onion")]
@@ -54,6 +53,8 @@ pub struct MobilePersonalUiaChoice {
 
 #[cfg(feature = "onion")]
 mod discovery;
+#[cfg(feature = "onion")]
+mod history;
 
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MobilePersonalUiaPresentation {
@@ -72,6 +73,8 @@ pub struct MobilePersonalUiaMessage {
     pub role: MobilePersonalUiaMessageRole,
     pub text: String,
     pub truncated: bool,
+    /// Single-use local handle for this message on the current page and visit.
+    pub continuation: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -329,9 +332,7 @@ pub struct MobilePersonalUiaVisit {
     #[cfg(feature = "onion")]
     recovery_scope: AssistantReceiptRecoveryScope,
     #[cfg(feature = "onion")]
-    history: Arc<Mutex<Option<HistoryLane>>>,
-    #[cfg(feature = "onion")]
-    conversation: Arc<Mutex<Option<ConversationLane>>>,
+    history: Arc<Mutex<Option<history::HistoryLane>>>,
 }
 
 // A cursor or a one-use proof can outlive the operation that obtained it.
@@ -379,17 +380,7 @@ impl<T> std::ops::DerefMut for PersonalUiaCarrier<T> {
 }
 
 #[cfg(feature = "onion")]
-struct HistoryLane {
-    connection: PersonalUiaCarrier<AssistantHistoryConnection>,
-    before: AssistantHistoryCursor,
-}
-
-#[cfg(feature = "onion")]
-struct ConversationLane {
-    connection: PersonalUiaCarrier<AssistantConversationConnection>,
-    before: Option<AssistantHistoryCursor>,
-    newest: bool,
-}
+type ConversationLane = PersonalUiaCarrier<AssistantConversationConnection>;
 
 #[cfg(feature = "onion")]
 // Discovery is pinned to a coordinator before any instance has been chosen.
@@ -751,7 +742,6 @@ impl MobileCore {
             definition: snapshot.definition,
             recovery_scope,
             history: Arc::default(),
-            conversation: Arc::default(),
         }))
     }
 
@@ -905,40 +895,7 @@ impl MobilePersonalUiaVisit {
     pub async fn history(&self, older: bool) -> Result<MobilePersonalUiaHistoryPage, MobileError> {
         #[cfg(feature = "onion")]
         {
-            let history = Arc::clone(&self.history);
-            let conversation = Arc::clone(&self.conversation);
-            let revision = self.config_revision;
-            self.reader.run(move |reader, deadline, cancellation| async move {
-                drop(conversation.lock().map_err(|_| unavailable())?.take());
-                let previous = history.lock().map_err(|_| unavailable())?.take();
-                let (connection, before) = if older {
-                    let lane = previous.ok_or_else(unavailable)?;
-                    (lane.connection, Some(lane.before))
-                } else {
-                    // Restarting from the newest page invalidates the old cursor.
-                    drop(previous);
-                    let connection = reader.carrier(reader.shared.dialer.connect_assistant_history(
-                        &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                    )).await?;
-                    (connection, None)
-                };
-                if !reader.current() {
-                    return Err(MobileError::Disconnected);
-                }
-                let limit = NonZeroU16::new(MAX_ASSISTANT_HISTORY_PAGE_MESSAGES).ok_or_else(unavailable)?;
-                let page = connection.history(
-                    &reader.expected, revision, before.as_ref(), limit, &cancellation,
-                ).await.map_err(|_| unavailable())?;
-                let has_older = page.next.is_some();
-                {
-                    let mut state = history.lock().map_err(|_| unavailable())?;
-                    if !reader.current() || cancellation.is_cancelled() {
-                        return Err(MobileError::Disconnected);
-                    }
-                    *state = page.next.map(|before| HistoryLane { connection, before });
-                }
-                Ok(history_page(page.messages, has_older))
-            }).await
+            Ok(self.read_page(older, false).await?.history)
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -952,48 +909,7 @@ impl MobilePersonalUiaVisit {
     pub async fn conversation(&self, older: bool) -> Result<MobilePersonalUiaConversationPage, MobileError> {
         #[cfg(feature = "onion")]
         {
-            let history = Arc::clone(&self.history);
-            let conversation = Arc::clone(&self.conversation);
-            let revision = self.config_revision;
-            self.reader.run(move |reader, deadline, cancellation| async move {
-                drop(history.lock().map_err(|_| unavailable())?.take());
-                let previous = conversation.lock().map_err(|_| unavailable())?.take();
-                let (mut connection, before) = if older {
-                    let lane = previous.ok_or_else(unavailable)?;
-                    let before = lane.before.ok_or_else(unavailable)?;
-                    (lane.connection, Some(before))
-                } else {
-                    // A fresh user read can recover a retired send carrier. It never submits.
-                    drop(previous);
-                    let connection = reader.carrier(reader.shared.dialer.connect_assistant_conversation(
-                        &reader.route, &reader.profile, &reader.local, deadline, &cancellation,
-                    )).await?;
-                    (connection, None)
-                };
-                if !reader.current() {
-                    return Err(MobileError::Disconnected);
-                }
-                let limit = NonZeroU16::new(MAX_ASSISTANT_HISTORY_PAGE_MESSAGES).ok_or_else(unavailable)?;
-                let page = connection.history(
-                    &reader.expected, revision, before.as_ref(), limit, &cancellation,
-                ).await.map_err(|_| unavailable())?;
-                let has_older = page.history.next.is_some();
-                let can_submit = !older && page.can_submit && connection.can_submit();
-                {
-                    let mut state = conversation.lock().map_err(|_| unavailable())?;
-                    if !reader.current() || cancellation.is_cancelled() {
-                        return Err(MobileError::Disconnected);
-                    }
-                    if has_older || can_submit {
-                        *state = Some(ConversationLane {
-                            connection, before: page.history.next, newest: !older,
-                        });
-                    }
-                }
-                Ok(MobilePersonalUiaConversationPage {
-                    history: history_page(page.history.messages, has_older), can_submit,
-                })
-            }).await
+            self.read_page(older, true).await
         }
         #[cfg(not(feature = "onion"))]
         {
@@ -1002,12 +918,30 @@ impl MobilePersonalUiaVisit {
         }
     }
 
+    /// Read one more section on the exact carrier of the selected page.
+    /// This never opens a connection, retries a read or refreshes a submit proof.
+    pub async fn history_part(
+        &self,
+        continuation: String,
+        interactive: bool,
+    ) -> Result<MobilePersonalUiaMessage, MobileError> {
+        #[cfg(feature = "onion")]
+        {
+            self.read_part(continuation, interactive).await
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (continuation, interactive);
+            Err(unavailable())
+        }
+    }
+
     /// Local liveness and submit proof; actual authority is rechecked by the coordinator.
     pub fn can_submit(&self) -> bool {
         #[cfg(feature = "onion")]
         {
-            self.reader.current() && self.conversation.lock().is_ok_and(|state| {
-                state.as_ref().is_some_and(|lane| lane.newest && lane.connection.can_submit())
+            self.reader.current() && self.history.lock().is_ok_and(|state| {
+                state.as_ref().is_some_and(history::HistoryLane::can_submit)
             })
         }
         #[cfg(not(feature = "onion"))]
@@ -1021,10 +955,13 @@ impl MobilePersonalUiaVisit {
             if !self.reader.current() {
                 return Err(MobileError::Disconnected);
             }
-            let mut conversation = self.conversation.lock().map_err(|_| unavailable())?;
-            let lane = conversation.as_ref().filter(|lane| lane.newest).ok_or_else(unavailable)?;
-            let intent = lane.connection.prepare_submit(&self.reader.expected, self.config_revision, &text)
+            let mut history = self.history.lock().map_err(|_| unavailable())?;
+            let lane = history.as_ref().ok_or_else(unavailable)?;
+            let intent = lane
+                .sender()?
+                .prepare_submit(&self.reader.expected, self.config_revision, &text)
                 .map_err(|_| unavailable())?;
+            let sender = history.take().ok_or_else(unavailable)?.into_sender()?;
             Ok(Arc::new(MobilePersonalUiaPendingSend {
                 receipt: Arc::new(MobilePersonalUiaReceipt {
                     profile: self.reader.profile.profile.clone(),
@@ -1034,7 +971,7 @@ impl MobilePersonalUiaVisit {
                     handle: intent.receipt_handle(),
                 }),
                 reader: Arc::clone(&self.reader),
-                send: Mutex::new(conversation.take().map(|lane| (lane, intent))),
+                send: Mutex::new(Some((sender, intent))),
             }))
         }
         #[cfg(not(feature = "onion"))]
@@ -1051,9 +988,6 @@ impl MobilePersonalUiaVisit {
             self.reader.stop.cancel();
             if let Ok(mut history) = self.history.lock() {
                 *history = None;
-            }
-            if let Ok(mut conversation) = self.conversation.lock() {
-                *conversation = None;
             }
         }
     }
@@ -1130,13 +1064,30 @@ impl<Expected: Send + Sync + 'static> PersonalUiaReader<Expected> {
         F: FnOnce(Arc<Self>, Instant, ConnectCancellation) -> Work + Send + 'static,
         Work: Future<Output = Result<T, MobileError>> + Send + 'static,
     {
+        self.run_exclusive(lane, budget, operation)
+            .await
+            .map(|(result, _slot)| result)
+    }
+
+    // A history caller keeps its lane until the UniFFI future takes delivery.
+    // Dropping that future also drops an undelivered page and its carrier.
+    async fn run_exclusive<T, F, Work>(
+        self: &Arc<Self>,
+        lane: PersonalUiaLane,
+        budget: Duration,
+        operation: F,
+    ) -> Result<(T, tokio::sync::OwnedSemaphorePermit), MobileError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Self>, Instant, ConnectCancellation) -> Work + Send + 'static,
+        Work: Future<Output = Result<T, MobileError>> + Send + 'static,
+    {
         if !self.current() {
             return Err(MobileError::Disconnected);
         }
         let slot = lane.acquire(&self.shared)?;
         let reader = Arc::clone(self);
         let task = self.runtime.spawn(async move {
-            let _slot = slot;
             let deadline = Instant::now() + budget;
             let cancellation = reader.stop.child_token();
             let _cancel_on_drop = cancellation.clone().drop_guard();
@@ -1150,23 +1101,10 @@ impl<Expected: Send + Sync + 'static> PersonalUiaReader<Expected> {
             if !reader.current() {
                 return Err(MobileError::Disconnected);
             }
-            Ok(result)
+            Ok((result, slot))
         });
         tokio_util::task::AbortOnDropHandle::new(task).await.map_err(|_| unavailable())?
     }
-}
-
-#[cfg(feature = "onion")]
-fn history_page(messages: Vec<AssistantHistoryMessage>, has_older: bool) -> MobilePersonalUiaHistoryPage {
-    let messages = messages.into_iter().map(|message| MobilePersonalUiaMessage {
-        role: match message.role {
-            AssistantHistoryRole::User => MobilePersonalUiaMessageRole::User,
-            AssistantHistoryRole::Assistant => MobilePersonalUiaMessageRole::Assistant,
-        },
-        text: message.text,
-        truncated: message.truncated,
-    }).collect();
-    MobilePersonalUiaHistoryPage { messages, has_older }
 }
 
 #[cfg(any(test, feature = "onion"))]
