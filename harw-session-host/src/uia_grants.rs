@@ -105,6 +105,11 @@ impl GrantRow {
 
 }
 
+enum GrantRead {
+    Lookup,
+    Delivery,
+}
+
 /// A grant provider mounted against one local coordinator and named UIA.
 /// Records retain the stable owner and coordinator pin across restarts.
 /// The live coordinator epoch comes from the independently composed host.
@@ -217,7 +222,7 @@ impl PersonalUiaGrantStore {
         if self.live_epoch.is_some() || !self.valid_member(member) {
             return Err(HostError::Revoked);
         }
-        let _lock = self.try_delivery_lock()?;
+        let _lock = self.read_lock(GrantRead::Delivery)?;
         let row = self.current_row(member)?.ok_or(HostError::Revoked)?;
         if !row.permits_delivery(revision, expires_at, AssistantCapability::SendMessage) {
             return Err(HostError::Revoked);
@@ -420,12 +425,24 @@ impl PersonalUiaGrantStore {
         }
     }
 
-    fn try_delivery_lock(&self) -> Result<File, HostError> {
+    fn read_lock(&self, purpose: GrantRead) -> Result<File, HostError> {
         let directory = self.directory.as_fd();
         let name = Path::new(LOCK);
-        let lock = open_beneath(directory, name, OpenMode::read_only())?;
+        // Initial lookup runs on a blocking worker and can establish the lock
+        // file. A protected delivery must never create it or wait for a writer.
+        let mode = match purpose {
+            GrantRead::Lookup => OpenMode {
+                create: true,
+                ..OpenMode::read_write()
+            },
+            GrantRead::Delivery => OpenMode::read_only(),
+        };
+        let lock = open_beneath(directory, name, mode)?;
         ensure_private_regular(&lock)?;
-        lock.try_lock_shared().map_err(|_| HostError::Revoked)?;
+        match purpose {
+            GrantRead::Lookup => lock.lock_shared()?,
+            GrantRead::Delivery => lock.try_lock_shared().map_err(|_| HostError::Revoked)?,
+        }
         if lock.metadata()?.nlink() != 1 || !same_file_at(directory, name, &lock)? {
             return Err(corrupt());
         }
@@ -468,7 +485,7 @@ impl AssistantGrantAuthority for PersonalUiaGrantStore {
             return Ok(None);
         }
         match self.with_member(member, || {
-            let _lock = self.lock()?;
+            let _lock = self.read_lock(GrantRead::Lookup)?;
             Ok(self.current_row(member)?.map(|row| AssistantDeviceGrant {
                 instance: instance.clone(),
                 member: member.clone(),
@@ -516,7 +533,7 @@ impl AssistantGrantAuthority for PersonalUiaGrantStore {
             return Err(HostError::Revoked);
         }
         self.with_member(member, || {
-            let _lock = self.try_delivery_lock()?;
+            let _lock = self.read_lock(GrantRead::Delivery)?;
             let row = self.current_row(member)?.ok_or(HostError::Revoked)?;
             if !row.permits_delivery(revision, expires_at, capability) {
                 return Err(HostError::Revoked);
@@ -784,6 +801,108 @@ mod tests {
             Err(HostError::Revoked)
         ));
         assert_eq!(delivered, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn activity_delivery_allows_concurrent_grant_lookup_for_another_device() -> TestResult {
+        use std::time::Duration;
+
+        use AssistantCapability::ObserveActivity;
+
+        const WAIT: Duration = Duration::from_secs(5);
+        let (directory, instance, phone, roster) = fixture()?;
+        let publisher = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let tablet = VerifiedUserMembership {
+            device: DeviceId::try_from_str("tablet")?,
+            node: NodeId::try_from_str("tablet-node")?,
+            key_fingerprint: [4; 32],
+            issued_revision: 11,
+            ..phone.clone()
+        };
+        // Independent roster guards avoid serializing the reads in the fixture.
+        // Both stores still open the same per-instance grant lock.
+        let reader = PersonalUiaGrantStore::open(
+            directory.path(),
+            instance.clone(),
+            Arc::new(Roster(Mutex::new(Some(tablet.clone())))),
+        )?;
+        let expiry = Timestamp::MAX;
+        let revision = publisher.grant(&phone, None, expiry, &[ObserveActivity])?;
+        let expected = reader.grant(&tablet, None, expiry, &[ObserveActivity])?;
+
+        std::thread::scope(|scope| -> TestResult {
+            let (entered, waiting) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let target = &instance;
+            let delivery = scope.spawn(move || {
+                publisher.with_current_delivery(
+                    target,
+                    &phone,
+                    revision,
+                    expiry,
+                    ObserveActivity,
+                    &mut || {
+                        entered.send(()).map_err(|_| corrupt())?;
+                        resume.recv_timeout(WAIT).map_err(|_| {
+                            HostError::Busy("grant lookup blocked during delivery".into())
+                        })
+                    },
+                )
+            });
+            waiting.recv_timeout(WAIT)?;
+            let grant = reader
+                .current_grant(&instance, &tablet)?
+                .ok_or("lost tablet grant")?;
+            let released = release.send(());
+            delivery.join().map_err(|_| "delivery panicked")??;
+            released?;
+            assert!(grant.member == tablet);
+            assert_eq!(grant.revision, expected);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn grant_lookup_allows_delivery_but_excludes_replacement() -> TestResult {
+        use AssistantCapability::ObserveActivity;
+
+        let (directory, instance, member, roster) = fixture()?;
+        let reader =
+            PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let writer = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let expiry = Timestamp::MAX;
+        let revision = writer.grant(&member, None, expiry, &[ObserveActivity])?;
+        let replace = || {
+            writer.try_publish_coordinator_grant(
+                &member,
+                Some(revision),
+                expiry,
+                &[ObserveActivity],
+            )
+        };
+        let mut deliveries = 0;
+        let mut deliver = || {
+            reader.with_current_delivery(
+                &instance,
+                &member,
+                revision,
+                expiry,
+                ObserveActivity,
+                &mut || {
+                    deliveries += 1;
+                    Ok(())
+                },
+            )
+        };
+        {
+            let _lookup = reader.read_lock(GrantRead::Lookup)?;
+            deliver()?;
+            assert!(matches!(replace(), Err(HostError::Busy(_))));
+        }
+        assert!(replace()? > revision);
+        assert!(matches!(deliver(), Err(HostError::Revoked)));
+        assert_eq!(deliveries, 1);
         Ok(())
     }
 
