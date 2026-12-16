@@ -4,6 +4,7 @@ mod device_setup;
 mod follow;
 mod history_parts;
 mod local;
+mod owner_recall;
 mod owner_role;
 
 use std::{
@@ -586,6 +587,19 @@ async fn exercise_ingress(
         assert_eq!(answer.text, MODEL_REPLY);
         assert!(!answer.truncated);
         assert!(matches!(short.history.continuations.as_slice(), [None]));
+
+        phase = "Owner memory grant and revocation";
+        Box::pin(owner_recall::exercise(
+            &owner_home,
+            &phone.id,
+            instance,
+            revision,
+            &mut authorized,
+            &mut requests,
+            &reply_gate,
+            &cancel,
+        ))
+        .await?;
 
         // This device has an independent, live send grant for the same owner.
         // It has no grant to disclose the other device's selected fact.

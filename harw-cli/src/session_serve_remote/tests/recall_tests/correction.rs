@@ -154,13 +154,10 @@ pub(super) fn assert_corrected_projection(payload: &Value) -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forget_retries_an_interrupted_correction_draft_without_revision_churn() -> TestResult {
-    use clap::Parser as _;
     use std::os::unix::fs::MetadataExt as _;
 
     use crate::{
-        cli::{Cli, Command, UiaAction},
         personal_uia_grant::Target,
-        personal_uia_memory::memory_command_fixture,
         personal_uia_provision::INVALID_CONFIRMATION,
     };
 
@@ -223,35 +220,8 @@ async fn forget_retries_an_interrupted_correction_draft_without_revision_churn()
     drop(owner);
 
     tokio::task::spawn_blocking(move || -> TestResult {
-        let run = |action: &[&str], body: &str, confirm: Option<&str>| -> TestResult<Value> {
-            let mut argv = vec![
-                "harw",
-                "--home",
-                home.to_str().ok_or("fixture home")?,
-                "uia",
-                "memory",
-                "--device",
-                device.as_str(),
-                "--instance",
-                &instance,
-            ];
-            argv.extend_from_slice(action);
-            if let Some(token) = confirm {
-                argv.extend(["--confirm", token]);
-            }
-            let cli = Cli::try_parse_from(argv)?;
-            let Some(Command::Uia {
-                action: UiaAction::Memory(args),
-            }) = cli.command
-            else {
-                return Err("expected owner memory command".into());
-            };
-            Ok(memory_command_fixture(
-                &cli.global,
-                args,
-                &home,
-                body.as_bytes(),
-            )?)
+        let run = |action: &[&str], body: &str, confirm: Option<&str>| {
+            owner_recall::command(&home, device.as_str(), &instance, action, body, confirm)
         };
         let expiry = now
             .checked_add(SignedDuration::from_secs(1800))?
