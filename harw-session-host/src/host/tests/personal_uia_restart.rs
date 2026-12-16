@@ -1,6 +1,7 @@
 //! A restart can overlap both the last append and an unacknowledged reply.
 
 mod activity;
+mod history_parts;
 
 use std::{
     fs::DirBuilder,

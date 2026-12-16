@@ -15,7 +15,8 @@ pub use activity::AssistantJobStatusProvider;
 mod submit_horizon;
 pub use submit_horizon::AssistantSubmitHorizon;
 pub use history::{
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
+    AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
     AssistantHistoryRole, MAX_ASSISTANT_HISTORY_MESSAGES,
 };
 

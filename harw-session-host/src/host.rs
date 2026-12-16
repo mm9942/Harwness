@@ -6137,7 +6137,8 @@ pub use persistent_uia::{
     AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
     AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
     AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
+    AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
     AssistantHistoryRole, AssistantSubmitHorizon, AssistantSubmitStatus,
     MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
 };

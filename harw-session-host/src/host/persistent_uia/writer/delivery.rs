@@ -66,6 +66,9 @@ impl HostConnection {
         proof: AssistantSubmitHorizon,
         scope: AssistantDeliveryScope,
     ) -> Result<AssistantDeliveryGuard, HostError> {
+        if proof.history_only && scope != AssistantDeliveryScope::History {
+            return Err(HostError::Revoked);
+        }
         let AssistantSubmitHorizon {
             admission, binding, ..
         } = proof;

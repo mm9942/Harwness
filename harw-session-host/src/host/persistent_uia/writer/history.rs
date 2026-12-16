@@ -1,5 +1,8 @@
 //! Bounded, read-only projection of an authorized personal transcript.
 
+mod parts;
+pub use parts::{AssistantHistoryPartCursor, AssistantHistoryPartPage};
+
 use std::{
     collections::VecDeque,
     num::{NonZeroU16, NonZeroU64},
@@ -20,7 +23,7 @@ use crate::{HostError, membership::VerifiedUserMembership, uia_catalog::Personal
 
 pub const MAX_ASSISTANT_HISTORY_MESSAGES: u16 = 32;
 pub(super) const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+const MAX_MESSAGE_BYTES: usize = harw_protocol::uia::MAX_ASSISTANT_HISTORY_TEXT_BYTES;
 
 static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
@@ -68,6 +71,8 @@ pub struct AssistantHistoryPage {
     /// Continue backwards under the same authorization and history horizon.
     pub next: Option<AssistantHistoryCursor>,
     delivery: AssistantSubmitHorizon,
+    // Preserve the original selections independently of the public messages.
+    parts: Vec<parts::PartPosition>,
 }
 
 impl AssistantHistoryPage {
@@ -102,6 +107,7 @@ struct PageProjection {
     messages: Vec<AssistantHistoryMessage>,
     horizon: HistoryHorizon,
     older_before: Option<u64>,
+    parts: Vec<parts::PartPosition>,
 }
 
 impl HostConnection {
@@ -161,12 +167,14 @@ impl HostConnection {
             instance: admission.instance.clone(),
             config_revision: binding.config_revision,
             messages: projection.messages,
+            parts: projection.parts,
             next,
             delivery: AssistantSubmitHorizon {
                 admission,
                 binding,
                 horizon: projection.horizon,
                 restriction: None,
+                history_only: false,
             },
         };
         self.revalidate_persistent_uia_history(&page).await?;
@@ -254,21 +262,27 @@ pub(super) fn verify_horizon(
     snapshot: &mut Option<TranscriptReader>,
     horizon: HistoryHorizon,
 ) -> Result<(), HostError> {
-    project(session, snapshot.as_mut().into_iter().flatten(), Some((horizon, 0)), 1).map(|_| ())
+    scan_horizon(
+        session,
+        snapshot.as_mut().into_iter().flatten(),
+        Some(horizon),
+        |_| Ok(()),
+    )
+    .map(|_| ())
 }
 
-fn project(
+// Every projection authenticates the same prefix, including invisible rows.
+// A later append cannot change the horizon of an existing continuation.
+fn scan_horizon(
     session: &SessionId,
     records: impl IntoIterator<Item = Result<TranscriptRecord, SessionStoreError>>,
-    requested: Option<(HistoryHorizon, u64)>,
-    limit: usize,
-) -> Result<PageProjection, HostError> {
+    expected: Option<HistoryHorizon>,
+    mut visit: impl FnMut(TranscriptRecord) -> Result<(), HostError>,
+) -> Result<HistoryHorizon, HostError> {
     let mut records = records.into_iter();
     let mut next_record = 0u64;
     let mut digest = blake3::Hasher::new_derive_key("harw/personal-uia/history-horizon/v1");
-    let mut messages = VecDeque::with_capacity(limit);
-    let mut older_visible = false;
-    while requested.is_none_or(|(horizon, _)| next_record < horizon.head) {
+    while expected.is_none_or(|horizon| next_record < horizon.head) {
         let Some(record) = records.next() else { break };
         let record = record.map_err(|_| history_unavailable())?;
         if record.session_id != *session
@@ -280,10 +294,32 @@ fn project(
         let line = record.to_jsonl_line().map_err(|_| history_unavailable())?;
         digest.update(line.as_bytes());
         next_record = next_record.checked_add(1).ok_or_else(history_unavailable)?;
+        visit(record)?;
+    }
+    let horizon = HistoryHorizon {
+        head: next_record,
+        digest: *digest.finalize().as_bytes(),
+    };
+    if expected.is_some_and(|previous| previous != horizon) {
+        return Err(HostError::Revoked);
+    }
+    Ok(horizon)
+}
+
+fn project(
+    session: &SessionId,
+    records: impl IntoIterator<Item = Result<TranscriptRecord, SessionStoreError>>,
+    requested: Option<(HistoryHorizon, u64)>,
+    limit: usize,
+) -> Result<PageProjection, HostError> {
+    let mut messages = VecDeque::with_capacity(limit);
+    let mut older_visible = false;
+    let expected = requested.map(|(horizon, _)| horizon);
+    let horizon = scan_horizon(session, records, expected, |record| {
         if requested.is_some_and(|(_, before)| record.sequence >= before)
             || record.kind != RecordKind::Item
         {
-            continue;
+            return Ok(());
         }
         let sequence = record.sequence;
         if let Some(message) = visible_message(record.payload)? {
@@ -293,27 +329,34 @@ fn project(
             }
             messages.push_back((sequence, message));
         }
-    }
-    let horizon = HistoryHorizon {
-        head: next_record,
-        digest: *digest.finalize().as_bytes(),
-    };
-    if requested.is_some_and(|(previous, _)| previous != horizon) {
-        return Err(HostError::Revoked);
-    }
+        Ok(())
+    })?;
     let older_before = messages
         .front()
         .map(|(sequence, _)| *sequence)
         .filter(|_| older_visible);
+    let parts = messages
+        .iter()
+        .filter(|(_, message)| message.truncated)
+        .map(|(sequence, message)| parts::PartPosition::after_first(*sequence, message))
+        .collect::<Result<_, _>>()?;
     Ok(PageProjection {
         messages: messages.into_iter().map(|(_, message)| message).collect(),
         horizon,
         older_before,
+        parts,
     })
 }
 
 fn visible_message(
     payload: serde_json::Value,
+) -> Result<Option<AssistantHistoryMessage>, HostError> {
+    visible_slice(payload, 0)
+}
+
+fn visible_slice(
+    payload: serde_json::Value,
+    mut offset: usize,
 ) -> Result<Option<AssistantHistoryMessage>, HostError> {
     match payload.get("type").and_then(serde_json::Value::as_str) {
         Some("user_message" | "assistant_message") => {}
@@ -338,6 +381,7 @@ fn visible_message(
     }
     let mut text = String::new();
     let mut truncated = false;
+    let mut first = true;
     for part in content {
         let ContentPart::Text { text: part } = part else {
             continue;
@@ -345,22 +389,15 @@ fn visible_message(
         if part.is_empty() {
             continue;
         }
-        if !text.is_empty() {
-            if text.len() == MAX_MESSAGE_BYTES {
-                truncated = true;
-                break;
-            }
-            text.push('\n');
-        }
-        let mut end = part.len().min(MAX_MESSAGE_BYTES - text.len());
-        while !part.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.push_str(&part[..end]);
-        if end != part.len() {
+        // A separator belongs to the projected text even when the previous
+        // part was entirely skipped or the separator alone fills this slice.
+        if (!first && !append_visible(&mut text, &mut offset, "\n")?)
+            || !append_visible(&mut text, &mut offset, &part)?
+        {
             truncated = true;
             break;
         }
+        first = false;
     }
     Ok((!text.is_empty()).then_some(AssistantHistoryMessage {
         id,
@@ -368,6 +405,23 @@ fn visible_message(
         text,
         truncated,
     }))
+}
+
+// Skip and copy only complete UTF-8 characters. The return value indicates
+// whether all of this piece fit in the requested slice.
+fn append_visible(out: &mut String, skip: &mut usize, piece: &str) -> Result<bool, HostError> {
+    if *skip >= piece.len() {
+        *skip -= piece.len();
+        return Ok(true);
+    }
+    let rest = piece.get(*skip..).ok_or(HostError::Revoked)?;
+    *skip = 0;
+    let mut end = rest.len().min(MAX_MESSAGE_BYTES - out.len());
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.push_str(&rest[..end]);
+    Ok(end == rest.len())
 }
 
 fn history_unavailable() -> HostError {
@@ -452,6 +506,43 @@ mod tests {
         appended[1].payload = json!({"type": "error", "detail": "modified trace"});
         assert!(matches!(
             project(&session, appended.into_iter().map(Ok), cursor, 1),
+            Err(HostError::Revoked)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn history_slices_preserve_exact_separators_and_utf8_boundaries() -> TestResult {
+        for width in [
+            MAX_MESSAGE_BYTES - 2,
+            MAX_MESSAGE_BYTES - 1,
+            MAX_MESSAGE_BYTES,
+        ] {
+            let first = "x".repeat(width);
+            let second = "⚓".repeat(MAX_MESSAGE_BYTES / 3 + 1);
+            let payload = json!({
+                "type": "user_message", "id": "long",
+                "content": [
+                    {"type": "text", "text": first},
+                    {"type": "image_url", "url": "private", "detail": null},
+                    {"type": "text", "text": ""},
+                    {"type": "text", "text": second}
+                ],
+                "file_context": "private"
+            });
+            let expected = format!("{first}\n{second}");
+            let mut joined = String::new();
+            while joined.len() < expected.len() {
+                let piece = visible_slice(payload.clone(), joined.len())?.ok_or("missing text")?;
+                assert!(!piece.text.is_empty() && piece.text.len() <= MAX_MESSAGE_BYTES);
+                joined.push_str(&piece.text);
+                assert_eq!(piece.truncated, joined.len() < expected.len());
+            }
+            assert_eq!(joined, expected);
+            assert!(visible_slice(payload, joined.len())?.is_none());
+        }
+        assert!(matches!(
+            visible_slice(user("boundary", "⚓"), 1),
             Err(HostError::Revoked)
         ));
         Ok(())

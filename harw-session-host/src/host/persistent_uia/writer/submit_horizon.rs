@@ -20,6 +20,8 @@ pub struct AssistantSubmitHorizon {
     pub(super) binding: PersonalUiaRecord,
     pub(super) horizon: HistoryHorizon,
     pub(super) restriction: Option<super::TurnRestriction>,
+    // A continuation proves only the right to deliver a history fragment.
+    pub(super) history_only: bool,
 }
 
 impl AssistantSubmitHorizon {
@@ -47,7 +49,8 @@ impl AssistantSubmitHorizon {
     }
 
     fn admits_send(&self, admission: &AssistantAdmission, target: &AssistantTurnTarget) -> bool {
-        self.admission.capability == AssistantCapability::ReadConversation
+        !self.history_only
+            && self.admission.capability == AssistantCapability::ReadConversation
             && admission.capability == AssistantCapability::SendMessage
             && self.admission.connection == admission.connection
             && self.admission.instance == admission.instance
@@ -63,7 +66,7 @@ impl AssistantSubmitHorizon {
     }
 
     fn check(&self, mount: &WriterMount) -> Result<Option<TranscriptReader>, HostError> {
-        if self.restriction.as_ref().is_some_and(|check| !check()) {
+        if self.history_only || self.restriction.as_ref().is_some_and(|check| !check()) {
             return Err(HostError::Revoked);
         }
         mount.confirm_directory()?;

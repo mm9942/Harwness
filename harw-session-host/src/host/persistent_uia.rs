@@ -10,7 +10,8 @@ mod writer;
 pub use writer::{AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider};
 pub use writer::{
     AssistantDeliveryGuard, AssistantDeliveryScope,
-    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
+    AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
     AssistantHistoryRole, AssistantSendGate, AssistantSubmitHorizon, AssistantTurnTarget,
     AssistantTurnWriter,
     AssistantSubmitStatus, MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
