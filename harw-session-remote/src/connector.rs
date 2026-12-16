@@ -52,7 +52,8 @@ use crate::{AgentToolConnection, AgentToolTarget, RemoteError};
 #[cfg(feature = "onion-files")]
 use crate::{
     AssistantActivityConnection, AssistantWorkDriverConnection, AssistantConversationConnection, AssistantHistoryConnection, AssistantPresentationConnection,
-    AssistantSubmitStatusConnection, assistant_conversation, assistant_history, assistant_presentation,
+    AssistantCycleStartConnection, AssistantSubmitStatusConnection, assistant_conversation,
+    assistant_cycle_start, assistant_history, assistant_presentation,
     assistant_activity, assistant_submit_receipt::{self, AssistantReceiptSource},
 };
 
@@ -515,6 +516,21 @@ impl OnionConnector {
         self.connect_assistant(profile, assistant_submit_receipt::connect_options(), cancellation)
             .await
             .map(AssistantSubmitStatusConnection::new)
+    }
+
+    /// Open a dedicated preview and confirmation visit on this exact Client Onion.
+    pub async fn connect_assistant_cycle_start(
+        &self,
+        profile: &ConnectionProfile,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantCycleStartConnection, ConnectFailure> {
+        self.connect_assistant(
+            profile,
+            assistant_cycle_start::connect_options(),
+            cancellation,
+        )
+        .await
+        .map(AssistantCycleStartConnection::new)
     }
 
     /// Connect to the exact pinned Client Onion for a read-only activity visit.
@@ -1208,6 +1224,31 @@ pub async fn connect_assistant_submit_status_over(
     )
     .await
     .map(AssistantSubmitStatusConnection::new)
+}
+
+/// Authenticate one sealed Assistant stream for an explicit cycle preview and start.
+#[cfg(feature = "onion-files")]
+pub async fn connect_assistant_cycle_start_over(
+    stream: DialedAssistantOnionStream,
+    target: PinnedOnionPublication<'_>,
+    local: &LocalNode,
+    verifier: &dyn NodeVerifier,
+    transport: &ClientOptions,
+    cancellation: &ConnectCancellation,
+    lifetime: crate::ChannelLiveness,
+) -> Result<AssistantCycleStartConnection, ConnectFailure> {
+    connect_assistant_over(
+        stream,
+        target,
+        local,
+        verifier,
+        assistant_cycle_start::connect_options(),
+        transport,
+        cancellation,
+        lifetime,
+    )
+    .await
+    .map(AssistantCycleStartConnection::new)
 }
 
 /// Authenticate a platform's sealed stream for an OBSERVE-only activity visit.

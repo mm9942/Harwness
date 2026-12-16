@@ -55,6 +55,8 @@ mod assistant_activity;
 #[cfg(feature = "onion")]
 mod assistant_conversation;
 #[cfg(feature = "onion")]
+mod assistant_cycle_start;
+#[cfg(feature = "onion")]
 mod assistant_history;
 #[cfg(feature = "onion")]
 mod assistant_presentation;
@@ -130,6 +132,10 @@ pub use assistant_conversation::{
     AssistantConversation, AssistantConversationPage, AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
+#[cfg(feature = "onion")]
+pub use assistant_cycle_start::AssistantCycleConfirmation;
+#[cfg(feature = "onion")]
+pub use harw_protocol::uia::{AssistantCycleOffer, AssistantCycleStartReply, AssistantCycleStartState};
 #[cfg(feature = "onion")]
 pub use assistant_history::{
     AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,

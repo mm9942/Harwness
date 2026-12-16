@@ -312,6 +312,9 @@ pub(crate) fn negotiated_connection(
 pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     let mut legacy_features = None;
     let required = match offered.features.as_slice() {
+        [feature] if feature == harw_protocol::channel::ASSISTANT_CYCLE_START_FEATURE => {
+            crate::assistant_cycle_start::START_CAPS
+        }
         [feature]
             if feature == ASSISTANT_PRESENTATION_FEATURE
                 || feature == ASSISTANT_ACTIVITY_FEATURE

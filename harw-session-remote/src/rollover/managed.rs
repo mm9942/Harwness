@@ -646,6 +646,22 @@ impl MountedRollover {
             .map(crate::AssistantSubmitStatusConnection::new)
     }
 
+    /// Acquire a unique Assistant visit for an explicit cycle preview and start.
+    /// No replacement visit is acquired after the preview.
+    pub async fn connect_assistant_cycle_start(
+        self: &Arc<Self>,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<crate::AssistantCycleStartConnection> {
+        self.connect_assistant(
+            crate::assistant_cycle_start::connect_options(),
+            deadline,
+            cancellation,
+        )
+        .await
+        .map(crate::AssistantCycleStartConnection::new)
+    }
+
     /// Read one activity status on the current publication of this exact
     /// signed Client enrollment, using a distinct OBSERVE-only visit.
     pub async fn connect_assistant_activity(

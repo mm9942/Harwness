@@ -312,13 +312,23 @@ impl AssistantSubmitReceiptHandle {
     /// # Errors
     /// Refuses unconfirmed, unsent, purged, or malformed receipts.
     pub fn export_owner_work_reference(&self) -> Result<AssistantOwnerWorkReference, PortError> {
+        self.owner_work_reference_for(None)
+    }
+
+    pub(crate) fn owner_work_reference_for(
+        &self,
+        source: Option<&AssistantReceiptSource>,
+    ) -> Result<AssistantOwnerWorkReference, PortError> {
         let guard = self.0.binding.lock().map_err(|_| receipt_unavailable())?;
         let binding = guard.as_ref().ok_or_else(receipt_unavailable)?;
         let (user_message, assistant_message) = binding
             .completion
             .as_ref()
             .ok_or_else(receipt_unavailable)?;
-        if self.0.retired.is_cancelled() || binding.lookup_only {
+        if self.0.retired.is_cancelled()
+            || binding.lookup_only
+            || source.is_some_and(|expected| &binding.source != expected)
+        {
             return Err(receipt_unavailable());
         }
         let reference = AssistantOwnerWorkReference {

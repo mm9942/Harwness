@@ -24,6 +24,8 @@ mod assistant_activity;
 #[cfg(feature = "onion-files")]
 mod assistant_conversation;
 #[cfg(feature = "onion-files")]
+mod assistant_cycle_start;
+#[cfg(feature = "onion-files")]
 mod assistant_history;
 #[cfg(feature = "onion-files")]
 mod assistant_presentation;
@@ -74,6 +76,8 @@ pub use assistant_conversation::{
     MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
 };
 #[cfg(feature = "onion-files")]
+pub use assistant_cycle_start::AssistantCycleStartConnection;
+#[cfg(feature = "onion-files")]
 pub use assistant_history::{
     AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryMessage,
     AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
@@ -89,7 +93,7 @@ pub use assistant_submit_receipt::{
 #[cfg(feature = "onion-files")]
 pub use connector::{
     IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_activity_over, connect_assistant_work_driver_over,
-    connect_assistant_conversation_over,
+    connect_assistant_conversation_over, connect_assistant_cycle_start_over,
     connect_assistant_history_over,
     connect_assistant_presentation_over,
     connect_assistant_submit_status_over,

@@ -178,6 +178,53 @@ impl AssistantPresentationClient {
         Ok(AssistantConversation::new(channel, selected, selection.receipt_selection(), stop.disarm()))
     }
 
+    /// Fetch one owner-reviewed cycle offer for an original completed receipt
+    /// on the current selection. This opens a dedicated Assistant visit and
+    /// requests a preview only. A server without this feature is unavailable.
+    ///
+    /// # Errors
+    /// Rejects unconfirmed or recovered receipts, changed selections, wrong
+    /// device or coordinator pins, and offers for another source.
+    pub async fn preview_cycle(
+        &self,
+        selection: &PersonalUiaSelection,
+        receipt: &AssistantSubmitReceipt,
+    ) -> crate::Result<crate::AssistantCycleConfirmation> {
+        let source = crate::assistant_cycle_start::selected_source(selection, receipt)?;
+        self.validate_target(&source.instance)?;
+        let cancellation = ConnectCancellation::new();
+        let stop = cancellation.clone().drop_guard();
+        let channel = match &self.managed {
+            Some(owner) => {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+                Box::pin(owner.connect_assistant_cycle_start(deadline, &cancellation))
+                    .await
+                    .map_err(SdkError::from_rollover)?
+            }
+            None => {
+                let connector = self.context.onion_connector().await?;
+                Box::pin(connector.connect_assistant_cycle_start(&self.profile.0, &cancellation))
+                    .await
+                    .map_err(RemoteConnectError::from_remote)?
+            }
+        };
+        if channel.coordinator_epoch() != source.instance.coordinator.epoch.get() {
+            return Err(SdkError::RemoteCall(
+                RemoteCallErrorKind::AssistantCoordinatorChanged,
+            ));
+        }
+        let preview = channel
+            .preview(
+                &source.instance,
+                source.config_revision,
+                receipt.remote(),
+                &cancellation,
+            )
+            .await
+            .map_err(|error| SdkError::RemoteCall(RemoteCallErrorKind::from_port(error)))?;
+        crate::AssistantCycleConfirmation::new(channel, preview, receipt.clone(), stop.disarm())
+    }
+
     /// Look up the retained request after an ambiguous reply, on a fresh
     /// read-only visit to the same selected and enrolled coordinator.
     pub async fn lookup_submit_receipt(
