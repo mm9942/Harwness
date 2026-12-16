@@ -23,6 +23,17 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.MobileException
 
+/** Receipt and job updates rebuild the entry without replacing its verified selection. */
+internal class PersonalUiaPersonaSelection(private val slot: Any, private val reference: Any) {
+    override fun equals(other: Any?) = other is PersonalUiaPersonaSelection &&
+        slot === other.slot && reference === other.reference
+
+    override fun hashCode() = 31 * System.identityHashCode(slot) + System.identityHashCode(reference)
+}
+
+private fun PersonalUiaEntry.personaSelection(expected: PersonalUiaSource) =
+    if (source == expected) PersonalUiaPersonaSelection(slot, reference) else null
+
 /** One user-initiated read for this foreground visit. Never saved or refreshed on resume. */
 internal class PersonalUiaPersonaCheck {
     private var operation by mutableStateOf<Job?>(null)
@@ -76,11 +87,12 @@ internal fun PersonalUiaPersonaAction(
     currentVisit: () -> Boolean,
     onProtect: () -> Unit,
 ) {
+    val selection = entry.personaSelection(source) ?: return
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
-    val check = remember(lifecycle, connection, source, entry, access) { PersonalUiaPersonaCheck() }
+    val check = remember(lifecycle, connection, source, selection, access) { PersonalUiaPersonaCheck() }
     fun current() = lifecycle.currentState == Lifecycle.State.RESUMED && currentVisit() &&
-        entry.source == source && connection.personalUiaSelections.value.selected === entry &&
+        connection.personalUiaSelections.value.selected?.personaSelection(source) == selection &&
         connection.personalUiaActivityCurrent(source, entry)
 
     DisposableEffect(lifecycle, check) {

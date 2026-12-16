@@ -33,6 +33,28 @@ class PersonalUiaPersonaTest {
     }
 
     @Test
+    fun replacingOnlyReceiptOrJobStateKeepsTheReadOnTheExactSelection() = runBlocking {
+        data class Reference(val name: String)
+        val slot = Any()
+        val reference = Reference("Assistant")
+        val initial = PersonalUiaPersonaSelection(slot, reference)
+        var active = initial
+        val check = PersonalUiaPersonaCheck()
+        check.read({ active == initial }) {
+            active = PersonalUiaPersonaSelection(slot, reference)
+            7uL
+        }
+        assertEquals(7uL, check.revision)
+        assertEquals(initial, active)
+        check.read({ active == initial }) {
+            active = PersonalUiaPersonaSelection(slot, reference.copy())
+            8uL
+        }
+        assertNull(check.revision)
+        assertFalse(initial == PersonalUiaPersonaSelection(Any(), reference))
+    }
+
+    @Test
     fun changedChoiceOrLockRejectsBothTheRequestAndLateReplies() = runBlocking {
         val check = PersonalUiaPersonaCheck()
         var live = false
