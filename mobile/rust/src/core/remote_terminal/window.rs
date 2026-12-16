@@ -394,25 +394,33 @@ fn command_is_ready(command: &Command, immediate: bool, idle: bool, frame_due: b
 enum TerminalIo {
     Command(Option<Command>),
     Event(Result<TerminalEvent>),
+    FrameDue,
 }
 
-// Prefer one side only when both can advance; neither readiness gates the other.
+// A due frame can dispatch a queued key. After a write, give a ready receipt
+// its turn first. Once an event wins, the frame outranks both busy directions.
 async fn next_terminal_io(
     inbox: Option<&mut mpsc::Receiver<Command>>,
     event: impl Future<Output = Result<TerminalEvent>>,
+    frame: impl Future<Output = ()>,
     prefer_event: bool,
 ) -> TerminalIo {
-    let Some(inbox) = inbox else {
-        return TerminalIo::Event(event.await);
+    let command = async {
+        match inbox {
+            Some(inbox) => inbox.recv().await,
+            None => std::future::pending().await,
+        }
     };
     if prefer_event {
         tokio::select! { biased;
             event = event => TerminalIo::Event(event),
-            command = inbox.recv() => TerminalIo::Command(command),
+            () = frame => TerminalIo::FrameDue,
+            command = command => TerminalIo::Command(command),
         }
     } else {
         tokio::select! { biased;
-            command = inbox.recv() => TerminalIo::Command(command),
+            () = frame => TerminalIo::FrameDue,
+            command = command => TerminalIo::Command(command),
             event = event => TerminalIo::Event(event),
         }
     }
@@ -971,15 +979,20 @@ impl Worker {
                 // A stale FIFO head must not hold up the next writer while an
                 // already submitted input or resize is waiting for its receipt.
                 () = deferred_focus_revoked(deferred_focus.as_ref()) => {},
-                _ = render.tick(), if self.dirty => {
-                    frame_due = true;
-                }
                 ready = next_terminal_io(
                     deferred.is_none().then_some(&mut self.inbox),
                     async { next_event.await.map_err(Error::from) },
+                    async {
+                        if self.dirty {
+                            render.tick().await;
+                        } else {
+                            std::future::pending().await
+                        }
+                    },
                     prefer_event,
                 ) => {
                     match ready {
+                        TerminalIo::FrameDue => frame_due = true,
                         TerminalIo::Command(command) => {
                             deferred = Some(command.ok_or(Error::Unknown)?);
                         }
@@ -1504,6 +1517,8 @@ mod tests {
 
     #[tokio::test]
     async fn ready_receipt_gets_one_turn_between_queued_keystrokes() {
+        use std::future::pending;
+
         let (sender, mut inbox) = mpsc::channel(2);
         for key in [b'a', b'b'] {
             assert!(sender.try_send(Command::Input {
@@ -1516,17 +1531,66 @@ mod tests {
         let receipt = || std::future::ready(Ok(TerminalEvent::InputConsumed { offset: 1, bytes: 1 }));
 
         assert!(matches!(
-            next_terminal_io(Some(&mut inbox), receipt(), false).await,
+            next_terminal_io(Some(&mut inbox), receipt(), pending(), false).await,
             TerminalIo::Command(Some(Command::Input { bytes, .. })) if bytes == b"a"
         ));
         assert!(matches!(
-            next_terminal_io(Some(&mut inbox), receipt(), true).await,
+            next_terminal_io(Some(&mut inbox), receipt(), pending(), true).await,
             TerminalIo::Event(Ok(TerminalEvent::InputConsumed { offset: 1, bytes: 1 }))
         ));
         assert!(matches!(
-            next_terminal_io(Some(&mut inbox), std::future::pending(), true).await,
+            next_terminal_io(Some(&mut inbox), pending(), pending(), true).await,
             TerminalIo::Command(Some(Command::Input { bytes, .. })) if bytes == b"b"
         ));
+    }
+
+    #[tokio::test]
+    async fn due_frame_cannot_dispatch_a_second_key_ahead_of_a_ready_receipt() {
+        use std::future::ready;
+
+        let (sender, mut inbox) = mpsc::channel(1);
+        assert!(
+            sender
+                .try_send(Command::Input {
+                    lease: 1,
+                    epoch: 1,
+                    bytes: vec![b'b'],
+                    keyboard: true,
+                })
+                .is_ok()
+        );
+        let receipt = ready(Ok(TerminalEvent::InputConsumed {
+            offset: 1,
+            bytes: 1,
+        }));
+        assert!(matches!(
+            next_terminal_io(Some(&mut inbox), receipt, ready(()), true).await,
+            TerminalIo::Event(Ok(TerminalEvent::InputConsumed {
+                offset: 1,
+                bytes: 1
+            }))
+        ));
+
+        // The socket stays readable. The next frame still gets its FIFO turn.
+        let output = TerminalEvent::Output(harwness_sdk::TerminalOutput::new(0, vec![b'a']));
+        assert!(matches!(
+            next_terminal_io(Some(&mut inbox), ready(Ok(output)), ready(()), false).await,
+            TerminalIo::FrameDue
+        ));
+        let mut deferred = None;
+        command_before_frame(&mut deferred, &mut inbox).unwrap();
+        assert!(matches!(deferred, Some(Command::Input { bytes, .. }) if bytes == b"b"));
+    }
+
+    #[tokio::test]
+    async fn due_frame_never_waits_for_a_receipt_even_with_a_deferred_command() {
+        use std::future::{pending, ready};
+
+        let turn = tokio::select! { biased;
+            turn = next_terminal_io(None, pending(), ready(()), true) => turn,
+            () = ready(()) => panic!("a pending receipt blocked a due frame"),
+        };
+        assert!(matches!(turn, TerminalIo::FrameDue));
     }
 
     #[tokio::test]
@@ -1589,7 +1653,7 @@ mod tests {
             FrameAfterEvent::PublishNow
         );
         assert!(matches!(
-            next_terminal_io(Some(&mut inbox), pending(), false).await,
+            next_terminal_io(Some(&mut inbox), pending(), pending(), false).await,
             TerminalIo::Command(Some(Command::Input { bytes, .. })) if bytes == b"b"
         ));
     }
