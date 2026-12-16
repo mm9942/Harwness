@@ -8,13 +8,14 @@ use data_encoding::HEXLOWER;
 use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_node_transport::{ClientOptions, TranscriptWrappedSigner, TranscriptWrappedVerifier};
 use harw_onion::{OnionClient, OnionClientConfig, OnionPublisherStatus};
-use harw_protocol::{HostedState, ToolPort, session_wire::ToolListParams};
+use harw_protocol::session_wire::{AttachParams, CreateParams, ToolCallParams, ToolListParams};
+use harw_protocol::{HostedState, ResultTrust, SessionPort, ToolCallResult, ToolPlacement, ToolPort};
 use harw_session_host::record::HostedSessionRecord;
 use harw_session_remote::{
     AgentToolTarget, ConnectCancellation, ConnectFailure, ConnectOptions, ConnectStage,
-    OnionConnectBudgets, connect_agent_tools,
+    OnionConnectBudgets, RemotePort, connect_agent_tools,
 };
-use harw_types::{DeviceId, PermissionTier};
+use harw_types::{DeviceId, PermissionTier, ToolCallId, TurnId};
 use tokio::io::AsyncReadExt as _;
 
 use super::super::tests::{NoopDriver, SeedSigner, fixture_key, pinned};
@@ -23,6 +24,9 @@ use super::*;
 use crate::session_listener::{self, InitialOnionDispatch};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+const READ_FILE: &str = "fixture.txt";
+const READ_TEXT: &str = "R1 disposable workspace content";
 
 fn ephemeral_node(name: &str) -> TestResult<LocalNode> {
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
@@ -52,6 +56,7 @@ fn configure(
     let workspace_root = gateway.join("docs");
     private_dir(&gateway)?;
     private_dir(&workspace_root)?;
+    fixture_key(&workspace_root.join(READ_FILE), READ_TEXT.as_bytes())?;
     let mut config = RemoteServeConfig::new(root, root, &gateway);
     let remote = config.remote_dir();
     let host = remote.join("host");
@@ -200,7 +205,8 @@ async fn exercise(root: &Path) -> TestResult {
     let agent = ephemeral_node("fixture-agent")?;
     let (release, gate) = InitialOnionDispatch::closed();
     let config = configure(root, &phone, &listener, &agent, gate.clone())?;
-    let session_id = config.agent_tools.as_ref().ok_or("missing scope")?.scope.session.clone();
+    let workspace_config = config.agent_tools.as_ref().ok_or("missing scope")?;
+    let session_id = workspace_config.scope.session.clone();
     let mut ingress = start_remote_composed(
         &config,
         None,
@@ -307,24 +313,78 @@ async fn exercise(root: &Path) -> TestResult {
             }),
         )?;
         assert_eq!(chat_connection.authenticated_node(), Some(chat.node_id()));
-        let available = tools.list_tools(ToolListParams { session_id }).await
+        let chat_port = RemotePort::new(chat_connection);
+        let selected = chat_port.create(CreateParams::default()).await?.session_id;
+        assert_ne!(selected, session_id);
+        let (attached, chat_frames) = chat_port
+            .attach(AttachParams {
+                session_id: selected.clone(),
+                from: None,
+                profile: Default::default(),
+                tail_items: 1,
+            })
+            .await?;
+        assert_eq!(attached.session.session_id, selected);
+        assert_eq!(attached.session.attached, 1);
+        assert_eq!(attached.session.state, HostedState::Idle);
+        assert!(!attached.granted.tool_call);
+
+        assert_eq!(tools.session(), &session_id);
+        let available = tools
+            .list_tools(ToolListParams {
+                session_id: session_id.clone(),
+            })
+            .await
             .map_err(|error| format!("workspace tool list failed ({})", error.code()))?;
-        assert_eq!(available.tools.len(), 1);
-        assert_eq!(available.tools.first().map(|tool| tool.name.as_str()), Some("fs.read"));
-        assert!(work.is_live() && human.is_live());
+        let [descriptor] = available.tools.as_slice() else {
+            return Err("expected exactly one workspace grant".into());
+        };
+        assert_eq!(descriptor.name, "fs.read");
+        let call_id = ToolCallId::try_from_str("fixture-read")?;
+        let reply = tools
+            .call_tool(ToolCallParams {
+                session_id,
+                turn_id: TurnId::try_from_str("fixture-turn")?,
+                call_id: call_id.clone(),
+                tool_name: "fs.read".into(),
+                // Byte mode returns the file without line numbers.
+                arguments: serde_json::json!({"path": READ_FILE, "offset": 0}),
+                parent_call_id: None,
+            })
+            .await
+            .map_err(|error| format!("workspace read failed ({})", error.code()))?;
+        assert_eq!(reply.call_id, call_id);
+        assert_eq!(reply.trust, ResultTrust::Untrusted);
+        assert_eq!(reply.placement, descriptor.placement);
+        assert!(matches!(reply.placement, ToolPlacement::Gateway { .. }));
+        assert!(matches!(
+            reply.result,
+            ToolCallResult::Success { value } if value.as_str() == Some(READ_TEXT)
+        ));
+        assert!(chat_port.list().await?.contains(&attached.session));
+        assert!(tools.is_live() && work.is_live() && human.is_live());
 
         // Rechecking this same pair for an initial commit must fail once
         // the workspace policy has been withdrawn, even before its next tick.
-        tokio::fs::remove_file(config.remote_dir().join(POLICY)).await?;
+        let policy = read_private_policy(&config.remote_dir())?;
+        let path = config.remote_dir().join(POLICY);
+        tokio::fs::remove_file(&path).await?;
         let (attempt, unopened) = InitialOnionDispatch::closed();
         assert!(ingress.release_additional_publishers(attempt).is_err());
         assert!(!unopened.wait().await);
-        drop(tools);
+        // Restoring the identical fixture must not reauthorize this publication.
+        fixture_key(&path, policy.as_bytes())?;
+        assert!(read_private_policy(&config.remote_dir())? == policy);
+        assert!(!workspace_config.policy.current());
         // Even a captured Published snapshot must lose the ability to open
         // a gate once this exact launch stops. Chat remains live throughout.
         let stopped = workspace_status.wait_for(|status| matches!(status, OnionPublisherStatus::Stopped));
         drop(tokio::time::timeout(Duration::from_secs(60), stopped).await??);
         assert!(human.is_live() && !work.is_live());
+        drop(tools);
+        assert!(chat_port.list().await?.contains(&attached.session));
+        chat_port.detach(selected).await?;
+        drop(chat_frames);
         let (attempt, unopened) = InitialOnionDispatch::closed();
         assert!(
             session_listener::release_onion_group(
