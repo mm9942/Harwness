@@ -11,7 +11,7 @@ const PHONE: &str = "correction-phone";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires live Tor for production Client Onion admission"]
 async fn live_onion_owner_reviewed_correction_survives_restart_and_replay() -> TestResult {
-    tokio::time::timeout(Duration::from_secs(720), Box::pin(run())).await?
+    tokio::time::timeout(Duration::from_secs(720), Box::pin(run(true))).await?
 }
 
 async fn provision(home: &Path, remote: &Path, device: &DeviceId) -> TestResult<PersonalUiaRecord> {
@@ -24,6 +24,14 @@ async fn provision(home: &Path, remote: &Path, device: &DeviceId) -> TestResult<
     });
     PersonalUiaCatalog::open(&remote.join(STORE).join("catalog"))?
         .compare_and_set(Some(previous), &record)?;
+    Ok(record)
+}
+
+async fn grant_conversation(
+    home: &Path,
+    device: &DeviceId,
+    record: &PersonalUiaRecord,
+) -> TestResult {
     let target = Target::open(home, device, Some(record.instance.instance_id.as_str())).await?;
     target.apply_fixture_grant(
         Timestamp::now().checked_add(SignedDuration::from_secs(3600))?,
@@ -33,10 +41,16 @@ async fn provision(home: &Path, remote: &Path, device: &DeviceId) -> TestResult<
             AssistantCapability::SendMessage,
         ],
     )?;
-    Ok(record)
+    Ok(())
 }
 
-async fn run() -> TestResult {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn correction_fixture_binds_both_instances_to_a_live_coordinator_before_review() -> TestResult
+{
+    tokio::time::timeout(Duration::from_secs(60), Box::pin(run(false))).await?
+}
+
+async fn run(live: bool) -> TestResult {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let profile = harw_home::profile_dir(&home, &harw_home::active_profile_name(&home))?;
@@ -81,6 +95,20 @@ async fn run() -> TestResult {
     let published = Arc::clone(&intake);
     let mut ingress = Some(initial);
     let result: TestResult = async {
+        // A send grant requires the durable coordinator epoch created by
+        // start_remote_ingress. Neither instance may be granted in advance.
+        grant_conversation(&home, &device, &primary).await?;
+        grant_conversation(&home, &device, &sibling).await?;
+        if !live {
+            let owner = Owner {
+                home: &home,
+                instance: primary.instance.instance_id.as_str(),
+            };
+            assert_eq!(owner.grant().await?["revision"], 1);
+            let observed = owner.inspect().await?;
+            assert_eq!(observed["revision"], 1);
+            return Ok(());
+        }
         let onion = OnionServer::launch_verified(
             OnionServerConfig::new(
                 root.path().join("server-state"),
