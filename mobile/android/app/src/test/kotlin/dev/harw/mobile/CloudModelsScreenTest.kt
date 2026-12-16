@@ -54,6 +54,25 @@ class CloudModelsScreenTest {
     }
 
     @Test
+    fun uiaModelExplainsTheMissingDeviceRightsBeforeTheSeparateOwnerGrant() {
+        val device = support(stepup = false)
+        fun hint(control: Boolean, approve: Boolean) = requireNotNull(
+            uiaModelWriteBlock(device.copy(control = control, approve = approve), hasAccess = false),
+        )
+
+        val missingApproval = hint(control = true, approve = false)
+        assertTrue("Approve" in missingApproval)
+        assertFalse("Control" in missingApproval)
+        val missingControl = hint(control = false, approve = true)
+        assertTrue("Control" in missingControl)
+        assertFalse("Approve" in missingControl)
+        val missingBoth = hint(control = false, approve = false)
+        assertTrue("Control" in missingBoth && "Approve" in missingBoth)
+        assertTrue("Owner-Gerät" in hint(control = true, approve = true))
+        assertNull(uiaModelWriteBlock(device, hasAccess = true))
+    }
+
+    @Test
     fun uiaUsesOnlyAnEnabledCatalogModelAndDoesNotRewriteEffort() {
         val id = "org/m:1"
         assertEquals("/models set uia p/$id", uiaModelLine(catalog(), "p", id))

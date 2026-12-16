@@ -250,8 +250,10 @@ internal fun WorkspaceState.currentCloudCatalog(source: CloudModelSource, catalo
 /** Generic step-up and the dedicated, owner-only UIA grant are independent. */
 internal fun uiaModelWriteBlock(support: ManageSupport?, hasAccess: Boolean): String? = when {
     support == null || !support.manage || !support.observe -> NO_MANAGE_TEXT
-    !support.control || !support.approve -> "Das UIA-Modell erfordert das Profil Voll."
-    !hasAccess -> "Der Server hat die UIA-Modellwahl für dieses Gerät nicht freigegeben."
+    !support.control && !support.approve -> "Diesem Gerät fehlen die Rechte für Serversteuerung (Control) und Freigaben (Approve)."
+    !support.control -> "Diesem Gerät fehlt das Recht zur Serversteuerung (Control)."
+    !support.approve -> "Dieses Gerät darf keine Freigaben erteilen (Approve)."
+    !hasAccess -> "Die UIA-Modellwahl ist für dieses Gerät nicht freigegeben. Der Server muss sie für das Owner-Gerät gesondert erlauben."
     else -> null
 }
 
