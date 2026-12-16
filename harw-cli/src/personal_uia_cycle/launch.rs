@@ -341,11 +341,11 @@ fn read_state(store: &RecordStore<()>, work: &WorkId) -> Result<Option<LaunchSta
 }
 
 #[cfg(test)]
-mod fixture;
+mod test_support;
 #[cfg(test)]
-use fixture::spawn;
+use test_support::spawn;
 #[cfg(test)]
-pub(crate) use fixture::{Fixture, fixture_enabled};
+pub(crate) use test_support::{Fixture, fixture_enabled};
 
 #[cfg(not(test))]
 fn spawn(
