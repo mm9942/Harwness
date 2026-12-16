@@ -1,6 +1,7 @@
 //! A restart can overlap both the last append and an unacknowledged reply.
 
 mod activity;
+mod cycle;
 mod history_bound;
 mod history_parts;
 

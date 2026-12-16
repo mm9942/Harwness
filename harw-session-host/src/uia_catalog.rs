@@ -263,6 +263,16 @@ impl PersonalUiaCatalog {
         Ok(lock)
     }
 
+    /// The caller holds this catalog's read lock over the exact record.
+    pub(crate) fn current_turn_route(&self, current: &PersonalUiaRecord) -> bool {
+        current.model_route.is_some()
+            && (current.profile_policy.is_none()
+                || self
+                    .profile_route_guard
+                    .get()
+                    .is_some_and(|check| check(current)))
+    }
+
     /// Keep the exact coordinator and configuration binding stable for one
     /// short canonical transcript operation. The operation must not mutate
     /// this catalog or invoke another call holding its lock.
@@ -281,11 +291,7 @@ impl PersonalUiaCatalog {
             || &current.canonical_session != session
             || &current.definition != definition
             || current.model_route.as_ref() != Some(model_route)
-            || (current.profile_policy.is_some()
-                && !self
-                    .profile_route_guard
-                    .get()
-                    .is_some_and(|check| check(&current)))
+            || !self.current_turn_route(&current)
         {
             return Err(HostError::Revoked);
         }

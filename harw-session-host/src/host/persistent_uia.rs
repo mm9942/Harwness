@@ -24,7 +24,7 @@ use harw_protocol::{
     ClientCaps,
     uia::{
         AssistantCapability, AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef,
-        AssistantPresentationSnapshot, AssistantScope, CoordinatorRef,
+        AssistantOwnerWorkReference, AssistantPresentationSnapshot, AssistantScope, CoordinatorRef,
     },
 };
 use harw_types::{AuthStrength, IngressSurface, NodeId, PrincipalKind, TrustZone};
@@ -64,6 +64,8 @@ impl AssistantDeviceGrant {
             && &self.member == member
             && now < self.expires_at
             && self.capabilities.contains(&capability)
+            && (capability != AssistantCapability::DelegateTasks
+                || crate::uia_grants::permits_personal_cycle(&self.capabilities))
     }
 }
 
@@ -103,7 +105,8 @@ pub trait AssistantGrantAuthority: Send + Sync {
     /// Hold current membership and the exact device grant while admitting a
     /// short outbound transport poll. History requires ReadConversation.
     /// Confirmation also requires SendMessage. Activity uses its independent
-    /// ObserveActivity grant. No blocking lock acquisition.
+    /// ObserveActivity grant. DelegateTasks requires the full explicit cycle
+    /// grant for both admission commit and delivery. No blocking lock acquisition.
     fn with_current_delivery(
         &self,
         _instance: &AssistantInstanceRef,
@@ -156,6 +159,12 @@ enum PresentationView {
     Directory,
 }
 
+#[derive(PartialEq, Eq)]
+struct PersonalCycleTarget {
+    source: AssistantOwnerWorkReference,
+    binding: crate::uia_catalog::PersonalUiaRecord,
+}
+
 /// One checked request and connection. Future adapters must revalidate at
 /// delivery and establish a separate ordered commit gate before mutating.
 #[derive(Clone, PartialEq, Eq)]
@@ -165,6 +174,7 @@ pub struct AssistantAdmission {
     member: VerifiedUserMembership,
     capability: AssistantCapability,
     effective_capabilities: Vec<AssistantCapability>,
+    cycle: Option<Arc<PersonalCycleTarget>>,
     grant_revision: NonZeroU64,
     expires_at: Timestamp,
 }
@@ -340,7 +350,19 @@ impl HostConnection {
         capability: AssistantCapability,
     ) -> Result<&MountedAssistantAuthority, HostError> {
         let caps = self.granted()?;
-        if !self.is_persistent_uia_device() || !permits_client_capability(caps, capability) {
+        let permitted = if capability == AssistantCapability::DelegateTasks {
+            // The Assistant channel negotiates only observe and steer. The
+            // independent approval opt-in is the authenticated device policy,
+            // rechecked by the ordered carrier against the current enrollment.
+            self.identity.principal.tier() == harw_types::PermissionTier::Owner
+                && self.identity.caps.approve
+                && self.persistent_uia_send.is_some()
+                && self.persistent_uia_delivery.is_some()
+                && permits_client_capability(caps, AssistantCapability::SendMessage)
+        } else {
+            permits_client_capability(caps, capability)
+        };
+        if !self.is_persistent_uia_device() || !permitted {
             return Err(unavailable());
         }
         let authority = self.host.persistent_uia.get().ok_or_else(unavailable)?;
@@ -363,6 +385,19 @@ impl HostConnection {
     /// Check only a named instance for this connection. The instance's
     /// issuer, owner, tenant, device proof and coordinator are host derived.
     pub async fn admit_persistent_uia(
+        &self,
+        instance_id: AssistantInstanceId,
+        capability: AssistantCapability,
+    ) -> Result<AssistantAdmission, HostError> {
+        // Only admit_personal_cycle can bind delegation to an exact source.
+        if capability == AssistantCapability::DelegateTasks {
+            return Err(unavailable());
+        }
+        self.admit_personal_capability(instance_id, capability)
+            .await
+    }
+
+    async fn admit_personal_capability(
         &self,
         instance_id: AssistantInstanceId,
         capability: AssistantCapability,
@@ -403,6 +438,7 @@ impl HostConnection {
             instance,
             member,
             capability,
+            cycle: None,
             effective_capabilities: [
                 AssistantCapability::Discover,
                 AssistantCapability::ReadConversation,

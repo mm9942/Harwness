@@ -95,6 +95,7 @@ impl GrantRow {
                             .capabilities
                             .contains(&AssistantCapability::SendMessage)
                 }
+                AssistantCapability::DelegateTasks => permits_personal_cycle(&self.capabilities),
                 AssistantCapability::ReadConversation | AssistantCapability::ObserveActivity => {
                     self.capabilities.contains(&capability)
                 }
@@ -533,7 +534,25 @@ fn next_revision(previous: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> 
     }
 }
 
+/// An explicit delegation is only valid as part of this entire closed set.
+/// The four ordinary permissions together never imply task delegation.
+pub(crate) fn permits_personal_cycle(capabilities: &[AssistantCapability]) -> bool {
+    use AssistantCapability::{DelegateTasks, Discover, ObserveActivity, ReadConversation, SendMessage};
+
+    let required = [
+        Discover,
+        ReadConversation,
+        SendMessage,
+        ObserveActivity,
+        DelegateTasks,
+    ];
+    capabilities.len() == required.len() && required.iter().all(|cap| capabilities.contains(cap))
+}
+
 fn valid_capabilities(capabilities: &[AssistantCapability]) -> bool {
+    if capabilities.contains(&AssistantCapability::DelegateTasks) {
+        return permits_personal_cycle(capabilities);
+    }
     !capabilities.is_empty()
         && capabilities.len() <= 4
         && capabilities.iter().enumerate().all(|(index, capability)| {
@@ -623,6 +642,67 @@ mod tests {
         };
         let roster = Arc::new(Roster(Mutex::new(Some(member.clone()))));
         Ok((directory, instance, member, roster))
+    }
+
+    #[test]
+    fn cycle_requires_all_five_explicit_grants_under_live_membership() -> TestResult {
+        use AssistantCapability::{
+            Configure, DelegateTasks, Discover, ObserveActivity, ReadConversation, SendMessage,
+        };
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store =
+            PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let all = [
+            Discover,
+            ReadConversation,
+            SendMessage,
+            ObserveActivity,
+            DelegateTasks,
+        ];
+        let expiry = Timestamp::MAX;
+        for missing in 0..4 {
+            let mut partial = all.to_vec();
+            partial.remove(missing);
+            assert!(store.grant(&member, None, expiry, &partial).is_err());
+        }
+        for extra in [DelegateTasks, Configure] {
+            let mut invalid = all;
+            invalid[0] = extra;
+            assert!(store.grant(&member, None, expiry, &invalid).is_err());
+        }
+        let ordinary = store.grant(&member, None, expiry, &all[..4])?;
+        let mut effects = 0;
+        let mut deliver = |revision, deadline| {
+            store.with_current_delivery(
+                &instance,
+                &member,
+                revision,
+                deadline,
+                DelegateTasks,
+                &mut || {
+                    assert!(roster.0.try_lock().is_err());
+                    effects += 1;
+                    Ok(())
+                },
+            )
+        };
+        assert!(deliver(ordinary, expiry).is_err());
+        let approved = store.grant(&member, Some(ordinary), expiry, &all)?;
+        assert!(deliver(ordinary, expiry).is_err());
+        assert!(deliver(approved, Timestamp::UNIX_EPOCH).is_err());
+        {
+            let _publishing = store.lock()?;
+            assert!(deliver(approved, expiry).is_err());
+        }
+        deliver(approved, expiry)?;
+        *roster.0.lock().map_err(|_| HostError::Revoked)? = None;
+        assert!(deliver(approved, expiry).is_err());
+        *roster.0.lock().map_err(|_| HostError::Revoked)? = Some(member.clone());
+        store.revoke(&member.device, approved)?;
+        assert!(deliver(approved, expiry).is_err());
+        assert_eq!(effects, 1);
+        Ok(())
     }
 
     #[test]

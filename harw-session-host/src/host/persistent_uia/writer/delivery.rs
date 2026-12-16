@@ -1,5 +1,7 @@
 //! Held authority for releasing one already authorized personal response.
 
+mod cycle;
+
 use std::{
     sync::{Arc, TryLockError, atomic::Ordering},
     task::Poll,
@@ -37,7 +39,7 @@ pub struct AssistantDeliveryGuard {
     connection: Arc<HostConnection>,
     admission: AssistantAdmission,
     binding: PersonalUiaRecord,
-    scope: AssistantDeliveryScope,
+    capability: AssistantCapability,
     work_driver_origin: Option<AssistantWorkDriverOrigin>,
 }
 
@@ -114,7 +116,7 @@ impl HostConnection {
             connection: Arc::clone(self),
             admission,
             binding,
-            scope,
+            capability: scope.capability(),
             work_driver_origin: None,
         })
     }
@@ -169,24 +171,43 @@ impl AssistantDeliveryGuard {
         &self,
         action: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<Poll<T>, HostError> {
-        let connection = &self.connection;
-        let admission = &self.admission;
-        let capability = self.scope.capability();
-        let authority = connection.persistent_uia_authority(capability)?;
-        let mount = authority
-            .writer_for(admission.instance())
-            .ok_or(HostError::Revoked)?;
-        let carrier = connection
+        let carrier = self
+            .connection
             .persistent_uia_delivery
             .as_ref()
             .ok_or(HostError::Revoked)?;
-        let host = &connection.host;
+        self.connection.try_with_ordered_personal_authority(
+            &self.admission,
+            &self.binding,
+            self.capability,
+            carrier,
+            action,
+        )
+    }
+}
+
+impl HostConnection {
+    // Delivery and a short cycle commit share one lock order. Never enter
+    // both gates at once because the listener may share a single lock.
+    fn try_with_ordered_personal_authority<T>(
+        &self,
+        admission: &AssistantAdmission,
+        binding: &PersonalUiaRecord,
+        capability: AssistantCapability,
+        carrier: &AssistantSendGate,
+        action: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<Poll<T>, HostError> {
+        let authority = self.persistent_uia_authority(capability)?;
+        let mount = authority
+            .writer_for(admission.instance())
+            .ok_or(HostError::Revoked)?;
+        let host = &self.host;
         let _decision = match host.human_decision.try_lock() {
             Ok(held) => held,
             Err(TryLockError::WouldBlock) => return Ok(Poll::Pending),
             Err(TryLockError::Poisoned(_)) => return Err(HostError::Revoked),
         };
-        if !connection.identity_is_current() || host.is_draining() {
+        if !self.identity_is_current() || host.is_draining() {
             return Err(HostError::Revoked);
         }
 
@@ -215,8 +236,13 @@ impl AssistantDeliveryGuard {
                         .with_stable_epoch(admission.instance.coordinator.epoch.get(), || {
                             mount.catalog.with_current_delivery(
                                 &admission.instance,
-                                &self.binding,
+                                binding,
                                 || {
+                                    if capability == AssistantCapability::DelegateTasks
+                                        && !mount.catalog.current_turn_route(binding)
+                                    {
+                                        return Err(HostError::Revoked);
+                                    }
                                     if Timestamp::now() >= admission.expires_at {
                                         return Err(HostError::Revoked);
                                     }
