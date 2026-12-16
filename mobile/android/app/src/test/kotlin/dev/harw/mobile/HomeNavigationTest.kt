@@ -168,6 +168,34 @@ class HomeNavigationTest {
     }
 
     @Test
+    fun localDirectoryChoiceInheritsTheProfileModelWithoutCopyingACloudOverride() {
+        val window = HarwWindowModel(SavedStateHandle())
+        window.openNewChat(local = false, projectKey = null)
+        window.newChatEdit("Cloud draft")
+        window.newChatModel("cloud/other")
+        window.closeNewChat()
+
+        val choices = localPersonalUiaChoices(listOf(
+            UiaProfile("active", "Ari", true),
+            UiaProfile("chosen", "Ari", false),
+        ))
+        assertTrue(window.openLocalUiaDraft(choices.single { it.id == "chosen" }.id))
+        val draft = checkNotNull(window.newChat)
+        assertTrue(draft.local)
+        assertEquals("chosen", draft.uiaId)
+        assertNull(draft.model)
+
+        window.newChatModel("local-gguf/override")
+        assertEquals(draft.copy(model = "local-gguf/override"), window.newChat)
+        window.newChatModel(null)
+        assertEquals(draft, window.newChat)
+        window.newChatBackend(local = false)
+        assertEquals("cloud/other", window.newChat?.model)
+        window.newChatBackend(local = true)
+        assertEquals(draft, window.newChat)
+    }
+
+    @Test
     fun staleLocalChoiceCannotReplaceADraftOrAnOpenedChat() {
         val window = HarwWindowModel(SavedStateHandle())
         assertFalse(window.openLocalUiaDraft(" "))

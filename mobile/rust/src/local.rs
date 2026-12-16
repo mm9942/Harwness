@@ -1289,6 +1289,64 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_local_turn_uses_the_chosen_uia_and_the_current_profile_model() -> TestResult {
+        use crate::uia::{UiaSetup, UiaStore};
+
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        configure_fixture_xai(&home, &store, &listener, "")?;
+        store.activate_route("xai".into(), "grok-previous".into())?;
+        let uias = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
+        let setup = |identity: &str| UiaSetup {
+            name: "Ari".into(),
+            identity: identity.into(),
+            personality: String::new(),
+            user_name: String::new(),
+            user_context: String::new(),
+        };
+        let chosen = uias.create_uia(setup("Selected phone identity"))?;
+        let active = uias.create_uia(setup("Other phone identity"))?;
+        let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+
+        // Settings changed after host startup. Catalog order is independent
+        // of the profile model, and the draft binds only a UIA by ID.
+        store.activate_route("xai".into(), "grok-4.6".into())?;
+        store.set_route_models(
+            "xai".into(),
+            vec!["grok-previous".into(), "grok-4.6".into()],
+        )?;
+        let port = backend.port();
+        let session = port.create(CreateParams::default()).await?.session_id;
+        uias.set_session_uia(session.as_str().into(), Some(chosen.id))?;
+        let (request, (reply, _)) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(
+                serve_fixture_reply(&listener, "fixture-key", FixtureReply::Answer),
+                async {
+                    let mut frames =
+                        send_fixture_turn(port, session.clone(), "First prompt").await?;
+                    Ok(read_fixture_turn(&mut *frames).await?)
+                }
+            )
+        })
+        .await??;
+        assert_eq!(request["model"], "grok-4.6");
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("First prompt"));
+        assert!(messages.contains("Selected phone identity"));
+        assert!(!messages.contains("Other phone identity"));
+        assert_eq!(reply?, "Local fixture reply");
+        assert_eq!(store.chat_model(session.as_str().into())?, None);
+        let settings = store.home_info()?;
+        assert_eq!(settings.active_uia, Some(active.id));
+        assert_eq!(settings.active_provider.as_deref(), Some("xai"));
+        assert_eq!(settings.active_model.as_deref(), Some("grok-4.6"));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_chat_reports_missing_default_and_answers_with_selected_provider() -> TestResult {
         let dir = tempfile::tempdir()?;
         let home = AppHome::open(dir.path())?;
