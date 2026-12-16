@@ -159,6 +159,20 @@ Linux build `6c6a150811868c3073d47e28ae75cca0ffc853a8`, tree `5c70d1a64cea750005
 
 The read-only receipt test staged the completed items at the target. It does not establish distributed worker admission, process-kill recovery or exactly-once external effects. The [checkpoint procedure](../onion-dual-plane/09-rotation-integration.md) covers upgrade and backup isolation. The Internal controller test used a fixture peer and supplied checkpoint. Independent recipient persistence across a process crash is a separate acceptance item.
 
+### Tor repeat on 991a1075
+
+The [same product CLI](01-integration.md#repeat-on-991a1075) ran temporary, isolated Onion publications on 16 December. Each duration below covers a test process, including startup. No phone or real model account participated.
+
+| Scenario | Observed outcome |
+| --- | --- |
+| [Interrupted handoff](../../../harw-cli/src/personal_uia_cycle/launch/interrupted_admission.rs) | Passed in 121.242 s. A second SDK client distinguished the outbox-only state from a stored job missing its acknowledgment. This revision reopened the host after an orderly stop at each boundary. No worker ran. |
+| [Retained Internal receipt](../../../harw-cli/src/session_listener_internal_probe/child_info_recipient/authorized_read.rs) and [signed Internal rotation](../../../harw-cli/src/onion_rollover/internal/live.rs) | Passed in 19.903 s and 74.754 s respectively. |
+| [Two Persona readers](../../../harw-cli/src/session_serve_remote/tests/recall_tests/persona_revision.rs) and [approved recall](../../../harw-cli/src/session_serve_remote/tests/recall_tests.rs) | Passed in 68.016 s and 117.975 s respectively. |
+| [Workspace alongside Chat](../../../harw-cli/src/session_serve_remote/agent_tools/live.rs) | Passed in 104.522 s, including withdrawal during an outstanding read. |
+| [Original device confirmation and lost start reply](../../../harw-cli/src/session_serve_remote/personal_uia/cycle_admission.rs) | Two tests passed in 110.317 s with the matching CLI and detached worker. |
+| [Chat while waiting for approval](../../../harw-cli/src/personal_uia_cycle/launch/approval_process.rs) | Two failures before the overlap assertion. The first run exceeded the 60 s dial limit and the second publication failed its reachability check. The earlier success on `6c6a1508` remains separate. |
+| [Reviewed correction](../../../harw-cli/src/session_serve_remote/tests/recall_tests/correction/live.rs) | Fixture setup failed before any Tor connection. [The correction](https://github.com/mm9942/Harwness/commit/dc44845b157b5f335e722b611adfdee691a259c4) mounts the coordinator before issuing conversation grants. |
+
 ## Transport and channel acceptance
 
 | ID | Disposition and implemented evidence | What remains for closeout |

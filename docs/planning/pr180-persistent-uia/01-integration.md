@@ -161,6 +161,16 @@ The four integration binaries passed 33 tests and skipped nine opt-in tests. Fiv
 
 The 511 passing HTTP provider tests include `device_chat_grok_46_omits_output_limits_only_on_direct_foreground_requests`. A test-only transport inspected serialized Chat and Responses bodies before dispatch. Direct xAI foreground requests omitted all three output limit fields with streaming enabled or disabled, including custom route names. Other destinations, child requests and summaries retained their budgets. No provider account, billable request or physical Android device was used.
 
+### Repeat on 991a1075
+
+On 16 December, the clean Linux checkout at `991a107520319fbf3f10ad88e02c78fda656d0f0` (tree `83bc567cca86e06e0519b2b5e64f425d9949d7e6`) passed all three previously failing cases in the same 17-library matrix. The ordinary suites passed 6,831 tests and left 32 opt-in cases disabled. Four integration binaries passed 33 tests and skipped nine. Five separately selected CLI subprocess tests and the three [WorkDriver PTY checks](04-source-closeout.md#foreground-and-detached-tests-on-16-december) passed. Keep the separately counted [Tor failures and successes](04b-gateway-evidence.md#tor-repeat-on-991a1075) with this revision.
+
+The ordinary run included three new boundaries.
+
+- [Account isolation](../../../harw-cli/src/personal_uia_recall/isolated_stores/dispatch/account_isolation.rs) checked which fact stores were touched, then the prompt and reply on a synthetic provider. An identically named UIA in the same tenant could not exchange grants or reuse a prepared disclosure across accounts.
+- [Reflection](../../../harw-cli/src/personal_uia_cycle/reflection_evidence_tests.rs) took verified, instruction-like evidence through an explicit local review. A fresh read remained permitted, child admission stayed denied and the hashes of the technical decisions remained unchanged. This path does not use a model.
+- [Four simulated Owner reports](../../../harw-cli/src/session_serve_remote/tests/four_reports/withdrawal.rs) lost observe authority after the Owner proof. The Hub refused the pending status and the next request. The unrelated Chat link remained live.
+
 ### Automatic merge review
 
 On `f5993e8a9b9e3af7daec937feb2cd473429cc97b` (tree `a5cb8b2e43e96f1fece90109fbedf38428fb2f9d`), compare the [inventory](integration-paths.tsv) with the pinned bases, both parents, merge `e4ad06ee` and initial review `3d5200d1`. The 67 automatically merged paths include 59 plain merges and eight with recorded adjustments. In the merge, 42 combined both parents, 17 matched the second parent and eight matched the first. On this checkpoint 41 remained identical to the merge and 26 had since changed. All 67 were compared at the source level using entries, declarations and lines added by the parents. The separate [conflict decisions](01a-merge-decisions.md) cover the 185 conflicts.
