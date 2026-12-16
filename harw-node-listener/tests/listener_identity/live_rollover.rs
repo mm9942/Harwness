@@ -299,6 +299,43 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
             .header(header::HOST, "localhost")
             .body(harw_node_transport::empty_body())
     };
+    // A pin and a matching candidate locator alone do not authorize a
+    // staged proof. The controller must also publish this exact signed
+    // offer, still pending, in the durable handover projection.
+    let mut premature = expected.clone();
+    premature.challenge = [9; 32];
+    let mut before_offer = connect(&rig.enrolled).await?;
+    let refused = before_offer
+        .send_request(probe(&premature)?)
+        .await
+        .map_err(|error| format!("probe before durable offer: {error:?}"))?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(
+        Limited::new(refused.into_body(), MAX_ROLLOVER_MESSAGE)
+            .collect()
+            .await?
+            .to_bytes()
+            .is_empty()
+    );
+    assert!(owner.staged().is_none());
+    drop(before_offer);
+    admission.replace_durable_routes(CommittedRoutes {
+        active: offer.prior.clone(),
+        admit_mutations: true,
+        candidate: Some(offer.candidate.clone()),
+        draining: None,
+        handover: Some(HandoverState {
+            offer: signed.clone(),
+            decision: None,
+            progress: HandoverProgress {
+                required: 1,
+                staged: 0,
+                committed: 0,
+            },
+        }),
+        completed: Arc::from([]),
+    });
+
     let mut transport = connect(&rig.enrolled).await?;
     for path in &dedicated_paths {
         let response = transport
