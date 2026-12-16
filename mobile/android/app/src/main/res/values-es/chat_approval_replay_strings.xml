@@ -1,0 +1,29 @@
+<resources>
+    <string name="chat_question_title">Pregunta del agente</string>
+    <string name="chat_question_reply">Responder</string>
+    <string name="chat_question_send">Enviar respuesta</string>
+    <string name="chat_question_skip">Omitir pregunta</string>
+    <string name="chat_question_other">Tu propia respuesta</string>
+    <string name="chat_question_other_invalid">Usa un máximo de %1$d caracteres y elimina los caracteres invisibles o de control no admitidos.</string>
+    <string name="chat_question_expired">Esta pregunta ha caducado.</string>
+    <string name="chat_question_read_only">La conexión actual no permite que este dispositivo responda a esta pregunta.</string>
+    <string name="chat_question_unavailable">El formulario de respuesta a esta pregunta no está disponible.</string>
+    <string name="chat_requests_pending_count">Solicitudes pendientes (%1$d)</string>
+    <string name="chat_approval_title">Solicitud de permiso</string>
+    <string name="chat_approval_rejection_reason">Motivo del rechazo (opcional)</string>
+    <string name="chat_approval_open_list">Abrir lista</string>
+    <string name="chat_approval_action_checking">Esperando la sesión</string>
+    <string name="chat_approval_action_view">Solo lectura</string>
+    <string name="chat_approval_action_review">Revisar</string>
+    <string name="chat_approval_action_skip_only">Solo se puede omitir</string>
+    <string name="chat_approval_replay_incomplete">Faltan algunas preguntas o solicitudes de permiso. Las que aparecen solo se pueden consultar.</string>
+    <string name="chat_approval_unbound">Faltan datos de una solicitud de permiso anterior, por lo que no puedes responder aquí.</string>
+    <string name="chat_approval_reloading">Recargando las solicitudes pendientes…</string>
+    <string name="chat_approval_reload">Recargar</string>
+    <string name="chat_approval_reload_in_chat">La lista de solicitudes está incompleta. Vuelve al chat y pulsa «Recargar».</string>
+    <string name="chat_approval_read_only">La conexión actual no permite que este dispositivo responda a esta solicitud de permiso.</string>
+    <string name="chat_approval_dismiss_notice">Cerrar aviso</string>
+    <string name="chat_local_uia_handoff_open">Abrir el chat de trabajo</string>
+    <string name="chat_local_uia_legacy_handoff">En Android 9 y 10, debes confirmar las solicitudes fuera del Asistente protegido. Al abrir este chat de trabajo se bloquea el Asistente. Revisa la solicitud y vuelve a introducir tu respuesta en el chat.</string>
+    <string name="chat_local_uia_handoff_unavailable">No se pudo abrir el chat de trabajo desde la lista actual de sesiones de este dispositivo.</string>
+</resources>

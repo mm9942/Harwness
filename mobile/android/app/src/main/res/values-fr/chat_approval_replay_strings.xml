@@ -1,0 +1,29 @@
+<resources>
+    <string name="chat_question_title">Question de l’agent</string>
+    <string name="chat_question_reply">Répondre</string>
+    <string name="chat_question_send">Envoyer la réponse</string>
+    <string name="chat_question_skip">Ignorer la question</string>
+    <string name="chat_question_other">Votre propre réponse</string>
+    <string name="chat_question_other_invalid">Limitez votre réponse à %1$d caractères et supprimez les caractères invisibles ou de contrôle non pris en charge.</string>
+    <string name="chat_question_expired">Cette question a expiré.</string>
+    <string name="chat_question_read_only">La connexion actuelle ne permet pas à cet appareil de répondre à cette question.</string>
+    <string name="chat_question_unavailable">Le formulaire de réponse à cette question est indisponible.</string>
+    <string name="chat_requests_pending_count">Demandes en attente (%1$d)</string>
+    <string name="chat_approval_title">Demande d’autorisation</string>
+    <string name="chat_approval_rejection_reason">Motif du refus (facultatif)</string>
+    <string name="chat_approval_open_list">Ouvrir la liste</string>
+    <string name="chat_approval_action_checking">En attente de la session</string>
+    <string name="chat_approval_action_view">Lecture seule</string>
+    <string name="chat_approval_action_review">Examiner</string>
+    <string name="chat_approval_action_skip_only">Ignorer uniquement</string>
+    <string name="chat_approval_replay_incomplete">Certaines questions ou demandes d’autorisation manquent. Vous pouvez seulement consulter celles qui s’affichent.</string>
+    <string name="chat_approval_unbound">Il manque des informations sur une demande d’autorisation antérieure. Vous ne pouvez donc pas y répondre ici.</string>
+    <string name="chat_approval_reloading">Rechargement des demandes en attente…</string>
+    <string name="chat_approval_reload">Recharger</string>
+    <string name="chat_approval_reload_in_chat">La liste des demandes est incomplète. Revenez à la conversation et appuyez sur « Recharger ».</string>
+    <string name="chat_approval_read_only">La connexion actuelle ne permet pas à cet appareil de répondre à cette demande d’autorisation.</string>
+    <string name="chat_approval_dismiss_notice">Fermer l’avis</string>
+    <string name="chat_local_uia_handoff_open">Ouvrir la conversation de travail</string>
+    <string name="chat_local_uia_legacy_handoff">Sous Android 9 et 10, vous devez confirmer les demandes en dehors de l’Assistant protégé. L’ouverture de cette conversation de travail verrouille l’Assistant. Vérifiez la demande et saisissez à nouveau votre réponse dans la conversation.</string>
+    <string name="chat_local_uia_handoff_unavailable">Impossible d’ouvrir la conversation de travail depuis la liste actuelle des sessions de cet appareil.</string>
+</resources>

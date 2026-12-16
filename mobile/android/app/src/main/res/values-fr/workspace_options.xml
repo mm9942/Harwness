@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_files_shortcut">Fichiers</string>
+    <string name="app_name">Harw</string>
+    <string name="connection_channel">Connexion Harw</string>
+
+    <string name="projects_title">Projets</string>
+    <string name="projects_search_hint">Rechercher des projets</string>
+    <string name="projects_without_project">Sans projet</string>
+    <string name="projects_new_session">+ Session</string>
+    <string name="projects_empty">Pas encore de projet</string>
+    <string name="projects_empty_search">Aucun projet ne correspond à votre recherche</string>
+    <string name="projects_last_activity">Dernière activité · %1$s</string>
+    <plurals name="projects_session_count">
+        <item quantity="one">%1$d session</item>
+        <item quantity="other">%1$d sessions</item>
+    </plurals>
+
+    <string name="workspace_empty_sessions">Pas encore de session dans ce projet</string>
+    <string name="workspace_pages">Pages</string>
+    <string name="workspace_owner_this_device">Ce téléphone</string>
+    <string name="workspace_owner_other">Autre appareil</string>
+    <string name="workspace_rename_title">Renommer la session</string>
+    <string name="workspace_archived">Session archivée</string>
+
+    <string name="local_backup_title">Sauvegarde locale</string>
+    <string name="local_backup_scope">Sauvegardez les paramètres des fournisseurs, les conversations locales avec leurs pièces jointes d’origine et les définitions UIA. Les données de connexion, les conversations du coffre privé et la bibliothèque privée restent sur cet appareil.</string>
+    <string name="local_backup_disconnect">Déconnectez l’espace de travail local avant de lancer une sauvegarde ou une restauration.</string>
+    <string name="local_backup_export">Créer une sauvegarde locale</string>
+    <string name="local_backup_restore">Restaurer une sauvegarde locale</string>
+    <string name="local_backup_restore_detail">Les paramètres des fournisseurs correspondants seront remplacés. Les conversations existantes seront conservées.</string>
+    <string name="local_backup_password">Mot de passe de la sauvegarde (12 caractères minimum)</string>
+    <string name="local_backup_confirm_password">Répéter le mot de passe de la sauvegarde</string>
+    <string name="local_backup_exported">Sauvegarde chiffrée enregistrée.</string>
+    <string name="local_backup_restored">Fichiers restaurés · %1$d</string>
+    <string name="local_backup_failed">Impossible de terminer la sauvegarde. Vérifiez le fichier, le mot de passe et l’espace disponible.</string>
+    <string name="local_backup_limit">Cette sauvegarde dépasse la limite de 32 Mio pour l’archive ou une limite applicable aux fichiers. Enregistrez les pièces jointes volumineuses séparément et conservez les conversations associées sur l’appareil d’origine.</string>
+    <string name="local_backup_missing_original">Une pièce jointe référencée est manquante ou endommagée. Créez une nouvelle sauvegarde sur l’appareil qui contient encore les fichiers d’origine.</string>
+    <string name="local_backup_original_conflict">Un fichier d’origine est en conflit avec le stockage local. Restaurez cette sauvegarde sur un appareil vierge pour conserver les deux copies.</string>
+    <string name="local_backup_disconnect_action">Déconnecter l’espace de travail local</string>
+    <string name="harw_app_version">Version de l’application %1$s (%2$d)</string>
+</resources>

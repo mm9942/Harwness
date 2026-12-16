@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="owner_host_terminal_notice">El terminal root del propietario tiene acceso de administrador a todo el servidor seleccionado. El directorio inicial es /root.</string>
+    <string name="owner_host_command_notice">El comando root del propietario se ejecutará con estos argumentos exactos y privilegios de administrador en el servidor seleccionado. El directorio de trabajo es /root.</string>
+</resources>
