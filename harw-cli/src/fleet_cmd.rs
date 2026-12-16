@@ -32,6 +32,8 @@ use crate::session_listener::{HubSign, NODE_IDENTITY_NAMESPACE, PEERS_FILE, deco
 
 const CONFIG_LIMIT: u64 = 256 * 1024;
 const MAX_PEERS: usize = 64;
+const CONTROL_NICKNAME: &str = "harw-fleet-control";
+const HOSTED_CONTROL_LIMIT: usize = 24;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +60,8 @@ struct Config {
     netsec_peer_uid: u32,
     service_state: PathBuf,
     service_cache: PathBuf,
+    // Only an already provisioned, separately pinned hosted Worker may opt in.
+    service_nickname: Option<String>,
     outbound_state: PathBuf,
     outbound_cache: PathBuf,
 }
@@ -364,7 +368,7 @@ pub(crate) fn run(home: Option<PathBuf>, action: CloudFleetAction) -> Result<(),
         .map_err(|_| "fleet runtime unavailable")?;
     runtime.block_on(async move {
         let home = crate::home::resolve_home(home)?;
-        let prepared = prepare(&home, &path).await?;
+        let prepared = prepare(&home, &path, false).await?;
         if prepared.config.hosted_session_instance.is_some() && matches!(&mode, Mode::Serve) {
             return Err("a hosted-turn worker is served by its actual SessionHost gateway".into());
         }
@@ -469,7 +473,16 @@ impl PreparedFleet {
     }
 }
 
-async fn prepare(home: &std::path::Path, path: &std::path::Path) -> Result<PreparedFleet, String> {
+/// Reject a collision with the static Client before launching either service.
+/// Repeat these checks from the private file when mounting the actual Worker.
+pub(crate) fn require_independent_control(path: &std::path::Path) -> Result<(), String> {
+    read_service(path, true).map(|_| ())
+}
+
+fn read_service(
+    path: &std::path::Path,
+    static_client: bool,
+) -> Result<(Config, PeerBinding, OnionServerConfig), String> {
     let source = read_private(path, CONFIG_LIMIT)
         .ok_or("select a bounded owner-private fleet configuration")?;
     let config: Config = toml::from_str(&source).map_err(|_| "invalid fleet configuration")?;
@@ -514,15 +527,31 @@ async fn prepare(home: &std::path::Path, path: &std::path::Path) -> Result<Prepa
         );
     }
     let local_binding = config.local.binding()?;
-    let local_surrender = config.local.surrender_verifier()?;
-    let local_id =
-        NodeId::try_from_str(&local_binding.node).map_err(|_| "invalid local fleet identity")?;
     let locator: OnionLocator = local_binding
         .onion
         .parse()
         .map_err(|_| "invalid local fleet locator")?;
     let mut service_config = OnionServerConfig::new(&config.service_state, &config.service_cache);
     service_config.virtual_port = locator.port();
+    match config.service_nickname.as_deref() {
+        Some(CONTROL_NICKNAME)
+            if config
+                .hosted_session_instance
+                .as_ref()
+                .is_some_and(|id| !id.is_empty()) =>
+        {
+            service_config.nickname = CONTROL_NICKNAME.to_owned();
+        }
+        Some(_) => return Err("invalid hosted Fleet control nickname or Worker scope".into()),
+        None if static_client => {
+            return Err(concat!(
+                "static Client and Fleet require a separately provisioned Worker identity ",
+                "with service_nickname = \"harw-fleet-control\"",
+            )
+            .into());
+        }
+        None => {}
+    }
     if !matches!(OnionServer::stored_identity(&service_config), Ok(Some(ref stored)) if stored == &locator)
     {
         return Err(
@@ -530,6 +559,19 @@ async fn prepare(home: &std::path::Path, path: &std::path::Path) -> Result<Prepa
                 .into(),
         );
     }
+    service_config.expected_locator = Some(locator);
+    Ok((config, local_binding, service_config))
+}
+
+async fn prepare(
+    home: &std::path::Path,
+    path: &std::path::Path,
+    static_client: bool,
+) -> Result<PreparedFleet, String> {
+    let (config, local_binding, service_config) = read_service(path, static_client)?;
+    let local_surrender = config.local.surrender_verifier()?;
+    let local_id =
+        NodeId::try_from_str(&local_binding.node).map_err(|_| "invalid local fleet identity")?;
     let profile =
         harw_home::profile_dir(home, &config.profile).map_err(|_| "invalid fleet profile")?;
     let remote = profile
@@ -671,24 +713,17 @@ async fn prepare(home: &std::path::Path, path: &std::path::Path) -> Result<Prepa
     })
 }
 
-pub(crate) struct MountedFleetWorker {
-    stop: tokio::sync::watch::Sender<bool>,
-    task: Option<tokio::task::JoinHandle<()>>,
-}
+pub(crate) struct MountedFleetWorker(harw_onion::OnionSupervisor);
 
 impl MountedFleetWorker {
-    pub(crate) async fn shutdown(mut self) {
-        self.stop.send_replace(true);
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+    pub(crate) async fn shutdown(self) {
+        self.0.stop_and_join().await;
     }
 }
 
-impl Drop for MountedFleetWorker {
-    fn drop(&mut self) {
-        self.stop.send_replace(true);
-    }
+fn cap_control(limits: &mut harw_onion::AcceptLimits) {
+    limits.max_circuits = limits.max_circuits.min(HOSTED_CONTROL_LIMIT);
+    limits.max_streams = limits.max_streams.min(HOSTED_CONTROL_LIMIT);
 }
 
 /// A fleet Worker shares this gateway's already owned SessionHost and exact
@@ -704,7 +739,12 @@ pub(crate) async fn mount_hosted_worker(
     intake: &harw_node_listener::StreamIntake,
     managed_rollover: bool,
 ) -> Result<MountedFleetWorker, String> {
-    let prepared = prepare(home, config).await?;
+    let prepared = prepare(home, config, !managed_rollover).await?;
+    let expected = prepared
+        .service_config
+        .expected_locator
+        .clone()
+        .ok_or("missing Fleet control locator")?;
     let instance = prepared
         .config
         .hosted_session_instance
@@ -714,7 +754,7 @@ pub(crate) async fn mount_hosted_worker(
         || prepared.trust.peers_path.parent() != Some(remote_dir)
         || prepared.local.identity.node_id != identity.node_id
         || prepared.local.identity.public_key != identity.public_key
-        || prepared.local_binding.onion == onion.to_string()
+        || expected.host() == onion.host()
     {
         return Err("the fleet worker must bind this exact gateway profile and node key with a distinct Onion route".into());
     }
@@ -723,50 +763,60 @@ pub(crate) async fn mount_hosted_worker(
     #[cfg(not(feature = "onion-fleet-process"))]
     let _ = intake;
     let (control, mut service_config, verifier) = prepared.open_runtime().await?;
-    control
-        .mount_hosted_turns(host, instance, onion.to_string(), live.clone())
-        .map_err(|err| err.to_string())?;
-    #[cfg(feature = "onion-fleet-process")]
-    if processes_enabled {
-        let gate = control
-            .enable_fixed_processes()
-            .map_err(|error| error.to_string())?;
-        intake
-            .install_fleet_processes(gate)
-            .map_err(|error| error.to_string())?;
+    if !live() {
+        return Err("Fleet Worker requires a current Client publication".into());
     }
-    let (stop, mut shutdown) = tokio::sync::watch::channel(false);
-    if managed_rollover {
-        service_config.limits.max_circuits = service_config.limits.max_circuits.min(24);
-        service_config.limits.max_streams = service_config.limits.max_streams.min(24);
-        let publisher = harw_cloud_gateway::fleet::start_hosted_worker_control(
-            control,
-            service_config,
-            verifier,
-            crate::onion_internal::DUAL_LIMITS,
-        )
-        .map_err(|error| error.to_string())?;
-        let task = tokio::spawn(async move {
-            let _ = shutdown.wait_for(|requested| *requested).await;
-            publisher.stop_and_join().await;
-        });
-        return Ok(MountedFleetWorker {
-            stop,
-            task: Some(task),
-        });
-    }
-    let task = tokio::spawn(async move {
-        let retire = async move {
-            let _ = shutdown.wait_for(|requested| *requested).await;
-        };
-        if let Err(error) = serve_fleet_onion(control, service_config, verifier, retire).await {
-            tracing::warn!(%error, "Fleet worker publisher stopped");
+    cap_control(&mut service_config.limits);
+    let (release, startup) = crate::session_listener::InitialOnionDispatch::closed();
+    let publisher = harw_cloud_gateway::fleet::start_hosted_worker_control_with_gate(
+        control.clone(),
+        service_config,
+        verifier,
+        crate::onion_internal::DUAL_LIMITS,
+        move || startup.is_open(),
+    )
+    .map_err(|error| error.to_string())?;
+    let result: Result<(), String> = async {
+        let publication = publisher
+            .wait_published(crate::session_listener::ONION_STARTUP_TIMEOUT)
+            .await
+            .ok_or("Fleet control did not publish")?;
+        if publication.plane() != harw_onion::OnionPlane::Internal
+            || publication.service_id().as_str() != CONTROL_NICKNAME
+            || publication.locator() != &expected
+        {
+            return Err("unexpected Fleet control publication".into());
         }
-    });
-    Ok(MountedFleetWorker {
-        stop,
-        task: Some(task),
-    })
+        // Managed Clients retain their logical locator across a signed switch.
+        // The gateway's own live predicate verifies the actual current route.
+        control
+            .mount_hosted_turns(host, instance, onion.to_string(), live.clone())
+            .map_err(|err| err.to_string())?;
+        #[cfg(feature = "onion-fleet-process")]
+        if processes_enabled {
+            let gate = control
+                .enable_fixed_processes()
+                .map_err(|error| error.to_string())?;
+            intake
+                .install_fleet_processes(gate)
+                .map_err(|error| error.to_string())?;
+        }
+        let status = publisher.status();
+        let state = status.borrow();
+        if let harw_onion::OnionPublisherStatus::Published(current) = &*state
+            && current.same_launch(&publication)
+            && current.with_live(|| live() && release.send(true).is_ok()) == Some(true)
+        {
+            return Ok(());
+        }
+        Err("Fleet control or Client publication changed during startup".into())
+    }
+    .await;
+    if let Err(error) = result {
+        publisher.stop_and_join().await;
+        return Err(error);
+    }
+    Ok(MountedFleetWorker(publisher))
 }
 
 fn provision_journal(
@@ -879,4 +929,154 @@ async fn prepare_local(
         serde_json::to_string(&prepared).map_err(|_| "could not encode fleet preparation")?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod hosted_control_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn private_dir(path: &Path) -> TestResult {
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    #[test]
+    fn static_control_requires_a_separately_provisioned_hosted_worker() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        for dir in ["", "state", "cache", "outbound", "outbound-cache"] {
+            private_dir(&root.join(dir))?;
+        }
+        let mut service = OnionServerConfig::new(root.join("state"), root.join("cache"));
+        let legacy = OnionServer::provision_identity(&service)?;
+        let path = root.join("worker.toml");
+        let fixture = |locator: &OnionLocator| {
+            format!(
+                r#"version = 1
+profile = "fixture"
+fleet = "fixture"
+journal = "{root}/worker.json"
+hosted_session_instance = "fixture-session"
+service_peers = []
+auth_socket = "{root}/auth.sock"
+auth_peer_uid = 1
+netsec_socket = "{root}/netsec.sock"
+netsec_peer_uid = 1
+service_state = "{root}/state"
+service_cache = "{root}/cache"
+outbound_state = "{root}/outbound"
+outbound_cache = "{root}/outbound-cache"
+[local]
+role = "worker"
+node = "fixture-worker"
+key_blake3 = "{pin}"
+onion = "{locator}"
+"#,
+                root = root.display(),
+                pin = "11".repeat(32),
+            )
+        };
+        fs::write(&path, fixture(&legacy))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert!(require_independent_control(&path).is_err());
+        let (_, _, managed) = read_service(&path, false)?;
+        assert_eq!(managed.nickname, harw_onion::DEFAULT_NICKNAME);
+        assert_eq!(managed.expected_locator.as_ref(), Some(&legacy));
+
+        // Selecting another nickname must neither generate a key nor fall back.
+        let option = "service_nickname = \"harw-fleet-control\"\n";
+        service.nickname = CONTROL_NICKNAME.to_owned();
+        fs::write(&path, format!("{option}{}", fixture(&legacy)))?;
+        assert!(require_independent_control(&path).is_err());
+        assert!(OnionServer::stored_identity(&service)?.is_none());
+        let dedicated = OnionServer::provision_identity(&service)?;
+        assert!(require_independent_control(&path).is_err());
+        let current = format!("{option}{}", fixture(&dedicated));
+        fs::write(&path, &current)?;
+        require_independent_control(&path)?;
+        let (_, _, pinned) = read_service(&path, true)?;
+        assert_eq!(pinned.expected_locator, Some(dedicated));
+        assert_eq!(pinned.nickname, CONTROL_NICKNAME);
+
+        fs::write(&path, current.replace(CONTROL_NICKNAME, "other-control"))?;
+        assert!(read_service(&path, false).is_err());
+        fs::write(
+            &path,
+            current.replace("hosted_session_instance = \"fixture-session\"\n", ""),
+        )?;
+        assert!(read_service(&path, false).is_err());
+        fs::write(&path, fixture(&legacy))?;
+        assert!(read_service(&path, true).is_err());
+        assert_eq!(OnionServer::stored_identity(&managed)?, Some(legacy));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_distinct_control_nickname_fits_the_static_client_inventory() -> TestResult {
+        use crate::onion_internal::{DUAL_LIMITS, MANAGED_CLIENT_LIMIT};
+        use harw_onion::{
+            OnionPlane, OnionServiceId, OnionServiceManager, OnionServiceSpec,
+            rotation::LocatorGeneration,
+        };
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        private_dir(&root)?;
+        let service =
+            |id: &str, plane: OnionPlane, nickname: &str| -> TestResult<OnionServiceSpec> {
+                let path = root.join(id);
+                let mut config = OnionServerConfig::new(path.join("state"), path.join("cache"));
+                private_dir(&config.state_dir)?;
+                private_dir(&config.cache_dir)?;
+                config.nickname = nickname.to_owned();
+                config.expected_locator = Some(OnionServer::provision_identity(&config)?);
+                if plane == OnionPlane::Client {
+                    config.limits.max_circuits = MANAGED_CLIENT_LIMIT;
+                    config.limits.max_streams = MANAGED_CLIENT_LIMIT;
+                } else {
+                    cap_control(&mut config.limits);
+                }
+                Ok(OnionServiceSpec {
+                    id: OnionServiceId::new(id)?,
+                    plane,
+                    locator_generation: LocatorGeneration::FIRST,
+                    config,
+                })
+            };
+        let client = service(
+            harw_protocol::channel::CLIENT_ONION_SERVICE,
+            OnionPlane::Client,
+            harw_onion::DEFAULT_NICKNAME,
+        )?;
+        let mut control = service(CONTROL_NICKNAME, OnionPlane::Internal, CONTROL_NICKNAME)?;
+        OnionServiceManager::new(DUAL_LIMITS, [client.clone(), control.clone()])?;
+        control.config.nickname = harw_onion::DEFAULT_NICKNAME.to_owned();
+        assert!(OnionServiceManager::new(DUAL_LIMITS, [client, control]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hosted_control_preserves_smaller_caps_and_the_client_budget() {
+        use crate::onion_internal::{DUAL_LIMITS, MANAGED_CLIENT_LIMIT};
+        let mut limits = harw_onion::AcceptLimits::default();
+        cap_control(&mut limits);
+        assert_eq!((limits.max_circuits, limits.max_streams), (24, 24));
+        assert_eq!(
+            limits.max_circuits + MANAGED_CLIENT_LIMIT,
+            DUAL_LIMITS.circuits
+        );
+        assert_eq!(
+            limits.max_streams + MANAGED_CLIENT_LIMIT,
+            DUAL_LIMITS.streams
+        );
+        limits.max_circuits = 6;
+        limits.max_streams = 12;
+        let smaller = limits;
+        cap_control(&mut limits);
+        assert_eq!(limits, smaller);
+    }
 }

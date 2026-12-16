@@ -93,9 +93,21 @@ pub async fn serve_fleet_onion<F: Future<Output = ()>>(
 /// process budget as the primary client publisher and its temporary candidate.
 pub fn start_hosted_worker_control(
     runtime: Arc<FleetRuntime>,
+    config: OnionServerConfig,
+    verifier: Arc<dyn NodeVerifier>,
+    limits: OnionAggregateLimits,
+) -> std::result::Result<OnionSupervisor, OnionError> {
+    start_hosted_worker_control_with_gate(runtime, config, verifier, limits, || true)
+}
+
+/// Defer dispatch until the gateway has verified both initial publications.
+/// Drop streams presented to the handler while the gate is closed.
+pub fn start_hosted_worker_control_with_gate(
+    runtime: Arc<FleetRuntime>,
     mut config: OnionServerConfig,
     verifier: Arc<dyn NodeVerifier>,
     limits: OnionAggregateLimits,
+    ready: impl Fn() -> bool + Clone + Send + Sync + 'static,
 ) -> std::result::Result<OnionSupervisor, OnionError> {
     if !runtime.has_current_worker_authority() {
         return Err(OnionError::Identity(
@@ -113,7 +125,18 @@ pub fn start_hosted_worker_control(
             config,
         }],
     )?;
-    manager.start(&id, |_| {}, move |stream| ingress.clone().accept(stream))
+    manager.start(
+        &id,
+        |_| {},
+        move |stream| {
+            let handler = ready().then(|| ingress.clone());
+            async move {
+                if let Some(handler) = handler {
+                    handler.accept(stream).await;
+                }
+            }
+        },
+    )
 }
 
 /// Native inputs already selected by the local role owner. The journal and
