@@ -243,6 +243,14 @@ During replacement the earlier gateway reached its stop timeout and systemd ende
 
 This exercise covers static placement. A physical phone import, managed locator cutover, a clean stop before timeout and re-authorization following another gateway epoch change remain separate checks.
 
+### Report confirmation and recovery on 16 December
+
+At 16:51 UTC both installed Onion endpoints again accepted independent Tor connections, with zero application bytes. Both root user services were still on their original invocation. The gateway had recorded three warnings for unconfirmed report delivery. The Hub had recorded two additional groups of four authenticated fresh observations after the first two warnings. The third warning had no later group at this check. The installed version can renew an existing observation silently and logs no transition back to full confirmation. Its history cannot establish recovery after that last warning. Check the actual session on the authorized handset.
+
+[The reporter change](https://github.com/mm9942/Harwness/commit/250ba8d6e9ef7baa5fb7d3e7d85d76208973b02f) adds one positive transition on initial confirmation and after an outage. Each assignment must have a successful response, and another failure for a previously confirmed assignment puts it back on the waiting list. Normal renewals remain silent. The change [adds no identifiers](../../setup/gateway-route-preference.md#monitor-owner-reports). It was tested separately from the installed deployment.
+
+On `250ba8d6` (tree `1ec28e79e15a00271c50791a8e8b38dba3b2edfc`), all five cadence tests passed separately and as part of 6,836 passing tests across 17 Linux library suites. Thirty-two opt-in tests were disabled in the default run. Three isolated live Tor fixtures separately exercised authorized Hub status (44.883 s), independent Chat and Hub routes (47.459 s) and the managed signed floor checks without reconnecting Chat (149.793 s). The fixtures used temporary identities. The phone import and the live deployment of this reporter remain unverified.
+
 ## Managed Status Hub
 
 - Static Linux startup, independent AuthHub node pin/NetSec activation epoch and Observe scope are wired in `harw-cli/src/owner_hub.rs`, `owner_hub_prepare_session` and `harw-cloud/harw-cloud-gateway/src/owner_ingress.rs`. `docs/planning/99-cloud-hub-mtls-tor/owner-placement-listener.md` describes private original client/device/session and separate Hub enrollment. The 76.30 s Tor read exercised the static pinned route. Managed successor proof requires its own live fixture.
