@@ -298,22 +298,28 @@ fn matches_proposal(job: &StoredJob, result: &serde_json::Value) -> bool {
 /// An operator can unblock the same attempt. Each subsequent claim advances
 /// its lease fence. A retry increments attempts and cannot reuse this selector.
 fn observed_attempt(jobs: &JobStore, job: &StoredJob) -> Option<(u64, Option<ContentDigest>)> {
-    let retired = retired_claim(job);
-    if job.job.attempts != 0 && !retired {
+    let cancelled = job.cancellation.is_some();
+    let exhausted = job.job.attempts != 0;
+    if (cancelled || exhausted) && !verified_terminal_transition(job) {
         return None;
     }
-    let claims = if retired {
+    let claims = if exhausted {
         job.lease_epoch.checked_sub(1)?
     } else {
         job.lease_epoch
     };
-    if claims == 0 || (claims == ATTEMPT_EPOCH && job.job.state != JobState::Ready) {
+    if claims == 0 || (claims == ATTEMPT_EPOCH && job.job.state != JobState::Ready && !cancelled) {
         return Some((claims, None));
     }
 
     // Only the latest unblock is persisted. Each completed pause requires at
     // least claim, block and unblock revisions. Heartbeats may add revisions.
-    let approval = jobs.get_approval(&job.job.id).ok()??;
+    let Some(approval) = jobs.get_approval(&job.job.id).ok()? else {
+        // Before the first unblock, denying Blocked leaves fence 1 intact
+        // and cancelling Running retires its lease at fence 2.
+        return (cancelled && claims <= RETIRED_FIRST_ATTEMPT_FENCE)
+            .then_some((ATTEMPT_EPOCH, None));
+    };
     if approval.work_id != job.job.id
         || !matches!(&approval.approved_by, ApprovalActor::Operator { .. })
         || approval.approved_at < job.submitted_at
@@ -323,6 +329,16 @@ fn observed_attempt(jobs: &JobStore, job: &StoredJob) -> Option<(u64, Option<Con
     }
     let delta = job.revision.checked_sub(approval.revision)?;
     let pauses = match job.job.state {
+        JobState::Cancelled if cancelled => {
+            // Only cancellation of a running job retires a live lease.
+            let released = approval.unblocked_lease_epoch?;
+            match job.lease_epoch.checked_sub(released)? {
+                0 if delta == 1 => released, // Ready, cancelled before claim
+                1 if delta >= 3 => released, // claimed, blocked again, denied
+                2 if delta >= 2 => released, // claimed, cancelled while running
+                _ => return None,
+            }
+        }
         JobState::Ready
             if delta == 0
                 && approval.approved_at == job.job.updated_at
@@ -360,10 +376,9 @@ fn observed_attempt(jobs: &JobStore, job: &StoredJob) -> Option<(u64, Option<Con
     Some((ATTEMPT_EPOCH, Some(digest)))
 }
 
-/// A running cancellation or lease-expiry reconciliation advances the
-/// store fence once without taking another claim.
-fn retired_claim(job: &StoredJob) -> bool {
-    if job.lease_epoch < RETIRED_FIRST_ATTEMPT_FENCE || job.lease.is_some() {
+/// Only an exhausted lease can account for a failure counter on this attempt.
+fn verified_terminal_transition(job: &StoredJob) -> bool {
+    if job.lease.is_some() {
         return false;
     }
     let Some(completion) = job
@@ -383,7 +398,11 @@ fn retired_claim(job: &StoredJob) -> bool {
             cancel.cancelled_at == completion.completed_at && &cancel.reason == reason
         }
         (JobState::Failed, 1, JobOutcome::Failed { reason }, None) => {
-            reason == LEASE_EXPIRED_EXHAUSTED_REASON
+            // WorkDriver admits immediately. Exhaustion leaves not_before
+            // untouched, whereas /retry sets it to the requeue time.
+            job.lease_epoch >= RETIRED_FIRST_ATTEMPT_FENCE
+                && job.not_before == job.submitted_at
+                && reason == LEASE_EXPIRED_EXHAUSTED_REASON
         }
         _ => false,
     }
@@ -505,6 +524,17 @@ mod tests {
             exercise_terminal_observation(terminal, false, 2)?;
         }
         exercise_terminal_observation(AssistantJobState::Completed, true, 1)
+    }
+
+    #[test]
+    fn personal_work_driver_cancellation_between_claims_survives_reopen_but_retry_does_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for phase in [JobState::Ready, JobState::Blocked] {
+            for pauses in [1, 2, 3] {
+                exercise_observation(AssistantJobState::Cancelled, false, pauses, Some(phase))?;
+            }
+        }
+        Ok(())
     }
 
     fn fixture_payload(
@@ -659,6 +689,15 @@ mod tests {
         plan_only: bool,
         pauses: u8,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        exercise_observation(terminal_state, plan_only, pauses, None)
+    }
+
+    fn exercise_observation(
+        terminal_state: AssistantJobState,
+        plan_only: bool,
+        pauses: u8,
+        cancel_at: Option<JobState>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
         let profile_name = harw_home::active_profile_name(&home);
@@ -758,7 +797,7 @@ mod tests {
         let repinned = after.selector(epoch);
         assert_eq!(repinned.admission, request.admission);
         let mut now = now;
-        for _ in 0..pauses {
+        for pause in 1..=pauses {
             now = now.checked_add(SignedDuration::from_secs(1))?;
             jobs.complete(
                 &work_id,
@@ -781,17 +820,75 @@ mod tests {
                 now: now.checked_add(SignedDuration::from_secs(1))?,
             };
             assert!(reopened.claim(&work_id, &start).is_err());
-            reopened.unblock(
-                &work_id,
-                start.now,
-                ApprovalActor::Operator {
+            let stop = cancel_at.filter(|_| pause == pauses);
+            let pending = if stop == Some(JobState::Blocked) {
+                blocked
+            } else {
+                reopened.unblock(
+                    &work_id,
+                    start.now,
+                    ApprovalActor::Operator {
+                        id: "local-command".into(),
+                    },
+                    Some("private answer".into()),
+                )?;
+                let ready = recover()?.status(&repinned, start.now)?;
+                assert_eq!(ready.state, AssistantJobState::Ready);
+                assert!(ready.follows(&blocked));
+                ready
+            };
+            if let Some(phase) = stop {
+                let prior = reopened.get(&work_id)?;
+                let operator = ApprovalActor::Operator {
                     id: "local-command".into(),
-                },
-                Some("private answer".into()),
-            )?;
-            let pending = recover()?.status(&repinned, start.now)?;
-            assert_eq!(pending.state, AssistantJobState::Ready);
-            assert!(pending.follows(&blocked));
+                };
+                let transition = reopened.cancel_or_deny_blocked(
+                    &work_id,
+                    &CancelRequest {
+                        cancelled_at: start.now,
+                        cancelled_by: operator.clone(),
+                        reason: "stop before another claim".into(),
+                    },
+                )?;
+                assert_eq!(transition.previous_state, phase);
+                assert!(transition.prior_lease.is_none());
+                let store = JobStore::new(&profile);
+                let cancelled = store.get(&work_id)?;
+                assert_eq!(cancelled.lease_epoch, prior.lease_epoch);
+                assert!(store.claim_exact(&prior, &start).is_err());
+                let read = ApprovedWorkDriver::read(&state, &record, &store, &work_id, original)?;
+                assert!(read.success_report(&store, epoch).is_err());
+                let status = read.status(&repinned, start.now)?;
+                assert_eq!(status.state, AssistantJobState::Cancelled);
+                assert_eq!(status.attempt_epoch, ATTEMPT_EPOCH);
+                assert!(status.follows(&pending));
+                assert_eq!(store.get(&work_id)?, cancelled);
+
+                // A requeued worker can report arbitrary failure text. It
+                // cannot impersonate expiry of the original approved claim.
+                store.retry(
+                    &work_id,
+                    &harw_session_store::RetryRequest {
+                        retried_at: start.now,
+                        retried_by: operator,
+                    },
+                )?;
+                assert!(recover().is_err());
+                let next = store.claim(&work_id, &start)?;
+                assert!(recover().is_err());
+                store.complete(
+                    &work_id,
+                    &CompleteRequest {
+                        token: next.token,
+                        completed_at: start.now,
+                        outcome: JobOutcome::Failed {
+                            reason: LEASE_EXPIRED_EXHAUSTED_REASON.into(),
+                        },
+                    },
+                )?;
+                assert!(recover().is_err());
+                return Ok(());
+            }
             let stale = claim.token;
             let row = reopened.get(&work_id)?;
             claim = reopened.claim_exact(&row, &start)?;
