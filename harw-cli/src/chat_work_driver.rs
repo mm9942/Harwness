@@ -607,6 +607,12 @@ pub(crate) fn check_local_record(
     {
         return Err("the approved WorkDriver job is outside the local operator scope".to_owned());
     }
+    // Personal launch approval covers one attempt. Reclaiming after
+    // /approve advances the lease fence with attempts still at zero.
+    // /retry requeues the job for a separate attempt.
+    if route.is_some() && record.job.state == JobState::Ready && record.job.attempts != 0 {
+        return Err("Personal WorkDriver approval covers only the original attempt.".into());
+    }
     Ok(())
 }
 
@@ -1075,13 +1081,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn recovers_only_ready_work_driver_jobs_prepared_in_this_workspace() -> TestResult {
+    #[tokio::test]
+    async fn recovers_only_ready_work_driver_jobs_prepared_in_this_workspace() -> TestResult {
         let temp = tempfile::tempdir().map_err(ctx("recovery profile"))?;
         let cwd = temp.path().canonicalize().map_err(ctx("workspace root"))?;
         let foreign = cwd.join("foreign");
         std::fs::create_dir(&foreign).map_err(ctx("foreign workspace"))?;
-        let jobs = JobStore::new(&cwd.join("profile"));
+        let profile = cwd.join("profile");
+        let jobs = JobStore::new(&profile);
         let sandbox = harw_runtime::root_sandbox(EntryKind::Tui, &cwd).map_err(ctx("sandbox"))?;
         let workspace = sandbox.workspace();
         let actor = crate::runtime_entry::local_principal(IngressSurface::Tui);
@@ -1216,7 +1223,8 @@ mod tests {
             },
         )
         .map_err(TestError::Unexpected)?;
-        assert_eq!(personal_started, vec![personal_ready]);
+        assert_eq!(personal_started, vec![personal_ready.clone()]);
+        check_personal_recovery_after_approval_and_retry(&profile, &cwd, &personal_ready).await?;
 
         // A missing personal sidecar must not turn a named launch into a
         // generic one. A replacement must match the bytes approved at Prepare.
@@ -1241,6 +1249,92 @@ mod tests {
             )
             .map_err(ctx("store replaced-route fixture"))?;
         assert!(super::require_launch_binding(&metadata, &cwd, &missing_route).is_err());
+        Ok(())
+    }
+
+    async fn check_personal_recovery_after_approval_and_retry(
+        profile: &Path,
+        cwd: &Path,
+        id: &WorkId,
+    ) -> TestResult {
+        use harw_job_runtime::JobOutcome;
+        use harw_operations::{OpContext, OpInput, Operation, ServiceMap};
+        use harw_ops::{approve::ApproveOperation, cancel::CancelOperation, retry::RetryOperation};
+        use harw_session_store::{ClaimRequest, CompleteRequest};
+        use harw_types::{SessionId, TurnId};
+        use std::sync::Arc;
+
+        let jobs = Arc::new(JobStore::new(profile));
+        let sandbox = harw_runtime::root_sandbox(EntryKind::Tui, cwd).map_err(ctx("sandbox"))?;
+        let mut services = ServiceMap::new();
+        services.insert(Arc::clone(&jobs));
+        services.insert(harw_ops::job_authority::JobMutationScope::TenantVisible);
+        let owner = OpContext::new(SessionId::new(), TurnId::new(), sandbox, services);
+        let command = |path: &str| OpInput::command(path, vec![id.as_str().to_owned()]);
+        let request = || ClaimRequest {
+            worker_id: "fixture-worker".into(),
+            lease_ttl: SignedDuration::from_secs(60),
+            now: Timestamp::now(),
+        };
+        let claim = jobs.claim(id, &request()).map_err(ctx("initial claim"))?;
+        jobs.complete(
+            id,
+            &CompleteRequest {
+                token: claim.token,
+                completed_at: Timestamp::now(),
+                outcome: JobOutcome::Blocked {
+                    reason: "awaiting approval".into(),
+                },
+            },
+        )
+        .map_err(ctx("pause"))?;
+        ApproveOperation
+            .run(&owner, command("/approve"))
+            .await
+            .map_err(ctx("approve continuation"))?;
+
+        let route = b"matching".as_slice();
+        let waiting = super::DetachedLaunch::capture(id, cwd, Some(route));
+        let reopen = |allowed: bool| -> TestResult<StoredJob> {
+            let reopened = JobStore::new(profile);
+            let row = reopened.get(id).map_err(ctx("reopen"))?;
+            assert_eq!(row.job.state, super::JobState::Ready);
+            let mut starts = 0_usize;
+            super::recover_ready_matching(
+                &reopened,
+                cwd,
+                |work, origin| work == id && origin == Some(route),
+                |_| {
+                    starts += 1;
+                    Ok(())
+                },
+            )
+            .map_err(TestError::Unexpected)?;
+            assert_eq!(starts, usize::from(allowed));
+            // A child that was already waiting must make the same decision.
+            assert_eq!(waiting.check(&reopened, cwd, &row).is_ok(), allowed);
+            assert_eq!(reopened.get(id).map_err(ctx("unchanged job"))?, row);
+            Ok(row)
+        };
+        let released = reopen(true)?;
+        assert_eq!(released.job.attempts, 0);
+        assert_eq!(released.lease_epoch, claim.lease.epoch);
+        jobs.claim_exact(&released, &request())
+            .map_err(ctx("claim approved continuation"))?;
+        CancelOperation
+            .run(&owner, command("/cancel"))
+            .await
+            .map_err(ctx("cancel resumed work"))?;
+        RetryOperation
+            .run(&owner, command("/retry"))
+            .await
+            .map_err(ctx("operator retry remains available"))?;
+        let retry = reopen(false)?;
+        assert_eq!(retry.job.attempts, 1);
+        assert_eq!(retry.job.retry.max_attempts, 1);
+        // A child holding the earlier approved row also loses its claim.
+        assert!(jobs.claim_exact(&released, &request()).is_err());
+        assert_eq!(jobs.get(id).map_err(ctx("unchanged retry"))?, retry);
         Ok(())
     }
 
