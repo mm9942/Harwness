@@ -165,6 +165,18 @@ fn real_personal_goal_resumes_once_after_waiter_death_and_gateway_restart() -> T
 
 #[test]
 #[ignore = "requires live Tor and HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
+fn real_personal_chat_leaves_the_parked_goal_for_explicit_owner_approval() -> TestResult {
+    let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
+        .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
+    run_overlap_fixture(
+        Some(&PathBuf::from(binary).canonicalize()?),
+        Some(LiveWork::GoalApproval),
+        WorkerEnding::KillAfterChat,
+    )
+}
+
+#[test]
+#[ignore = "requires live Tor and HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
 fn real_goal_worker_continues_through_parallel_personal_onion_chat() -> TestResult {
     let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
         .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
@@ -200,6 +212,7 @@ enum WorkerEnding {
     Complete,
     #[cfg(target_os = "linux")]
     Kill,
+    KillAfterChat,
 }
 
 fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
@@ -322,8 +335,8 @@ fn run_overlap_fixture_with_origin(
     let tenant = TenantId::try_from_str("detached-fixture-tenant")?;
     let personal_overlap =
         binary.is_some() && matches!(live, Some(LiveWork::Cycle | LiveWork::Goal));
-    let registry =
-        enroll_fixture_with_peer(&remote, &tenant, personal_overlap.then_some(UNGRANTED))?;
+    let include_peer = personal_overlap || matches!(worker_ending, WorkerEnding::KillAfterChat);
+    let registry = enroll_fixture_with_peer(&remote, &tenant, include_peer.then_some(UNGRANTED))?;
     let origin = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
     let mut record = publish_catalog(&remote, &tenant, &public_key)?;
     let records = HostRecords::new(&host_root);
@@ -345,8 +358,8 @@ fn run_overlap_fixture_with_origin(
     harw_home::trust::trust_project(&home, &workspace)?;
     let goal = if goal_overlap {
         let admitted = goal_fixture::admit(&authhub, &home, &workspace, &origin.device, &record)?;
-        // The approval case uses the real remote ingress without publishing
-        // an Onion, connecting to external services or granting observation.
+        // Only the explicit chat case publishes a Client Onion during approval.
+        // None of the approval fixtures grants observation.
         if matches!(live, Some(LiveWork::GoalApproval)) {
             let Some(binary) = binary else {
                 return approval_process::check_release(&profile, &workspace, &admitted);

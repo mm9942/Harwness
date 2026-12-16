@@ -26,7 +26,8 @@ use harw_session_remote::{
     AssistantHistoryCursor, AssistantReceiptRecoveryScope, ConnectCancellation, ConnectionProfile,
     OnionConnectBudgets, OnionConnector,
 };
-use harw_types::{ItemId, NodeId};
+use harw_session_store::{TranscriptReader, TranscriptStore};
+use harw_types::{ItemId, NodeId, SessionId};
 
 use super::*;
 use crate::session_serve_remote::{RemoteIngress, RemoteServeConfig, start_remote_ingress};
@@ -247,6 +248,22 @@ pub(super) struct FixtureHost {
     pub(super) phone: LocalNode,
     config: RemoteServeConfig,
     verifier: Arc<dyn NodeVerifier>,
+}
+
+pub(super) struct ApprovalTranscript {
+    store: TranscriptStore,
+    session: SessionId,
+    snapshot: TranscriptReader,
+}
+
+impl ApprovalTranscript {
+    pub(super) fn confirm_unchanged(self) -> TestResult {
+        assert!(
+            self.store
+                .confirm_snapshot_durable(&self.session, &self.snapshot)?
+        );
+        Ok(())
+    }
 }
 
 impl FixtureHost {
@@ -626,6 +643,77 @@ impl LiveHost {
             chat,
             history,
             cancel,
+        })
+    }
+
+    pub(super) async fn chat_during_approval(
+        &self,
+        home: &Path,
+        selector: &AssistantWorkDriverStatusRequest,
+    ) -> TestResult<ApprovalTranscript> {
+        use AssistantCapability::{Discover, ReadConversation, SendMessage};
+
+        let device = DeviceId::try_from_str(ORIGIN)?;
+        let work = &selector.work_id;
+        let id = selector.instance.key.instance_id.as_str();
+        let owner = Target::open(home, &device, Some(id)).await?;
+        let selected = instance(owner.record(), selector.instance.coordinator.epoch);
+        let revision = owner.record().config_revision;
+        assert!(selected == selector.instance);
+        assert_eq!(revision, selector.config_revision);
+        let session = owner.record().canonical_session.clone();
+        let store = TranscriptStore::new(&owner.instance_dir().join("transcripts"));
+        let before = harw_session_store::head(&store, &session)?;
+        let mut visits = self.prepare_goal().await?;
+        // The approved Goal belongs to this device. Its launch grants no chat.
+        assert!(matches!(
+            visits
+                .chat
+                .history(&selected, revision, None, NonZeroU16::MIN, &visits.cancel)
+                .await,
+            Err(PortError::NotFound)
+        ));
+        assert!(!visits.chat.can_submit());
+        owner.apply_fixture_grant(
+            Timestamp::now().checked_add(SignedDuration::from_secs(1800))?,
+            &[Discover, ReadConversation, SendMessage],
+        )?;
+
+        // complete_foreground checks both message IDs, roles and exact text
+        // on a second authenticated connection under a single response deadline.
+        let started = Instant::now();
+        let chat = visits.complete_foreground(&selected, revision).await?;
+        let elapsed = started.elapsed();
+        let [user, reply] = chat.original.as_slice() else {
+            return Err("missing approval-time chat pair".into());
+        };
+        assert_ne!(user.id, reply.id);
+        assert_ne!(user.id.as_str(), work.as_str());
+        assert_ne!(reply.id.as_str(), work.as_str());
+        eprintln!(
+            "blocked Goal {work}, foreground user {}, reply {}, read back in {elapsed:?}",
+            user.id, reply.id
+        );
+        drop(chat);
+        let cancel = ConnectCancellation::new();
+        self.denied_reader(&selected, revision, &cancel).await?;
+        // Even the original device and exact Owner export cannot turn the
+        // independent chat grant into permission to observe the parked work.
+        let activity = self
+            .connector
+            .connect_assistant_work_driver(&self.profile, &cancel)
+            .await?;
+        assert!(matches!(
+            activity.work_driver_status(selector.clone(), &cancel).await,
+            Err(PortError::NotFound)
+        ));
+        let after = harw_session_store::head(&store, &session)?;
+        assert_eq!(after.next_sequence, before.next_sequence + 3);
+        let snapshot = store.snapshot_reader(&session, after.len)?;
+        Ok(ApprovalTranscript {
+            store,
+            session,
+            snapshot,
         })
     }
 

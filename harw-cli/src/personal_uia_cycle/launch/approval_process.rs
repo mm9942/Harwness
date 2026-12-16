@@ -11,6 +11,11 @@ const ANSWER: &str = "Verify-fixture-approval-4711";
 /// Never leave a paused worker behind if an assertion fails before release.
 struct Worker(Option<Child>);
 
+enum Gateway {
+    Local(Box<onion_overlap::FixtureHost>),
+    Published(Box<onion_overlap::LiveHost>),
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
@@ -30,25 +35,38 @@ pub(super) fn run(
     model: goal_worker::ModelBarrier,
 ) -> TestResult {
     let profile = &harw_home::profile_dir(home, PROCESS_PROFILE)?;
-    let restart_worker = matches!(ending, WorkerEnding::Kill);
+    let restart_worker = matches!(ending, WorkerEnding::Kill | WorkerEnding::KillAfterChat);
+    let chat = matches!(ending, WorkerEnding::KillAfterChat);
     let remote = profile.join(STATE_DIR_NAME).join("remote");
     let records = HostRecords::new(&remote.join("host"));
-    let open = || -> TestResult<onion_overlap::FixtureHost> {
-        runtime.block_on(async {
+    let open = || -> TestResult<Gateway> {
+        let host = runtime.block_on(async {
             tokio::time::timeout(
                 PROCESS_TIMEOUT,
-                onion_overlap::FixtureHost::open(home, profile, &remote, None),
+                onion_overlap::FixtureHost::open(home, profile, &remote, chat.then_some(UNGRANTED)),
             )
             .await
-        })?
+        })??;
+        Ok(Gateway::Local(Box::new(host)))
     };
-    let close = |host: onion_overlap::FixtureHost| -> TestResult {
-        runtime.block_on(async {
-            tokio::time::timeout(PROCESS_TIMEOUT, host.ingress.shutdown()).await
-        })?;
+    let close = |host: Gateway| -> TestResult {
+        match host {
+            Gateway::Local(local) => runtime.block_on(async {
+                tokio::time::timeout(PROCESS_TIMEOUT, local.ingress.shutdown()).await
+            })?,
+            Gateway::Published(live) => runtime.block_on(live.shutdown()),
+        }
         Ok(())
     };
-    let mut gateway = Some(open()?);
+    // Finish Tor bootstrap before starting the subprocess or its approval wait.
+    let mut gateway = Some(if chat {
+        let root = home.parent().ok_or("missing fixture root")?;
+        let live =
+            runtime.block_on(onion_overlap::LiveHost::start(root, home, profile, &remote))?;
+        Gateway::Published(Box::new(live))
+    } else {
+        open()?
+    });
     let result = (|| -> TestResult {
         let epoch = records.durable_epoch()?;
         let work = &admission.work;
@@ -125,8 +143,62 @@ pub(super) fn run(
             return Err("expected one parked worker".into());
         };
         assert!(jobs.get_approval(work)?.is_none());
-        let requests = model.probe.requests.load(Ordering::SeqCst);
+        let mut requests = model.probe.requests.load(Ordering::SeqCst);
         assert_eq!(model.probe.first_requests.load(Ordering::SeqCst), 1);
+
+        let pause = jobs
+            .work_driver_pause(&blocked)?
+            .ok_or("missing parked approval")?;
+        let conversation = if chat {
+            let Some(Gateway::Published(live)) = &gateway else {
+                return Err("missing Client Onion for approval chat".into());
+            };
+            let goal = || -> TestResult<Value> {
+                let current = FileGoalStore::new(&admission.goals)?.current()?;
+                Ok(serde_json::to_value(current)?)
+            };
+            let before = goal()?;
+            assert!((admission.filter)(&jobs, work));
+            let export = isolated_process(binary, home)
+                .current_dir(workspace)
+                .args([
+                    "--json",
+                    "uia",
+                    "work",
+                    "--device",
+                    ORIGIN,
+                    "--export-activity",
+                    work.as_str(),
+                ])
+                .output()?;
+            assert!(export.status.success());
+            let selector = AssistantWorkDriverStatusRequest::decode_document(&export.stdout)?;
+            assert_eq!(selector.work_id, *work);
+            assert_eq!(selector.instance.coordinator.epoch, epoch);
+            let transcript = runtime.block_on(live.chat_during_approval(home, &selector))?;
+            requests += 1;
+            assert_eq!(model.probe.requests.load(Ordering::SeqCst), requests);
+            assert_eq!(model.probe.first_requests.load(Ordering::SeqCst), 1);
+
+            let current = JobStore::new(profile);
+            assert_eq!(current.get(work)?, blocked);
+            assert_eq!(current.list(&JobListQuery::default())?.jobs.len(), 1);
+            assert_eq!(
+                read_state_sidecar(&current, work)?.as_ref(),
+                Some(&checkpoint)
+            );
+            assert!(current.get_approval(work)?.is_none());
+            assert!((admission.filter)(&current, work));
+            assert_eq!(goal()?, before);
+            let still_waiting = current
+                .work_driver_pause(&blocked)?
+                .ok_or("lost approval")?;
+            assert_eq!(still_waiting.approval_id, pause.approval_id);
+            assert_eq!(still_waiting.checkpoint, pause.checkpoint);
+            Some(transcript)
+        } else {
+            None
+        };
 
         if restart_worker {
             // This child already surrendered its lease and the profile lane.
@@ -164,6 +236,7 @@ pub(super) fn run(
                 .is_some_and(|text| text.contains(goal_worker::APPROVAL_QUESTION))
         );
         let selected = review["approval_id"].as_str().ok_or("missing ApprovalId")?;
+        assert_eq!(selected, pause.approval_id.as_str());
         let approve = |selector: &str, note: &str| -> TestResult<bool> {
             // Discard the response text. Recovery must use the durable release.
             let child = isolated_process(binary, home)
@@ -245,6 +318,9 @@ pub(super) fn run(
         );
 
         let finished = reopened.get(work)?;
+        if let Some(transcript) = conversation {
+            transcript.confirm_unchanged()?;
+        }
         assert_eq!(reopened.list(&JobListQuery::default())?.jobs.len(), 1);
         assert_eq!(finished.job.id, admitted.job.id);
         assert_eq!(finished.input, admitted.input);
