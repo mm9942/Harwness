@@ -3032,7 +3032,10 @@ pub(crate) async fn run_loop(
 
         // Eine während des vorherigen Turns abgeschickte Eingabe hat Vorrang.
         // Sie passiert denselben Pfad wie eine frische `HarwEvent::Submit`.
-        if work_driver_start.poll(app, gateway, approval_driver.handler()).await {
+        if work_driver_start
+            .poll(app, gateway, approval_driver.handler(), !harw_rx.is_empty())
+            .await
+        {
             frame_req.schedule_frame();
         }
         let mut submitted: Option<String> = if work_driver_start.is_open() {
@@ -3069,7 +3072,10 @@ pub(crate) async fn run_loop(
             let host_lease_wake = app.host_lease_poll_delay();
             tokio::select! {
                 maybe_tev = async {
-                    if deferred_chat_input_allowed(app)
+                    // A replayed command ends with Enter. Only a fresh operator
+                    // key may answer an explicit Plan handoff.
+                    if !work_driver_tick
+                        && deferred_chat_input_allowed(app)
                         && let Some(event) = app.deferred_input.pop_front()
                     {
                         Some(event.into())

@@ -122,7 +122,24 @@ impl StartState {
             && approval_unobstructed(app)
             && app.pending_approval_dialog.is_none()
             && app.pending_host_permit_dialog.is_none()
-            && (self.reviewed.is_some() || app.pending_turns.is_empty())
+    }
+
+    fn prepare_discovery(&mut self, app: &ChatApp, queued_action: bool) -> bool {
+        // Enter clears the editor before the event loop picks up Submit.
+        // Leave both the draft and the submitted message ahead of automatic
+        // prompts. An explicitly reviewed Plan keeps its separate handoff.
+        let chat_idle = app.input.is_empty()
+            && app.deferred_input.is_empty()
+            && app.pending_turns.is_empty()
+            && !queued_action;
+        if self.can_discover(app) && (self.reviewed.is_some() || chat_idle) {
+            return true;
+        }
+        // Re-read durable jobs and declines after the chat or picker returns.
+        if self.read.take().is_some() {
+            self.last_read = None;
+        }
+        false
     }
 
     /// Advances discovery only while the TUI can open a root approval prompt.
@@ -131,6 +148,7 @@ impl StartState {
         app: &mut ChatApp,
         gateway: &mut dyn ChatGateway,
         handler: &TuiApprovalHandler,
+        queued_action: bool,
     ) -> bool {
         let mut changed = false;
         if let Some(text) = self.completed_start() {
@@ -145,11 +163,7 @@ impl StartState {
             self.finish(app, gateway, StartDecision::Expire).await;
             return true;
         }
-        if !self.can_discover(app) {
-            // Re-read durable jobs and declines after leaving the picker.
-            if self.read.take().is_some() {
-                self.last_read = None;
-            }
+        if !self.prepare_discovery(app, queued_action) {
             return changed;
         }
         let Some(runtime) = local_runtime(app) else {
@@ -771,6 +785,56 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resumed_work_driver_discovery_yields_to_draft_and_submitted_chat() -> TestResult {
+        use crate::events::{HarwEvent, harw_event_channel};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = super::super::tests::test_chat_app()?;
+        let mut start = StartState::new(Some(Arc::new(|_, _| Ok(()))));
+        start.switched_session();
+        let (bus, mut events) = harw_event_channel();
+        assert!(start.prepare_discovery(&app, !events.is_empty()));
+        let (send, read) = oneshot::channel();
+        start.read = Some(read);
+        start.last_read = Some(Instant::now());
+        app.input.insert_str("continue this chat");
+        assert!(!start.prepare_discovery(&app, !events.is_empty()));
+        assert!(send.send(Vec::new()).is_err());
+        assert!(start.last_read.is_none());
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(super::super::handle_key(&mut app, enter, &bus));
+        assert!(app.input.is_empty());
+        assert!(!start.prepare_discovery(&app, !events.is_empty()));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(HarwEvent::Submit(text)) if text == "continue this chat"
+        ));
+        assert!(start.prepare_discovery(&app, !events.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_command_enter_never_becomes_an_automatic_start_answer() -> TestResult {
+        use crate::tui_event::TuiEvent;
+        let mut app = super::super::tests::test_chat_app()?;
+        let mut start = StartState::new(Some(Arc::new(|_, _| Ok(()))));
+        super::super::defer_busy_command(&mut app, "/compact".to_owned());
+        assert!(!start.prepare_discovery(&app, false));
+        assert_eq!(
+            app.deferred_input.pop_front(),
+            Some(TuiEvent::Paste("/compact".to_owned()))
+        );
+        assert!(!start.prepare_discovery(&app, false));
+        assert!(matches!(
+            app.deferred_input.pop_front(),
+            Some(TuiEvent::Key(key)) if key.code == crossterm::event::KeyCode::Enter
+        ));
+        assert!(start.prepare_discovery(&app, false));
         Ok(())
     }
 
