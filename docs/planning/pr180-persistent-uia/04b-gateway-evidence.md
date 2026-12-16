@@ -36,6 +36,25 @@ The [Linux CLI checkpoint](04-source-closeout.md#repeated-on-15-december) at `1f
 
 In `1605473f` and `2829e87c`, each independent circuit begins authentication when its own dial finishes. The device checks the Hub binding again before reserving a session on the Owner link. `85081e43` allows the fixture to resume a pending verified proof within the original time limit. A new successful run must also demonstrate refusal of an obsolete client and a withdrawn observer. Never count a dial error as proof of refusal.
 
+### Personal gateway runs on 16 December
+
+The Linux CLI build enabled `linux-product,onion-agent-tools,onion-child-info-broker` with a locked dependency graph. Each live run used isolated staging profiles on Tor. No live provider credentials, production chat history or customer device was used.
+
+- `d72962669d690a415f1981b7137d6bf68b52145b`, tree `4dc3029f7638dcdcfb23536cdae5b8c685950dc3`. All 1,374 ordinary CLI tests passed in the isolated local suite. The three detached-process cases, the separate two-device [cold CLI setup](../../../harw-cli/tests/personal_uia_setup.rs), and the Decline, Goal and Plan PTY runs passed. The setup test uses a local public-key responder. It checks explicit profile following, missing provider credentials, grants and revocation without a model call.
+- `789d12020c1951bd777d117776ff10113ca7d4f8`, tree `846d042d801ec27e00785b876fb173dbe8c2afac`. The static route cases below use independent Chat and Hub services. A static read cannot prove a managed cutover.
+
+| Revision | Live test | Wall time | Finding |
+| --- | --- | ---: | --- |
+| `5ad15ba2` | `live_managed_owner_status_checks_signed_floors_without_reconnecting_chat` | 138.613 s | Failed during successor proof selection. |
+| `5ad15ba2` | `real_detached_cycle_retains_its_lease_through_signed_client_cutover` | 554.606 s | Timed out before a receipt reached the fixture. The previous positive run covers a different revision. |
+| `d7296266` | `real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_restart` | 101.013 s | The detached cycle overlapped chat, recovered the authorized discussion after restart and separated device receipts. Another enrolled device without a personal grant could read neither the history nor the activity. |
+| `d7296266` | `real_goal_worker_continues_through_parallel_personal_onion_chat` | 114.005 s | After the Goal discussion and host restart a second authorized reader saw the same four messages and work status. A third device without a personal grant was refused. |
+| `d7296266` | `live_managed_owner_status_checks_signed_floors_without_reconnecting_chat` | 181.310 s | Initial status succeeded. The withdrawn-observer check timed out, so this run cannot establish refusal after withdrawal. |
+| `789d1202` | `live_chat_and_status_hub_use_independent_onion_routes` | 37.813 s | Chat and Status Hub used independent Onion routes. |
+| `789d1202` | `live_onion_owner_hub_returns_authorized_status` | 44.082 s | The independent Hub returned authorized Owner status. |
+
+The [dial change](../../../harw-onion/src/client/retry.rs) at `d73f3595` separates Tor bootstrap from circuit establishment under the original operation deadline. This leaves time for an isolated retry on a warm client. It cannot establish why a specific earlier network operation timed out. Repeat the signed cutover and withdrawn-observer checks independently on the release tree.
+
 ## Transport and channel acceptance
 
 | ID | Disposition and implemented evidence | What remains for closeout |

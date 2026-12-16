@@ -12,6 +12,8 @@ The goal is one or more independently persistent, user-defined personal UIAs vis
 
 The [15 December CLI run](04-source-closeout.md#repeated-on-15-december) exercised three PTYs. [Live Tor runs](04b-gateway-evidence.md#personal-gateway-runs-on-15-december) covered profile changes, recall, Goal overlap and signed Client cutover. The [Beta 76 source](04c-dod-android-evidence.md#mobile-candidate-on-2829e87c) passed both Tor fixtures and [SonarCloud](https://github.com/mm9942/Harwness/runs/153011051563). Managed status, physical installs and privileged VM tests remain separate gates.
 
+The [16 December runs](04b-gateway-evidence.md#personal-gateway-runs-on-16-december) demonstrate two authorized clients reading the same Goal and Intent Cycle outcomes after restart, denial on a third device and independent static Hub status. [SonarCloud](https://github.com/mm9942/Harwness/runs/153025479387) passed at `d6ba5951`.
+
 ## Source pins rechecked on 2026-12-13
 | Ref | exact inspected head | role |
 | --- | --- | --- |
