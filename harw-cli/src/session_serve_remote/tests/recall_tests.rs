@@ -1175,6 +1175,7 @@ async fn next_request(requests: &mut mpsc::Receiver<Value>) -> TestResult<Value>
 enum ModelReply {
     Paused(oneshot::Receiver<()>),
     Long,
+    EchoApprovedFact,
 }
 
 type ReplyGate = Arc<Mutex<Option<ModelReply>>>;
@@ -1246,6 +1247,19 @@ async fn model_response(
         .lock()
         .map_err(|_| "fixture reply gate poisoned")?
         .take();
+    if matches!(&next, Some(ModelReply::EchoApprovedFact))
+        && !value["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                let content = message["content"].to_string();
+                message["role"] == "user"
+                    && content.contains("personal.recall")
+                    && content.contains("trust=Data")
+                    && content.contains(APPROVED_BODY)
+            })
+        })
+    {
+        return Err("missing approved recall projection for echo".into());
+    }
     sink.try_send(value)?;
     let reply = match next {
         Some(ModelReply::Paused(pause)) => {
@@ -1253,6 +1267,7 @@ async fn model_response(
             MODEL_REPLY.to_owned()
         }
         Some(ModelReply::Long) => history_parts::reply(),
+        Some(ModelReply::EchoApprovedFact) => APPROVED_BODY.to_owned(),
         None => MODEL_REPLY.to_owned(),
     };
     let (content_type, body) = if stream {

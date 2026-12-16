@@ -2,6 +2,8 @@
 //! The compositor fixture supplies a transcript lease. The separate TCP
 //! assertion confirms that such a test does not mint a Client Onion admission.
 
+mod history_reuse;
+
 use harw_core::{
     ConversationHistory, InMemoryStateStore, StateStore,
     cancel::CancelToken,
@@ -44,6 +46,12 @@ async fn personal_recall_withholds_http_when_device_grant_is_revoked_at_dispatch
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoked_recall_reuses_the_committed_reply_without_reading_the_fact() -> TestResult {
+    let fixture = run_local_fixture(RevokeAt::AfterEcho);
+    tokio::time::timeout(Duration::from_secs(30), Box::pin(fixture)).await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn combined_recall_reply_requires_both_current_disclosures() -> TestResult {
     for expiry in [Expiry::Neither, Expiry::Persona, Expiry::Recall] {
         let fixture = run_local_fixture(RevokeAt::CombinedReply(expiry));
@@ -67,6 +75,7 @@ enum Expiry {
 
 enum RevokeAt {
     BeforeCompose,
+    AfterEcho,
     Dispatch,
     BetweenHistoryParts,
     CombinedReply(Expiry),
@@ -280,6 +289,11 @@ async fn run_local_fixture(revoke_at: RevokeAt) -> TestResult {
         );
         assert_no_provider_request(&mut model.requests);
 
+        let echo = if matches!(revoke_at, RevokeAt::AfterEcho) {
+            Some(history_reuse::Echo::arm(&model, input(member.clone())?)?)
+        } else {
+            None
+        };
         let allowed = message();
         let prepared = composer
             .prepare_recall(expected_head, purpose, &allowed, input(member.clone())?)
@@ -302,6 +316,28 @@ async fn run_local_fixture(revoke_at: RevokeAt) -> TestResult {
         assert!(request["messages"].to_string().contains(APPROVED_BODY));
 
         let expected_head = Cursor { durable: 4, ..head };
+        if let Some(mut echo) = echo {
+            echo.assert_read()?;
+            let _owner = persona::owner_socket(&home, &gateway)?;
+            history_reuse::revoke(&home, &phone_device, &instance).await?;
+            assert!(grants.current_grant(&instance, &member)?.is_some_and(|grant| {
+                grant.revision == send_revision
+                    && grant.expires_at == expires_at
+                    && grant.capabilities.as_slice() == capabilities.as_slice()
+            }));
+            // Start with an empty in-process session on the same approved route.
+            drop(composer);
+            let mut resumed = build_personal_uia_composer(
+                &instance,
+                &record,
+                spec.clone(),
+                ModelSource::Configured,
+                None,
+            )?;
+            assert!(resumed.recall_processor_route() == Some(processor.as_str()));
+            let check = echo.check(&mut resumed, &transcript, &mut model, expected_head);
+            return Box::pin(check).await;
+        }
         if let RevokeAt::CombinedReply(expiry) = revoke_at {
             let (fact_until, persona_until) = match expiry {
                 Expiry::Neither => (grant.expires_at, grant.expires_at),
