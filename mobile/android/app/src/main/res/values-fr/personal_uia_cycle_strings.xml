@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_cycle_saved">Une référence de cycle est enregistrée. Vous pouvez consulter son état ci-dessous.</string>
+    <string name="personal_uia_cycle_preview">Aperçu du cycle en lecture seule</string>
+    <string name="personal_uia_cycle_loading">Recherche d’un cycle préparé…</string>
+    <string name="personal_uia_cycle_unavailable">Aucun cycle vérifié n’est disponible pour ce message. Aucun cycle n’a démarré.</string>
+    <string name="personal_uia_cycle_title">Vérifier le cycle en lecture seule</string>
+    <string name="personal_uia_cycle_request">Votre message d’origine</string>
+    <string name="personal_uia_cycle_scope">Le serveur a préparé ces vérifications pour votre message. Le cycle peut uniquement lire les cibles autorisées.</string>
+    <string name="personal_uia_cycle_limits">Cibles de lecture · %1$s\nVérifications · %2$s\nLimite de jetons · %3$s</string>
+    <string name="personal_uia_cycle_dates">Échéance · %1$s\nFin de l’autorisation · %2$s</string>
+    <string name="personal_uia_cycle_deadline">Confirmez avant le %1$s</string>
+    <string name="personal_uia_cycle_start">Démarrer le cycle en lecture seule</string>
+    <string name="personal_uia_cycle_cancel">Annuler</string>
+    <string name="personal_uia_cycle_expired">L’aperçu n’est plus valide. Aucun cycle n’a démarré.</string>
+    <string name="personal_uia_cycle_saving">Enregistrement de la référence du travail sur cet appareil…</string>
+    <string name="personal_uia_cycle_save_failed">Impossible d’enregistrer la référence du travail. Aucun cycle n’a démarré.</string>
+    <string name="personal_uia_cycle_starting">Demande de démarrage du cycle…</string>
+    <string name="personal_uia_cycle_admitted">Le serveur a accepté ce cycle. Touchez « Vérifier l’état du travail » pour suivre sa progression.</string>
+    <string name="personal_uia_cycle_already">Le serveur avait déjà accepté ce cycle. Touchez « Vérifier l’état du travail » pour suivre sa progression.</string>
+    <string name="personal_uia_cycle_unknown">Le serveur a peut-être accepté le cycle. Touchez « Vérifier l’état du travail » pour le savoir.</string>
+</resources>

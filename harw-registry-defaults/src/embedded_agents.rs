@@ -166,7 +166,7 @@ use harw_agent_dsl::error::DslError;
 use harw_agent_dsl::family::{RawFamilyDefinition, resolve_family};
 use harw_agent_dsl::ids::DefinitionId;
 use harw_agent_dsl::layers::DefinitionLayer;
-use harw_agent_dsl::lower_v2::{LowerSources, compile_agent};
+use harw_agent_dsl::lower_v2::{LowerSources, ParsedAgentSources};
 use harw_agent_dsl::organization::{RawOrganizationDefinition, resolve_organization};
 use harw_agent_dsl::parse::parse_toml;
 use harw_agent_dsl::raw::RawAgentDefinition;
@@ -1033,7 +1033,7 @@ pub fn builtin_source_files() -> Vec<SourceFile> {
 /// # Beschreibung
 /// Dieselbe Auswahl wie [`builtin_agent_definitions`] (alle Rollen aus
 /// [`role_names::ALL`]), aber über
-/// [`harw_agent_dsl::lower_v2::compile_agent`] mit der eingebauten
+/// [`harw_agent_dsl::lower_v2::ParsedAgentSources`] mit der eingebauten
 /// Kontextprogramm-Bibliothek. `ExecutableAgentIr::from(&ir)` ergibt für jede
 /// Rolle dieselbe IR wie [`builtin_agent_definitions`] (Test
 /// `test_v2_view_equals_legacy_lowering_for_every_builtin`).
@@ -1073,12 +1073,24 @@ fn builtin_irs(
     let files = builtin_source_files();
     let sources = LowerSources::new(&files).with_context_programs(&library);
     let mut irs = HashMap::with_capacity(names.len());
-    for (name, source) in builtin_agent_toml() {
+    let Some(&(first, _)) = builtin_agent_toml()
+        .iter()
+        .find(|(name, _)| names.contains(name))
+    else {
+        return Ok(irs);
+    };
+    let parsed = ParsedAgentSources::parse(sources).map_err(|diagnostics| {
+        RegistryDefaultsError::AgentIr {
+            name: first.to_owned(),
+            diagnostics: Box::new(diagnostics),
+        }
+    })?;
+    // builtin_source_files preserves the order of the embedded TOML entries.
+    for ((name, _), id) in builtin_agent_toml().iter().zip(parsed.ids()) {
         if !names.contains(name) {
             continue;
         }
-        let raw = parse_toml(source).map_err(|error| definition_error(name, error))?;
-        let ir = compile_agent(&raw.id, &sources, now).map_err(|diagnostics| {
+        let ir = parsed.compile(id, now).map_err(|diagnostics| {
             RegistryDefaultsError::AgentIr {
                 name: (*name).to_owned(),
                 diagnostics: Box::new(diagnostics),

@@ -6,31 +6,36 @@
 //! existing history cells ([`crate::history_cell`]), plain input lines are
 //! submitted as turns, and slash commands steer the session.
 //!
-//! Commands: `/approve [ID]`, `/once [ID]`, `/reject [ID]`, `/interrupt`,
-//! `/help`, `/detach` (also `/quit`, `/q`, EOF).
+//! Commands: `/approve [ID]`, `/once [ID]`, `/reject [ID]`,
+//! `/answer ID JSON`, `/interrupt`, `/continue`, `/help`, `/detach` (also `/quit`, `/q`, EOF).
 //!
 //! Live token deltas are not rendered; a finished item is printed when the
 //! host reports it (replay and live therefore look the same).
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io::Write;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use harw_protocol::session_wire::{
-    ApprovalRespondParams, AttachParams, CreateParams, DEFAULT_TAIL_ITEMS, InterruptParams,
+    ApprovalRespondParams, AttachAck, AttachParams, CreateParams, DEFAULT_TAIL_ITEMS, InterruptParams,
     RespondResult, SubmitParams, SubmitResult,
 };
 use harw_protocol::{
     ApprovalKind, ApprovalRequest, ContentPart, Cursor, FrameEnvelope, FrameSource, PortError,
     SessionEvent, SessionFrame, SessionPort, StreamProfile, ToolCallResult, TurnEvent, TurnItem,
 };
-use harw_types::{ApprovalId, ReviewDecision, SessionId};
+use harw_tool_plan::ask_user::{self, AskUserArgs};
+use harw_types::{ApprovalId, ItemId, ReviewDecision, SessionId};
 use ratatui::text::Line;
 use tokio::sync::mpsc;
 
 use crate::history_cell::{
     AssistantHistoryCell, HistoryCell, ReasoningHistoryCell, UserHistoryCell,
 };
+#[cfg(all(unix, feature = "onion-operator-command"))]
+use crate::app::pinned_command::{CommandSourceFactory, LineCursor, Workspace};
 use crate::style::Theme;
 
 /// Render width when the terminal size is unknown.
@@ -46,6 +51,8 @@ pub enum AttachError {
     NotImplemented(&'static str),
     /// The session port failed.
     Port(String),
+    /// The connection ended before a call or stream could be completed.
+    Transport(String),
     /// The caller's authority was revoked.
     Revoked,
     /// No session matches the given id or prefix.
@@ -67,7 +74,7 @@ impl std::fmt::Display for AttachError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotImplemented(what) => write!(f, "not implemented: {what}"),
-            Self::Port(detail) => write!(f, "session port: {detail}"),
+            Self::Port(detail) | Self::Transport(detail) => write!(f, "session port: {detail}"),
             Self::Revoked => f.write_str("session access revoked"),
             Self::NoMatch(id) => write!(f, "no session matches `{id}`"),
             Self::Ambiguous(list) => write!(f, "several sessions match; choose one: {list}"),
@@ -86,6 +93,7 @@ impl From<PortError> for AttachError {
     fn from(error: PortError) -> Self {
         match error {
             PortError::Revoked => Self::Revoked,
+            error @ PortError::Transport(_) => Self::Transport(error.to_string()),
             other => Self::Port(other.to_string()),
         }
     }
@@ -141,12 +149,114 @@ pub async fn run_attach(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
 ) -> Result<(), AttachError> {
+    run_stdio(port, session, None,
+        #[cfg(feature = "onion-dod")] None,
+        #[cfg(all(unix, feature = "onion-operator-command"))] None,
+    ).await
+}
+
+/// Mounts `/dod` on an interactive attachment to its already-selected source.
+#[cfg(feature = "onion-dod")]
+pub async fn run_attach_with_dod(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    dod: Arc<dyn crate::hosted_dod::HostedDodConnector>,
+) -> Result<(), AttachError> {
+    run_stdio(port, session, None, Some(dod),
+        #[cfg(all(unix, feature = "onion-operator-command"))] None,
+    ).await
+}
+
+/// The authenticated successor and its signed locator generation.
+pub type AttachReconnectFuture =
+    Pin<Box<dyn Future<Output = Result<Option<(Arc<dyn SessionPort>, u64)>, AttachError>> + Send>>;
+
+/// One managed desktop attachment and its exact successor selector.
+pub struct AttachReconnect {
+    generation: u64,
+    connect: Box<dyn Fn(u64) -> AttachReconnectFuture + Send + Sync>,
+}
+
+impl AttachReconnect {
+    pub fn new(
+        generation: u64,
+        connect: impl Fn(u64) -> AttachReconnectFuture + Send + Sync + 'static,
+    ) -> Self {
+        Self { generation, connect: Box::new(connect) }
+    }
+}
+
+/// Run a managed attachment whose verified successor can resume the same view.
+#[cfg(feature = "onion-dod")]
+pub async fn run_attach_with_managed_route(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
+    reconnect: AttachReconnect,
+) -> Result<(), AttachError> {
+    run_stdio(port, session, Some(reconnect), dod,
+        #[cfg(all(unix, feature = "onion-operator-command"))] None,
+    ).await
+}
+
+/// Runs the hosted chat view with a separate, explicitly selected command client.
+///
+/// # Errors
+/// See [`AttachError`].
+#[cfg(all(unix, feature = "onion-operator-command"))]
+pub async fn run_attach_with_commands(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    factory: Arc<dyn CommandSourceFactory>,
+) -> Result<(), AttachError> {
+    let workspace = Workspace::new(factory, tokio::runtime::Handle::current(), None);
+    run_stdio(port, session, None,
+        #[cfg(feature = "onion-dod")] None,
+        Some(workspace),
+    ).await
+}
+
+/// Runs line attach with independently admitted controls and the exact signed
+/// reconnect selector. Supply DoD only for an authorized interactive view.
+///
+/// # Errors
+/// See [`AttachError`].
+pub async fn run_attach_with_sources(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    reconnect: Option<AttachReconnect>,
+    #[cfg(feature = "onion-dod")] dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
+    #[cfg(all(unix, feature = "onion-operator-command"))] commands: Option<
+        Arc<dyn CommandSourceFactory>,
+    >,
+) -> Result<(), AttachError> {
+    run_stdio(
+        port,
+        session,
+        reconnect,
+        #[cfg(feature = "onion-dod")]
+        dod,
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        commands.map(|factory| Workspace::new(factory, tokio::runtime::Handle::current(), None)),
+    )
+    .await
+}
+
+async fn run_stdio(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    reconnect: Option<AttachReconnect>,
+    #[cfg(feature = "onion-dod")] dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
+    #[cfg(all(unix, feature = "onion-operator-command"))] commands: Option<Workspace>,
+) -> Result<(), AttachError> {
     let (tx, rx) = mpsc::unbounded_channel();
-    // Blocking stdin reads live on their own thread; the view only sees lines.
+    let (advance, reader) = std::sync::mpsc::channel();
+    let _ = advance.send(());
+    // The alternate-screen DoD view takes input ownership between line reads.
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut line = String::new();
-        loop {
+        while reader.recv().is_ok() {
             line.clear();
             match stdin.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
@@ -162,7 +272,15 @@ pub async fn run_attach(
         }
     });
     let mut out = std::io::stdout();
-    attach_loop(port, session, rx, &mut out).await
+    attach_loop_inner(port, session, AttachInput {
+        lines: rx,
+        advance: Some(advance),
+        reconnect,
+        #[cfg(feature = "onion-dod")]
+        dod,
+    }, &mut out,
+        #[cfg(all(unix, feature = "onion-operator-command"))] commands,
+    ).await
 }
 
 fn render_cell(cell: &dyn HistoryCell, out: &mut dyn Write) -> Result<(), AttachError> {
@@ -190,14 +308,20 @@ fn text_of(parts: &[ContentPart]) -> String {
         .join("\n")
 }
 
+// Keep one attach tail of printed notice IDs across lag recovery and managed
+// reconnect. A live item and its durable replay can have different cursors.
+type RecentNotices = VecDeque<(SessionId, ItemId)>;
+
 fn render_turn(
     event: &TurnEvent,
+    recipient: &SessionId,
     origin: Option<&str>,
+    notices: &mut RecentNotices,
     out: &mut dyn Write,
 ) -> Result<(), AttachError> {
     let tag = origin.map(|role| format!("[{role}] ")).unwrap_or_default();
     match event {
-        TurnEvent::ItemAdded { item, .. } => match item {
+        TurnEvent::ItemAdded { turn_id, item } => match item {
             TurnItem::UserMessage(m) => render_cell(
                 &UserHistoryCell {
                     text: text_of(&m.content),
@@ -235,6 +359,20 @@ fn render_turn(
                 };
                 writeln!(out, "{tag}  -> {status} ({} ms)", result.duration_ms)?;
             }
+            TurnItem::BackgroundResult(item) => {
+                if &item.turn == turn_id && item.result.valid_for(recipient) {
+                    let key = (recipient.clone(), item.result.id().clone());
+                    if notices.contains(&key) {
+                        return Ok(());
+                    }
+                    let text = crate::sanitize::sanitize_display(item.result.body());
+                    writeln!(out, "{tag}{}", text)?;
+                    if notices.len() >= DEFAULT_TAIL_ITEMS as usize {
+                        notices.pop_front();
+                    }
+                    notices.push_back(key);
+                }
+            }
             TurnItem::Error(e) => {
                 writeln!(
                     out,
@@ -257,6 +395,9 @@ fn render_turn(
 }
 
 fn render_approval(request: &ApprovalRequest, out: &mut dyn Write) -> Result<(), AttachError> {
+    if let Some(arguments) = request.kind.question_arguments() {
+        return render_question(request, arguments, out);
+    }
     let what = match &request.kind {
         ApprovalKind::Exec { command, cwd, .. } => format!("exec `{}` in {cwd}", command.join(" ")),
         ApprovalKind::Patch { changes, .. } => format!("patch of {} file(s)", changes.len()),
@@ -271,6 +412,46 @@ fn render_approval(request: &ApprovalRequest, out: &mut dyn Write) -> Result<(),
     Ok(())
 }
 
+fn render_question(
+    request: &ApprovalRequest,
+    arguments: &serde_json::Value,
+    out: &mut dyn Write,
+) -> Result<(), AttachError> {
+    let id = request.id.as_str();
+    writeln!(out, "? question {id}")?;
+    let Some(args) = serde_json::from_value::<AskUserArgs>(arguments.clone())
+        .ok()
+        .filter(|args| ask_user::validate(args).is_ok())
+    else {
+        writeln!(out, "  Question unavailable. /reject {id} to skip")?;
+        return Ok(());
+    };
+    for question in &args.questions {
+        let selection = if question.multi_select { "choose one or more" } else { "choose one" };
+        writeln!(
+            out,
+            "  {} ({selection})",
+            crate::sanitize::sanitize_inline(&question.question)
+        )?;
+        for option in &question.options {
+            let label = crate::sanitize::sanitize_inline(&option.label);
+            if let Some(description) = &option.description {
+                writeln!(out, "    {label} — {}", crate::sanitize::sanitize_inline(description))?;
+            } else {
+                writeln!(out, "    {label}")?;
+            }
+        }
+    }
+    let answers: Vec<_> = args.questions.iter().map(|question| {
+        serde_json::json!({ "question": question.question, "selected": [] })
+    }).collect();
+    let template = serde_json::json!({ "answers": answers });
+    writeln!(out, "  Fill in each selected list with exact labels, or add an other string for free text.")?;
+    writeln!(out, "  /answer {id} {template}")?;
+    writeln!(out, "  /reject {id} to skip")?;
+    Ok(())
+}
+
 /// Outcome of handling one frame.
 enum Flow {
     Continue,
@@ -282,10 +463,17 @@ struct View<'a> {
     port: Arc<dyn SessionPort>,
     session: SessionId,
     head: Cursor,
+    replay_cursor: Cursor,
+    host_epoch: u64,
     can_steer: bool,
     can_approve: bool,
-    pending: VecDeque<ApprovalId>,
+    pending: VecDeque<ApprovalRequest>,
+    notices: RecentNotices,
     counter: u64,
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    commands: Option<Workspace>,
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    command_cursor: LineCursor,
     out: &'a mut dyn Write,
 }
 
@@ -298,9 +486,19 @@ impl View<'_> {
             self.head = env.cursor;
         }
         match &env.frame {
-            SessionFrame::Turn(event) => render_turn(event, None, self.out)?,
-            SessionFrame::Child { role, event, .. } => {
-                render_turn(event, Some(role.as_str()), self.out)?;
+            SessionFrame::Turn(event) => {
+                render_turn(event, &self.session, None, &mut self.notices, self.out)?;
+            }
+            SessionFrame::Child {
+                agent, role, event, ..
+            } => {
+                render_turn(
+                    event,
+                    agent,
+                    Some(role.as_str()),
+                    &mut self.notices,
+                    self.out,
+                )?;
             }
             SessionFrame::Session(SessionEvent::SessionError { message, .. }) => {
                 writeln!(
@@ -320,8 +518,8 @@ impl View<'_> {
                 )?;
             }
             SessionFrame::ApprovalRequested(request) => {
-                if !self.pending.contains(&request.id) {
-                    self.pending.push_back(request.id.clone());
+                if !self.pending.iter().any(|pending| pending.id == request.id) {
+                    self.pending.push_back(request.clone());
                 }
                 render_approval(request, self.out)?;
             }
@@ -330,7 +528,7 @@ impl View<'_> {
                 decision,
                 by,
             } => {
-                self.pending.retain(|id| id != request_id);
+                self.pending.retain(|request| &request.id != request_id);
                 writeln!(
                     self.out,
                     "approval {} resolved ({decision:?}) by {by}",
@@ -372,6 +570,7 @@ impl View<'_> {
             }
             _ => {}
         }
+        self.replay_cursor = self.replay_cursor.max(env.cursor);
         Ok(Flow::Continue)
     }
 
@@ -386,17 +585,61 @@ impl View<'_> {
         if line.is_empty() {
             return Ok(false);
         }
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        if Workspace::is_command(line) && let Some(commands) = &mut self.commands {
+            let share = commands.input(line);
+            commands.write_line_panel(line, self.out)?;
+            commands.write_line_updates(&mut self.command_cursor, self.out)?;
+            if let Some(text) = share {
+                writeln!(
+                    self.out,
+                    "Review the draft and submit it as a chat line when ready.
+{}",
+                    text.replace('\n', " "),
+                )?;
+            }
+            self.out.flush()?;
+            return Ok(false);
+        }
         if let Some(command) = line.strip_prefix('/') {
-            let mut words = command.split_whitespace();
-            let name = words.next().unwrap_or_default();
-            let arg = words.next();
+            let command = command.trim_start();
+            let (name, args) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+            let arg = args.split_whitespace().next();
             return match name {
                 "detach" | "quit" | "q" => Ok(true),
                 "help" => {
                     writeln!(
                         self.out,
-                        "/approve [ID]  /once [ID]  /reject [ID]  /interrupt  /detach; any other line is sent as a turn"
+                        "/approve [ID]  /once [ID]  /reject [ID]  /answer ID JSON  /interrupt  /continue  /detach"
                     )?;
+                    writeln!(
+                        self.out,
+                        "/continue resumes an interrupted chat. Plain text sends a new message."
+                    )?;
+                    #[cfg(all(unix, feature = "onion-operator-command"))]
+                    if self.commands.is_some() {
+                        writeln!(self.out, "/command lists the available operator command actions")?;
+                    }
+                    Ok(false)
+                }
+                "continue" => {
+                    if arg.is_some() {
+                        writeln!(self.out, "! usage: /continue")?;
+                    } else if !self.can_steer {
+                        writeln!(
+                            self.out,
+                            "! resuming this chat requires steering permission"
+                        )?;
+                    } else {
+                        let result = self.port.resume(self.session.clone()).await;
+                        if result.is_ok() {
+                            writeln!(
+                                self.out,
+                                "-- resume acknowledged. No message or approval decision was sent."
+                            )?;
+                        }
+                        self.report(result)?;
+                    }
                     Ok(false)
                 }
                 "interrupt" => {
@@ -422,6 +665,7 @@ impl View<'_> {
                     .decide(arg, ReviewDecision::ApprovedOnce)
                     .await
                     .map(|()| false),
+                "answer" => self.answer(args.trim()).await.map(|()| false),
                 "reject" => self
                     .decide(arg, ReviewDecision::Rejected)
                     .await
@@ -432,11 +676,17 @@ impl View<'_> {
                 }
             };
         }
+        self.submit(line).await?;
+        Ok(false)
+    }
+
+    async fn submit(&mut self, line: &str) -> Result<(), AttachError> {
         if !self.can_steer {
             writeln!(self.out, "! not allowed: this attachment is observe-only")?;
-            return Ok(false);
+            return Ok(());
         }
         let params = SubmitParams {
+            files: Vec::new(),
             session_id: self.session.clone(),
             text: line.to_owned(),
             expect_head: self.head,
@@ -461,7 +711,7 @@ impl View<'_> {
             Ok(SubmitResult::Denied { reason }) => writeln!(self.out, "! denied: {reason}")?,
             Err(error) => return Err(error.into()),
         }
-        Ok(false)
+        Ok(())
     }
 
     async fn decide(
@@ -473,36 +723,77 @@ impl View<'_> {
             writeln!(self.out, "! not allowed: no approval capability")?;
             return Ok(());
         }
-        let id = match arg {
-            Some(text) => self
-                .pending
-                .iter()
-                .find(|id| id.as_str().starts_with(text))
-                .cloned(),
-            None => self.pending.front().cloned(),
+        let request = match arg {
+            Some(text) => self.pending.iter().find(|request| request.id.as_str().starts_with(text)),
+            None => self.pending.front(),
         };
-        let Some(id) = id else {
+        let Some(request) = request else {
             writeln!(self.out, "! no matching pending approval")?;
             return Ok(());
         };
+        let id = request.id.clone();
+        if request.kind.question_arguments().is_some() && decision != ReviewDecision::Rejected {
+            writeln!(
+                self.out,
+                "! this question needs /answer {} JSON or /reject {} to skip",
+                id.as_str(),
+                id.as_str()
+            )?;
+            return Ok(());
+        }
+        self.send_decision(id, decision, None).await
+    }
+
+    async fn answer(&mut self, args: &str) -> Result<(), AttachError> {
+        if !self.can_approve {
+            writeln!(self.out, "! not allowed: no approval capability")?;
+            return Ok(());
+        }
+        let Some((id, reply)) = args.split_once(char::is_whitespace) else {
+            writeln!(self.out, "! usage: /answer ID JSON")?;
+            return Ok(());
+        };
+        let Some(request) = self.pending.iter().find(|request| request.id.as_str() == id) else {
+            writeln!(self.out, "! no matching pending question; use its full request ID")?;
+            return Ok(());
+        };
+        let Some(arguments) = request.kind.question_arguments() else {
+            writeln!(self.out, "! this request is an approval; use /approve, /once, or /reject")?;
+            return Ok(());
+        };
+        let reply = reply.trim_start();
+        if let Err(error) = ask_user::parse_hosted_answer(arguments, reply) {
+            writeln!(self.out, "! {}", crate::sanitize::sanitize_inline(&error))?;
+            return Ok(());
+        }
+        self.send_decision(request.id.clone(), ReviewDecision::Approved, Some(reply.to_owned()))
+            .await
+    }
+
+    async fn send_decision(
+        &mut self,
+        id: ApprovalId,
+        decision: ReviewDecision,
+        reason: Option<String>,
+    ) -> Result<(), AttachError> {
         match self
             .port
             .respond(ApprovalRespondParams {
                 request_id: id.clone(),
                 decision,
-                reason: None,
+                reason,
             })
             .await
         {
             Ok(RespondResult::Resolved) => {
-                self.pending.retain(|p| p != &id);
+                self.pending.retain(|request| request.id != id);
             }
             Ok(RespondResult::AlreadyResolved { by }) => {
-                self.pending.retain(|p| p != &id);
+                self.pending.retain(|request| request.id != id);
                 writeln!(self.out, "-- already resolved by {by}")?;
             }
             Ok(RespondResult::Expired) => {
-                self.pending.retain(|p| p != &id);
+                self.pending.retain(|request| request.id != id);
                 writeln!(self.out, "-- approval expired")?;
             }
             Ok(RespondResult::Denied { reason }) => writeln!(self.out, "! denied: {reason}")?,
@@ -531,8 +822,34 @@ impl View<'_> {
 pub async fn attach_loop(
     port: Arc<dyn SessionPort>,
     session: Option<SessionId>,
-    mut input: mpsc::UnboundedReceiver<String>,
+    input: mpsc::UnboundedReceiver<String>,
     out: &mut dyn Write,
+) -> Result<(), AttachError> {
+    attach_loop_inner(port, session, AttachInput {
+        lines: input,
+        advance: None,
+        reconnect: None,
+        #[cfg(feature = "onion-dod")]
+        dod: None,
+    }, out,
+        #[cfg(all(unix, feature = "onion-operator-command"))] None,
+    ).await
+}
+
+struct AttachInput {
+    lines: mpsc::UnboundedReceiver<String>,
+    advance: Option<std::sync::mpsc::Sender<()>>,
+    reconnect: Option<AttachReconnect>,
+    #[cfg(feature = "onion-dod")]
+    dod: Option<Arc<dyn crate::hosted_dod::HostedDodConnector>>,
+}
+
+async fn attach_loop_inner(
+    port: Arc<dyn SessionPort>,
+    session: Option<SessionId>,
+    mut input: AttachInput,
+    out: &mut dyn Write,
+    #[cfg(all(unix, feature = "onion-operator-command"))] commands: Option<Workspace>,
 ) -> Result<(), AttachError> {
     let session_id = match session {
         Some(id) => id,
@@ -552,19 +869,36 @@ pub async fn attach_loop(
         session_id.as_str(),
         ack.session.title.as_deref().unwrap_or("untitled")
     )?;
+    if ack.session.state == harw_protocol::HostedState::Interrupted && ack.granted.steer {
+        writeln!(
+            out,
+            "-- Interrupted chat. Enter /continue, then submit a new message."
+        )?;
+    }
+    #[cfg(feature = "onion-dod")]
+    if input.dod.is_some() {
+        writeln!(out, "/dod opens the security view for this pinned worker")?;
+    }
     let mut view = View {
-        port: Arc::clone(&port),
+        port,
         session: session_id.clone(),
         head: ack.head,
+        replay_cursor: ack.replay_from,
+        host_epoch: ack.host_epoch,
         can_steer: ack.granted.steer,
         can_approve: ack.granted.approve,
         pending: VecDeque::new(),
+        notices: RecentNotices::new(),
         counter: 0,
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        commands,
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        command_cursor: LineCursor::default(),
         out,
     };
     let result = pump(&mut view, frames, &mut input).await;
-    // Best effort: the attachment may already be gone.
-    let _ = port.detach(session_id).await;
+    // Best effort: detach the current successor if the route changed.
+    let _ = view.port.detach(session_id).await;
     result
 }
 
@@ -572,25 +906,51 @@ pub async fn attach_loop(
 enum Event {
     Frame(Box<Result<Option<FrameEnvelope>, PortError>>),
     Line(Option<String>),
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    CommandChanged,
 }
 
 /// Drive frames and input until detach, error or end of stream.
 async fn pump(
     view: &mut View<'_>,
     mut frames: Box<dyn FrameSource>,
-    input: &mut mpsc::UnboundedReceiver<String>,
+    input: &mut AttachInput,
 ) -> Result<(), AttachError> {
     let mut reattaches = 0_u32;
+    let mut discard_predecessor_input = false;
     loop {
+        #[cfg(not(all(unix, feature = "onion-operator-command")))]
         let event = tokio::select! {
             frame = frames.next() => Event::Frame(Box::new(frame)),
-            line = input.recv() => Event::Line(line),
+            line = input.lines.recv() => Event::Line(line),
+        };
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        let event = tokio::select! {
+            frame = frames.next() => Event::Frame(Box::new(frame)),
+            line = input.lines.recv() => Event::Line(line),
+            () = async {
+                match &view.commands {
+                    Some(commands) => commands.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => Event::CommandChanged,
         };
         match event {
-            Event::Frame(frame) => match *frame {
-                Ok(Some(env)) => match view.on_frame(&env)? {
-                    Flow::Continue => reattaches = 0,
-                    Flow::Reattach(from) => {
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            Event::CommandChanged => {
+                if let Some(commands) = &view.commands {
+                    commands.write_line_updates(&mut view.command_cursor, view.out)?;
+                }
+            }
+            Event::Frame(frame) => {
+                let handled = match *frame {
+                    Ok(Some(env)) => view.on_frame(&env),
+                    Ok(None) => Err(AttachError::StreamEnded),
+                    Err(error) => Err(error.into()),
+                };
+                match handled {
+                    Ok(Flow::Continue) => reattaches = 0,
+                    Ok(Flow::Reattach(from)) => {
                         reattaches += 1;
                         if reattaches > MAX_REATTACH {
                             return Err(AttachError::Port(
@@ -598,29 +958,116 @@ async fn pump(
                             ));
                         }
                         let session = view.session.clone();
-                        let (head, new_frames) = reattach(&view.port, &session, from).await?;
-                        view.head = head;
-                        frames = new_frames;
+                        match reattach(&view.port, &session, from).await {
+                            Ok((ack, new_frames)) => {
+                                view.head = ack.head;
+                                view.replay_cursor = ack.replay_from;
+                                view.pending.clear();
+                                frames = new_frames;
+                            }
+                            Err(error) => {
+                                frames = reconnect_managed(view, input.reconnect.as_mut(), error).await?;
+                                discard_predecessor_input = input.advance.is_some();
+                                reattaches = 0;
+                            }
+                        }
                     }
-                },
-                Ok(None) => return Err(AttachError::StreamEnded),
-                Err(error) => return Err(error.into()),
-            },
+                    Err(error) => {
+                        frames = reconnect_managed(view, input.reconnect.as_mut(), error).await?;
+                        // The line reader may already own stdin on the predecessor.
+                        // Its one outstanding line must not act on the new view.
+                        discard_predecessor_input = input.advance.is_some();
+                        reattaches = 0;
+                    }
+                }
+            }
             Event::Line(None) => return Ok(()),
             Event::Line(Some(line)) => {
-                if view.on_input(&line).await? {
-                    return Ok(());
+                if std::mem::take(&mut discard_predecessor_input) {
+                    writeln!(view.out, "! Input from the prior view was discarded. Enter your command again.")?;
+                    if let Some(advance) = &input.advance {
+                        let _ = advance.send(());
+                    }
+                    continue;
+                }
+                #[cfg(feature = "onion-dod")]
+                if line.trim() == "/dod" {
+                    if let Some(connector) = input.dod.clone() {
+                        view.out.flush()?;
+                        if let Err(error) = crate::app::hosted_dod::run(connector).await {
+                            writeln!(view.out, "! DoD view: {error}")?;
+                        }
+                    } else {
+                        writeln!(view.out, "! DoD requires an interactive pinned Onion attachment")?;
+                    }
+                    if let Some(advance) = &input.advance {
+                        let _ = advance.send(());
+                    }
+                    continue;
+                }
+                match view.on_input(&line).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(error @ AttachError::Transport(_)) if input.reconnect.is_some() => {
+                        frames = reconnect_managed(view, input.reconnect.as_mut(), error).await?;
+                        writeln!(view.out, "! Check the result of your last command before trying it again.")?;
+                        reattaches = 0;
+                    }
+                    Err(error) => return Err(error),
+                }
+                if let Some(advance) = &input.advance {
+                    let _ = advance.send(());
                 }
             }
         }
     }
 }
 
+async fn reconnect_managed(
+    view: &mut View<'_>,
+    reconnect: Option<&mut AttachReconnect>,
+    error: AttachError,
+) -> Result<Box<dyn FrameSource>, AttachError> {
+    if !matches!(
+        error,
+        AttachError::StreamEnded | AttachError::Transport(_) | AttachError::HostDraining { .. }
+    ) {
+        return Err(error);
+    }
+    let Some(reconnect) = reconnect else {
+        return Err(error);
+    };
+    let Some((port, generation)) = (reconnect.connect)(reconnect.generation).await? else {
+        return Err(error);
+    };
+    if generation <= reconnect.generation {
+        return Err(error);
+    }
+    let (ack, frames) = reattach(&port, &view.session, view.replay_cursor).await?;
+    if ack.session.session_id != view.session
+        || ack.host_epoch != view.host_epoch || !ack.granted.observe
+    {
+        let _ = port.detach(view.session.clone()).await;
+        return Err(AttachError::Port(
+            "The successor did not serve the original session and host epoch".into(),
+        ));
+    }
+    view.port = port;
+    view.head = ack.head;
+    view.replay_cursor = ack.replay_from;
+    view.can_steer &= ack.granted.steer;
+    view.can_approve &= ack.granted.approve;
+    view.pending.clear();
+    reconnect.generation = generation;
+    writeln!(view.out, "-- resumed this session on signed Onion generation {generation}")?;
+    Ok(frames)
+}
+
 async fn reattach(
     port: &Arc<dyn SessionPort>,
     session: &SessionId,
     from: Cursor,
-) -> Result<(Cursor, Box<dyn FrameSource>), AttachError> {
+) -> Result<(AttachAck, Box<dyn FrameSource>), AttachError> {
     let (ack, frames) = port
         .attach(AttachParams {
             session_id: session.clone(),
@@ -629,7 +1076,7 @@ async fn reattach(
             tail_items: DEFAULT_TAIL_ITEMS,
         })
         .await?;
-    Ok((ack.head, frames))
+    Ok((ack, frames))
 }
 
 async fn pick_session(
@@ -671,6 +1118,72 @@ mod tests {
 
     use super::*;
 
+    fn notice_event(
+        recipient: &SessionId,
+        id: &ItemId,
+        body: &str,
+    ) -> Result<TurnEvent, AttachError> {
+        use harw_protocol::items::BackgroundResultItem;
+        use harw_types::TurnId;
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+
+        let turn = TurnId::new();
+        let result = BackgroundResult::capture_with_id(
+            id.clone(),
+            recipient.clone(),
+            BackgroundSource::OperatorShell {
+                request: id.clone(),
+            },
+            body.into(),
+        )
+        .ok_or_else(|| AttachError::Output("invalid fixture".into()))?;
+        Ok(TurnEvent::ItemAdded {
+            turn_id: turn.clone(),
+            item: TurnItem::BackgroundResult(BackgroundResultItem { turn, result }),
+        })
+    }
+
+    #[test]
+    fn line_attach_only_prints_a_notice_for_its_recipient_and_turn() -> Result<(), AttachError> {
+        let recipient = SessionId::new();
+        let event = notice_event(&recipient, &ItemId::new(), "worker result")?;
+        let mut wrong = event.clone();
+        if let TurnEvent::ItemAdded { turn_id, .. } = &mut wrong {
+            *turn_id = harw_types::TurnId::new();
+        }
+        let mut notices = RecentNotices::new();
+        let mut out = Vec::new();
+        render_turn(&event, &SessionId::new(), None, &mut notices, &mut out)?;
+        render_turn(&wrong, &recipient, None, &mut notices, &mut out)?;
+        assert!(out.is_empty());
+        assert!(notices.is_empty());
+        render_turn(&event, &recipient, Some("worker"), &mut notices, &mut out)?;
+        assert_eq!(out, b"[worker] worker result\n");
+        Ok(())
+    }
+
+    #[test]
+    fn line_notice_window_evicts_only_the_oldest_identity() -> Result<(), AttachError> {
+        let recipient = SessionId::new();
+        let mut notices = RecentNotices::new();
+        let mut out = Vec::new();
+        let oldest = ItemId::new();
+        let first = notice_event(&recipient, &oldest, "same text")?;
+        render_turn(&first, &recipient, None, &mut notices, &mut out)?;
+        for _ in 0..DEFAULT_TAIL_ITEMS {
+            let event = notice_event(&recipient, &ItemId::new(), "same text")?;
+            render_turn(&event, &recipient, None, &mut notices, &mut out)?;
+            render_turn(&event, &recipient, None, &mut notices, &mut out)?;
+        }
+        assert_eq!(notices.len(), DEFAULT_TAIL_ITEMS as usize);
+        assert!(!notices.contains(&(recipient, oldest)));
+        assert_eq!(
+            out.len(),
+            (DEFAULT_TAIL_ITEMS as usize + 1) * b"same text\n".len()
+        );
+        Ok(())
+    }
+
     fn summary(id: &str) -> SessionSummary {
         SessionSummary {
             session_id: SessionId::from_str(id),
@@ -702,8 +1215,18 @@ mod tests {
     struct Fake {
         sessions: Vec<SessionSummary>,
         attach_error: Option<PortError>,
+        attach_head: Cursor,
+        attach_from: Cursor,
+        attach_epoch: Option<u64>,
+        interrupted: bool,
+        without_steer: bool,
+        resumes: Mutex<Vec<SessionId>>,
+        resume_error: Option<PortError>,
+        attaches: Mutex<Vec<AttachParams>>,
         frames: Mutex<Vec<FrameEnvelope>>,
+        stream_error: Option<PortError>,
         submits: Mutex<Vec<SubmitParams>>,
+        submit_error: Option<PortError>,
         submit_result: Mutex<Option<SubmitResult>>,
         responds: Mutex<Vec<ApprovalRespondParams>>,
         detached: Mutex<u32>,
@@ -728,6 +1251,9 @@ mod tests {
             if let Some(e) = self.attach_error.clone() {
                 return Box::pin(async move { Err(e) });
             }
+            if let Ok(mut attaches) = self.attaches.lock() {
+                attaches.push(p.clone());
+            }
             let frames: VecDeque<_> = self
                 .frames
                 .lock()
@@ -735,20 +1261,29 @@ mod tests {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|f| Ok(Some(f)))
+                .chain(self.stream_error.clone().map(Err))
                 .collect();
+            let head = self.attach_head;
+            let replay_from = self.attach_from;
+            let host_epoch = self.attach_epoch.unwrap_or(1);
+            let mut session = summary(p.session_id.as_str());
+            if self.interrupted {
+                session.state = HostedState::Interrupted;
+            }
+            let steer = !self.without_steer;
             Box::pin(async move {
                 let ack = AttachAck {
-                    session: summary(p.session_id.as_str()),
+                    session,
                     granted: ClientCaps {
                         observe: true,
-                        steer: true,
+                        steer,
                         approve: true,
                         control: false,
                         ..ClientCaps::default()
                     },
-                    head: Cursor::default(),
-                    replay_from: Cursor::default(),
-                    host_epoch: 1,
+                    head,
+                    replay_from,
+                    host_epoch,
                 };
                 Ok((ack, Box::new(Frames(frames)) as Box<dyn FrameSource>))
             })
@@ -766,6 +1301,9 @@ mod tests {
             if let Ok(mut s) = self.submits.lock() {
                 s.push(p);
             }
+            if let Some(error) = self.submit_error.clone() {
+                return Box::pin(async move { Err(error) });
+            }
             let r = self
                 .submit_result
                 .lock()
@@ -777,8 +1315,12 @@ mod tests {
         fn interrupt(&self, _: InterruptParams) -> PortFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
-        fn resume(&self, _: SessionId) -> PortFuture<'_, ()> {
-            nope()
+        fn resume(&self, id: SessionId) -> PortFuture<'_, ()> {
+            if let Ok(mut calls) = self.resumes.lock() {
+                calls.push(id);
+            }
+            let result = self.resume_error.clone().map_or(Ok(()), Err);
+            Box::pin(async move { result })
         }
         fn close(&self, _: SessionId) -> PortFuture<'_, ()> {
             nope()
@@ -822,6 +1364,79 @@ mod tests {
         (result, String::from_utf8_lossy(&out).into_owned())
     }
 
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    #[tokio::test]
+    async fn pinned_command_is_handled_locally_in_a_hosted_attach() -> Result<(), AttachError> {
+        struct OfflineFactory;
+
+        impl CommandSourceFactory for OfflineFactory {
+            fn select<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> harwness_sdk::BoxFuture<
+                'a,
+                Result<Box<dyn crate::app::pinned_command::CommandSource>, String>,
+            > {
+                Box::pin(async { Err("offline fixture".into()) })
+            }
+        }
+
+        let fake = Arc::new(Fake::default());
+        let port: Arc<dyn SessionPort> = fake.clone();
+        let workspace = Workspace::new(Arc::new(OfflineFactory), tokio::runtime::Handle::current(), None);
+        let (tx, rx) = mpsc::unbounded_channel();
+        for line in ["/command", "/command profiles lab", "ordinary chat", "/detach"] {
+            let _ = tx.send(line.to_owned());
+        }
+        let mut out = Vec::new();
+        let input = AttachInput {
+            lines: rx,
+            advance: None,
+            reconnect: None,
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        attach_loop_inner(port, Some(SessionId::from_str("hosted")), input, &mut out, Some(workspace))
+            .await?;
+        let output = String::from_utf8_lossy(&out);
+        assert!(output.contains("/command profiles ALIAS"));
+        assert!(!output.contains("unknown command /command"));
+        let submits = fake.submits.lock().map_err(|error| AttachError::Port(error.to_string()))?;
+        assert_eq!(submits.len(), 1);
+        assert_eq!(submits[0].text, "ordinary chat");
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "onion-operator-command"))]
+    #[tokio::test]
+    async fn hosted_operator_command_share_is_a_reviewable_line_and_no_session_submit()
+    -> Result<(), AttachError> {
+        let fake = Arc::new(Fake::default());
+        let port: Arc<dyn SessionPort> = fake.clone();
+        let workspace = crate::app::pinned_command::fixture_with_captured_output("review me")
+            .map_err(AttachError::Port)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        for line in ["/command share lab", "/detach"] {
+            let _ = tx.send(line.to_owned());
+        }
+        let mut out = Vec::new();
+        let input = AttachInput {
+            lines: rx,
+            advance: None,
+            reconnect: None,
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        attach_loop_inner(port, Some(SessionId::from_str("hosted")), input, &mut out, Some(workspace))
+            .await?;
+        let output = String::from_utf8_lossy(&out);
+        assert!(output.lines().any(|line| line.starts_with("Untrusted operator command output from lab")
+            && line.contains("review me")));
+        let submits = fake.submits.lock().map_err(|error| AttachError::Port(error.to_string()))?;
+        assert!(submits.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn attach_port_error_is_typed() {
         let fake = Arc::new(Fake {
@@ -840,6 +1455,261 @@ mod tests {
         });
         let (result, _) = drive(fake, Some("s1"), &[]).await;
         assert!(matches!(result, Err(AttachError::Revoked)));
+    }
+
+    #[tokio::test]
+    async fn managed_reattach_keeps_answers_and_deduplicates_notices_across_cursors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use harw_protocol::items::AssistantMessageItem;
+
+        let session = SessionId::new();
+        let child = SessionId::new();
+        let id = ItemId::new();
+        let notice = notice_event(&session, &id, "root notice")?;
+        let envelope = |durable, frame| FrameEnvelope {
+            session_id: session.clone(),
+            cursor: Cursor {
+                durable,
+                ..Cursor::default()
+            },
+            frame,
+        };
+        let predecessor = Arc::new(Fake {
+            frames: Mutex::new(vec![envelope(1, SessionFrame::Turn(notice.clone()))]),
+            stream_error: Some(PortError::Transport("retired".into())),
+            ..Fake::default()
+        });
+        let child_frame = SessionFrame::Child {
+            event: notice_event(&child, &id, "child notice")?,
+            agent: child,
+            parent: Some(session.clone()),
+            role: "worker".into(),
+        };
+        let answer = SessionFrame::Turn(TurnEvent::ItemAdded {
+            turn_id: harw_types::TurnId::new(),
+            item: TurnItem::AssistantMessage(AssistantMessageItem {
+                id: ItemId::new(),
+                content: vec![ContentPart::Text {
+                    text: "ordinary answer".into(),
+                }],
+                phase: Some(harw_types::MessagePhase::FinalAnswer),
+            }),
+        });
+        let successor = Arc::new(Fake {
+            frames: Mutex::new(vec![
+                envelope(2, SessionFrame::Turn(notice)),
+                envelope(2, answer),
+                envelope(3, child_frame.clone()),
+                envelope(4, child_frame),
+                envelope(5, SessionFrame::Revoked),
+            ]),
+            ..Fake::default()
+        });
+        let reconnect = AttachReconnect::new(4, move |previous| {
+            assert_eq!(previous, 4);
+            let port = Arc::clone(&successor) as Arc<dyn SessionPort>;
+            Box::pin(async move { Ok(Some((port, 5))) })
+        });
+        let (_tx, lines) = mpsc::unbounded_channel();
+        let input = AttachInput {
+            lines,
+            advance: None,
+            reconnect: Some(reconnect),
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        let mut out = Vec::new();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            attach_loop_inner(
+                predecessor,
+                Some(session),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                None,
+            ),
+        )
+        .await?;
+        assert!(matches!(result, Err(AttachError::Revoked)));
+        let output = String::from_utf8_lossy(&out);
+        assert_eq!(output.matches("root notice").count(), 1);
+        assert_eq!(output.matches("child notice").count(), 1);
+        assert_eq!(output.matches("ordinary answer").count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_reattach_uses_rendered_cursor_and_discards_predecessor_input()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        let session = SessionId::from_str("same-session");
+        let shown = Cursor { generation: 1, durable: 8, live: 3 };
+        let predecessor = Arc::new(Fake {
+            attach_head: Cursor { durable: 15, ..shown },
+            attach_from: Cursor { durable: 4, ..shown },
+            frames: Mutex::new(vec![FrameEnvelope {
+                session_id: session.clone(),
+                cursor: shown,
+                frame: SessionFrame::Heartbeat,
+            }]),
+            stream_error: Some(PortError::Transport("predecessor retired".into())),
+            ..Fake::default()
+        });
+        let successor = Arc::new(Fake::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (advance, _reader) = std::sync::mpsc::channel();
+        let next = successor.clone();
+        let reconnect = AttachReconnect::new(4, move |previous| {
+            assert_eq!(previous, 4);
+            let tx = tx.clone();
+            let port = Arc::clone(&next) as Arc<dyn SessionPort>;
+            Box::pin(async move {
+                let _ = tx.send("predecessor text".into());
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                let _ = tx.send("/command share lab".into());
+                #[cfg(feature = "onion-dod")]
+                let _ = tx.send("/dod".into());
+                let _ = tx.send("/detach".into());
+                Ok(Some((port, 5)))
+            })
+        });
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        let workspace =
+            crate::app::pinned_command::fixture_with_captured_output("kept across rollover")?;
+        let mut out = Vec::new();
+        let input = AttachInput {
+            lines: rx,
+            advance: Some(advance),
+            reconnect: Some(reconnect),
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            attach_loop_inner(
+                predecessor.clone(),
+                Some(session.clone()),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                Some(workspace),
+            ),
+        ).await??;
+        let attaches = successor.attaches.lock().map_err(|_| "attach lock")?;
+        assert_eq!(attaches.len(), 1);
+        assert_eq!(attaches[0].from, Some(shown));
+        assert_eq!(attaches[0].session_id, session);
+        assert!(predecessor.submits.lock().map_err(|_| "submit lock")?.is_empty());
+        assert!(successor.submits.lock().map_err(|_| "submit lock")?.is_empty());
+        assert_eq!(*successor.detached.lock().map_err(|_| "detach lock")?, 1);
+        let output = String::from_utf8_lossy(&out);
+        assert!(output.contains("prior view was discarded"));
+        #[cfg(all(unix, feature = "onion-operator-command"))]
+        assert!(
+            output.lines().any(|line| {
+                line.starts_with("Untrusted operator command output from lab")
+                    && line.contains("kept across rollover")
+            }),
+            "{output}"
+        );
+        #[cfg(feature = "onion-dod")]
+        assert!(
+            output.contains("DoD requires an interactive pinned Onion attachment"),
+            "{output}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_reattach_never_resends_a_submit_with_unknown_outcome()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        let predecessor = Arc::new(Fake {
+            submit_error: Some(PortError::Transport("outcome unknown".into())),
+            ..Fake::default()
+        });
+        let successor = Arc::new(Fake::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send("original submit".into())?;
+        let next = successor.clone();
+        let reconnect = AttachReconnect::new(1, move |_| {
+            let tx = tx.clone();
+            let port = Arc::clone(&next) as Arc<dyn SessionPort>;
+            Box::pin(async move {
+                let _ = tx.send("/detach".into());
+                Ok(Some((port, 2)))
+            })
+        });
+        let mut out = Vec::new();
+        let input = AttachInput {
+            lines: rx,
+            advance: None,
+            reconnect: Some(reconnect),
+            #[cfg(feature = "onion-dod")]
+            dod: None,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            attach_loop_inner(
+                predecessor.clone(),
+                Some(SessionId::from_str("s1")),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                None,
+            ),
+        ).await??;
+        let submits = predecessor.submits.lock().map_err(|_| "submit lock")?;
+        assert_eq!(submits.len(), 1);
+        assert_eq!(submits[0].text, "original submit");
+        assert!(successor.submits.lock().map_err(|_| "submit lock")?.is_empty());
+        assert!(String::from_utf8_lossy(&out).contains("Check the result of your last command"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_reattach_refuses_revocation_and_a_changed_host_epoch()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        for error in [PortError::Revoked, PortError::Transport("closed".into())] {
+            let revoked = matches!(error, PortError::Revoked);
+            let predecessor = Arc::new(Fake {
+                stream_error: Some(error),
+                ..Fake::default()
+            });
+            let successor = Arc::new(Fake { attach_epoch: Some(2), ..Fake::default() });
+            let next = successor.clone();
+            let reconnect = AttachReconnect::new(1, move |_| {
+                let port = Arc::clone(&next) as Arc<dyn SessionPort>;
+                Box::pin(async move { Ok(Some((port, 2))) })
+            });
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let mut out = Vec::new();
+            let input = AttachInput {
+                lines: rx,
+                advance: None,
+                reconnect: Some(reconnect),
+                #[cfg(feature = "onion-dod")]
+                dod: None,
+            };
+            let result = attach_loop_inner(
+                predecessor,
+                Some(SessionId::from_str("s1")),
+                input,
+                &mut out,
+                #[cfg(all(unix, feature = "onion-operator-command"))]
+                None,
+            )
+            .await;
+            if revoked {
+                assert!(matches!(result, Err(AttachError::Revoked)));
+                assert!(successor.attaches.lock().map_err(|_| "attach lock")?.is_empty());
+            } else {
+                assert!(matches!(result, Err(AttachError::Port(reason)) if reason.contains("host epoch")));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -902,6 +1772,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn line_continue_only_resumes_the_attached_chat_on_explicit_request() {
+        let fake = Arc::new(Fake {
+            interrupted: true,
+            ..Fake::default()
+        });
+        let (result, out) = drive(
+            Arc::clone(&fake),
+            Some("earlier"),
+            &["/help", "/continue another", "/continue", "/detach"],
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(out.contains("Interrupted chat. Enter /continue"));
+        assert!(out.contains("/continue resumes an interrupted chat"));
+        assert!(out.contains("usage: /continue"));
+        assert!(out.contains("resume acknowledged"));
+        let calls = fake
+            .resumes
+            .lock()
+            .map(|calls| calls.clone())
+            .unwrap_or_default();
+        assert_eq!(calls, [SessionId::from_str("earlier")]);
+        assert!(fake.submits.lock().is_ok_and(|calls| calls.is_empty()));
+        assert!(fake.responds.lock().is_ok_and(|calls| calls.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn line_continue_respects_steer_and_a_fresh_host_denial() {
+        for without_steer in [true, false] {
+            let fake = Arc::new(Fake {
+                interrupted: true,
+                without_steer,
+                resume_error: Some(PortError::Denied("steering withdrawn".into())),
+                ..Fake::default()
+            });
+            let (result, out) = drive(Arc::clone(&fake), Some("earlier"), &["/continue"]).await;
+            assert!(result.is_ok());
+            let expected = if without_steer {
+                "requires steering permission"
+            } else {
+                "steering withdrawn"
+            };
+            assert!(out.contains(expected));
+            assert!(!out.contains("resume acknowledged"));
+            let count = usize::from(!without_steer);
+            assert!(fake.resumes.lock().is_ok_and(|calls| calls.len() == count));
+            assert!(fake.submits.lock().is_ok_and(|calls| calls.is_empty()));
+            assert!(fake.responds.lock().is_ok_and(|calls| calls.is_empty()));
+        }
+    }
+
+    #[tokio::test]
     async fn stale_submit_is_reported_not_forced() {
         let fake = Arc::new(Fake::default());
         if let Ok(mut r) = fake.submit_result.lock() {
@@ -926,6 +1848,85 @@ mod tests {
         assert!(out.contains("no matching pending approval"));
         assert!(out.contains("unknown command"));
         assert!(fake.responds.lock().map(|r| r.is_empty()).unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn hosted_question_requires_the_exact_id_and_structured_answer() {
+        let fake = Arc::new(Fake::default());
+        let mut out = Vec::new();
+        let mut view = View {
+            port: fake.clone(),
+            session: SessionId::from_str("s1"),
+            head: Cursor::default(),
+            replay_cursor: Cursor::default(),
+            host_epoch: 1,
+            can_steer: true,
+            can_approve: true,
+            pending: VecDeque::new(),
+            notices: RecentNotices::new(),
+            counter: 0,
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            commands: None,
+            #[cfg(all(unix, feature = "onion-operator-command"))]
+            command_cursor: LineCursor::default(),
+            out: &mut out,
+        };
+        let request = ApprovalRequest {
+            id: ApprovalId::from_str("ask-one"),
+            work_id: harw_types::WorkId::new(),
+            kind: ApprovalKind::DynamicTool {
+                turn_id: harw_types::TurnId::new(),
+                tool_name: "ask_user".into(),
+                arguments: serde_json::json!({ "questions": [{
+                    "question": "Choose a variant",
+                    "options": [{"label": "Version one"}, {"label": "Version two"}]
+                }] }),
+            },
+            summary: "Choose a variant".into(),
+            risk: harw_types::RiskLevel::Medium,
+            requested_at: jiff::Timestamp::UNIX_EPOCH,
+            timeout_at: ApprovalRequest::default_timeout_at(jiff::Timestamp::UNIX_EPOCH),
+            decisions: vec![ReviewDecision::Approved, ReviewDecision::Rejected],
+        };
+        let mut frame = FrameEnvelope {
+            session_id: view.session.clone(),
+            cursor: Cursor::default(),
+            frame: SessionFrame::ApprovalRequested(request.clone()),
+        };
+        assert!(view.on_frame(&frame).is_ok());
+        let answer = r#"{"answers": [{"question": "Choose a variant", "selected": ["Version two"]}]}"#;
+        for input in [
+            "/approve ask-one".to_owned(),
+            "/once".to_owned(),
+            format!("/answer ask {answer}"),
+            "/answer ask-one {}".to_owned(),
+        ] {
+            assert!(view.on_input(&input).await.is_ok());
+        }
+        assert!(fake.responds.lock().map(|calls| calls.is_empty()).unwrap_or(false));
+        assert!(view.on_input(&format!("/answer ask-one {answer}")).await.is_ok());
+
+        let skip_id = ApprovalId::from_str("ask-skip");
+        frame.frame = SessionFrame::ApprovalRequested(ApprovalRequest {
+            id: skip_id.clone(),
+            ..request
+        });
+        assert!(view.on_frame(&frame).is_ok());
+        assert!(view.on_input("/reject ask-skip").await.is_ok());
+        let calls = fake.responds.lock().map(|calls| calls.clone()).unwrap_or_default();
+        assert_eq!(calls, [
+            ApprovalRespondParams {
+                request_id: ApprovalId::from_str("ask-one"),
+                decision: ReviewDecision::Approved,
+                reason: Some(answer.to_owned()),
+            },
+            ApprovalRespondParams {
+                request_id: skip_id,
+                decision: ReviewDecision::Rejected,
+                reason: None,
+            }
+        ]);
+        assert!(String::from_utf8_lossy(&out).contains("/answer ask-one"));
     }
 
     #[tokio::test]

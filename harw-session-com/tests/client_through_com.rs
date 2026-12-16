@@ -134,7 +134,6 @@ fn titled(title: &str) -> CreateParams {
     CreateParams {
         workspace: None,
         title: Some(title.to_owned()),
-    fork_from: None,
         fork_from: None,
     }
 }
@@ -168,6 +167,7 @@ async fn turn_round_trip(port: &RemotePort, title: &str) -> TestResult {
     let (ack, mut frames) = port.attach(attach_params(&created.session_id)).await?;
     let submitted = port
         .submit(SubmitParams {
+            files: Vec::new(),
             session_id: created.session_id.clone(),
             text: "hi".into(),
             expect_head: ack.head,
@@ -286,6 +286,7 @@ async fn a_resubmitted_message_after_a_reconnect_does_not_run_twice() -> TestRes
     let created = first.create(titled("resume")).await?;
     let (ack, mut frames) = first.attach(attach_params(&created.session_id)).await?;
     let submit = |head, id: &str| SubmitParams {
+        files: Vec::new(),
         session_id: created.session_id.clone(),
         text: "once".into(),
         expect_head: head,

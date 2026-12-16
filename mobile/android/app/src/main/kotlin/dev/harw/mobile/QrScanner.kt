@@ -206,7 +206,7 @@ private fun ConfirmContent(scanned: ScannedProfile, modifier: Modifier, onRescan
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item { Text("Server bestätigen", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) }
-        item { Field("Bezeichnung", profile.label) }
+        item { Field("Bezeichnung", serverProfileLabel(profile.label)) }
         item { Field("Endpunkt", profile.endpoint, mono = true) }
         profile.onion?.let { onion -> item { Field("Onion", onion, mono = true) } }
         item { Field("Server-Knoten-ID", profile.serverNodeId, mono = true) }

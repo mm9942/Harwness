@@ -23,6 +23,8 @@ pub mod contributors;
 pub mod deployment;
 pub mod diary_wiring;
 pub mod dream_run;
+#[cfg(target_os = "linux")]
+pub mod dod_watch;
 // #22 Welle 3A: eingebettete Agenten-Artefakte (`EntryKind::CompiledAgent`).
 pub mod embedded;
 pub mod error;
@@ -51,6 +53,7 @@ pub mod session_title;
 pub mod spec;
 pub mod task_context;
 pub mod trace;
+pub mod uia_capabilities;
 // Runde 5, Teil G: eigene Modellwahl je UIA-Worker-Rolle zur Laufzeit.
 pub mod uia_worker_routing;
 
@@ -58,9 +61,12 @@ pub mod uia_worker_routing;
 mod test_support;
 
 pub use approval::ApprovalChain;
+pub use assembly::{personal_persona, personal_recall};
 pub use assembly::{
-    RootSession, RuntimeAssembly, RuntimeAssemblyBuilder, RuntimeNarrowing, RuntimeStores,
-    SessionLifecycleHook, TurnLimits, default_approval_mode,
+    PersonalContextDisclosure,
+    PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
+    PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer, RootSession, RuntimeAssembly, RuntimeAssemblyBuilder,
+    RuntimeNarrowing, RuntimeStores, SessionLifecycleHook, TurnLimits, default_approval_mode,
 };
 // Runde 5, Teil E.
 pub use auto_classifier::{AutoModeHandle, ModelClassifierBackend, PrefilterContext};
@@ -69,7 +75,7 @@ pub use ceiling::root_ceiling;
 pub use children::RuntimeChildRegistryFactory;
 pub use config::{
     ConfigTrustReport, load_config, load_config_embedded, load_config_embedded_with_agents,
-    load_config_with_agents,
+    load_config_for_profile, load_config_with_agents,
 };
 pub use contributors::{
     AssemblyContributor, AssemblyInputs, AssemblyParts, GatewayContributor,
@@ -77,6 +83,7 @@ pub use contributors::{
 };
 pub use embedded::{EffectiveRights, EmbeddedAgent, RightsFlags};
 pub use error::{RuntimeError, RuntimeResult};
+pub use harw_provider_http::SecretResolver;
 pub use guard_wiring::{
     DriftTracer, MemoryPitfallAdvisor, guard_policy_from_config, role_effort_weights_from_config,
     spawn_child_reaper,

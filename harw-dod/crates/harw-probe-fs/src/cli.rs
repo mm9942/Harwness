@@ -128,7 +128,7 @@ impl LogLevel {
     name = "harw-probe-fs",
     bin_name = "harw-probe-fs",
     version,
-    about = "fanotify-Sonde, Push-Only: sammelt Dateisystem-Ereignisse und sendet sie an den Sentinel.",
+    about = "Filesystem probe compatibility command. Live collection is unavailable.",
     subcommand_negates_reqs = true
 )]
 pub struct Cli {

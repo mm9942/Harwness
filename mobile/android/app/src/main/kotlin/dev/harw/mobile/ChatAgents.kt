@@ -1,17 +1,21 @@
 package dev.harw.mobile
 
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -33,15 +37,16 @@ internal fun applyProjectAgent(context: Context, projectKey: String, sessionId: 
 @Composable
 internal fun rememberChatAgentName(sessionId: String, local: Boolean, version: Int): String? {
     val context = LocalContext.current
+    val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
     val name by produceState<String?>(null, sessionId, local, version) {
         value = if (!local) null else withContext(Dispatchers.IO) {
             runCatching {
                 val uias = store(context)
-                (uias.uiaForSession(sessionId) ?: uias.listUias().firstOrNull { it.active })?.name?.takeIf { it.isNotBlank() }
+                (uias.uiaForSession(sessionId) ?: uias.listUias().firstOrNull { it.active })?.name
             }.getOrNull()
         }
     }
-    return name
+    return if (local) name?.ifEmpty { unnamed } else null
 }
 
 internal class ChatAgentControl(
@@ -62,61 +67,94 @@ internal fun rememberChatAgentControl(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var reload by remember { mutableIntStateOf(0) }
-    val data by produceState<Triple<List<UiaProfile>, UiaProfile?, UiaProfile?>?>(null, sessionId, projectKey, version, reload) {
+    var saving by remember(sessionId, projectKey) { mutableStateOf(false) }
+    val data by produceState<Triple<List<UiaProfile>, Result<UiaProfile?>, UiaProfile?>?>(null, sessionId, projectKey, version, reload) {
         value = withContext(Dispatchers.IO) {
             runCatching {
                 val uias = store(context)
                 val all = uias.listUias()
-                val current = uias.uiaForSession(sessionId) ?: all.firstOrNull { it.active }
+                // An unavailable explicit assignment must not look like the
+                // default. Keep the picker usable to repair or clear it.
+                val current = runCatching {
+                    uias.uiaForSession(sessionId) ?: all.firstOrNull { it.active }
+                }
                 val projectDefault = projectKey?.takeIf { it != NoProjectKey }?.let { uias.projectDefaultUia(it) }
                 Triple(all, current, projectDefault)
             }.getOrNull()
         }
     }
-    val (all, current, projectDefault) = data ?: return null
-    return ChatAgentControl(current?.name, all.size >= 2 || projectDefault != null) { close ->
-        all.forEach { uia ->
+    val (all, selected, projectDefault) = data ?: return null
+    val current = selected.getOrNull()
+    val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
+    fun save(close: () -> Unit, notifyChat: Boolean, update: (UiaStore) -> Unit) {
+        if (saving || !canChange()) return
+        saving = true
+        close()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { store(context).use(update) }
+                if (canChange()) {
+                    reload++
+                    if (notifyChat) onChanged()
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (canChange()) {
+                    Toast.makeText(context, "UIA-Zuordnung konnte nicht gespeichert werden.", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                saving = false
+            }
+        }
+    }
+    val options = remember(all, current?.id, unnamed) {
+        draftUiaOptions(all, current?.id, null, unnamed)
+    }
+    val active = options.singleOrNull { it.effective }
+    val missing = selected.isFailure || (current != null && active == null)
+    val label = if (missing) stringResource(R.string.chat_local_uia_missing) else active?.label()
+    return ChatAgentControl(label, missing || options.isNotEmpty() || projectDefault != null) { close ->
+        if (missing) {
+            DropdownMenuItem(text = { Text(stringResource(R.string.unified_home_refresh)) }, onClick = {
+                if (canChange()) {
+                    close()
+                    reload++
+                    onChanged()
+                }
+            })
+        }
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.personal_uia_use_profile)) },
+            onClick = {
+                save(close, notifyChat = true) { it.setSessionUia(sessionId, null) }
+            },
+        )
+        options.forEach { uia ->
             DropdownMenuItem(
-                text = { Text(if (uia.id == current?.id) "✓ ${uia.name}" else uia.name) },
+                text = { PersonalUiaChoiceText(uia.name, uia.ordinal, selected = uia.effective) },
                 onClick = {
-                    if (canChange()) {
-                        close()
-                        scope.launch {
-                            val changed = withContext(Dispatchers.IO) {
-                                runCatching { store(context).setSessionUia(sessionId, uia.id) }.isSuccess
-                            }
-                            if (changed) onChanged()
-                        }
-                    }
+                    save(close, notifyChat = true) { it.setSessionUia(sessionId, uia.id) }
                 },
             )
         }
         val project = projectKey?.takeIf { it != NoProjectKey }
-        if (project != null && current != null) {
+        if (project != null && active != null) {
             HorizontalDivider()
             DropdownMenuItem(
-                text = { Text("${current.name} als Standard für dieses Projekt") },
+                text = { Text(stringResource(R.string.personal_uia_set_project, active.label())) },
                 onClick = {
-                    if (canChange()) {
-                        close()
-                        scope.launch {
-                            withContext(Dispatchers.IO) { runCatching { store(context).setProjectDefaultUia(project, current.id) } }
-                            reload++
-                        }
-                    }
+                    save(close, notifyChat = false) { it.setProjectDefaultUia(project, active.id) }
                 },
             )
             if (projectDefault != null) {
                 DropdownMenuItem(
-                    text = { Text("Projekt-Standard (${projectDefault.name}) entfernen") },
+                    text = {
+                        val default = options.singleOrNull { it.id == projectDefault.id }
+                        Text(stringResource(R.string.personal_uia_clear_project, default?.label() ?: projectDefault.displayName(unnamed)))
+                    },
                     onClick = {
-                        if (canChange()) {
-                            close()
-                            scope.launch {
-                                withContext(Dispatchers.IO) { runCatching { store(context).setProjectDefaultUia(project, null) } }
-                                reload++
-                            }
-                        }
+                        save(close, notifyChat = false) { it.setProjectDefaultUia(project, null) }
                     },
                 )
             }

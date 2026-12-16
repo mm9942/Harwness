@@ -9,7 +9,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
+onion-files = ["dep:harw-onion", "dep:harw-cloud-files"]
 owner-creation-receipts = ["dep:aws-lc-rs"]
+read-only-workspace-tools = ["dep:harw-extension-api", "dep:harw-tool-fs"]
 
 [dependencies]
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
@@ -28,7 +30,10 @@ zeroize = "1.9.0"
 # the gateway-side sandbox authority (`harw-authority`: `SandboxSpec`,
 # `ensure_child_of`) and the process sandbox probe (`harw-sandbox`:
 # `BwrapLauncher::discover`). None of them reaches hyper or tungstenite.
+harw-tool-plan = { path = "../harw-tool-plan" }
 harw-tools = { path = "../harw-tools" }
+harw-extension-api = { path = "../harw-extension-api", optional = true }
+harw-tool-fs = { path = "../harw-tool-fs", optional = true }
 harw-authority = { path = "../harw-authority" }
 harw-sandbox = { path = "../harw-sandbox" }
 # stepup: Nonce und Hash.
@@ -39,6 +44,11 @@ serde_json = { workspace = true }
 sha2 = "0.11.0"
 tokio ={ version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+harw-cloud-files = { path = "../harw-cloud-files", optional = true }
+harw-onion = { path = "../harw-onion", optional = true }
 
 [dev-dependencies]
 fs4 = { workspace = true }

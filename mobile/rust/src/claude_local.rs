@@ -10,9 +10,9 @@
 //! 3. Alternativ nimmt [`ClaudeLocal::link_token`] ein von `claude setup-token`
 //!    erzeugtes Token direkt entgegen.
 //!
-//! Das Token liegt ausschliesslich im Android-Keystore (Slot `route-claude`, wie
-//! jedes Routen-Secret); die Route `claude` (`auth = "secrets:route-claude"`)
-//! verweist nur darauf. Es gibt keine Klartextdatei. Modelle laden/aktivieren
+//! Die App bindet das Token im Android-Keystore an den Claude-Endpunkt.
+//! Bestehende Anmeldungen im Slot `route-claude` bleiben lesbar.
+//! Die Route speichert nur den Verweis. Modelle laden und aktivieren
 //! laufen wie bei ChatGPT ueber [`ClaudeLocal::list_models`] und
 //! `ProviderStore::activate_route("claude", modell)`. Tokens werden nie geloggt.
 
@@ -23,7 +23,11 @@ use secrecy::ExposeSecret;
 use zeroize::Zeroizing;
 
 use crate::home::{AppHome, write_private_atomic};
-use crate::secrets::{KeystoreSecretResolver, PlatformKeystore, route_slot};
+use crate::providers::ROUTE_WRITES;
+use crate::secrets::{
+    KeystoreSecretResolver, PlatformKeystore, next_route_slot, route_secret_slot, route_slot,
+    route_target_slot,
+};
 use crate::types::MobileError;
 
 /// Id der Provider-Route (Dateiname ohne `.toml`).
@@ -141,22 +145,38 @@ impl ClaudeLocal {
     /// Darf nicht auf der Async-Runtime laufen.
     pub fn list_models(&self) -> Result<Vec<String>, MobileError> {
         guard_blocking()?;
-        let token = {
+        let (provider, token) = {
             let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-            self.secrets
-                .resolve_slot(&route_slot(ROUTE_ID))
-                .map_err(|_| denied("Claude ist nicht angemeldet"))?
+            let provider = self
+                .read_route()?
+                .ok_or_else(|| denied("Claude ist nicht angemeldet"))?;
+            let slot = route_secret_slot(ROUTE_ID, &provider)
+                .ok_or_else(|| denied("Claude ist nicht angemeldet"))?;
+            let token = self
+                .secrets
+                .resolve_slot(slot)
+                .map_err(|_| denied("Claude ist nicht angemeldet"))?;
+            (provider, token)
         };
-        self.discover_models(token.expose_secret())
+        self.discover_models(&provider, token.expose_secret())
     }
 
     /// Meldet auf diesem Telefon ab: Keystore-Eintrag und Route werden entfernt.
     pub fn unlink(&self) -> Result<(), MobileError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _route = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        self.read_route()?;
         *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.secrets
             .remove(&route_slot(ROUTE_ID))
             .map_err(|e| internal(e.diagnostic()))?;
+        let primary = claude_slot();
+        let secondary = next_route_slot(ROUTE_ID, ROUTE_API, ROUTE_BASE_URL, Some(&primary));
+        for slot in [primary, secondary] {
+            self.secrets
+                .remove(&slot)
+                .map_err(|e| internal(e.diagnostic()))?;
+        }
         match std::fs::remove_file(self.route_file()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -177,35 +197,59 @@ impl ClaudeLocal {
                 "Das Token ist kein Claude-Abo-Token (erwartet: sk-ant-oat...)",
             ));
         }
+        let _route = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = self.read_route()?;
+        let active = previous
+            .as_ref()
+            .and_then(|route| route_secret_slot(ROUTE_ID, route))
+            .map(str::to_owned);
+        let slot = next_route_slot(ROUTE_ID, ROUTE_API, ROUTE_BASE_URL, active.as_deref());
+        let text = if let Some(mut provider) = previous {
+            provider.auth = Some(harw_config::SecretRef::Secrets(slot.clone()));
+            toml::to_string(&provider)
+                .map_err(|_| internal("could not render the Claude route file"))?
+        } else {
+            Self::render_route(&slot)?
+        };
         self.secrets
             .store(
-                &route_slot(ROUTE_ID),
+                &slot,
                 Zeroizing::new(token.as_bytes().to_vec()),
             )
             .map_err(|e| internal(e.diagnostic()))?;
-        self.write_route()?;
+        if let Err(error) = write_private_atomic(&self.route_file(), text.as_bytes()) {
+            let _ = self.secrets.remove(&slot);
+            return Err(error);
+        }
+        if let Some(active) = active {
+            let _ = self.secrets.remove(&active);
+        }
         self.read_status()
     }
 
     #[cfg(not(feature = "local-host"))]
-    fn discover_models(&self, _token: &str) -> Result<Vec<String>, MobileError> {
+    fn discover_models(
+        &self,
+        _provider: &harw_config::ProviderToml,
+        _token: &str,
+    ) -> Result<Vec<String>, MobileError> {
         Err(MobileError::Session {
             detail: crate::local::LOCAL_HOST_UNAVAILABLE.into(),
         })
     }
 
     #[cfg(feature = "local-host")]
-    fn discover_models(&self, token: &str) -> Result<Vec<String>, MobileError> {
+    fn discover_models(
+        &self,
+        provider: &harw_config::ProviderToml,
+        token: &str,
+    ) -> Result<Vec<String>, MobileError> {
         use std::collections::HashSet;
 
-        let text = std::fs::read_to_string(self.route_file())
-            .map_err(|_| internal("could not read the Claude route file"))?;
-        let provider: harw_config::ProviderToml =
-            toml::from_str(&text).map_err(|_| internal("the Claude route file is invalid"))?;
         let models = runtime()?
             .block_on(harw_provider_http::discovery::list_models_with_home(
                 ROUTE_ID,
-                &provider,
+                provider,
                 Some(token),
                 Some(self.home.home()),
             ))
@@ -225,11 +269,27 @@ impl ClaudeLocal {
         self.home.providers_dir().join(format!("{ROUTE_ID}.toml"))
     }
 
-    fn write_route(&self) -> Result<(), MobileError> {
-        let path = self.route_file();
-        if path.exists() {
-            return Ok(());
+    fn read_route(&self) -> Result<Option<harw_config::ProviderToml>, MobileError> {
+        let text = match std::fs::read_to_string(self.route_file()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(internal("could not read the Claude route file")),
+        };
+        let provider: harw_config::ProviderToml =
+            toml::from_str(&text).map_err(|_| internal("the Claude route file is invalid"))?;
+        if provider.name != ROUTE_ID
+            || provider.api != ROUTE_API
+            || provider.base_url.trim_end_matches('/') != ROUTE_BASE_URL
+            || provider.auth.is_some() && route_secret_slot(ROUTE_ID, &provider).is_none()
+        {
+            return Err(denied(
+                "Die gespeicherte Route „claude“ verwendet ein anderes Ziel.",
+            ));
         }
+        Ok(Some(provider))
+    }
+
+    fn render_route(slot: &str) -> Result<String, MobileError> {
         let mut table = toml::Table::new();
         table.insert("name".into(), toml::Value::String(ROUTE_ID.into()));
         table.insert("api".into(), toml::Value::String(ROUTE_API.into()));
@@ -239,15 +299,20 @@ impl ClaudeLocal {
         );
         table.insert(
             "auth".into(),
-            toml::Value::String(format!("secrets:{}", route_slot(ROUTE_ID))),
+            toml::Value::String(format!("secrets:{slot}")),
         );
         table.insert("models".into(), toml::Value::Array(Vec::new()));
-        let text = toml::to_string(&table).map_err(|_| internal("could not render the route"))?;
-        write_private_atomic(&path, text.as_bytes())
+        toml::to_string(&table).map_err(|_| internal("could not render the route"))
     }
 
     fn read_status(&self) -> Result<ClaudeLocalStatus, MobileError> {
-        let linked = self.secrets.has(&route_slot(ROUTE_ID));
+        let linked = self
+            .read_route()
+            .ok()
+            .flatten()
+            .as_ref()
+            .and_then(|provider| route_secret_slot(ROUTE_ID, provider))
+            .is_some_and(|slot| self.secrets.has(slot));
         let (active, model) = match self.home.active_route()? {
             Some((route, model)) if linked && route == ROUTE_ID => (true, model),
             _ => (false, String::new()),
@@ -264,6 +329,10 @@ impl ClaudeLocal {
             sign_in_pending,
         })
     }
+}
+
+fn claude_slot() -> String {
+    route_target_slot(ROUTE_ID, ROUTE_API, ROUTE_BASE_URL)
 }
 
 fn guard_blocking() -> Result<(), MobileError> {

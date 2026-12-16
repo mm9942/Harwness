@@ -342,27 +342,165 @@ fn streaming_request() -> (ModelRequest, std::sync::Arc<Mutex<String>>) {
 }
 
 #[tokio::test]
-async fn stalled_stream_hits_idle_timeout() -> TestResult {
+async fn streaming_chat_accepts_one_finished_json_reply_without_resubmitting() -> TestResult {
+    let reply = serde_json::json!({
+        "choices": [{"message":{"role":"assistant","content":"Hallo"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}
+    });
+    let (base_url, requests, server) = fake_server(vec![Script::json(&reply)])?;
+    let (request, _) = streaming_request();
+    let answer = streaming_provider(&base_url)?
+        .respond(request)
+        .await
+        .map_err(ctx("JSON reply"))?;
+    server.join().map_err(join_error)??;
+    assert_eq!(answer.message.as_deref(), Some("Hallo"));
+    let sent = requests.recv().map_err(ctx("observed stream request"))?;
+    assert!(sent.body.is_some_and(|json| json["stream"] == true));
+    assert!(requests.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_chat_rejects_json_with_no_completion_boundary() -> TestResult {
+    let reply = serde_json::json!({"choices":[{"message":{
+        "role":"assistant","content":"partial","tool_calls":[{
+            "id":"call-1","type":"function","function":{"name":"read","arguments":"{}"}
+        }]
+    }}]});
+    let (base_url, _requests, server) = fake_server(vec![Script::json(&reply)])?;
+    let (mut request, _) = streaming_request();
+    request.tools.push(tool("read"));
+    let result = streaming_provider(&base_url)?.respond(request).await;
+    server.join().map_err(join_error)??;
+    assert!(matches!(result, Err(ModelError::RequestFailed(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_auth_error_cannot_wait_forever_for_a_diagnostic_body() -> TestResult {
+    let response = b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 256\r\n\r\n{";
     let (base_url, _requests, server) = fake_server(vec![Script {
-        parts: vec![
-            (Duration::ZERO, SSE_HEAD.as_bytes().to_vec()),
-            (Duration::ZERO, sse_delta("Hal")),
-        ],
+        parts: vec![(Duration::ZERO, response.to_vec())],
         hold: Duration::from_secs(2),
+    }])?;
+    let mut provider = streaming_provider(&base_url)?;
+    provider.request_timeout = Duration::from_millis(500);
+    let (request, _) = streaming_request();
+    let result = tokio::time::timeout(Duration::from_millis(1600), provider.respond(request)).await;
+    server.join().map_err(join_error)??;
+    assert!(matches!(result, Ok(Err(ModelError::Auth { .. }))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn heartbeat_only_chat_returns_a_non_retryable_error_before_late_content() -> TestResult {
+    let mut parts = vec![(Duration::ZERO, SSE_HEAD.as_bytes().to_vec())];
+    parts.extend((0..10).map(|_| (Duration::from_millis(100), b"data: ping\n\n".to_vec())));
+    parts.push((Duration::ZERO, sse_delta("late")));
+    parts.push((Duration::ZERO, b"data: [DONE]\n\n".to_vec()));
+    let (base_url, requests, server) = fake_server(vec![Script {
+        parts,
+        hold: Duration::ZERO,
     }])?;
     let mut provider = streaming_provider(&base_url)?;
     provider.stream_idle_timeout = Duration::from_millis(300);
     let (request, seen) = streaming_request();
-    let started = std::time::Instant::now();
-    let Err(error) = provider.respond(request).await else {
+    let result = provider.respond(request).await;
+    server.join().map_err(join_error)??;
+    let Err(error) = result else {
         return Err(TestError::Unexpected(
-            "stalled stream must time out".to_owned(),
+            "late answer after idle deadline".to_owned(),
         ));
     };
-    assert!(matches!(error, ModelError::Timeout { .. }), "{error}");
-    assert!(started.elapsed() < Duration::from_millis(1_800));
+    assert!(matches!(error, ModelError::Truncated { .. }), "{error}");
+    assert!(!error.is_retryable());
+    assert_eq!(seen.lock().map(|text| text.is_empty()).ok(), Some(true));
+    assert_eq!(requests.try_iter().count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_chat_retains_visible_text_without_replaying_the_request() -> TestResult {
+    let mut parts = vec![
+        (Duration::ZERO, SSE_HEAD.as_bytes().to_vec()),
+        (Duration::ZERO, sse_delta("Hal")),
+    ];
+    let tool = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+        "index":0, "id":"call", "function":{"name":"read","arguments":"{"}
+    }]}}]});
+    parts.push((Duration::ZERO, format!("data: {tool}\n\n").into_bytes()));
+    // A byte-based idle timeout would accept this late suffix and [DONE].
+    parts.extend((0..10).map(|_| (Duration::from_millis(100), b": heartbeat\n\n".to_vec())));
+    parts.push((Duration::ZERO, sse_delta("lo")));
+    parts.push((Duration::ZERO, b"data: [DONE]\n\n".to_vec()));
+    let (base_url, requests, server) = fake_server(vec![Script {
+        parts,
+        hold: Duration::ZERO,
+    }])?;
+    let mut provider = streaming_provider(&base_url)?;
+    provider.stream_idle_timeout = Duration::from_millis(300);
+    let (request, seen) = streaming_request();
+    let partial = provider
+        .respond(request)
+        .await
+        .map_err(ctx("retain partial reply"))?;
+    assert_eq!(partial.stop, StopReason::StreamTransportInterrupted);
+    assert_eq!(partial.message.as_deref(), Some("Hal"));
+    assert!(partial.tool_calls.is_empty());
     assert_eq!(seen.lock().map(|g| g.clone()).unwrap_or_default(), "Hal");
     server.join().map_err(join_error)??;
+    assert_eq!(requests.try_iter().count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_chat_message_and_trailing_usage_survive_open_heartbeat_stream() -> TestResult {
+    let finish = serde_json::json!({
+        "id": "c1",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "message": {"role": "assistant", "content": "Guten Tag"},
+            "finish_reason": "stop"
+        }]
+    });
+    let stray_tool = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+        "index": 0, "id": "call_late",
+        "function": {"name": "unoffered", "arguments": "{}"}
+    }]}}]});
+    let trailing_usage = serde_json::json!({
+        "choices": [],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 3}
+    });
+    let frame = |value: &Value| format!("data: {value}\n\n").into_bytes();
+    let mut parts = vec![
+        (Duration::ZERO, SSE_HEAD.as_bytes().to_vec()),
+        (Duration::ZERO, frame(&finish)),
+        (Duration::ZERO, frame(&stray_tool)),
+        (Duration::from_millis(75), frame(&trailing_usage)),
+    ];
+    parts.extend((0..24).map(|_| (Duration::from_millis(100), b": heartbeat\n\n".to_vec())));
+    let (base_url, _requests, server) = fake_server(vec![Script {
+        parts,
+        hold: Duration::ZERO,
+    }])?;
+    let mut provider = streaming_provider(&base_url)?;
+    provider.stream_idle_timeout = Duration::from_secs(8);
+    let (request, seen) = streaming_request();
+    let result = tokio::time::timeout(Duration::from_secs(2), provider.respond(request)).await;
+    server.join().map_err(join_error)??;
+    let response = result
+        .map_err(ctx("terminal stream must release before server EOF"))?
+        .map_err(ctx("terminal stream must produce a response"))?;
+    assert_eq!(response.message.as_deref(), Some("Guten Tag"));
+    assert_eq!(
+        seen.lock().map(|text| text.clone()).unwrap_or_default(),
+        "Guten Tag"
+    );
+    assert_eq!(response.usage.input_tokens, 11);
+    assert_eq!(response.usage.output_tokens, 3);
+    assert!(response.tool_calls.is_empty());
     Ok(())
 }
 
@@ -468,6 +606,32 @@ fn lan_http_requires_explicit_opt_in() -> TestResult {
 fn loopback_client_builds_without_proxy() -> TestResult {
     http_client_for_endpoint("http://localhost:1234/v1").map_err(ctx("loopback client"))?;
     http_client_for_endpoint("https://api.example.com/v1").map_err(ctx("cloud client"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn admitted_loopback_model_uses_the_local_listener_without_implicit_auth() -> TestResult {
+    let (base_url, requests, server) = fake_server(vec![Script::json(&chat_reply("ok"))])?;
+    let endpoint = base_url.replace("127.0.0.1", "worker.localhost");
+    let provider = local_provider("fixture", &endpoint, serde_json::json!({}))?;
+    let backend = build_exact_backend_with_admission(
+        &config_with(provider),
+        "fixture",
+        Path::new("."),
+        None,
+        None,
+        Some(ExactRequestAdmission::require_scope()),
+    )
+    .map_err(ctx("build admitted loopback provider"))?;
+    let response = ExactRequestAdmission::with_scope(|| true, backend.respond(plain_request()))
+        .await
+        .map_err(ctx("admitted loopback request"))?;
+    assert_eq!(response.message.as_deref(), Some("ok"));
+    let observed = requests.recv().map_err(ctx("loopback server request"))?;
+    assert!(observed.head.contains("host: worker.localhost:"));
+    assert!(!observed.head.contains("authorization:"));
+    assert!(!observed.head.contains("api-key:"));
+    server.join().map_err(join_error)??;
     Ok(())
 }
 

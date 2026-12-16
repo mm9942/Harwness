@@ -9,8 +9,8 @@
 //! ```
 //!
 //! The reader is bounded ([`MAX_HEALTH_BYTES`], at most [`MAX_SENSORS`]
-//! sensors), refuses symlinks, tolerates unknown fields and unknown health
-//! states (additive evolution), and sanitizes every string it keeps.
+//! sensors), refuses symlinks, tolerates additive fields and health states
+//! within schema V1, and sanitizes every string it keeps.
 //!
 //! Since PL-100 WP0.7 the sentinel also reports its Landlock
 //! self-restriction (additive object, schema version unchanged):
@@ -24,9 +24,11 @@
 //! [`LandlockOutcome::Unknown`].
 
 use std::io::Read as _;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
+use harw_types::dod_health::SCHEMA_V1;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -77,34 +79,33 @@ pub struct SensorHealthEntry {
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub last_ok_at: Option<OffsetDateTime>,
     /// Readings since sentinel start.
-    #[serde(default)]
-    pub readings_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readings_total: Option<u64>,
     /// Errors since sentinel start.
-    #[serde(default)]
-    pub errors_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errors_total: Option<u64>,
 }
 
 /// Probe IPC counters of the sentinel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcCounters {
     /// Probes currently connected.
-    #[serde(default)]
-    pub probes_connected: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes_connected: Option<u64>,
     /// Events received since start.
-    #[serde(default)]
-    pub events_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_total: Option<u64>,
     /// Events dropped since start.
-    #[serde(default)]
-    pub dropped_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_total: Option<u64>,
     /// IPC peers refused by the sentinel's `SO_PEERCRED` allowlist since
-    /// start (PL-100 WP0.5); `0` for a sentinel that predates the field.
-    #[serde(default)]
-    pub peers_rejected_total: u64,
+    /// start (PL-100 WP0.5), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers_rejected_total: Option<u64>,
     /// Messages of admitted probes the sentinel discarded since start
-    /// because they were malformed or oversized (PL-100 WP1); `0` for a
-    /// sentinel that predates the field. Expected: `0`.
-    #[serde(default)]
-    pub decode_errors_total: u64,
+    /// because they were malformed or oversized (PL-100 WP1), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_errors_total: Option<u64>,
 }
 
 /// Outcome of the sentinel's Landlock self-restriction (PL-100 WP0.7).
@@ -170,6 +171,46 @@ where
     Ok(Option::<LandlockOutcome>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// A separate source coverage or freshness observation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageState {
+    /// The local listener could be bound.
+    Available,
+    /// An independent updater successfully refreshed the current database.
+    Fresh,
+    /// The named unsupported layout was absent when checked.
+    NotDetected,
+    /// Explicitly disabled or opted out.
+    Disabled,
+    /// No source or freshness witness exists.
+    Missing,
+    /// The layout or collection backend is unsupported.
+    Unsupported,
+    /// The source or its evidence could not be verified.
+    Degraded,
+    /// An update witness exceeds its freshness window.
+    Stale,
+    /// The sentinel did not report this field or wrote a newer state.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Fixed source coverage fields from the sentinel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SourceCoverage {
+    /// Filesystem metadata collection backend.
+    pub filesystem: CoverageState,
+    /// Freshness witness for the opt-in advisory database.
+    pub advisory_db: CoverageState,
+    /// Newly or persistently observed Docker cgroupfs layout.
+    pub docker_cgroupfs: CoverageState,
+    /// IPC bind status, independent of probe connections.
+    pub ipc_listener: CoverageState,
+}
+
 /// The parsed, sanitized health report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
@@ -187,6 +228,9 @@ pub struct HealthReport {
     /// Sensor rows (at most [`MAX_SENSORS`]).
     #[serde(default)]
     pub sensors: Vec<SensorHealthEntry>,
+    /// The bounded reader omitted additional producer rows.
+    #[serde(skip)]
+    pub sensors_truncated: bool,
     /// IPC counters, if reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipc: Option<IpcCounters>,
@@ -194,6 +238,9 @@ pub struct HealthReport {
     /// a sentinel that predates the field or did not report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landlock: Option<LandlockHealth>,
+    /// Source coverage for sentinels that report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<SourceCoverage>,
 }
 
 impl HealthReport {
@@ -223,6 +270,7 @@ impl HealthReport {
         };
         self.config_digest = label(self.config_digest);
         self.profile = label(self.profile);
+        self.sensors_truncated |= self.sensors.len() > MAX_SENSORS;
         self.sensors.truncate(MAX_SENSORS);
         for sensor in &mut self.sensors {
             sensor.id = sanitize(&sensor.id, MAX_LABEL_BYTES, '?');
@@ -232,6 +280,34 @@ impl HealthReport {
                 .map(|reason| sanitize(&reason, MAX_REASON_BYTES, ' '));
         }
         self
+    }
+}
+
+/// Result of inspecting a health document, retaining only the version of an
+/// unsupported document.
+#[derive(Debug)]
+pub enum HealthDocumentRead {
+    /// No health export is present.
+    Missing,
+    /// The supported schema passed bounded decoding and sanitization.
+    Supported(HealthReport),
+    /// Only the version is available from this document.
+    Unsupported {
+        /// Exact positive producer version.
+        version: NonZeroU32,
+    },
+}
+
+impl HealthDocumentRead {
+    pub(crate) fn into_report(self, path: &Path) -> Result<Option<HealthReport>, DodClientError> {
+        match self {
+            Self::Missing => Ok(None),
+            Self::Supported(report) => Ok(Some(report)),
+            Self::Unsupported { version } => Err(DodClientError::Parse {
+                path: path.to_path_buf(),
+                reason: format!("unsupported schema_version {version}"),
+            }),
+        }
     }
 }
 
@@ -246,8 +322,19 @@ impl HealthReport {
 /// [`DodClientError::Parse`] when the content does not match the schema and
 /// [`DodClientError::Io`] for read failures.
 pub fn read_health(path: &Path) -> Result<Option<HealthReport>, DodClientError> {
-    let Some(OpenedFile { file, size, .. }) = open_regular_nofollow(path)? else {
-        return Ok(None);
+    read_health_document(path)?.into_report(path)
+}
+
+pub(crate) fn read_health_document(path: &Path) -> Result<HealthDocumentRead, DodClientError> {
+    read_health_file(path, open_regular_nofollow(path)?)
+}
+
+pub(crate) fn read_health_file(
+    path: &Path,
+    opened: Option<OpenedFile>,
+) -> Result<HealthDocumentRead, DodClientError> {
+    let Some(OpenedFile { file, size, .. }) = opened else {
+        return Ok(HealthDocumentRead::Missing);
     };
     let too_large = || DodClientError::TooLarge {
         path: path.to_path_buf(),
@@ -263,18 +350,33 @@ pub fn read_health(path: &Path) -> Result<Option<HealthReport>, DodClientError> 
     if bytes.len() as u64 > MAX_HEALTH_BYTES {
         return Err(too_large());
     }
-    let report: HealthReport =
-        serde_json::from_slice(&bytes).map_err(|error| DodClientError::Parse {
-            path: path.to_path_buf(),
-            reason: sanitize(&error.to_string(), MAX_REASON_BYTES, ' '),
-        })?;
-    if report.schema_version == 0 {
+    if bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        != Some(b'{')
+    {
         return Err(DodClientError::Parse {
             path: path.to_path_buf(),
-            reason: "unsupported schema_version 0".to_owned(),
+            reason: "health document must be a JSON object".to_owned(),
         });
     }
-    Ok(Some(report.sanitized()))
+    #[derive(Deserialize)]
+    struct Header {
+        schema_version: NonZeroU32,
+    }
+    let parse_error = |error: serde_json::Error| DodClientError::Parse {
+        path: path.to_path_buf(),
+        reason: sanitize(&error.to_string(), MAX_REASON_BYTES, ' '),
+    };
+    let header: Header = serde_json::from_slice(&bytes).map_err(&parse_error)?;
+    if header.schema_version.get() != SCHEMA_V1 {
+        return Ok(HealthDocumentRead::Unsupported {
+            version: header.schema_version,
+        });
+    }
+    let report: HealthReport = serde_json::from_slice(&bytes).map_err(parse_error)?;
+    Ok(HealthDocumentRead::Supported(report.sanitized()))
 }
 
 #[cfg(test)]
@@ -319,9 +421,9 @@ mod tests {
             Some("retry budget exhausted")
         );
         assert_eq!(report.sensors[2].health, SensorHealthState::Unknown);
-        assert_eq!(report.sensors[2].readings_total, 0);
+        assert_eq!(report.sensors[2].readings_total, None);
         assert_eq!(report.degraded_sensors(), 1);
-        assert_eq!(report.ipc.map(|ipc| ipc.dropped_total), Some(2));
+        assert_eq!(report.ipc.and_then(|ipc| ipc.dropped_total), Some(2));
 
         let now = OffsetDateTime::parse("2026-10-28T10:00:30Z", &Rfc3339)?;
         assert!(!report.is_stale(now, Duration::from_secs(60)));
@@ -347,17 +449,17 @@ mod tests {
             "spool": {"state": "ok"}
         }"#;
         let report: HealthReport = serde_json::from_str(newer)?;
-        assert_eq!(report.ipc.map(|ipc| ipc.peers_rejected_total), Some(3));
-        assert_eq!(report.ipc.map(|ipc| ipc.events_total), Some(7));
+        assert_eq!(report.ipc.and_then(|ipc| ipc.peers_rejected_total), Some(3));
+        assert_eq!(report.ipc.and_then(|ipc| ipc.events_total), Some(7));
         let older: HealthReport = serde_json::from_str(SAMPLE)?;
-        assert_eq!(older.ipc.map(|ipc| ipc.peers_rejected_total), Some(0));
+        assert_eq!(older.ipc.and_then(|ipc| ipc.peers_rejected_total), None);
         Ok(())
     }
 
     /// PL-100 WP1: the sentinel reports discarded probe messages as
-    /// `ipc.decode_errors_total`; older files without the field read as `0`.
+    /// `ipc.decode_errors_total`; older files leave it unknown.
     #[test]
-    fn reads_the_ipc_decode_error_total_and_defaults_it() -> TestResult {
+    fn legacy_ipc_omission_is_distinct_from_a_reported_zero() -> TestResult {
         let newer = r#"{
             "schema_version": 1,
             "written_at": "2026-10-28T10:00:00Z",
@@ -365,12 +467,13 @@ mod tests {
                     "peers_rejected_total": 0, "decode_errors_total": 4}
         }"#;
         let report: HealthReport = serde_json::from_str(newer)?;
-        assert_eq!(report.ipc.map(|ipc| ipc.decode_errors_total), Some(4));
+        assert_eq!(report.ipc.and_then(|ipc| ipc.decode_errors_total), Some(4));
         let older: HealthReport = serde_json::from_str(SAMPLE)?;
-        assert_eq!(older.ipc.map(|ipc| ipc.decode_errors_total), Some(0));
+        assert_eq!(older.ipc.and_then(|ipc| ipc.decode_errors_total), None);
+        assert_eq!(report.ipc.and_then(|ipc| ipc.dropped_total), Some(0));
         let json = serde_json::to_string(&report)?;
         let again: HealthReport = serde_json::from_str(&json)?;
-        assert_eq!(again.ipc.map(|ipc| ipc.decode_errors_total), Some(4));
+        assert_eq!(again.ipc.and_then(|ipc| ipc.decode_errors_total), Some(4));
         Ok(())
     }
 
@@ -506,6 +609,40 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_schema_preserves_only_the_header() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("health.json");
+        fs::write(
+            &path,
+            r#"{"schema_version":12,"written_at":{},"sensors":"changed layout"}"#,
+        )?;
+        assert!(matches!(
+            read_health_document(&path)?,
+            HealthDocumentRead::Unsupported { version } if version.get() == 12
+        ));
+        assert!(matches!(
+            read_health(&path),
+            Err(DodClientError::Parse { .. })
+        ));
+
+        for invalid in [
+            r#"{"written_at":"2026-10-28T10:00:00Z"}"#,
+            r#"{"schema_version":0}"#,
+            r#"{"schema_version":"12"}"#,
+            r#"{"schema_version":12,"schema_version":1}"#,
+            r#"{"schema_version":4294967296}"#,
+            "[12]",
+        ] {
+            fs::write(&path, invalid)?;
+            assert!(matches!(
+                read_health_document(&path),
+                Err(DodClientError::Parse { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sensor_list_is_capped() -> TestResult {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("health.json");
@@ -521,6 +658,7 @@ mod tests {
         )?;
         let report = read_health(&path)?.ok_or("report expected")?;
         assert_eq!(report.sensors.len(), MAX_SENSORS);
+        assert!(report.sensors_truncated);
         Ok(())
     }
 }

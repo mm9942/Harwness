@@ -14,7 +14,7 @@
 //!   registriert (z. B. via `inventory::submit!` durch Extension-Crate).
 //!
 //! # Op-Set
-//! **Grundausstattung** ([`register_all`], 54 Ops): `help`, `status`, `quit`,
+//! **Grundausstattung** ([`register_all`], 57 Ops): `help`, `status`, `settings`, `proactive`, `quit`,
 //! `new`, `work`, `work.result`, `ps`, `attach`, `stop`, `diff`, `agent`, `skills`, `plugins`,
 //! `model`, `provider`, `uia-model`, `uia-provider`, `permissions`, `compact`,
 //! `memory`, `effort`, `mode`, `context-proposal`, `approval.pending`,
@@ -22,7 +22,7 @@
 //! `approve`, `deny`, `review`, `cancel`, `retry`, `provider-concurrency`,
 //! `uia-worker-model`, `uia-effort`, `sandbox-lease`, `models`, `workbench`,
 //! `kanban`, `diary`, `palace`, `dream`, `learn`, `matrix`, `jobs`, `dod`,
-//! `dod.status`, `dod.findings`, `dod.sensors`, `tool.index`, `image.inspect`.
+//! `dod.status`, `dod.findings`, `dod.sensors`, `tool.index`, `tool.describe`, `tool.discover`, `image.inspect`.
 //! `dod` (PL-97 D3, siehe `crate::dod`-Moduldoku) ist die Operator-Fläche
 //! `/dod` über die Harw-DoD-Suite; `dod.status`/`dod.findings`/`dod.sensors`
 //! sind ihre lesenden Modell-Werkzeuge ohne Freigabe. Keine davon schreibt
@@ -214,6 +214,7 @@ pub mod deny;
 pub mod diary;
 pub mod diff;
 pub mod dod;
+pub mod dod_assignment;
 // PL-100 WP 1.9: `/dod model show|set|clear` (Subbefehl von `/dod`, nur für
 // Menschen) und die Lokalitätsregel des Triage-Providers.
 pub mod dod_model;
@@ -293,6 +294,7 @@ pub mod work_result;
 // registriert über `register_work_driver_tools` neben der Planungsfläche.
 pub mod work_driver;
 pub mod workbench;
+pub mod proactive;
 
 use std::sync::{Arc, OnceLock};
 
@@ -363,17 +365,19 @@ macro_rules! register_ops {
     };
 }
 
-/// Registriert alle 54 in dieser Crate definierten Kern-Operationen in der Registry.
+/// Registriert alle Kern-Operationen der Grundausstattung in der Registry.
 ///
 /// # Beschreibung
 /// Fügt der übergebenen [`OperationRegistry`] eine `Arc<dyn Operation>`-Instanz
 /// jeder konkreten Op-Struct hinzu — jeweils genau einmal, in fester Reihenfolge:
-/// `help, status, quit, new, work, work.result, ps, attach, stop, diff, agent, skills,
-/// plugins, model, provider, uia-model, uia-provider, permissions, compact,
+/// `help, status, settings, proactive, quit, new, work, work.result, ps, attach, stop, diff,
+/// agent, skills,
+/// plugins, model, image.inspect, provider, uia-model, uia-provider, permissions, compact,
 /// memory, effort, mode, context-proposal, approval.pending, approval.resolve,
 /// add-workdir, export, usage, bug-report, approve, deny, review, cancel, retry,
 /// provider-concurrency, uia-worker-model, uia-effort, sandbox-lease, models,
-/// workbench, kanban, diary, palace, dream`.
+/// workbench, kanban, diary, palace, dream, learn, matrix, jobs, dod, dod.status,
+/// dod.findings, dod.sensors, tool.index, tool.describe, tool.discover`.
 ///
 /// Die Reihenfolge steuert nur die `iter()`-Reihenfolge und den Fallback-Namens-
 /// Vorschlag; die eigentliche Auflösung erfolgt über `find_by_name` /
@@ -393,7 +397,11 @@ macro_rules! register_ops {
 ///
 /// let mut registry = OperationRegistry::new();
 /// harw_ops::register_all(&mut registry);
-/// assert_eq!(registry.len(), 54);
+/// assert_eq!(registry.len(), 57);
+/// assert!(registry.find_by_name("settings").is_some());
+/// assert!(registry.find_by_name("proactive").is_some());
+/// assert!(registry.find_by_name("tool.describe").is_some());
+/// assert!(registry.find_by_name("tool.discover").is_some());
 /// assert!(registry.find_by_command("/dod").is_some());
 /// assert!(registry.find_by_name("dod.findings").is_some());
 /// assert!(registry.find_by_name("tool.index").is_some());
@@ -441,6 +449,7 @@ register_ops! {
         Arc::new(help::HelpOperation),
         Arc::new(status::StatusOperation),
         Arc::new(settings::SettingsOperation),
+        Arc::new(proactive::ProactiveOperation),
         Arc::new(quit::QuitOperation),
         Arc::new(new::NewOperation),
         Arc::new(work::WorkOperation),
@@ -552,6 +561,8 @@ register_ops! {
         // PL-97 B2: der lesende Werkzeug-Index für das Modell (ohne Freigabe,
         // ohne Sandbox-Recht; statische Daten dieses Binaries).
         Arc::new(tool_index_op::ToolIndexOperation),
+        Arc::new(tool_index_op::ToolDescribeOperation),
+        Arc::new(tool_index_op::ToolDiscoverOperation),
     ];
 }
 
@@ -1067,10 +1078,23 @@ mod tests {
     }
 
     #[test]
-    fn register_all_adds_fifty_four_operations() {
+    fn register_all_adds_the_complete_base_inventory() {
         let mut reg = OperationRegistry::new();
         register_all(&mut reg);
-        assert_eq!(reg.len(), 54);
+        assert_eq!(reg.len(), super::BASE_OP_COUNT);
+        assert_eq!(reg.len(), 57);
+        for name in [
+            "settings",
+            "proactive",
+            "tool.index",
+            "tool.describe",
+            "tool.discover",
+        ] {
+            assert!(
+                reg.find_by_name(name).is_some(),
+                "missing base operation {name}"
+            );
+        }
     }
 
     #[test]
@@ -1384,6 +1408,8 @@ mod tests {
             "dod.sensors",
             // PL-97 B2: der lesende Werkzeug-Index.
             "tool.index",
+            harw_tools::spec::TOOL_DESCRIBE_NAME,
+            harw_tools::discovery::TOOL_DISCOVER_NAME,
             "plan",
             "goal",
             "explore",
@@ -1495,11 +1521,8 @@ mod tests {
 
         let mut reg = OperationRegistry::new();
         register_all(&mut reg);
-        assert_eq!(
-            reg.len(),
-            54,
-            "first register_all must produce exactly 54 ops"
-        );
+        let before = reg.len();
+        assert_eq!(before, super::BASE_OP_COUNT);
 
         // Attempt to register HelpOperation a second time via the fallible path.
         // "help" is the first op registered, so it is the canonical first duplicate.
@@ -1512,8 +1535,8 @@ mod tests {
         // Registry must not have grown — the rejected op was not inserted.
         assert_eq!(
             reg.len(),
-            54,
-            "registry must stay at 54 after a rejected duplicate"
+            before,
+            "duplicate registration grew the registry"
         );
     }
 }

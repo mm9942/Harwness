@@ -8,6 +8,7 @@
     <string name="chat_history_retained_unavailable">No complete earlier version could be verified. The current chat was not changed.</string>
     <string name="chat_history_retained_fork_unconfirmed">Fork not confirmed. Repeat the same row to check the same operation.</string>
     <string name="chat_quick_picker_model">Model</string>
+    <string name="chat_local_uia_missing">Local UIA unavailable. Choose a UIA or restore the existing one.</string>
     <string name="chat_quick_picker_uia_unavailable">No other UIA is available for this chat.</string>
     <string name="chat_quick_picker_uia_local_only">UIA selection is only available in local chats.</string>
     <string name="chat_quick_picker_model_unavailable">Model selection is unavailable for this chat.</string>

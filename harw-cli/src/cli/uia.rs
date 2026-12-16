@@ -1,13 +1,307 @@
-//! Grammatik von `harw uia`: Benutzeroberflächen-Agentin verwalten.
+//! Grammatik von `harw uia`: UIAs verwalten.
 
 use clap::Subcommand;
 
 /// Aktionen des `harw uia`-Subcommands.
 #[derive(Debug, Subcommand)]
 pub enum UiaAction {
+    /// Listet installierte lokale UIA-Definitionen für das aktive Profil.
+    List {
+        /// Prüft zusätzlich die gespeicherte Einrichtung für ein Mitgliedsgerät am Gateway.
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        #[arg(long, value_name = "DEVICE")]
+        device: Option<String>,
+        /// Zeigt nur für diese Instanz Modellbindung, Geräterechte und Ablauf der Freigabe.
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        #[arg(long, requires = "device", value_name = "INSTANCE")]
+        instance: Option<String>,
+    },
+    /// Listet die für dieses Gerät freigegebenen persönlichen UIAs am Onion-Host.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Discover {
+        /// Eingerichteter Host-Alias wie bei `harw attach --host`.
+        #[arg(long, value_name = "ALIAS")]
+        host: String,
+    },
+    /// Zeigt die für die gewählte UIA und den Zweck verfügbaren Werkzeuge.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Capabilities {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(long, value_enum, default_value_t)]
+        purpose: crate::personal_uia_capabilities::Purpose,
+    },
+    /// Öffnet eine separate interaktive Arbeitssitzung mit lokalen Freigaben.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Work {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        instance: Option<String>,
+        /// Exportiert die exakte Aktivitätsreferenz eines freigegebenen WorkDriver-Jobs.
+        #[arg(long, value_name = "WORK_ID")]
+        export_activity: Option<String>,
+    },
+    /// Zeigt den gespeicherten Status bekannter Aufträge einer persönlichen UIA.
+    /// Im ursprünglichen Arbeitsverzeichnis mit dem Ursprungsgerät ausführen.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Workbench {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        instance: String,
+        /// Eine bis acht verschiedene Auftrags-IDs. Pro ID einmal angeben.
+        #[arg(long, required = true, value_name = "WORK_ID")]
+        work_id: Vec<String>,
+    },
+    /// Verwaltet explizite, zeitlich begrenzte Freigaben einzelner Erinnerungen.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Memory(crate::personal_uia_memory::MemoryArgs),
+    /// Verwaltet die ausdrückliche Persona-Offenlegung für dieses Gerät.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Persona(crate::personal_uia_memory::PersonaArgs),
+    /// Prüft und startet einen bestätigten Auftrag oder liest dessen Beleg erneut.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    CyclePersonal(crate::personal_uia_cycle::UiaCycleArgs),
+    /// Verwaltet begrenzte Beiträge einzeln ausgewählter persönlicher UIAs.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Team(crate::personal_uia_team::UiaTeamArgs),
+    /// Prüft oder hinterlegt die eigene persönliche UIA am ausgewählten Gateway.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    ProvisionPersonal {
+        /// Installierte UIA-Definitions-ID.
+        #[arg(long = "definition")]
+        definition_id: String,
+        /// Exakte Geräte-ID aus der aktuellen Mitgliedschaft.
+        #[arg(long = "device")]
+        owner_device: String,
+        /// Bestätigungscode aus der Vorschau.
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Gewährt einem ausgewählten Gerät vorübergehend Zugriff auf die UIA-Ansicht.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    GrantPersonal {
+        #[arg(long)]
+        device: String,
+        /// Exakte Personal-UIA-Instanz-ID bei mehreren Instanzen.
+        #[arg(long)]
+        instance: Option<String>,
+        /// Ende der Freigabe als RFC-3339-Zeitstempel.
+        #[arg(long)]
+        expires_at: String,
+        /// Schließt den lesenden Zugriff auf den Gesprächsverlauf ein.
+        #[arg(long)]
+        read_conversation: bool,
+        /// Erlaubt Nachrichten über die bestätigte Modellroute.
+        #[arg(long, requires = "read_conversation")]
+        send_messages: bool,
+        /// Erlaubt einen begrenzten Statusabruf für bekannte Hintergrundaufgaben.
+        #[arg(long)]
+        observe_activity: bool,
+        /// Erlaubt einem Owner-Gerät mit approve nur den Start vorab freigegebener,
+        /// rein lesender Intent Cycles.
+        #[arg(long, requires_all = ["read_conversation", "send_messages", "observe_activity"])]
+        delegate_tasks: bool,
+        /// Erlaubt diesem Gerät, den Anzeigenamen und die Persona-Revisionsnummer
+        /// abzurufen. Die Freigabe der Persona für das Modell erfolgt getrennt.
+        #[arg(long)]
+        read_persona_revision: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Widerruft die UIA-Ansicht für ein ausgewähltes Gerät.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    RevokePersonal {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Gibt die Referenzdatei für ein Gerät mit aktueller UIA-Ansichtsfreigabe aus.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    ExportPersonalReference {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Prüft oder speichert die Modellroute für die provisionierte Personal UIA.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    ConfigurePersonalModel {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        instance: Option<String>,
+        #[command(flatten)]
+        selection: crate::personal_uia_model::RouteArgs,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Richtet interaktiv eine neue UIA ein (Name, Persönlichkeit,
     /// Nutzerkontext), zeigt eine Vorschau, fragt Bestätigung ab und
     /// aktiviert die neue UIA anschließend als
     /// `active_uia_definition` im aktiven Profil.
+    #[command(hide = true)]
     New,
+}
+
+impl UiaAction {
+    pub(crate) fn uses_own_configuration_flow(&self) -> bool {
+        match self {
+            Self::List { .. } => true,
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            Self::Discover { .. }
+            | Self::ProvisionPersonal { .. }
+            | Self::Capabilities { .. }
+            | Self::Work { .. }
+            | Self::Workbench { .. }
+            | Self::Memory(_)
+            | Self::Persona(_)
+            | Self::CyclePersonal(_)
+            | Self::Team(_)
+            | Self::GrantPersonal { .. }
+            | Self::RevokePersonal { .. }
+            | Self::ExportPersonalReference { .. }
+            | Self::ConfigurePersonalModel { .. } => true,
+            Self::New => false,
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "onion"))]
+mod tests {
+    use clap::Parser;
+
+    use crate::{
+        cli::Cli,
+        test_support::{TestResult, ctx},
+    };
+
+    #[test]
+    fn personal_uia_list_requires_device_for_instance_details() -> TestResult {
+        let args = ["harw", "uia", "list", "--instance", "test-personal-uia"];
+        assert!(Cli::try_parse_from(args).is_err());
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--device", "phone", "--json"]))
+            .map_err(ctx("explicit personal UIA instance details"))?;
+        assert!(cli.global.json);
+        assert!(matches!(
+            cli.command,
+            Some(crate::cli::Command::Uia {
+                action: super::UiaAction::List {
+                    device: Some(device),
+                    instance: Some(instance),
+                }
+            }) if device == "phone" && instance == "test-personal-uia"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn personal_uia_delegation_requires_read_send_and_activity_opt_in() -> TestResult {
+        let base = [
+            "harw",
+            "uia",
+            "grant-personal",
+            "--device",
+            "test-device",
+            "--expires-at",
+            "2027-01-01T10:00:00Z",
+        ];
+        let prerequisites = [
+            "--read-conversation",
+            "--send-messages",
+            "--observe-activity",
+        ];
+        for missing in prerequisites {
+            let args = base
+                .into_iter()
+                .chain(["--delegate-tasks"])
+                .chain(prerequisites.into_iter().filter(|flag| *flag != missing));
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        for enabled in [false, true] {
+            let args = base
+                .into_iter()
+                .chain(prerequisites)
+                .chain(enabled.then_some("--delegate-tasks"));
+            let cli = Cli::try_parse_from(args).map_err(ctx("parse task grant"))?;
+            assert!(matches!(
+                cli.command,
+                Some(crate::cli::Command::Uia {
+                    action: super::UiaAction::GrantPersonal {
+                        read_conversation: true,
+                        send_messages: true,
+                        observe_activity: true,
+                        delegate_tasks,
+                        ..
+                    }
+                }) if delegate_tasks == enabled
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn personal_uia_persona_revision_is_an_explicit_read_only_option() -> TestResult {
+        let base = [
+            "harw",
+            "uia",
+            "grant-personal",
+            "--device",
+            "test-device",
+            "--expires-at",
+            "2027-01-01T10:00:00Z",
+        ];
+        for enabled in [false, true] {
+            let args = base
+                .into_iter()
+                .chain(enabled.then_some("--read-persona-revision"));
+            let cli = Cli::try_parse_from(args).map_err(ctx("parse persona revision grant"))?;
+            assert!(matches!(
+                cli.command,
+                Some(crate::cli::Command::Uia {
+                    action: super::UiaAction::GrantPersonal {
+                        read_conversation: false,
+                        send_messages: false,
+                        observe_activity: false,
+                        delegate_tasks: false,
+                        read_persona_revision,
+                        ..
+                    }
+                }) if read_persona_revision == enabled
+            ));
+        }
+        for flag in ["--send-messages", "--delegate-tasks"] {
+            let args = base.into_iter().chain(["--read-persona-revision", flag]);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn personal_uia_send_requires_an_explicit_read_grant() -> TestResult {
+        let args = [
+            "harw",
+            "uia",
+            "grant-personal",
+            "--device",
+            "test-device",
+            "--expires-at",
+            "2027-01-01T10:00:00Z",
+            "--send-messages",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+        Cli::try_parse_from(args.into_iter().chain([
+            "--read-conversation",
+            "--instance",
+            "test-personal-uia",
+        ]))
+            .map_err(ctx("explicit read and send grant"))?;
+        Ok(())
+    }
 }

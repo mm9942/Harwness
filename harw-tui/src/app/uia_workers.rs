@@ -181,7 +181,9 @@ mod tests {
         press(&mut app, KeyCode::Enter, &bus);
 
         match receiver.try_recv() {
-            Ok(HarwEvent::Command(command)) => assert_eq!(command, "/uia-model switch gpt-5"),
+            Ok(HarwEvent::Command(command)) => {
+                assert_eq!(command, "/uia-model switch gpt-5 openai")
+            }
             other => return Err(TestError::Unexpected(format!("{other:?}"))),
         }
         assert!(

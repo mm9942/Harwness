@@ -24,6 +24,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use harw_protocol::channel::ClientChannel;
 use harw_session_host::{ConnectionId, SessionHost};
 use harw_types::DeviceId;
 use tokio::sync::watch;
@@ -55,8 +56,16 @@ pub trait RevocationSink: Send + Sync {
     fn revoke_device(&self, device: &DeviceId) -> Result<RevocationReport, ListenerError>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveLane {
+    Client(ClientChannel),
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    ManagedOwnerStatus,
+}
+
 struct Live {
     device: DeviceId,
+    lane: LiveLane,
     close: Arc<watch::Sender<bool>>,
 }
 
@@ -99,10 +108,65 @@ impl LiveConnections {
             connection,
             Live {
                 device,
+                lane: LiveLane::Client(ClientChannel::Session),
                 close: Arc::new(tx),
             },
         );
         rx
+    }
+
+    /// Reserve an authenticated device/channel slot through actual upgrade
+    /// lifetime. Counts share the existing exact revocation table.
+    pub(crate) fn register_channel(
+        &self,
+        connection: ConnectionId,
+        device: DeviceId,
+        channel: ClientChannel,
+    ) -> Option<watch::Receiver<bool>> {
+        let mut table = self.table();
+        let total = table.values()
+            .filter(|row| row.device == device && matches!(row.lane, LiveLane::Client(_))).count();
+        let selected = table
+            .values()
+            .filter(|row| row.device == device && row.lane == LiveLane::Client(channel))
+            .count();
+        let channel_limit = match channel {
+            ClientChannel::Dod => 2,
+            ClientChannel::Files => 4,
+            ClientChannel::Session => 8,
+            _ => 2,
+        };
+        if total >= 12 || selected >= channel_limit || table.contains_key(&connection) {
+            return None;
+        }
+        let (tx, rx) = watch::channel(false);
+        table.insert(
+            connection,
+            Live {
+                device,
+                lane: LiveLane::Client(channel),
+                close: Arc::new(tx),
+            },
+        );
+        Some(rx)
+    }
+
+    /// One independent read-only visit per device, outside the Chat slots.
+    #[cfg(all(target_os = "linux", feature = "onion-rollover"))]
+    pub(crate) fn register_managed_owner_status(
+        &self,
+        connection: ConnectionId,
+        device: DeviceId,
+    ) -> Option<watch::Receiver<bool>> {
+        let mut table = self.table();
+        if table.contains_key(&connection) || table.values().any(|entry| {
+            entry.device == device && entry.lane == LiveLane::ManagedOwnerStatus
+        }) {
+            return None;
+        }
+        let (sender, receiver) = watch::channel(false);
+        table.insert(connection, Live { device, lane: LiveLane::ManagedOwnerStatus, close: Arc::new(sender) });
+        Some(receiver)
     }
 
     /// Forget `connection`.

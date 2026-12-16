@@ -11,11 +11,11 @@ rust-version.workspace = true
 [dependencies]
 harw-protocol = { path = "../harw-protocol" }
 harw-types = { path = "../harw-types" }
+jiff = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
 harw-test-support = { path = "../harw-test-support" }
-jiff = { workspace = true }
 
 [lints]
 workspace = true

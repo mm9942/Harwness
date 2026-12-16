@@ -315,6 +315,382 @@ async fn test_start_with_origin_records_call_id_and_tool() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn workload_ipc_binding_is_exact_single_use_and_revoked_with_the_job() -> TestResult {
+    let env = Env::new()?;
+    let prepared = env.prepare_piped(&["/bin/cat"]).await?;
+    let piped = env
+        .manager
+        .start_piped_with_origin(
+            request("agent-child-demo", "parent-session", &["ancestor-session"]),
+            prepared,
+            DEFAULT_MAX_PIPED_LINE_BYTES,
+            JobOrigin::agent_child("child-session-7"),
+        )
+        .await
+        .map_err(ctx("start broker candidate"))?;
+    let id = piped.job_id.clone();
+    assert!(
+        env.manager
+            .bind_worker_ipc(&id, "ancestor-session", "child-session-7")
+            .is_none()
+    );
+    assert!(
+        env.manager
+            .bind_worker_ipc(&id, "parent-session", "child-session-8")
+            .is_none()
+    );
+    let pid = piped
+        .status
+        .meta
+        .pid
+        .and_then(std::num::NonZeroU32::new)
+        .ok_or(TestError::Missing("worker pid"))?;
+    assert!(
+        env.manager
+            .bind_isolated_worker_ipc(&id, "parent-session", "child-session-7", pid)
+            .is_none()
+    );
+    let binding = env
+        .manager
+        .bind_worker_ipc(&id, "parent-session", "child-session-7")
+        .ok_or(TestError::Missing("live worker binding"))?;
+    assert_eq!(binding.job_id(), &id);
+    assert_eq!(binding.source(), piped.status.meta.harw_instance);
+    assert_eq!(Some(binding.pid().get()), piped.status.meta.pid);
+    assert!(
+        env.manager
+            .bind_worker_ipc(&id, "parent-session", "child-session-7")
+            .is_none()
+    );
+    drop(piped.stdin);
+    tokio::time::timeout(LIMIT, binding.revoked())
+        .await
+        .map_err(ctx("worker binding revoked after exit"))?;
+    assert!(!binding.is_live());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn worker_ipc_revocation_wakes_immediately_while_child_ignores_term() -> TestResult {
+    use std::{
+        future::Future as _,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let env = Env::new()?;
+    let prepared = env
+        .prepare_piped(&["/bin/sh", "-c", "trap '' TERM; echo ready; read _"])
+        .await?;
+    let mut piped = env
+        .manager
+        .start_piped_with_origin(
+            request("worker", "owner", &[]),
+            prepared,
+            DEFAULT_MAX_PIPED_LINE_BYTES,
+            JobOrigin::agent_child("child"),
+        )
+        .await
+        .map_err(ctx("start worker"))?;
+    let ready = tokio::time::timeout(LIMIT, piped.stdout_lines.recv())
+        .await
+        .map_err(ctx("worker ready"))?
+        .ok_or(TestError::Missing("worker readiness"))?
+        .map_err(ctx("worker stdout"))?;
+    assert_eq!(ready, "ready");
+
+    let binding = env
+        .manager
+        .bind_worker_ipc(&piped.job_id, "owner", "child")
+        .ok_or(TestError::Missing("worker binding"))?;
+    let mut revoked = pin!(binding.revoked());
+    let mut stop = pin!(
+        env.manager
+            .stop(&piped.job_id, Caller::Agent("owner"), JobSignal::Term)
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(revoked.as_mut().poll(&mut cx), Poll::Pending);
+    let stop_pending = stop.as_mut().poll(&mut cx).is_pending();
+    let revoked_now = revoked.as_mut().poll(&mut cx).is_ready();
+    let process_alive = test_process_alive(binding.pid().get(), None);
+
+    env.manager
+        .stop(&piped.job_id, Caller::Agent("owner"), JobSignal::Kill)
+        .await
+        .map_err(ctx("stop fixture"))?;
+    assert!(stop_pending);
+    assert!(process_alive);
+    assert!(
+        revoked_now,
+        "the existing waiter must wake before process exit"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn isolated_worker_refuses_bwrap_without_delegation_before_start() -> TestResult {
+    use harw_command::{
+        BackendKind, CommandPort, CommandRequest, RunFuture, SandboxProfileName, StartFuture,
+    };
+
+    #[derive(Debug, Default)]
+    struct NoDelegation {
+        start_calls: AtomicUsize,
+    }
+
+    impl CommandPort for NoDelegation {
+        fn run(&self, _: CommandRequest, _: harw_types::cancel::CancelToken) -> RunFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+
+        fn start(&self, _: CommandRequest) -> StartFuture<'_> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("fixture intercepts any attempted process start".to_owned()) })
+        }
+
+        fn workspace_backend(&self, _: SandboxProfileName) -> Option<BackendKind> {
+            Some(BackendKind::BwrapTrampoline)
+        }
+    }
+
+    let home = tempfile::tempdir().map_err(ctx("fixture home"))?;
+    let workspace = tempfile::tempdir().map_err(ctx("fixture workspace"))?;
+    let port = Arc::new(NoDelegation::default());
+    let manager = JobManager::with_command_port(
+        JobManagerConfig::new(home.path()),
+        Arc::new(crate::NoopNotifier),
+        port.clone(),
+    )
+    .map_err(ctx("job manager"))?;
+    let prepared = PreparedJob {
+        command: tokio::process::Command::new("/bin/true"),
+        executed_on_host: true,
+        env_cleared: true,
+    };
+    let error = match crate::launcher::isolated_worker_launch(&manager, prepared, workspace.path())
+    {
+        Ok(launch) => {
+            let _result = manager
+                .start_piped_launch_with_origin(
+                    request("worker", "owner", &[]),
+                    launch,
+                    DEFAULT_MAX_PIPED_LINE_BYTES,
+                    JobOrigin::agent_child("child"),
+                )
+                .await;
+            None
+        }
+        Err(error) => Some(error),
+    };
+    assert_eq!(port.start_calls.load(Ordering::SeqCst), 0);
+    assert!(error.is_some_and(|error| error.contains("delegated cgroup")));
+    assert!(manager.list(Caller::Agent("owner")).is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "needs an explicit nonroot disposable cgroup, executable staging root and trampoline"]
+async fn isolated_worker_binds_a_real_peer_on_a_delegated_host() -> TestResult {
+    use harw_command::{HostPortOptions, JobCommandPort};
+    use std::{
+        num::NonZeroU32,
+        os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _},
+        path::PathBuf,
+    };
+    use tokio::{io::AsyncReadExt as _, net::UnixListener};
+
+    let uid = rustix::process::geteuid().as_raw();
+    if uid == 0 {
+        return Err(TestError::Unexpected(
+            "fixture requires a nonroot operator".to_owned(),
+        ));
+    }
+    let configured = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or(TestError::Missing(key))
+    };
+    let delegated = configured("HARW_TEST_CGROUP_ROOT")?;
+    let trampoline = configured("HARW_TEST_TRAMPOLINE")?;
+    let root = configured("HARW_TEST_WORKER_ROOT")?;
+    let fixture = tempfile::Builder::new()
+        .prefix("harw-worker-kernel-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&root)
+        .map_err(ctx("private fixture"))?;
+    let stage = fixture.path().join("stage");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage)
+        .map_err(ctx("stage directory"))?;
+    let socket = stage.join("broker.sock");
+    let listener = UnixListener::bind(&socket).map_err(ctx("attempt socket"))?;
+    let view = stage.join("project-snapshot");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&view)
+        .map_err(ctx("fixture project snapshot"))?;
+    std::fs::write(view.join("approved.txt"), b"approved snapshot")
+        .map_err(ctx("fixture projected file"))?;
+    let executable = stage.join("runner");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+exec /usr/bin/python3 -c '
+import errno, os, socket, sys
+assert os.statvfs(".").f_flag & os.ST_RDONLY
+path = "project-snapshot/approved.txt"
+assert open(path, "rb").read() == b"approved snapshot"
+try:
+    unexpected_write = os.open(path, os.O_WRONLY)
+except OSError as error:
+    assert error.errno in (errno.EROFS, errno.EACCES)
+else:
+    os.close(unexpected_write)
+    raise RuntimeError("snapshot admitted a writable descriptor")
+peer = socket.socket(socket.AF_UNIX)
+peer.connect(sys.stdin.readline().rstrip("\n"))
+peer.sendall(b"readonly")
+peer.recv(1)
+'
+"#,
+    )
+    .map_err(ctx("fixture executable"))?;
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o500))
+        .map_err(ctx("private executable"))?;
+    let options = HostPortOptions {
+        cgroup_root: Some(delegated.clone()),
+        trampoline: Some(trampoline),
+    };
+    if options.delegated_cgroup_root().as_deref() != Some(delegated.as_path()) {
+        return Err(TestError::Missing("verified disposable cgroup root"));
+    }
+    let port = Arc::new(
+        JobCommandPort::host_with(&fixture.path().join("runtime"), &options)
+            .map_err(TestError::Unexpected)?,
+    );
+    let manager = JobManager::with_command_port(
+        JobManagerConfig::new(fixture.path().join("job-owner")),
+        Arc::new(crate::NoopNotifier),
+        port,
+    )
+    .map_err(ctx("fixture job owner"))?;
+    let mut command = tokio::process::Command::new(&executable);
+    command.env_clear();
+    let launch = crate::launcher::isolated_worker_launch(
+        &manager,
+        PreparedJob {
+            command,
+            executed_on_host: false,
+            env_cleared: true,
+        },
+        &stage,
+    )
+    .map_err(TestError::Unexpected)?;
+    let mut worker = manager
+        .start_piped_launch_with_origin(
+            request("worker", "owner", &[]),
+            launch,
+            DEFAULT_MAX_PIPED_LINE_BYTES,
+            JobOrigin::agent_child("child"),
+        )
+        .await
+        .map_err(ctx("strict worker start"))?;
+
+    let proof = tokio::time::timeout(LIMIT, async {
+        let endpoint = format!("{}\n", socket.display());
+        worker
+            .stdin
+            .write_all(endpoint.as_bytes())
+            .await
+            .map_err(ctx("bootstrap pipe"))?;
+        let (mut stream, _) = listener.accept().await.map_err(ctx("accept worker"))?;
+        let peer = stream.peer_cred().map_err(ctx("worker credentials"))?;
+        if peer.uid() != uid {
+            return Err(TestError::Unexpected("worker UID changed".to_owned()));
+        }
+        let pid = peer
+            .pid()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .and_then(NonZeroU32::new)
+            .ok_or(TestError::Missing("worker PID"))?;
+        if worker.status.meta.pid == Some(pid.get())
+            || worker.status.meta.job_cgroup_path().is_none()
+        {
+            return Err(TestError::Unexpected(
+                "expected a dedicated cgroup and a peer distinct from the wrapper".to_owned(),
+            ));
+        }
+        let parent_network =
+            std::fs::metadata("/proc/self/ns/net").map_err(ctx("parent network namespace"))?;
+        let worker_network = std::fs::metadata(format!("/proc/{pid}/ns/net"))
+            .map_err(ctx("worker network namespace"))?;
+        if (parent_network.dev(), parent_network.ino())
+            == (worker_network.dev(), worker_network.ino())
+        {
+            return Err(TestError::Unexpected(
+                "worker shares the owner's network namespace".to_owned(),
+            ));
+        }
+        let cgroup = worker
+            .status
+            .meta
+            .job_cgroup_path()
+            .ok_or(TestError::Missing("worker cgroup path"))?;
+        assert!(crate::procfs::IsolatedWorkerPeer::bind(pid, cgroup, uid + 1).is_none());
+        assert!(
+            manager
+                .bind_isolated_worker_ipc(&worker.job_id, "wrong-owner", "child", pid)
+                .is_none()
+        );
+        assert!(
+            manager
+                .bind_isolated_worker_ipc(&worker.job_id, "owner", "wrong-child", pid)
+                .is_none()
+        );
+        let binding = manager
+            .bind_isolated_worker_ipc(&worker.job_id, "owner", "child", pid)
+            .ok_or(TestError::Missing(
+                "running exact isolated worker PID and cgroup",
+            ))?;
+        assert_eq!(binding.isolated_worker_uid(), Some(uid));
+        let mut marker = [0; 8];
+        stream
+            .read_exact(&mut marker)
+            .await
+            .map_err(ctx("read-only worker proof"))?;
+        if &marker != b"readonly" || !binding.is_live() {
+            return Err(TestError::Unexpected(
+                "worker proof did not remain live".to_owned(),
+            ));
+        }
+        Ok((binding, stream))
+    })
+    .await;
+    let stopped = manager
+        .stop(&worker.job_id, Caller::Agent("owner"), JobSignal::Kill)
+        .await
+        .map_err(ctx("stop exact fixture job"))?;
+    let (binding, stream) = proof.map_err(ctx("worker readiness deadline"))??;
+    tokio::time::timeout(LIMIT, binding.revoked())
+        .await
+        .map_err(ctx("worker revocation"))?;
+    assert!(stopped.meta.state.is_terminal());
+    assert!(!binding.is_live());
+    assert!(
+        binding
+            .while_live(|| stream.try_write(b"after stop"))
+            .is_none()
+    );
+    Ok(())
+}
+
 /// W20-A: a piped start with [`JobOrigin::agent_child`] (the job child
 /// backend's path) records `AgentChild` in `meta.json` and in `Started`;
 /// the R18 tool fields stay empty.

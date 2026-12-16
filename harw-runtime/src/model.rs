@@ -36,6 +36,7 @@
 //! `env:`-, `file:`- und `file-json:`-Referenzen ab.
 
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use harw_config::ResolvedConfig;
@@ -260,6 +261,261 @@ pub fn build_root_model_with_backends(
             let model: Arc<dyn ModelProvider> = Arc::new(router);
             Ok((model, registry, Some(backends)))
         }
+    }
+}
+
+/// Build the single configured backend for a persistent Personal UIA route.
+///
+/// The caller supplies the approved catalog IDs. The exact backend keeps
+/// configured rate limits and uses the selected provider's own credentials.
+/// Requests require the approved provider/model pair and a trusted per-call
+/// admission scope at HTTP dispatch.
+///
+/// # Errors
+/// Returns [`RuntimeError::Provider`] if the catalog pair is unavailable or
+/// the provider cannot be built as an exact backend.
+pub fn build_persistent_uia_model(
+    home: &Path,
+    config: &ResolvedConfig,
+    provider: &ProviderId,
+    model: &ModelId,
+    resolver: Option<&dyn SecretResolver>,
+) -> RuntimeResult<Arc<dyn ModelProvider>> {
+    let installed = installed_personal_uia_provider(config, provider, model)?;
+    if installed.api == "anthropic-messages" && installed.auth.is_none() {
+        return Err(personal_route_error(
+            "the personal UIA provider needs an explicit credential reference",
+        ));
+    }
+    // The backend factory takes its selected model through these fields. This
+    // private copy gives both fields the approved route before construction.
+    let mut exact_config = config.clone();
+    exact_config.harness.default_provider = Some(provider.as_str().to_owned());
+    exact_config.harness.default_model = Some(model.as_str().to_owned());
+    let backend = harw_provider_http::build_exact_backend_with_admission(
+        &exact_config,
+        provider.as_str(),
+        home,
+        resolver,
+        None,
+        Some(harw_provider_http::ExactRequestAdmission::require_scope()),
+    )
+    .map_err(|_| personal_route_error("the selected personal UIA backend could not be built"))?;
+    Ok(Arc::new(ExactPersonalUiaModel {
+        backend: Arc::from(backend),
+        provider: provider.clone(),
+        model: model.clone(),
+    }))
+}
+
+/// Trusted, synchronous check of the exact approved work route. Called on a
+/// blocking worker at HTTP dispatch and again before exposing a model result.
+pub type PersonalWorkAdmission = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Build one exact configured backend for governed Personal UIA work.
+/// A retired approval suppresses deferred sends and late model results.
+/// # Errors
+/// Returns a provider error if the specified catalog route cannot be mounted.
+pub fn build_personal_work_model(
+    home: &Path,
+    config: &ResolvedConfig,
+    provider: &ProviderId,
+    model: &ModelId,
+    resolver: Option<&dyn SecretResolver>,
+    admission: PersonalWorkAdmission,
+) -> RuntimeResult<Arc<dyn ModelProvider>> {
+    let backend = build_persistent_uia_model(home, config, provider, model, resolver)?;
+    Ok(Arc::new(AdmittedPersonalWorkModel { backend, admission }))
+}
+
+/// Personal Work needs an exact origin for durable job operations. The
+/// operator-owned launcher and activity view have that origin. The model
+/// tools below address the shared job store by tenant, workspace or bare ID,
+/// so they cannot safely launch, inspect or stop a Personal WorkDriver.
+#[must_use]
+pub fn personal_work_model_tool_allowed(name: &str) -> bool {
+    if matches!(
+        name,
+        "work_driver.enqueue"
+            | "work_driver.status"
+            | "work_driver.stop"
+            | "intent_cycle.start"
+            | "work.result"
+            | "cancel"
+            | "stop"
+    ) {
+        return false;
+    }
+    !name
+        .strip_prefix("mcp.")
+        .and_then(|qualified| qualified.rsplit_once('.'))
+        .is_some_and(|(server, tool)| {
+            !server.is_empty()
+                && matches!(
+                    tool,
+                    "harw_job_submit" | "harw_job_status" | "harw_job_cancel"
+                )
+        })
+}
+
+struct AdmittedPersonalWorkModel {
+    backend: Arc<dyn ModelProvider>,
+    admission: PersonalWorkAdmission,
+}
+
+impl ModelProvider for AdmittedPersonalWorkModel {
+    fn respond<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
+        // Keep results private until the same live authority accepts them.
+        request.stream = None;
+        request.tools.retain(|tool| personal_work_model_tool_allowed(tool.name()));
+        for harw_tools::ToolSpec::Function(tool) in &mut request.tools {
+            if tool.name.as_str() == "ps" {
+                tool.description
+                    .push_str(" Personal Work allows only the process view (kind=process).");
+            }
+        }
+        Box::pin(async move {
+            let before = Arc::clone(&self.admission);
+            let result = harw_provider_http::ExactRequestAdmission::with_scope(
+                move || before(),
+                self.backend.respond(request),
+            )
+            .await?;
+            let after = Arc::clone(&self.admission);
+            if !tokio::task::spawn_blocking(move || after())
+                .await
+                .unwrap_or(false)
+            {
+                return Err(ModelError::RequestFailed(
+                    "personal UIA work authorization changed".into(),
+                ));
+            }
+            if result.tool_calls.iter().any(|call| {
+                let name = call.name.as_str();
+                !personal_work_model_tool_allowed(name)
+                    || (name == "ps" && !harw_ops::ps::is_process_only_model_call(&call.arguments))
+            }) {
+                return Err(ModelError::RequestFailed(
+                    "the requested job operation has no authorized Personal UIA work scope".into(),
+                ));
+            }
+            Ok(result)
+        })
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        self.backend.pinned_model_id()
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        self.backend.pinned_provider_id()
+    }
+
+    fn pacing_wait(&self) -> Option<std::time::Duration> {
+        self.backend.pacing_wait()
+    }
+}
+
+/// Build the exact Personal UIA assembly model, including trusted overrides.
+pub(crate) fn build_personal_model(
+    spec: &RuntimeSpec,
+    config: &ResolvedConfig,
+    source: ModelSource,
+    provider: &ProviderId,
+    model: &ModelId,
+    resolver: Option<&dyn SecretResolver>,
+) -> RuntimeResult<RootModelBuild> {
+    let backend: Arc<dyn ModelProvider> = match source {
+        ModelSource::Configured => {
+            build_persistent_uia_model(spec.home.as_path(), config, provider, model, resolver)?
+        }
+        ModelSource::Override(backend) => {
+            installed_personal_uia_provider(config, provider, model)?;
+            if backend.pinned_provider_id().as_deref() != Some(provider.as_str())
+                || backend.pinned_model_id().as_deref() != Some(model.as_str())
+            {
+                return Err(personal_route_error(
+                    "the personal UIA override must match both approved catalog IDs",
+                ));
+            }
+            Arc::new(ExactPersonalUiaModel {
+                backend,
+                provider: provider.clone(),
+                model: model.clone(),
+            })
+        }
+        ModelSource::Echo(_) => {
+            return Err(personal_route_error(
+                "the personal UIA requires an approved catalog provider and model",
+            ));
+        }
+    };
+    Ok((backend, ProviderLoadRegistry::new(), None))
+}
+
+pub(crate) fn installed_personal_uia_provider<'a>(
+    config: &'a ResolvedConfig,
+    provider: &ProviderId,
+    model: &ModelId,
+) -> RuntimeResult<&'a harw_config::ProviderToml> {
+    if provider.as_str().trim().is_empty() || model.as_str().trim().is_empty() {
+        return Err(personal_route_error(
+            "the personal UIA requires both catalog IDs",
+        ));
+    }
+    let installed = config
+        .providers
+        .get(provider.as_str())
+        .filter(|provider| provider.enabled)
+        .ok_or_else(|| personal_route_error("the selected personal UIA provider is not enabled"))?;
+    if !config.models.get(model.as_str()).is_some_and(|entry| {
+        entry.id == model.as_str() && entry.provider == provider.as_str()
+    }) {
+        return Err(personal_route_error(
+            "the selected personal UIA model is not cataloged for that provider",
+        ));
+    }
+    Ok(installed)
+}
+
+fn personal_route_error(detail: &str) -> RuntimeError {
+    RuntimeError::Provider {
+        detail: detail.to_owned(),
+    }
+}
+
+struct ExactPersonalUiaModel {
+    backend: Arc<dyn ModelProvider>,
+    provider: ProviderId,
+    model: ModelId,
+}
+
+impl ModelProvider for ExactPersonalUiaModel {
+    fn respond<'a>(&'a self, mut request: ModelRequest) -> ModelFuture<'a> {
+        if request.provider_id.as_ref().is_some_and(|id| id != &self.provider)
+            || request.model_id.as_ref().is_some_and(|id| id != &self.model)
+        {
+            return Box::pin(async {
+                Err(ModelError::RequestFailed(
+                    "request does not match the approved personal UIA model route".into(),
+                ))
+            });
+        }
+        request.provider_id = Some(self.provider.clone());
+        request.model_id = Some(self.model.clone());
+        self.backend.respond(request)
+    }
+
+    fn pinned_model_id(&self) -> Option<String> {
+        Some(self.model.as_str().to_owned())
+    }
+
+    fn pinned_provider_id(&self) -> Option<String> {
+        Some(self.provider.as_str().to_owned())
+    }
+
+    fn pacing_wait(&self) -> Option<std::time::Duration> {
+        self.backend.pacing_wait()
     }
 }
 
@@ -971,6 +1227,247 @@ mod tests {
         runtime
             .block_on(provider.respond(empty_request()))
             .map_err(ctx("echo response"))
+    }
+
+    fn personal_model_config() -> ResolvedConfig {
+        let mut config = two_provider_config();
+        config.models.insert("personal-model".to_owned(), model_toml("personal-model", "local-b"));
+        config
+    }
+
+    #[tokio::test]
+    async fn governed_work_model_drops_a_reply_after_authority_changes() -> TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReplyAfterRevocation(Arc<AtomicBool>);
+
+        impl ModelProvider for ReplyAfterRevocation {
+            fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+                assert!(request.stream.is_none());
+                Box::pin(async {
+                    self.0.store(false, Ordering::Release);
+                    Ok(harw_core::ModelResponse::text("late reply"))
+                })
+            }
+        }
+
+        let live = Arc::new(AtomicBool::new(true));
+        let before = Arc::clone(&live);
+        let model = AdmittedPersonalWorkModel {
+            backend: Arc::new(ReplyAfterRevocation(before)),
+            admission: Arc::new(move || live.load(Ordering::Acquire)),
+        };
+        let request = empty_request().with_stream_sink(harw_core::StreamSink::new(|_| {}));
+        assert!(matches!(
+            model.respond(request).await,
+            Err(ModelError::RequestFailed(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn governed_work_model_cannot_offer_or_dispatch_unscoped_job_tools() -> TestResult {
+        struct ModelRequestsUnscopedJobTool {
+            name: &'static str,
+            ps_arguments: Option<serde_json::Value>,
+        }
+
+        impl ModelProvider for ModelRequestsUnscopedJobTool {
+            fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+                assert_eq!(
+                    request.tools.iter().map(harw_tools::ToolSpec::name).collect::<Vec<_>>(),
+                    vec![
+                        "mcp.team_queue.harw_job_submit_preview",
+                        "fs.read",
+                        "plan",
+                        "goal",
+                        "status",
+                        "ps",
+                    ],
+                );
+                Box::pin(async {
+                    // Simulate a model already knowing a job ID of another
+                    // Personal UIA in the very same workspace.
+                    let foreign_work = "foreign-personal-work-driver";
+                    let arguments = match self.name {
+                        "work_driver.status" | "work_driver.stop" | "stop" => {
+                            serde_json::json!({"job_id": foreign_work})
+                        }
+                        "cancel" | "work.result" => serde_json::json!({"work_id": foreign_work}),
+                        "ps" => self.ps_arguments.clone().unwrap_or_default(),
+                        name if name.ends_with(".harw_job_status")
+                            || name.ends_with(".harw_job_cancel") =>
+                        {
+                            serde_json::json!({"work_id": foreign_work})
+                        }
+                        _ => serde_json::json!({}),
+                    };
+                    let mut response = harw_core::ModelResponse::text("fixture tool request");
+                    response.tool_calls.push(harw_tools::ToolCall {
+                        id: harw_types::ToolCallId::new(),
+                        name: harw_tools::ToolName::new(self.name),
+                        arguments,
+                    });
+                    Ok(response)
+                })
+            }
+        }
+
+        let blocked = [
+            "work_driver.enqueue",
+            "work_driver.status",
+            "work_driver.stop",
+            "intent_cycle.start",
+            "work.result",
+            "cancel",
+            "stop",
+            "mcp.team_queue.harw_job_submit",
+            "mcp.other_server.harw_job_submit",
+            "mcp.scope.nested.harw_job_submit",
+            "mcp.team_queue.harw_job_status",
+            "mcp.scope.nested.harw_job_cancel",
+        ];
+        let allowed = [
+            "mcp.team_queue.harw_job_submit_preview",
+            "fs.read",
+            "plan",
+            "goal",
+            "status",
+            "ps",
+        ];
+        for (name, ps_arguments, admitted) in blocked
+            .into_iter()
+            .map(|name| (name, None, false))
+            .chain(
+                allowed
+                    .into_iter()
+                    .filter(|name| *name != "ps")
+                    .map(|name| (name, None, true)),
+            )
+            .chain([
+                ("ps", Some(serde_json::json!({})), false),
+                ("ps", Some(serde_json::json!({"kind":"work"})), false),
+                (
+                    "ps",
+                    Some(serde_json::json!({"kind":"process","status":"work"})),
+                    false,
+                ),
+                (
+                    "ps",
+                    Some(serde_json::json!({"kind":"process","status":"running"})),
+                    true,
+                ),
+                (
+                    "ps",
+                    Some(serde_json::json!({"status":"process","kind":"running"})),
+                    true,
+                ),
+                ("ps", Some(serde_json::json!({"status":"suspended"})), true),
+            ])
+        {
+            let model = AdmittedPersonalWorkModel {
+                backend: Arc::new(ModelRequestsUnscopedJobTool { name, ps_arguments }),
+                admission: Arc::new(|| true),
+            };
+            let mut request = empty_request();
+            request.tools = blocked.into_iter().chain(allowed)
+                .map(|name| harw_tools::ToolSpec::Function(harw_tools::FunctionToolSpec {
+                    name: harw_tools::ToolName::new(name),
+                    description: String::new(),
+                    parameters: Default::default(),
+                    strict: false,
+                })).collect();
+            assert_eq!(model.respond(request).await.is_ok(), admitted, "tool {name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_uia_builds_only_the_explicit_catalog_route() -> TestResult {
+        struct Resolver(std::cell::Cell<u32>);
+
+        impl SecretResolver for Resolver {
+            fn resolve(&self, reference: &str) -> Result<secrecy::SecretString, String> {
+                if reference != "personal-secret-fixture" {
+                    return Err("unrelated credential lookup".to_owned());
+                }
+                self.0.set(self.0.get() + 1);
+                Ok(secrecy::SecretString::new("fixture-credential".into()))
+            }
+        }
+
+        let mut config = personal_model_config();
+        config.harness.default_provider = Some("unavailable-ordinary-provider".to_owned());
+        config.harness.default_model = None;
+        config.harness.uia_provider = Some("local-a".to_owned());
+        config.harness.uia_model = Some("legacy-uia-model".to_owned());
+        let selected = config.providers.get_mut("local-b")
+            .ok_or(TestError::Missing("configured personal provider"))?;
+        selected.auth = Some(harw_config::SecretRef::Secrets("personal-secret-fixture".to_owned()));
+        selected.auth_header = Some("bearer".to_owned());
+        let resolver = Resolver(std::cell::Cell::new(0));
+        let provider = ProviderId::from("local-b");
+        let model = ModelId::from("personal-model");
+        let home = Path::new("/nonexistent-home");
+
+        assert!(build_persistent_uia_model(home, &config, &provider, &model, None).is_err());
+        let backend = build_persistent_uia_model(home, &config, &provider, &model, Some(&resolver))
+            .map_err(ctx("build exact personal provider"))?;
+        assert_eq!(backend.pinned_provider_id().as_deref(), Some("local-b"));
+        assert_eq!(backend.pinned_model_id().as_deref(), Some("personal-model"));
+        assert_eq!(resolver.0.get(), 1);
+        assert!(config.harness.default_model.is_none());
+
+        for (provider, model) in [
+            ("local-a", "personal-model"),
+            ("local-b", "legacy-uia-model"),
+            ("unavailable-ordinary-provider", "personal-model"),
+        ] {
+            assert!(build_persistent_uia_model(
+                home, &config, &ProviderId::from(provider), &ModelId::from(model), Some(&resolver),
+            ).is_err());
+        }
+        config.providers.get_mut("local-b")
+            .ok_or(TestError::Missing("configured personal provider"))?.enabled = false;
+        assert!(build_persistent_uia_model(home, &config, &provider, &model, Some(&resolver)).is_err());
+        assert_eq!(resolver.0.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_uia_refuses_conflicting_requests_and_unpinned_overrides() -> TestResult {
+        let spec = spec_for(Path::new("/nonexistent-home"));
+        let config = personal_model_config();
+        let provider = ProviderId::from("local-b");
+        let model = ModelId::from("personal-model");
+        let recorder = harw_core::testing::RecordingModelProvider::new();
+        let fake: Arc<dyn ModelProvider> = Arc::new(recorder.clone());
+        assert!(build_personal_model(
+            &spec, &config, ModelSource::Override(Arc::clone(&fake)), &provider, &model, None,
+        ).is_err());
+        assert!(build_personal_model(
+            &spec, &config, ModelSource::Echo("fixture".into()), &provider, &model, None,
+        ).is_err());
+        let pinned = Arc::new(PinnedModelProvider::new(
+            fake, Some(provider.clone()), Some(model.clone()),
+        ));
+        let (backend, _, _) = build_personal_model(
+            &spec, &config, ModelSource::Override(pinned), &provider, &model, None,
+        ).map_err(ctx("trusted pinned provider"))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build().map_err(ctx("current-thread runtime"))?;
+        for request in [
+            empty_request().with_provider_id(Some(ProviderId::from("ordinary-provider"))),
+            empty_request().with_model_id(Some(ModelId::from("ordinary-model"))),
+        ] {
+            assert!(runtime.block_on(backend.respond(request)).is_err());
+        }
+        assert!(recorder.last().is_none());
+        runtime.block_on(backend.respond(empty_request())).map_err(ctx("exact request"))?;
+        let recorded = recorder.last().ok_or(TestError::Missing("exact model request"))?;
+        assert_eq!(recorded.provider_id.as_ref(), Some(&provider));
+        assert_eq!(recorded.model_id.as_ref(), Some(&model));
+        Ok(())
     }
 
     #[test]

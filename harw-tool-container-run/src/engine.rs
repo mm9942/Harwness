@@ -2,15 +2,29 @@
 //! `start`; bounded output.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
 use harw_command::{CommandEnd, CommandOutput, CommandPort, CommandRequest, CommandSandbox};
 use harw_job::Persistence;
-use harw_tool_container::{ContainerId, ContainerPlan, Readback, Stage, StartRefusal};
-use harw_types::cancel::CancelToken;
+use harw_tool_container::{
+    ContainerId, ContainerPlan, Readback, Stage, StartRefusal, VerifiedContainer,
+};
+use harw_types::cancel::{CancelReason, CancelToken};
 
-use crate::inspect::parse_inspect;
+use crate::inspect::{parse_inspect, recovered_container_id};
+use crate::lifecycle::ContainerReceipt;
+
+#[cfg(all(target_os = "linux", feature = "eop-worker"))]
+mod worker;
+#[cfg(all(target_os = "linux", feature = "eop-worker"))]
+pub use worker::{BootedWorker, ContainerWorkerBinding};
+
+struct CreatedContainer {
+    id: ContainerId,
+    receipt: ContainerReceipt,
+}
 
 /// Maximum captured output budget for one engine command; excess output is
 /// dropped and reported as truncated by the job runtime.
@@ -43,7 +57,7 @@ pub struct EngineRun {
     /// Process result.
     pub output: RunOutput,
     /// The read-back the container passed **before** it was started (always
-    /// present: a container that could not be verified never runs).
+    /// present for a started container).
     pub readback: Option<Readback>,
 }
 
@@ -59,6 +73,13 @@ pub enum EngineError {
     /// The engine could not create or read back the container, or a bind
     /// source changed; nothing ran.
     Unverified(String),
+    /// Custody was retained because the container's absence could not be proved.
+    CleanupPending {
+        /// The generated run name.
+        container: String,
+        /// Why the owner could not confirm absence.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for EngineError {
@@ -70,6 +91,9 @@ impl std::fmt::Display for EngineError {
                 "the engine did not prove the requested isolation ({}); the container was removed without running",
                 dimensions.join(", ")
             ),
+            Self::CleanupPending { container, reason } => {
+                write!(f, "cleanup pending for {container}: {reason}")
+            }
             Self::Unverified(reason) => {
                 write!(
                     f,
@@ -101,6 +125,7 @@ pub trait ContainerEngine: Send + Sync {
 pub struct PodmanEngine {
     env: Vec<(String, String)>,
     grace: Duration,
+    lifecycle_dir: Option<PathBuf>,
     port: Option<std::sync::Arc<dyn CommandPort>>,
 }
 
@@ -111,8 +136,16 @@ impl PodmanEngine {
         Self {
             env,
             grace: GRACE,
+            lifecycle_dir: None,
             port: None,
         }
+    }
+
+    /// Operator-owned directory for unresolved lifecycle receipts.
+    #[must_use]
+    pub fn with_lifecycle_dir(mut self, directory: PathBuf) -> Self {
+        self.lifecycle_dir = Some(directory);
+        self
     }
 
     /// Explicit command-runtime injection for embedders and tests.
@@ -206,13 +239,207 @@ impl PodmanEngine {
         }
     }
 
-    /// `rm --force` (kills a running container too); best effort.
-    async fn remove(&self, plan: &ContainerPlan, id: &ContainerId) {
-        let _ = self.short(plan, Stage::Remove(id)).await;
+    async fn create_owned(
+        &self,
+        plan: &ContainerPlan,
+        cancel: &CancelToken,
+    ) -> Result<Option<CreatedContainer>, EngineError> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let rootless = self.short(plan, Stage::Rootless).await?;
+        if !rootless.is_success() || rootless.truncated || rootless.stdout.trim_ascii() != b"true" {
+            return Err(EngineError::Unverified(
+                "the selected Podman engine did not prove rootless operation".to_owned(),
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let directory = self.lifecycle_dir.as_deref().ok_or_else(|| {
+            EngineError::Unverified("the container owner has no receipt directory".to_owned())
+        })?;
+        let receipt = ContainerReceipt::reserve(directory, plan)
+            .map_err(|error| EngineError::Unverified(format!("record create intent: {error}")))?;
+        if cancel.is_cancelled() {
+            receipt.complete().map_err(|error| pending(plan, error))?;
+            return Ok(None);
+        }
+
+        // Let the bounded create command settle even if the caller goes away.
+        // Cancellation cannot erase its custody or lose the returned ID.
+        let created = self.short(plan, Stage::Create).await;
+        let id = match &created {
+            Ok(output) if output.is_success() && !output.truncated => {
+                ContainerId::parse(&String::from_utf8_lossy(&output.stdout).trim()).ok()
+            }
+            _ => None,
+        };
+        let Some(id) = id else {
+            let reason = match created {
+                Ok(output) if !output.is_success() => {
+                    format!("create failed: {}", first_line(&output.stderr))
+                }
+                Ok(_) => "create did not return a verified container ID".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            let recovered = match self.short(plan, Stage::InspectRun).await {
+                Ok(output) if output.is_success() && !output.truncated => {
+                    recovered_container_id(&output.stdout, plan)
+                }
+                _ => None,
+            };
+            if let Some(id) = recovered {
+                self.finish_removal(plan, &id, &receipt).await?;
+                return Err(EngineError::Unverified(reason));
+            }
+            if let Err(error) = receipt.update(plan, None, "create-uncertain") {
+                tracing::error!(container = plan.container_name(), %error, "container custody update failed");
+            }
+            return Err(pending(plan, reason));
+        };
+
+        // Preserve the ID before any start. An inability to update the
+        // receipt still leaves the create intent and triggers removal.
+        if let Err(error) = receipt.known(plan, &id) {
+            self.finish_removal(plan, &id, &receipt).await?;
+            return Err(EngineError::Unverified(format!(
+                "record container ID: {error}"
+            )));
+        }
+        Ok(Some(CreatedContainer { id, receipt }))
+    }
+
+    async fn run_owned(
+        &self,
+        plan: &ContainerPlan,
+        cancel: CancelToken,
+    ) -> Result<EngineRun, EngineError> {
+        let Some(CreatedContainer { id, receipt }) = self.create_owned(plan, &cancel).await? else {
+            return Ok(cancelled_before_start());
+        };
+        let result = self.run_created(plan, &id, cancel).await;
+        self.finish_removal(plan, &id, &receipt).await?;
+        result
+    }
+
+    async fn verify_created(
+        &self,
+        plan: &ContainerPlan,
+        id: &ContainerId,
+    ) -> Result<(VerifiedContainer, Readback), EngineError> {
+        let inspected = self.short(plan, Stage::Inspect(id)).await?;
+        if !inspected.is_success() || inspected.truncated {
+            return Err(EngineError::Unverified(
+                "the container could not be read back".to_owned(),
+            ));
+        }
+        #[cfg(all(target_os = "linux", feature = "eop-worker"))]
+        if plan.has_worker_broker() && !worker::verified_worker_image(&inspected.stdout, plan) {
+            return Err(EngineError::Unverified(
+                "worker image read-back differs from deployment".to_owned(),
+            ));
+        }
+        let facts =
+            parse_inspect(&String::from_utf8_lossy(&inspected.stdout)).map_err(|reason| {
+                EngineError::Unverified(format!("unreadable inspect output: {reason}"))
+            })?;
+        let readback = plan.verify(id, &facts);
+        let verified = plan
+            .authorize_start(id, &facts)
+            .map_err(|refusal| match refusal {
+                StartRefusal::Sources(error) => EngineError::Unverified(error.to_string()),
+                StartRefusal::NotEnforced(readback) => EngineError::NotEnforced(
+                    readback
+                        .failures()
+                        .iter()
+                        .map(|dimension| format!("{dimension:?}"))
+                        .collect(),
+                ),
+            })?;
+        Ok((verified, readback))
+    }
+
+    async fn run_created(
+        &self,
+        plan: &ContainerPlan,
+        id: &ContainerId,
+        cancel: CancelToken,
+    ) -> Result<EngineRun, EngineError> {
+        if cancel.is_cancelled() {
+            return Ok(cancelled_before_start());
+        }
+        let (verified, readback) = self.verify_created(plan, id).await?;
+        if cancel.is_cancelled() {
+            return Ok(cancelled_before_start());
+        }
+        let limit = Duration::from_secs(u64::from(plan.timeout_s())) + self.grace;
+        let request = self.request(plan, Stage::Start(&verified), limit)?;
+        let outcome = self.port()?.run(request, cancel).await;
+        let exit_code = match outcome.end {
+            CommandEnd::Exited => Some(outcome.exit_code),
+            CommandEnd::Signaled(_)
+            | CommandEnd::TimedOut
+            | CommandEnd::OutputLimit
+            | CommandEnd::Cancelled => None,
+            CommandEnd::Failed(reason) => return Err(EngineError::Spawn(reason)),
+        };
+        Ok(EngineRun {
+            output: RunOutput {
+                exit_code,
+                stdout: String::from_utf8_lossy(&outcome.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&outcome.stderr).into_owned(),
+                truncated: outcome.truncated || outcome.end == CommandEnd::OutputLimit,
+                timed_out: outcome.end == CommandEnd::TimedOut,
+                cancelled: outcome.end == CommandEnd::Cancelled,
+            },
+            readback: Some(readback),
+        })
+    }
+
+    async fn finish_removal(
+        &self,
+        plan: &ContainerPlan,
+        id: &ContainerId,
+        receipt: &ContainerReceipt,
+    ) -> Result<(), EngineError> {
+        let removal = self.short(plan, Stage::Remove(id)).await;
+        match removal {
+            Ok(output) if output.is_success() => {
+                receipt.complete().map_err(|error| pending(plan, error))
+            }
+            failed => {
+                let reason = match failed {
+                    Ok(output) => format!("remove failed: {}", first_line(&output.stderr)),
+                    Err(error) => error.to_string(),
+                };
+                if let Err(error) = receipt.update(plan, Some(id), "remove-unconfirmed") {
+                    tracing::error!(container = plan.container_name(), %error, "container custody update failed");
+                }
+                Err(pending(plan, reason))
+            }
+        }
     }
 }
 
-/// First line of an engine's stderr, bounded, for an error message.
+fn pending(plan: &ContainerPlan, detail: impl std::fmt::Display) -> EngineError {
+    let container = plan.container_name().to_owned();
+    let reason = detail.to_string();
+    tracing::error!(%container, "container cleanup unresolved");
+    EngineError::CleanupPending { container, reason }
+}
+
+fn cancelled_before_start() -> EngineRun {
+    EngineRun {
+        output: RunOutput {
+            cancelled: true,
+            ..RunOutput::default()
+        },
+        readback: None,
+    }
+}
+
+/// First line of the engine's stderr, bounded for error reporting.
 fn first_line(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .lines()
@@ -223,6 +450,14 @@ fn first_line(bytes: &[u8]) -> String {
         .collect()
 }
 
+struct CancelOwnerOnDrop(CancelToken);
+
+impl Drop for CancelOwnerOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel(CancelReason::Parent);
+    }
+}
+
 impl ContainerEngine for PodmanEngine {
     fn run<'a>(
         &'a self,
@@ -230,93 +465,23 @@ impl ContainerEngine for PodmanEngine {
         cancel: Option<&'a CancelToken>,
     ) -> EngineFuture<'a, Result<EngineRun, EngineError>> {
         Box::pin(async move {
-            // 1. create: the container exists, nothing runs.
-            let created = self.short(plan, Stage::Create).await?;
-            if !created.is_success() {
-                return Err(EngineError::Unverified(format!(
-                    "create failed: {}",
-                    first_line(&created.stderr)
-                )));
+            if plan.has_worker_broker() {
+                return Err(EngineError::Unverified(
+                    "a worker broker plan requires its admitted owner".to_owned(),
+                ));
             }
-            let id = ContainerId::parse(String::from_utf8_lossy(&created.stdout).trim()).map_err(
-                |_| EngineError::Unverified("the engine did not print a container id".to_owned()),
-            )?;
-
-            // 2. read back what the engine applied.
-            let inspected = match self.short(plan, Stage::Inspect(&id)).await {
-                Ok(output) if output.is_success() => output,
-                _ => {
-                    self.remove(plan, &id).await;
-                    return Err(EngineError::Unverified(
-                        "the container could not be read back".to_owned(),
-                    ));
-                }
-            };
-            let facts = match parse_inspect(&String::from_utf8_lossy(&inspected.stdout)) {
-                Ok(facts) => facts,
-                Err(reason) => {
-                    self.remove(plan, &id).await;
-                    return Err(EngineError::Unverified(format!(
-                        "unreadable inspect output: {reason}"
-                    )));
-                }
-            };
-
-            // 3. verify; only a `VerifiedContainer` can be started.
-            let readback = plan.verify(&id, &facts);
-            let verified = match plan.authorize_start(&id, &facts) {
-                Ok(verified) => verified,
-                Err(refusal) => {
-                    self.remove(plan, &id).await;
-                    return Err(match refusal {
-                        StartRefusal::Sources(error) => EngineError::Unverified(error.to_string()),
-                        StartRefusal::NotEnforced(readback) => EngineError::NotEnforced(
-                            readback
-                                .failures()
-                                .iter()
-                                .map(|dimension| format!("{dimension:?}"))
-                                .collect(),
-                        ),
-                    });
-                }
-            };
-
-            // 4. start attached. The Podman client itself is a normal
-            // job-runtime command; cancellation and the wall-clock limit are
-            // enforced by CommandPort/harw-job, never by a direct spawn here.
-            let limit = Duration::from_secs(u64::from(plan.timeout_s())) + self.grace;
-            let request = self.request(plan, Stage::Start(&verified), limit)?;
-            let token = cancel.cloned().unwrap_or_default();
-            let outcome = self.port()?.run(request, token).await;
-            let timed_out = outcome.end == CommandEnd::TimedOut;
-            let cancelled = outcome.end == CommandEnd::Cancelled;
-            let truncated = outcome.truncated || outcome.end == CommandEnd::OutputLimit;
-            let exit_code = match outcome.end {
-                CommandEnd::Exited => Some(outcome.exit_code),
-                CommandEnd::Signaled(_)
-                | CommandEnd::TimedOut
-                | CommandEnd::OutputLimit
-                | CommandEnd::Cancelled => None,
-                CommandEnd::Failed(reason) => {
-                    self.remove(plan, &id).await;
-                    return Err(EngineError::Spawn(reason));
-                }
-            };
-            // The container never outlives the call.
-            self.remove(plan, &id).await;
-            let stdout = outcome.stdout;
-            let stderr = outcome.stderr;
-            Ok(EngineRun {
-                output: RunOutput {
-                    exit_code,
-                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                    truncated,
-                    timed_out,
-                    cancelled,
-                },
-                readback: Some(readback),
-            })
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Ok(cancelled_before_start());
+            }
+            // Keep custody in a separate task, while actual process execution,
+            // deadlines and cancellation still belong to CommandPort jobs.
+            let owner = self.clone().with_command_port(self.port()?);
+            let plan = plan.clone();
+            let cancel = cancel.map_or_else(CancelToken::new, CancelToken::child);
+            let _waiting = CancelOwnerOnDrop(cancel.clone());
+            tokio::spawn(async move { owner.run_owned(&plan, cancel).await })
+                .await
+                .map_err(|error| EngineError::Spawn(format!("container owner stopped: {error}")))?
         })
     }
 }
@@ -336,6 +501,7 @@ mod tests {
     /// The inspect document a correct engine would return for `plan`.
     fn inspect_json(plan: &ContainerPlan, tweak: impl FnOnce(&mut serde_json::Value)) -> String {
         let expected = plan.expected();
+        let (owner, run_id) = plan.run_owner();
         let mounts: Vec<serde_json::Value> = expected
             .mounts
             .iter()
@@ -348,6 +514,7 @@ mod tests {
             .collect();
         let mut doc = serde_json::json!([{
             "Id": CID,
+            "Name": plan.container_name(),
             "EffectiveCaps": null,
             "HostConfig": {
                 "Privileged": false, "CapAdd": null,
@@ -356,7 +523,11 @@ mod tests {
                 "Memory": expected.memory_bytes, "MemorySwap": expected.memory_bytes,
                 "PidsLimit": expected.pids_limit
             },
-            "Config": {"Timeout": expected.timeout_s},
+            "Config": {"Timeout": expected.timeout_s, "Labels": {
+                "harw.owner": owner,
+                "harw.run": run_id,
+                "harw.profile": "hermetic"
+            }},
             "Mounts": mounts
         }]);
         tweak(&mut doc[0]);
@@ -370,7 +541,7 @@ mod tests {
         let path = dir.join("podman");
         let script = format!(
             "#!/bin/sh
-d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  create) echo {CID} ;;\n  inspect) cat \"$d/inspect.json\" ;;\n  start) {run_body} ;;\n  rm) echo removed >> \"$d/rm.log\" ;;\nesac\n"
+d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  info) if [ -f \"$d/rootless\" ]; then cat \"$d/rootless\"; else echo true; fi ;;\n  create) if [ -f \"$d/lose-create-id\" ]; then echo unknown; else echo {CID}; fi ;;\n  inspect) if [ -f \"$d/pause-inspect\" ]; then sleep 1; fi; cat \"$d/inspect.json\" ;;\n  start) {run_body} ;;\n  rm) [ ! -f \"$d/fail-remove\" ] || exit 1; echo removed >> \"$d/rm.log\" ;;\nesac\n"
         );
         std::fs::write(&path, script)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
@@ -403,6 +574,7 @@ d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  crea
         Ok(
             PodmanEngine::new(vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())])
                 .with_command_port(port)
+                .with_lifecycle_dir(state_dir.join("receipts"))
                 .with_grace(Duration::ZERO),
         )
     }
@@ -417,6 +589,31 @@ d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  crea
     }
 
     #[tokio::test]
+    async fn rootful_engine_is_refused_before_any_container_is_created() -> TestResult {
+        let (bin, ws, exe) = setup("exit 99")?;
+        let plan = plan(&exe, ws.path(), None)?;
+        std::fs::write(bin.path().join("rootless"), "false\n")?;
+        std::fs::write(bin.path().join("inspect.json"), inspect_json(&plan, |_| {}))?;
+        let result = engine(bin.path())?.run(&plan, None).await;
+        assert!(matches!(result, Err(EngineError::Unverified(reason))
+            if reason.contains("rootless")));
+        assert_eq!(calls(bin.path()), ["info"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_job_does_not_contact_the_engine() -> TestResult {
+        let (bin, ws, exe) = setup("exit 99")?;
+        let plan = plan(&exe, ws.path(), None)?;
+        let token = CancelToken::new();
+        token.cancel(harw_types::cancel::CancelReason::User);
+        let run = engine(bin.path())?.run(&plan, Some(&token)).await?;
+        assert!(run.output.cancelled);
+        assert!(calls(bin.path()).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_verified_container_is_created_inspected_started_and_removed_in_order() -> TestResult
     {
         let (bin, ws, exe) = setup("echo out-line; echo err-line >&2; sleep 1")?;
@@ -427,7 +624,10 @@ d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  crea
         assert_eq!(run.output.stdout.trim(), "out-line");
         assert_eq!(run.output.stderr.trim(), "err-line");
         assert!(run.readback.as_ref().is_some_and(Readback::all_enforced));
-        assert_eq!(calls(bin.path()), ["create", "inspect", "start", "rm"]);
+        assert_eq!(
+            calls(bin.path()),
+            ["info", "create", "inspect", "start", "rm"]
+        );
         Ok(())
     }
 
@@ -446,7 +646,11 @@ d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  crea
             matches!(&result, Err(EngineError::NotEnforced(d)) if d == &["Network".to_owned()]),
             "{result:?}"
         );
-        assert_eq!(calls(bin.path()), ["create", "inspect", "rm"], "no start");
+        assert_eq!(
+            calls(bin.path()),
+            ["info", "create", "inspect", "rm"],
+            "no start"
+        );
         Ok(())
     }
 
@@ -481,7 +685,7 @@ d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  crea
             matches!(result, Err(EngineError::Unverified(_))),
             "{result:?}"
         );
-        assert_eq!(calls(bin.path()), ["create", "inspect", "rm"]);
+        assert_eq!(calls(bin.path()), ["info", "create", "inspect", "rm"]);
         Ok(())
     }
 
@@ -522,6 +726,106 @@ d=\"$(dirname \"$0\")\"\necho \"$1\" >> \"$d/calls.log\"\ncase \"$1\" in\n  crea
         assert!(run.output.timed_out);
         assert!(started.elapsed() < Duration::from_secs(15));
         assert!(bin.path().join("rm.log").exists(), "rm --force was issued");
+        Ok(())
+    }
+
+    async fn wait_until(test: impl Fn() -> bool) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !test() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn cancel_through_outer_race(phase: &str) -> TestResult {
+        let (bin, ws, exe) = setup("sleep 30")?;
+        let plan = plan(&exe, ws.path(), None)?;
+        std::fs::write(bin.path().join("inspect.json"), inspect_json(&plan, |_| {}))?;
+        if phase == "inspect" {
+            std::fs::write(bin.path().join("pause-inspect"), "")?;
+        }
+        let owner = engine(bin.path())?;
+        let cancel = CancelToken::new();
+        let canceller = async {
+            wait_until(|| calls(bin.path()).iter().any(|call| call == phase)).await?;
+            cancel.cancel(harw_types::cancel::CancelReason::User);
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let outer = async {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Ok(()),
+                result = owner.run(&plan, Some(&cancel)) => {
+                    Err(std::io::Error::other(format!("tool returned before cancellation: {result:?}")))
+                }
+            }
+        };
+        let (cancelled, result) = tokio::join!(canceller, outer);
+        cancelled?;
+        result?;
+        wait_until(|| bin.path().join("rm.log").exists()).await?;
+        if phase == "inspect" {
+            assert!(!calls(bin.path()).contains(&String::from("start")));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn outer_cancel_after_create_keeps_the_owner_cleanup_alive() -> TestResult {
+        cancel_through_outer_race("inspect").await
+    }
+
+    #[tokio::test]
+    async fn outer_cancel_after_start_keeps_the_owner_cleanup_alive() -> TestResult {
+        cancel_through_outer_race("start").await
+    }
+
+    #[tokio::test]
+    async fn removal_failure_is_reported_and_leaves_an_owner_receipt() -> TestResult {
+        let (bin, ws, exe) = setup("exit 0")?;
+        let plan = plan(&exe, ws.path(), None)?;
+        std::fs::write(bin.path().join("inspect.json"), inspect_json(&plan, |_| {}))?;
+        std::fs::write(bin.path().join("fail-remove"), "")?;
+        let outcome = engine(bin.path())?.run(&plan, None).await;
+        assert!(outcome.is_err(), "cleanup failure must reach the caller");
+        let receipt = std::fs::read_dir(bin.path().join("receipts"))?
+            .next()
+            .ok_or("missing unresolved container receipt")??;
+        assert!(std::fs::read_to_string(receipt.path())?.contains(CID));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uncertain_create_reconciles_exact_labels_or_retains_custody() -> TestResult {
+        for matching_owner in [true, false] {
+            let (bin, ws, exe) = setup("exit 99")?;
+            let plan = plan(&exe, ws.path(), None)?;
+            std::fs::write(bin.path().join("lose-create-id"), "")?;
+            std::fs::write(
+                bin.path().join("inspect.json"),
+                inspect_json(&plan, |document| {
+                    if !matching_owner {
+                        document["Config"]["Labels"]["harw.owner"] = "foreign".into();
+                    }
+                }),
+            )?;
+            let outcome = engine(bin.path())?.run(&plan, None).await;
+            let mut receipts = std::fs::read_dir(bin.path().join("receipts"))?;
+            assert!(!calls(bin.path()).contains(&String::from("start")));
+            if matching_owner {
+                assert!(matches!(outcome, Err(EngineError::Unverified(_))));
+                assert!(bin.path().join("rm.log").exists());
+                assert!(receipts.next().is_none());
+            } else {
+                assert!(matches!(outcome, Err(EngineError::CleanupPending { .. })));
+                assert!(!bin.path().join("rm.log").exists());
+                let receipt = receipts.next().ok_or("missing uncertain receipt")??;
+                let content = std::fs::read_to_string(receipt.path())?;
+                assert!(content.contains("create-uncertain"));
+            }
+        }
         Ok(())
     }
 

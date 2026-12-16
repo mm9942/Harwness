@@ -79,7 +79,10 @@ use harw_core::{
 };
 use harw_extension_api::allow_rules::{AllowRuleSet, ApprovalRule, RuleDecision, RuleScope};
 use harw_extension_api::approval_mode::{ApprovalMode, ApprovalModeCell};
-use harw_extension_api::contributors::{ApprovalHandlerKind, ContextProvider, ExtFuture};
+use harw_extension_api::contributors::{
+    ApprovalHandlerKind, ContextOutput, ContextProvider, ContextRead, ContextReadRequest,
+    ContextSourceRevision, ExtFuture,
+};
 use harw_extension_api::types::{ContextFragment, TurnInputContext};
 use harw_extension_api::{
     ApprovalHandler, ExtensionRegistry, ExtensionRegistryBuilder, ToolName,
@@ -115,9 +118,19 @@ use harw_tool_shell::host_permit_prompt::{
     host_permit_prompt_channel,
 };
 use harw_types::{
-    AgentRole, ModelId, Principal, ProviderId, SessionId, TenantId, TurnId, WorkspaceId,
+    AgentRole, ContentDigest, ModelId, Principal, ProviderId, SessionId, TenantId, TurnId, WorkspaceId,
 };
 use tokio::sync::mpsc::UnboundedSender;
+
+mod personal_uia;
+use personal_uia::PersonalAssemblySelection;
+pub use personal_uia::persona as personal_persona;
+pub use personal_uia::recall as personal_recall;
+pub use personal_uia::{
+    PersonalContextDisclosure,
+    PersonalTurnAuthority, PersonalTurnCheck, PersonalTurnFuture, PersonalTurnLease,
+    PersonalTurnMessage, PersonalUiaBinding, PersonalUiaComposer,
+};
 
 use crate::approval::ApprovalChain;
 use crate::budget::child_limits;
@@ -723,7 +736,7 @@ fn resolve_plan_services(
                     detail: format!("cannot open persistent goal store: {error}"),
                 }
             })?;
-        (Arc::new(plan), Arc::new(goal))
+        (Arc::new(plan), Arc::new(goal.with_live_reads()))
     } else {
         (
             Arc::new(InMemoryPlanStore::new()),
@@ -1432,6 +1445,15 @@ fn root_identity(spec: &RuntimeSpec, narrowing: Option<&RuntimeNarrowing>) -> Id
 /// dann bewusst, statt durch einen erfundenen Vorgabewert ersetzt zu werden.
 pub struct RuntimeAssemblyBuilder {
     spec: RuntimeSpec,
+    personal_selection: Option<PersonalAssemblySelection>,
+    personal_work: Option<(
+        harw_protocol::uia::DefinitionRef,
+        ProviderId,
+        ModelId,
+        crate::model::PersonalWorkAdmission,
+    )>,
+    deployment_profile: Option<crate::deployment::DeploymentProfile>,
+    embedded_transport: Option<crate::deployment::TransportProfile>,
     model: Option<ModelSource>,
     stores: Option<RuntimeStores>,
     plan_services: Option<PlanServices>,
@@ -1470,6 +1492,8 @@ pub struct RuntimeAssemblyBuilder {
     /// R18 D-A: der entfernte Werkzeugsatz eines an ein Gateway angebundenen
     /// Laufs ([`Self::remote_tools`]); `None` ist der lokale Lauf.
     remote_tools: Option<Arc<harw_tool_remote::RemoteToolProvider>>,
+    mixed_workspace: Option<harw_tool_remote::RemoteWorkspaceProvider>,
+    mixed_remote_tools: Vec<harw_tool_remote::RemoteToolProvider>,
     /// R18 D-B: der Gateway-Port eines mit dem Gateway verbundenen Laufs
     /// ([`Self::gateway_port`]); `None` heißt „nicht verbunden".
     gateway_port: Option<Arc<dyn harw_protocol::GatewayPort>>,
@@ -1510,6 +1534,56 @@ impl std::fmt::Debug for RuntimeAssemblyBuilder {
 }
 
 impl RuntimeAssemblyBuilder {
+    /// Selects the isolated root assembly for the exact catalog binding and
+    /// model route. Only the local coordinator supplies this selection.
+    #[must_use]
+    pub fn personal_compose(
+        mut self,
+        binding: PersonalUiaBinding,
+        provider: ProviderId,
+        model: ModelId,
+    ) -> Self {
+        self.personal_selection = Some(PersonalAssemblySelection {
+            binding,
+            provider,
+            model,
+            exact_http_backend: false,
+        });
+        self
+    }
+
+    /// Selects the catalog-approved definition and root route for a fresh local
+    /// interactive work session. The caller must separately authenticate the
+    /// catalog owner and persist the work origin; this selection grants no tools.
+    #[must_use]
+    pub fn personal_work(
+        mut self,
+        definition: harw_protocol::uia::DefinitionRef,
+        provider: ProviderId,
+        model: ModelId,
+        admission: crate::model::PersonalWorkAdmission,
+    ) -> Self {
+        self.personal_work = Some((definition, provider, model, admission));
+        self
+    }
+
+    /// The deployment role of the local assembly factory.
+    #[must_use]
+    pub fn deployment_profile(mut self, profile: crate::deployment::DeploymentProfile) -> Self {
+        self.deployment_profile = Some(profile);
+        self
+    }
+
+    /// The operator-configured embedded transport for this process.
+    #[must_use]
+    pub fn embedded_transport(
+        mut self,
+        profile: Option<crate::deployment::TransportProfile>,
+    ) -> Self {
+        self.embedded_transport = profile;
+        self
+    }
+
     /// Wählt die Quelle des Wurzel-Modells. **Pflicht.**
     #[must_use]
     pub fn model(mut self, model: ModelSource) -> Self {
@@ -1739,6 +1813,22 @@ impl RuntimeAssemblyBuilder {
         self
     }
 
+    /// Add one explicitly selected read-only remote workspace beside local tools.
+    #[must_use]
+    pub fn mixed_workspace(mut self, provider: harw_tool_remote::RemoteWorkspaceProvider) -> Self {
+        self.mixed_workspace = Some(provider);
+        self
+    }
+
+    /// Selects one scope-bound remote readonly source alongside the local
+    /// tools, subject to the existing registry, model and session ceilings.
+    /// Mixed tool names are stable for each selected source and alias.
+    #[must_use]
+    pub fn mixed_remote_tools(mut self, provider: harw_tool_remote::RemoteToolProvider) -> Self {
+        self.mixed_remote_tools.push(provider);
+        self
+    }
+
     /// R18 D-B: bindet den Gateway-Port eines mit dem Gateway verbundenen
     /// Laufs.
     ///
@@ -1797,6 +1887,10 @@ impl RuntimeAssemblyBuilder {
     pub fn build(self) -> RuntimeResult<RuntimeAssembly> {
         let Self {
             spec,
+            mut personal_selection,
+            personal_work,
+            deployment_profile,
+            embedded_transport,
             model,
             stores,
             plan_services,
@@ -1813,16 +1907,113 @@ impl RuntimeAssemblyBuilder {
             extra_lifecycle_hooks,
             agent_events,
             remote_tools,
+            mixed_workspace,
+            mixed_remote_tools,
             gateway_port,
         } = self;
+        let personal_compose = personal_selection.is_some();
+        if personal_compose
+            && (!matches!(spec.entry, EntryKind::OneShot | EntryKind::Tui)
+                || spec.active_agent.is_some()
+                || spec.embedded.is_some()
+                || spec.child_backend.is_some()
+                || spec.model_override.is_some()
+                || narrowing.is_some()
+                || plan_services.is_some()
+                || memory.is_some()
+                || session_controller.is_some()
+                || remote_tools.is_some()
+                || mixed_workspace.is_some()
+                || !mixed_remote_tools.is_empty()
+                || gateway_port.is_some()
+                || !extra_lifecycle_hooks.is_empty())
+        {
+            return Err(RuntimeError::Config {
+                detail: "personal composition requires an isolated named UIA root".to_owned(),
+            });
+        }
+        if personal_work.is_some()
+            && (personal_compose
+                || spec.entry != EntryKind::Tui
+                || spec.principal.kind() != harw_types::PrincipalKind::Human
+                || spec.principal.surface() != harw_types::IngressSurface::Tui
+                || spec.approval_override != Some(ApprovalMode::AlwaysAsk)
+                || spec.active_agent.is_some()
+                || spec.embedded.is_some()
+                || spec.child_backend.is_some()
+                || spec.model_override.is_some()
+                || !matches!(&model, Some(ModelSource::Configured)))
+        {
+            return Err(RuntimeError::Trust {
+                detail: "personal UIA work requires a local interactive human approval path".into(),
+            });
+        }
+        let root_session_id = if let Some(selection) = personal_selection.as_ref() {
+            let binding = &selection.binding;
+            if binding.instance.validate().is_err()
+                || binding.definition.validate().is_err()
+                || root_session_id.as_ref().is_some_and(|id| id != &binding.canonical_session)
+            {
+                return Err(RuntimeError::Trust {
+                    detail: "personal UIA canonical binding is invalid".to_owned(),
+                });
+            }
+            Some(binding.canonical_session.clone())
+        } else {
+            root_session_id
+        };
+        if let Some(deployment_profile) = deployment_profile {
+            crate::deployment::admit_local_assembly(deployment_profile)?;
+        }
+        crate::deployment::admit_embedded_agent_transport(spec.embedded.as_deref(), embedded_transport)?;
+        if !mixed_remote_tools.is_empty() && (remote_tools.is_some()
+            || !matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
+            || mixed_remote_tools.len() > 8)
+        {
+            return Err(RuntimeError::Config { detail: "mixed tools require an interactive or one-shot local tool runtime with at most eight sources".into() });
+        }
+        if mixed_workspace.is_some()
+            && (spec.entry != EntryKind::OneShot
+                || spec.embedded.is_some()
+                || remote_tools.is_some()
+                || !mixed_remote_tools.is_empty()
+                || !matches!(&model, Some(ModelSource::Configured)))
+        {
+            return Err(RuntimeError::Config {
+                detail: "a mixed workspace requires a configured local one-shot runtime with a single remote tool source".into(),
+            });
+        }
         let agent_events = agent_events.unwrap_or_default();
 
         let model_source = model.ok_or_else(|| RuntimeError::Provider {
             detail: "no model source was given to the runtime builder".to_owned(),
         })?;
+        let model_source =
+            if embedded_transport == Some(crate::deployment::TransportProfile::LocalBroker) {
+                match spec
+                    .embedded
+                    .as_deref()
+                    .and_then(crate::EmbeddedAgent::worker_model)
+                {
+                    Some(provider) => ModelSource::Override(provider),
+                    None if matches!(&model_source, ModelSource::Echo(_)) => model_source,
+                    None => {
+                        return Err(RuntimeError::Provider {
+                            detail: "the mounted worker has no admitted model export".into(),
+                        });
+                    }
+                }
+            } else {
+                model_source
+            };
         let stores = stores.ok_or_else(|| RuntimeError::Store {
             detail: "no stores were given to the runtime builder".to_owned(),
         })?;
+        if personal_compose && (stores.job_store.is_some() || stores.approval_store.is_some()) {
+            return Err(RuntimeError::Store {
+                detail: "personal composition uses the coordinator's isolated transcript".to_owned(),
+            });
+        }
 
         // #22 Welle 3A: `EntryKind::CompiledAgent` hat keine Tabellenzeile —
         // ihr Profil entsteht aus den Manifest-Rechten des eingebetteten
@@ -1834,7 +2025,17 @@ impl RuntimeAssemblyBuilder {
         };
         // R18 D-A: ein an ein Gateway angebundener Lauf führt nichts lokal
         // aus (siehe `RuntimeAssemblyBuilder::remote_tools`).
-        let profile = if remote_tools.is_some() {
+        let profile = if personal_compose {
+            EntryProfile {
+                permissions: PermissionSet::empty(),
+                registry_profile: RegistryProfile::NoTools,
+                operations: OperationSurface::None,
+                ask: AskResolution::Fail,
+                spawner: SpawnerPolicy::None,
+                project_context: false,
+                ceiling: profile.ceiling,
+            }
+        } else if remote_tools.is_some() {
             profile.for_tool_gateway()
         } else {
             profile
@@ -1860,7 +2061,7 @@ impl RuntimeAssemblyBuilder {
         //    Die gesenkten Agentendefinitionen der Konfiguration
         //    (`ConfigAgents`) entstehen dabei genau einmal: `harw-config`
         //    reicht sie ungeparst weiter.
-        let (config, config_agents, trust_report) = match spec.embedded.as_ref() {
+        let (mut config, config_agents, trust_report) = match spec.embedded.as_ref() {
             Some(_) => {
                 let (config, agents) = crate::config::load_config_embedded_with_agents(&spec)?;
                 (
@@ -1875,6 +2076,37 @@ impl RuntimeAssemblyBuilder {
             }
             None => load_config_with_agents(&spec)?,
         };
+        if let Some((definition, provider, model, _)) = &personal_work {
+            let exact = config_agents
+                .executable_agents
+                .get(&definition.id)
+                .is_some_and(|ir| {
+                    ir.role() == AgentRoleId::UserInterface
+                        && ir.snapshot_id().to_string().parse::<ContentDigest>().ok()
+                            == Some(definition.digest)
+                });
+            if definition.validate().is_err() || !exact {
+                return Err(RuntimeError::Trust {
+                    detail: "personal UIA work definition does not match the catalog snapshot"
+                        .into(),
+                });
+            }
+            crate::model::installed_personal_uia_provider(&config, provider, model)?;
+            if config
+                .models
+                .get(model.as_str())
+                .is_some_and(|entry| entry.capabilities.tool_calling == Some(false))
+            {
+                return Err(RuntimeError::Provider {
+                    detail:
+                        "the approved Personal UIA model does not support tools for the work lane"
+                            .into(),
+                });
+            }
+            config.harness.active_uia_definition = Some(definition.id.clone());
+            config.harness.uia_provider = Some(provider.as_str().to_owned());
+            config.harness.uia_model = Some(model.as_str().to_owned());
+        }
         // Explicit trusted opt-in changes only task topology. Reuse the same
         // durable root session, tool registry, approval chain and budgets.
         // No managed spawner also means no background-agent tools or durable
@@ -1892,7 +2124,8 @@ impl RuntimeAssemblyBuilder {
         // `[web.search]` einrichten — ohne das scheitert jeder Abruf mit
         // `NotConfigured`. Ein ungültiger Host-Eintrag deaktiviert nur das
         // Netz (Warnung), nicht die ganze Sitzung.
-        if let Ok(home) = harw_home::home_dir()
+        if !personal_compose
+            && let Ok(home) = harw_home::home_dir()
             && let Err(error) = harw_registry_defaults::install_web_tools(
                 &config,
                 &harw_home::paths::cache_dir(&home),
@@ -1909,11 +2142,19 @@ impl RuntimeAssemblyBuilder {
             }
             _ => DiscoveryConfig::default(),
         };
-        let project = discover_project(&spec.cwd, &discovery_config).map_err(|error| {
-            RuntimeError::Discovery {
-                detail: format!("could not discover the project below the cwd: {error}"),
+        let worker_project_root = spec.embedded.as_deref()
+            .map(crate::EmbeddedAgent::worker_project_root)
+            .transpose()?.flatten();
+        let project = if let Some(root) = &worker_project_root {
+            if &spec.cwd != root {
+                return Err(RuntimeError::Sandbox { detail: "worker cwd does not match the mounted project snapshot".into() });
             }
-        })?;
+            ProjectContext { cwd: root.clone(), project_root: root.clone(), docs: Vec::new() }
+        } else {
+            discover_project(&spec.cwd, &discovery_config).map_err(|error| RuntimeError::Discovery {
+                detail: format!("could not discover the project below the cwd: {error}"),
+            })?
+        };
 
         // 2b. Projekt-Home nach Contract §3 (`harw_home::project`) —
         //     eigenständig von der Projekterkennung oben: jene speist den
@@ -1931,7 +2172,7 @@ impl RuntimeAssemblyBuilder {
             }
         })?;
         let home_project = ProjectHome::at(&home_project_root);
-        if let Err(error) = home_project.ensure() {
+        if !personal_compose && let Err(error) = home_project.ensure() {
             tracing::warn!(
                 root = %home_project_root.root.display(),
                 error = %error,
@@ -1943,7 +2184,9 @@ impl RuntimeAssemblyBuilder {
         // best-effort öffnen — ein Fehlschlag (kaputtes Verzeichnis, fehlende
         // Rechte) darf die Montage nie zu Fall bringen, nur den Recall/die
         // Erfassung dieses Laufs abschalten.
-        let memory_capture =
+        let memory_capture = if personal_compose {
+            None
+        } else {
             match harw_memory::capture::ProjectMemoryCapture::open(&home_project.memories_dir()) {
                 Ok(capture) => Some(Arc::new(capture)),
                 Err(error) => {
@@ -1954,12 +2197,13 @@ impl RuntimeAssemblyBuilder {
                     );
                     None
                 }
-            };
+            }
+        };
 
         // Kontext-Ledger (`[memory] context_ledger`, Standard aus): best-effort
         // öffnen; ein Fehlschlag schaltet ihn nur für diesen Lauf ab.
         let context_ledger: Option<Arc<dyn harw_context_ledger::LedgerSink>> =
-            if config.harness.memory.context_ledger {
+            if !personal_compose && config.harness.memory.context_ledger {
                 match harw_context_ledger::FileLedger::open(
                     &spec.home.join("context-ledger"),
                     harw_context_ledger::DEFAULT_MAX_BYTES,
@@ -1979,34 +2223,42 @@ impl RuntimeAssemblyBuilder {
         // Doku). Dieselbe Wurzel wie `memory_capture`, unabhängig davon, ob
         // deren Öffnen gelang — `FactStore::open` legt `facts/` bei Bedarf
         // selbst an.
-        let project_facts = project_facts.or_else(|| {
-            match harw_memory::FactStore::open(
-                home_project.memories_dir(),
-                harw_memory::FactScope::Project,
-            ) {
-                Ok(store) => Some(Arc::new(store)),
-                Err(error) => {
-                    tracing::warn!(
-                        root = %home_project_root.root.display(),
-                        error = %error,
-                        "runtime.memory_facts.project_default_open_failed"
-                    );
-                    None
+        let project_facts = if personal_compose {
+            None
+        } else {
+            project_facts.or_else(|| {
+                match harw_memory::FactStore::open(
+                    home_project.memories_dir(),
+                    harw_memory::FactScope::Project,
+                ) {
+                    Ok(store) => Some(Arc::new(store)),
+                    Err(error) => {
+                        tracing::warn!(
+                            root = %home_project_root.root.display(),
+                            error = %error,
+                            "runtime.memory_facts.project_default_open_failed"
+                        );
+                        None
+                    }
                 }
-            }
-        });
+            })
+        };
 
         // Globale Fakten-Wurzel des aktiven Profils als Vorgabe für JEDEN
         // Einstieg (Gateway, Web, Jobs, …), nicht nur den Chat: bringt der
         // Aufrufer keine mit, öffnet die Montage sie selbst (best-effort,
         // `warn!` bei Fehlschlag). Eingebettete Läufe lesen kein `~/.harw`.
-        let global_facts = global_facts.or_else(|| {
-            if spec.embedded.is_some() {
-                None
-            } else {
-                crate::memory_wiring::open_global_fact_store(&spec.home)
-            }
-        });
+        let global_facts = if personal_compose {
+            None
+        } else {
+            global_facts.or_else(|| {
+                if spec.embedded.is_some() {
+                    None
+                } else {
+                    crate::memory_wiring::open_global_fact_store(&spec.home)
+                }
+            })
+        };
 
         // Addendum F+G: Wächter-Schwellen, Rollen-Reasoning-Gewichtung und
         // Pitfall-Berater dieses Laufs — alle drei einmalig hier aufgelöst,
@@ -2036,9 +2288,8 @@ impl RuntimeAssemblyBuilder {
         // UIA-Wurzelregistrierung selbst (Schritt 7, unten). Ein nicht
         // auflösbares Profil (`HomeError::InvalidProfileName`) bleibt `None`
         // (fail-closed).
-        let profile_agents_dir = profile_dir(&spec.home, &profile_name)
-            .ok()
-            .map(|dir| dir.join("agents"));
+        let active_profile_dir = profile_dir(&spec.home, &profile_name).ok();
+        let profile_agents_dir = active_profile_dir.as_ref().map(|dir| dir.join("agents"));
 
         // 3./4. Sandbox und Decke aus dem Einstiegsprofil.
         //      Eine Verengung schneidet die Sandbox, sie ersetzt sie nie; ein
@@ -2051,7 +2302,14 @@ impl RuntimeAssemblyBuilder {
         } else {
             bound_root
         };
-        let unrestricted = if let Some(embedded) = spec.embedded.as_ref() {
+        let unrestricted = if personal_compose {
+            crate::sandbox::root_sandbox_with_permissions(
+                spec.entry,
+                &bound_root,
+                NetworkScope::empty(),
+                profile.permissions.clone(),
+            )?
+        } else if let Some(embedded) = spec.embedded.as_ref() {
             let rights = embedded.rights();
             let scope = if rights.network_open {
                 NetworkScope::from_hosts(rights.network_hosts.iter().cloned())
@@ -2084,12 +2342,16 @@ impl RuntimeAssemblyBuilder {
         // Global- und Projekt-Konfiguration, gegen die bereits gebundene
         // primäre Wurzel validiert; ungültige Einträge werden übersprungen,
         // nicht abgelehnt.
-        let extra_roots = seed_extra_roots(
-            &global_permissions,
-            &project_permissions,
-            &bound_root,
-            os_user_home().as_deref(),
-        );
+        let extra_roots = if personal_compose {
+            ExtraRootsCell::new()
+        } else {
+            seed_extra_roots(
+                &global_permissions,
+                &project_permissions,
+                &bound_root,
+                os_user_home().as_deref(),
+            )
+        };
         // `SandboxSpec` carries the canonical primary workspace only. The
         // session cell remains available to `/add-workdir` and the operation
         // surfaces, but is not a mutable authority side channel for a frozen
@@ -2146,7 +2408,16 @@ impl RuntimeAssemblyBuilder {
         // gehört sonst (Welle 3A) `EntryKind::CompiledAgent`, dessen
         // eingebetteter Wurzel-Agent typischerweise keine UIA ist und dessen
         // Rolle diese Funktion deshalb nicht abfragen darf.
-        let uia_ir = if agent_ir.is_some() {
+        let uia_ir = if let Some(selection) = personal_selection.as_ref() {
+            let definition = &selection.binding.definition;
+            let exact = config_agents.executable_agents.get(&definition.id).filter(|ir| {
+                ir.role() == AgentRoleId::UserInterface
+                    && ir.snapshot_id().to_string().parse::<ContentDigest>().ok() == Some(definition.digest)
+            });
+            Some(exact.cloned().ok_or_else(|| RuntimeError::Trust {
+                detail: "catalog UIA definition does not match the installed executable".to_owned(),
+            })?)
+        } else if agent_ir.is_some() {
             None
         } else if matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot)
             && let Some(embedded) = spec.embedded.as_deref()
@@ -2164,12 +2435,19 @@ impl RuntimeAssemblyBuilder {
         // Wurzel selbst weiter lesen konnte (Explore-Kinder schrieben daraufhin
         // Tool-Calls als Text). Enkel ⊆ Kind ⊆ Wurzel gilt so gegen die echte
         // Wurzel.
-        let activation = root_activation(agent_ir.as_ref());
+        let activation = if personal_compose {
+            SessionActivation::new(ToolProfile::Minimal)
+        } else {
+            root_activation(agent_ir.as_ref())
+        };
         // #22 Welle 1B: die Wurzel (explizit gewählter Agent, sonst die UIA)
         // bringt ihr Kontextprogramm mit wie jedes Kind — geprüft gegen die
         // Wurzeldecke mit derselben Regel wie die Kind-Admission.
-        let root_context_program =
-            root_context_program(agent_ir.as_ref().or(uia_ir.as_ref()), &ceiling)?;
+        let root_context_program = if personal_compose {
+            None
+        } else {
+            root_context_program(agent_ir.as_ref().or(uia_ir.as_ref()), &ceiling)?
+        };
         // Welle 8: Provider-/Modell-/Agenten-Reasoning-Effort-Vorgaben der
         // Wurzel-UIA, einmalig hier bestimmt (nicht in
         // [`Self::new_root_session`], das keinen Zugriff auf `uia_ir` selbst
@@ -2177,7 +2455,9 @@ impl RuntimeAssemblyBuilder {
         let root_uia_reasoning_effort_defaults =
             resolve_root_uia_reasoning_effort_defaults(&config, uia_ir.as_ref());
         // Welle 3: das Modell, dessen Fenster die Wurzel budgetiert.
-        let root_model_id = effective_root_model_id(&config, uia_ir.is_some());
+        let root_model_id = personal_selection.as_ref()
+            .map(|selection| selection.model.as_str().to_owned())
+            .or_else(|| effective_root_model_id(&config, uia_ir.is_some()));
 
         // 5. Ein Trace, ein Spawn-Kontext.
         let trace = new_root_trace(spec.entry).map_err(|error| RuntimeError::Spawner {
@@ -2271,7 +2551,7 @@ impl RuntimeAssemblyBuilder {
         // auflösbar ist — dann bleibt das Werkzeug ungeregistriert (kein
         // eigenes `identity.md`/`USER.md`/`Personality.md` ohne UIA-Wurzel).
         let mut uia_agent_dir_for_self_document: Option<PathBuf> = None;
-        if let Some(uia) = uia_ir.as_ref() {
+        if !personal_compose && let Some(uia) = uia_ir.as_ref() {
             let definition_id = uia.id().to_string();
             if let Some(agent_dir) = config_agents.agent_definition_dirs.get(&definition_id) {
                 uia_agent_dir_for_self_document = Some(agent_dir.clone());
@@ -2309,6 +2589,7 @@ impl RuntimeAssemblyBuilder {
         // `build_with_bundle` nimmt dieses in-Memory-Bündel bereits ohne
         // Änderung an `harw-catalog` entgegen.
         let skill_index = Arc::new(match spec.embedded.as_ref() {
+            None if personal_compose => harw_catalog::SkillIndex::build_with_bundle(&[], &[]),
             Some(embedded) => {
                 let bundle = embedded.skill_bundle();
                 let refs: Vec<(&str, &str)> = bundle
@@ -2323,15 +2604,15 @@ impl RuntimeAssemblyBuilder {
             Some(uia) => Some(uia.specialization().to_owned()),
             None => overrides.agent_name.clone(),
         };
-        overrides
-            .extra_context
-            .extend(crate::children::root_skill_fragments(
+        if !personal_compose {
+            overrides.extra_context.extend(crate::children::root_skill_fragments(
                 &config,
                 &trust_report.layers,
                 &skill_index,
                 uia_ir.as_ref().or(agent_ir.as_ref()),
                 legacy_skill_agent.as_deref(),
             )?);
+        }
         // Plan R9, Teil A: `skills.search`/`skills.load` an der Wurzel — nicht
         // für werkzeuglose Einstiege (`NoTools`) und nicht für den entfernten
         // Telegram-Chat (`WorkspaceEdit`, wie Workbench/Palace); eine
@@ -2479,7 +2760,7 @@ impl RuntimeAssemblyBuilder {
         // `shell.exec` (Klon desselben Shell-Providers), Kontrollwerkzeuge
         // für Orchestratoren. Andere Einstiege enden mit ihrem Prozess und
         // bekommen keine Jobs.
-        let (session_jobs, job_notifications, job_wiring) = if spec.entry == EntryKind::Tui {
+        let (session_jobs, job_notifications, job_wiring) = if !personal_compose && spec.entry == EntryKind::Tui {
             // `[jobs] max_running` — Höchstzahl laufender Jobs dieser Sitzung.
             // PL-97 E3: `[jobs] cgroup_root`/`trampoline` erreichen den Befehls-Port.
             let port_options = crate::job_wiring::host_port_options(&config.harness.jobs);
@@ -2554,7 +2835,7 @@ impl RuntimeAssemblyBuilder {
                         .map(|mcp| mcp.name.clone())
                         .collect(),
                 });
-        let assembled = if uia_ir.is_some() {
+        let assembled = if !personal_compose && uia_ir.is_some() {
             let default_model_id = config.harness.default_model.as_deref().unwrap_or_default();
             let ceiling = harw_registry_defaults::agent_definition_tools::DefinitionAuthorCeiling {
                 role: AgentRoleId::UserInterface,
@@ -2680,7 +2961,10 @@ impl RuntimeAssemblyBuilder {
                 .permissions()
                 .contains(harw_authority::Permission::ManageContainers)
         {
-            match crate::container_wiring::provider_from_config(&config.harness.tools.container) {
+            match crate::container_wiring::provider_from_config(
+                &config.harness.tools.container,
+                &spec.home,
+            ) {
                 Ok(provider) => {
                     registry_builder = registry_builder.tool_provider(Arc::new(provider));
                 }
@@ -2715,12 +2999,16 @@ impl RuntimeAssemblyBuilder {
         //     Vorgabe für interaktive TUI-Einstiege, sofern `[tools.plan]`
         //     nicht ausdrücklich abweicht (Plan Schritt 1, G-010/F-154,
         //     G-024/G-098).
-        let plan_services = resolve_plan_services(
-            spec.entry,
-            plan_services,
-            &config.harness.tools.plan,
-            &home_project,
-        )?;
+        let plan_services = if personal_compose {
+            None
+        } else {
+            resolve_plan_services(
+                spec.entry,
+                plan_services,
+                &config.harness.tools.plan,
+                &home_project,
+            )?
+        };
 
         // 8. Operationen nach der Fläche des Einstiegs.
         let operations = build_operations(profile.operations, plan_services.as_ref());
@@ -2745,18 +3033,35 @@ impl RuntimeAssemblyBuilder {
         //    HTTP-Client bauen darf (siehe dessen Doku und
         //    [`crate::model::build_uia_model_with_resolver`]).
         let source_is_configured = matches!(&model_source, ModelSource::Configured);
+        if let Some(selection) = personal_selection.as_mut() {
+            selection.exact_http_backend = source_is_configured;
+        }
         // Der Offline-Echo ist kein echtes Modell: Wurzel und Kinder bekommen
         // ohne bekanntes Fenster [`OFFLINE_ECHO_CONTEXT_WINDOW_TOKENS`] statt
         // des 32k-Rückfalls für unbekannte echte Modelle
         // ([`session_model_limits`]).
         let offline_echo = matches!(&model_source, ModelSource::Echo(_));
+        let resolver = secret_resolver.as_deref().map(|r| r as &dyn SecretResolver);
         let (default_tree_model, root_load_registry, root_backends) =
-            crate::model::build_root_model_with_backends(
-                &spec,
-                &config,
-                model_source,
-                secret_resolver.as_deref().map(|r| r as &dyn SecretResolver),
-            )?;
+            if let Some(selection) = personal_selection.as_ref() {
+                crate::model::build_personal_model(
+                    &spec,
+                    &config,
+                    model_source,
+                    &selection.provider,
+                    &selection.model,
+                    resolver,
+                )?
+            } else if let Some((_, provider, model, admission)) = &personal_work {
+                let backend = crate::model::build_personal_work_model(
+                    &spec.home, &config, provider, model, resolver, Arc::clone(admission),
+                )?;
+                (backend, ProviderLoadRegistry::new(), None)
+            } else {
+                crate::model::build_root_model_with_backends(
+                    &spec, &config, model_source, resolver,
+                )?
+            };
         // Live-Modellwechsel: generische Auswahl und Rollenwahl für neu
         // gestartete Kinder, Neubau eines beim Start nicht baubaren
         // Provider-Clients (siehe `crate::live_model`).
@@ -2778,14 +3083,17 @@ impl RuntimeAssemblyBuilder {
         // UIA-Client gebaut hat (leer, solange die UIA denselben
         // `default_tree_model` weiterverwendet — siehe
         // [`crate::model::build_uia_model_with_registry_and_resolver`]).
-        let (model, uia_worker_model, uia_load_registry) = split_root_and_uia_worker_models(
-            &spec,
-            &config,
-            source_is_configured,
-            &default_tree_model,
-            uia_ir.as_ref(),
-            secret_resolver.as_deref().map(|r| r as &dyn SecretResolver),
-        )?;
+        let (model, uia_worker_model, uia_load_registry) = if personal_compose || personal_work.is_some() {
+            (
+                Arc::clone(&default_tree_model),
+                Arc::clone(&default_tree_model),
+                ProviderLoadRegistry::new(),
+            )
+        } else {
+            split_root_and_uia_worker_models(
+                &spec, &config, source_is_configured, &default_tree_model, uia_ir.as_ref(), resolver,
+            )?
+        };
         // Runde 5, Teil E: Klassifizierer-Modell (Rolle `auto-classifier`,
         // Vorgabe: schnelles Modell des aktiven Providers) an den Auto-Modus.
         // Nur bei konfiguriertem Provider: ein eingespieltes Modell (Echo,
@@ -2871,6 +3179,7 @@ impl RuntimeAssemblyBuilder {
         let (spawner, spawner_roles, agent_job_submitter_slot) = build_spawner(
             spawner_policy,
             SpawnerInputs {
+                exact_model_route: personal_work.is_some(),
                 config: &config,
                 project: &project,
                 chain: &chain,
@@ -2882,6 +3191,16 @@ impl RuntimeAssemblyBuilder {
                 root_session_id: &root_session_id,
                 root_model_id: root_model_id.clone(),
                 offline_echo,
+                #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+                child_model_exports: spec.child_backend.as_ref().and_then(|_| {
+                    crate::deployment::worker_provider::parent_export_factory(
+                        Arc::clone(&config),
+                        spec.home.clone(),
+                        secret_resolver.clone(),
+                        offline_echo.then(|| Arc::clone(&default_tree_model)),
+                        source_is_configured,
+                    )
+                }),
                 spawn_context: &spawn_context,
                 reasoning_effort: spec.reasoning_effort,
                 activation: &activation,
@@ -2941,11 +3260,16 @@ impl RuntimeAssemblyBuilder {
         // fences the JobStore first, then may address a live execution only
         // through the exact prior LeaseToken returned by that transition.
         let mut agent_job_executions: Option<Arc<JobExecutionRegistry>> = None;
-        if let (Some(spawner), Some(job_store), Some(actor)) = (
-            spawner.as_ref(),
-            stores.job_store.as_ref(),
-            spawn_context.approval_actor.clone(),
-        ) {
+        // The generic agent job ledger cannot restore a named approval and
+        // model route after restart. The dedicated WorkDriver launcher owns
+        // that route instead. In-process delegation keeps the exact model.
+        if personal_work.is_none()
+            && let (Some(spawner), Some(job_store), Some(actor)) = (
+                spawner.as_ref(),
+                stores.job_store.as_ref(),
+                spawn_context.approval_actor.clone(),
+            )
+        {
             let runtime_submitter =
                 Arc::new(crate::agent_job_wiring::RuntimeAgentJobSubmitter::new(
                     Arc::clone(spawner),
@@ -3025,7 +3349,7 @@ impl RuntimeAssemblyBuilder {
             lifecycle_hooks: Vec::new(),
             network_scope: NetworkScope::empty(),
         };
-        {
+        if !personal_compose {
             let inputs = AssemblyInputs {
                 spec: &spec,
                 profile: &profile,
@@ -3147,7 +3471,7 @@ impl RuntimeAssemblyBuilder {
         //      dort sauber „nicht verfügbar“. Ohne `KnowledgeStore` gibt es
         //      nichts zu träumen.
         let services = match (
-            matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot),
+            !personal_compose && matches!(spec.entry, EntryKind::Tui | EntryKind::OneShot),
             services.knowledge_store().cloned(),
         ) {
             (true, Some(knowledge)) => {
@@ -3564,9 +3888,9 @@ impl RuntimeAssemblyBuilder {
         // 12e. Runde 5, Teil F: Plan-Modus der Wurzel. `plan.write`,
         //      `plan.exit`, `plan.enter`, `ask_user` hängen NUR an dieser
         //      Wurzel-Registry (Kind-Fabriken bekommen sie nie) und prüfen
-        //      zusätzlich die hier gebundene Wurzel-Sitzung. Den Fragekanal
-        //      gibt es nur für `EntryKind::Tui`; jeder andere Einstieg
-        //      antwortet fail-closed. Die `PlanModeGate` sperrt im Plan-Modus
+        //      zusätzlich die hier gebundene Wurzel-Sitzung. Die TUI nutzt
+        //      ihren PlanUi-Kanal. Gehostete Rückfragen pausieren den Turn
+        //      bis zur Antwort. `PlanModeGate` sperrt im Plan-Modus
         //      sofort (auch mitten im Turn) alles außerhalb der
         //      Plan-Positivliste; der angeheftete Plan ist ein Kontextbeitrag
         //      je Anfrage und übersteht so jede Verdichtung.
@@ -3577,8 +3901,7 @@ impl RuntimeAssemblyBuilder {
         plan_session.bind_root(root_session_id.as_str());
         // Runde 5, Teil P: `plan_ui_sender`/`plan_ui_receiver` stammen aus
         // Schritt 11 (vor `Arc::new(services)`).
-        // Nur Einstiege mit der vollen Modell-Werkzeugfläche (TUI, One-Shot,
-        // Doctor); Jobs, Gateways und reine Befehlsflächen bleiben unverändert.
+        // Nur Einstiege mit der vollen Modell-Werkzeugfläche.
         let registry_builder = if matches!(
             registry_profile,
             RegistryProfile::NoTools | RegistryProfile::WorkspaceEdit
@@ -3586,11 +3909,19 @@ impl RuntimeAssemblyBuilder {
         {
             registry_builder
         } else {
+            let provider = harw_tool_plan::PlanToolProvider::new(plan_session.clone(), plan_ui_sender);
+            let (registry_builder, provider) = if spec.entry == EntryKind::SessionHost {
+                (
+                    registry_builder.approval_handler(Arc::new(
+                        harw_tool_plan::ask_user::HostedQuestionApproval,
+                    )),
+                    provider.with_hosted_questions(),
+                )
+            } else {
+                (registry_builder, provider)
+            };
             registry_builder
-                .tool_provider(Arc::new(harw_tool_plan::PlanToolProvider::new(
-                    plan_session.clone(),
-                    plan_ui_sender,
-                )))
+                .tool_provider(Arc::new(provider))
                 .approval_handler(Arc::new(harw_tool_plan::PlanModeGate::new(
                     plan_session.lock().clone(),
                     InteractionMode::Plan
@@ -3662,12 +3993,125 @@ impl RuntimeAssemblyBuilder {
                 .tool_provider(Arc::clone(remote) as Arc<dyn harw_extension_api::ToolProvider>),
             None => registry_builder,
         };
-        let registry = registry_builder.build();
+        let (registry_builder, scoped_tool_model) = if mixed_remote_tools.is_empty() {
+            (registry_builder, None)
+        } else {
+            let configured_route = source_is_configured.then(|| {
+                (root_model_id.as_deref(), effective_root_provider_id(&config, uia_ir.is_some()))
+            });
+            let selection = mixed_tool_model(&config, model.as_ref(), configured_route)?;
+            let builder = mount_mixed_remote_tools(
+                registry_builder, mixed_remote_tools, &registry_profile.tool_names_for(sandbox.permissions()),
+                &activation, selection.max_schema_bytes,
+            )?;
+            (builder, Some(selection))
+        };
+        let registry = if let Some(mut remote) = mixed_workspace {
+            use harw_extension_api::ToolProvider as _;
+
+            let model_id = model.pinned_model_id();
+            let provider_id = model
+                .pinned_provider_id()
+                .or_else(|| effective_root_provider_id(&config, uia_ir.is_some()));
+            let selected = model_id.as_deref().or(root_model_id.as_deref())
+                .zip(provider_id.as_deref())
+                .and_then(|(id, provider)| {
+                    let mut matches = config.models.iter().filter(|(alias, entry)| {
+                        entry.provider == provider
+                            && (alias.as_str() == id || entry.id == id
+                                || entry.aliases.iter().any(|alias| alias == id))
+                    });
+                    let (_, entry) = matches.next()?;
+                    matches.next().is_none().then_some(entry)
+                })
+                .filter(|entry| entry.capabilities.tool_calling == Some(true))
+                .and_then(|entry| entry.context_window)
+                .filter(|window| *window != 0)
+                .ok_or_else(|| RuntimeError::Provider {
+                    detail: "remote workspaces require an explicitly tool-capable model and context window".into(),
+                })?;
+            let schema_budget = usize::try_from(selected / 16).unwrap_or(4096).min(4096);
+            let allowed = registry_profile.tool_names_for(sandbox.permissions());
+            let mode = spec.mode_override.unwrap_or_default();
+            let mode_profile = SessionActivation::new(mode.tool_profile());
+            let rules = allow_rules.snapshot();
+            remote.retain(|original, alias| {
+                allowed.contains(&original)
+                    && activation.is_tool_enabled_as(&ToolName::new(alias), original)
+                    && mode.allowed_tools().map_or_else(
+                        || mode_profile.is_tool_enabled(&ToolName::new(original)),
+                        |names| names.contains(&original),
+                    )
+                    && !config
+                        .harness
+                        .policy
+                        .require_approval_for
+                        .iter()
+                        .any(|name| name == original || name == alias)
+                    && !rules.iter().any(|rule| {
+                        rule.decision == RuleDecision::Deny
+                            && [original, alias].iter().any(|name| {
+                                rule.tool == *name
+                                    || rule
+                                        .tool
+                                        .strip_suffix('*')
+                                        .is_some_and(|prefix| name.starts_with(prefix))
+                            })
+                    })
+            });
+            let remote_specs = remote.tools();
+            if remote_specs.is_empty() || approval_mode.get() == ApprovalMode::AlwaysAsk {
+                return Err(RuntimeError::Config {
+                    detail: "the current workspace and approval policy admit no remote reads for one-shot execution".into(),
+                });
+            }
+            let schema_bytes = serde_json::to_vec(&remote_specs)
+                .map_err(|error| RuntimeError::Config {
+                    detail: error.to_string(),
+                })?
+                .len();
+            if schema_bytes > schema_budget {
+                return Err(RuntimeError::Config {
+                    detail: "remote workspace schemas exceed the selected model's budget".into(),
+                });
+            }
+            let mut collision = None;
+            let builder = registry_builder.map_tool_providers(|existing| {
+                for (_, alias) in remote.names() {
+                    if existing.tools().iter().any(|spec| spec.name() == alias)
+                        || existing.executor(&ToolName::new(alias)).is_some()
+                    {
+                        collision = Some(alias.to_owned());
+                        break;
+                    }
+                }
+                existing
+            });
+            if let Some(alias) = collision {
+                return Err(RuntimeError::Config {
+                    detail: format!("remote workspace tool name is already registered: {alias}"),
+                });
+            }
+            for (_, alias) in remote.names() {
+                allow_rules.add(ApprovalRule {
+                    tool: alias.into(),
+                    pattern: None,
+                    decision: RuleDecision::Allow,
+                    scope: RuleScope::Session,
+                });
+            }
+            builder.tool_provider(Arc::new(remote)).build()
+        } else {
+            registry_builder.build()
+        };
         let tools = registered_tool_names(&registry);
 
         Ok(RuntimeAssembly {
             spec,
+            personal_selection,
+            embedded_transport,
             profile,
+            active_profile_dir,
             config,
             config_agents,
             trust_report,
@@ -3689,6 +4133,7 @@ impl RuntimeAssemblyBuilder {
             root_context_program,
             skill_injection,
             activation,
+            scoped_tool_model,
             operations,
             services,
             model,
@@ -5148,6 +5593,12 @@ fn install_operation_model_tools(
         let services = Arc::clone(services);
         let provider = ModelToolProvider::new(exposed, move |execution_context| {
             let mut service_map = services.service_map(ServiceSurface::ModelTool);
+            if let Some(spec) = execution_context.described_tool() {
+                service_map.insert(spec.clone());
+            }
+            if let Some(page) = execution_context.tool_discovery() {
+                service_map.insert(page.clone());
+            }
             if let Some(operator) = local_operator {
                 service_map.insert(operator);
             }
@@ -5166,6 +5617,99 @@ fn install_operation_model_tools(
         builder = builder.tool_provider(Arc::new(provider));
     }
     builder
+}
+
+struct MixedToolModel {
+    provider: String,
+    models: std::collections::BTreeSet<String>,
+    max_schema_bytes: usize,
+}
+
+fn mixed_tool_model(
+    config: &ResolvedConfig,
+    model: &dyn ModelProvider,
+    configured_route: Option<(Option<&str>, Option<String>)>,
+) -> RuntimeResult<MixedToolModel> {
+    let (configured_model, configured_provider) = configured_route.unwrap_or_default();
+    let selected_id = model.pinned_model_id();
+    let id = selected_id.as_deref().or(configured_model);
+    let provider = model.pinned_provider_id().or(configured_provider);
+    let selected = id.zip(provider.as_deref()).and_then(|(id, provider)| {
+        let mut matches = config.models.iter().filter(|(alias, candidate)| {
+            (*alias == id || candidate.id == id || candidate.aliases.iter().any(|alias| alias == id))
+                && candidate.provider == provider
+        });
+        let entry = matches.next()?;
+        matches.next().is_none().then_some(entry)
+    }).filter(|(_, model)| model.capabilities.tool_calling == Some(true));
+    let Some((alias, model)) = selected else {
+        return Err(RuntimeError::Provider { detail: "mixed tools require a selected provider and model with verified tool calling".into() });
+    };
+    let context = model.context_window.filter(|window| *window > 0)
+        .ok_or_else(|| RuntimeError::Provider { detail: "mixed tools require a configured model context window".into() })?;
+    let mut models: std::collections::BTreeSet<_> = model.aliases.iter().cloned().collect();
+    models.insert(alias.clone());
+    models.insert(model.id.clone());
+    Ok(MixedToolModel {
+        provider: model.provider.clone(), models,
+        max_schema_bytes: usize::try_from(context / 16).unwrap_or(usize::MAX).min(4096),
+    })
+}
+
+fn mount_mixed_remote_tools(
+    mut builder: ExtensionRegistryBuilder,
+    providers: Vec<harw_tool_remote::RemoteToolProvider>,
+    allowed: &[&str],
+    activation: &SessionActivation,
+    max_schema_bytes: usize,
+) -> RuntimeResult<ExtensionRegistryBuilder> {
+    use harw_extension_api::ToolProvider as _;
+
+    let mut scoped_names = std::collections::BTreeSet::new();
+    let mut schema_bytes = 0usize;
+    for provider in providers {
+        let names = provider.scoped_names().ok_or_else(|| RuntimeError::Config {
+            detail: "mixed tools require an authenticated scope-bound provider".into(),
+        })?;
+        let mut admitted = Vec::new();
+        for (original, alias) in names {
+            if !allowed.contains(&original) || !activation.is_tool_enabled(&ToolName::new(original)) {
+                continue;
+            }
+            if !scoped_names.insert(alias.to_owned()) {
+                return Err(RuntimeError::Config { detail: format!("ambiguous remote tool alias `{alias}`") });
+            }
+            admitted.push(alias.to_owned());
+        }
+        if admitted.is_empty() { continue; }
+        let mut collision = None;
+        builder = builder.map_tool_providers(|existing| {
+            for alias in &admitted {
+                if existing.tools().iter().any(|spec| spec.name() == alias)
+                    || existing.executor(&ToolName::new(alias)).is_some()
+                {
+                    collision = Some(alias.clone());
+                    break;
+                }
+            }
+            existing
+        });
+        if let Some(alias) = collision {
+            return Err(RuntimeError::Config { detail: format!("remote tool alias `{alias}` is already registered") });
+        }
+        for spec in provider.tools().into_iter().filter(|spec| admitted.iter().any(|name| name == spec.name())) {
+            let bytes = serde_json::to_vec(&spec).map_err(|error| RuntimeError::Config { detail: format!("remote tool schema: {error}") })?;
+            schema_bytes = schema_bytes.saturating_add(bytes.len());
+        }
+        if schema_bytes > max_schema_bytes {
+            return Err(RuntimeError::Config { detail: "scope-bound remote tool schemas exceed the selected model's budget".into() });
+        }
+        let admitted: Vec<&str> = admitted.iter().map(String::as_str).collect();
+        builder = builder.tool_provider(Arc::new(harw_registry_defaults::RestrictedToolProvider::new(
+            Arc::new(provider), &admitted,
+        )));
+    }
+    Ok(builder)
 }
 
 /// Die Namen aller in `registry` sichtbaren Werkzeuge, sortiert und
@@ -5348,9 +5892,12 @@ fn latest_user_text_from_metadata(ctx: &TurnInputContext) -> Option<String> {
 /// hinreichend langen Wörter übrig bleiben — die Aufrufer fallen dann auf
 /// ihre bisherigen Recency-Pfade zurück.
 fn derive_memory_search_keywords(ctx: &TurnInputContext) -> Vec<String> {
-    let Some(text) = latest_user_text_from_metadata(ctx) else {
-        return Vec::new();
-    };
+    latest_user_text_from_metadata(ctx)
+        .as_deref()
+        .map_or_else(Vec::new, memory_search_keywords)
+}
+
+fn memory_search_keywords(text: &str) -> Vec<String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     text.split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
@@ -5755,6 +6302,45 @@ impl MemoryFactsContextProvider {
 }
 
 impl ContextProvider for MemoryFactsContextProvider {
+    fn declared_fragment_labels(&self) -> Option<&'static [&'static str]> {
+        Some(&["memory.facts.preferences", "memory.files.known"])
+    }
+
+    fn context_outputs(&self) -> Option<&'static [ContextOutput]> {
+        const OUTPUTS: &[ContextOutput] = &[
+            ContextOutput::legacy("memory.facts.preferences"),
+            ContextOutput::legacy("memory.files.known"),
+        ];
+        Some(OUTPUTS)
+    }
+
+    fn read_context<'a>(
+        &'a self,
+        request: &'a ContextReadRequest<'a>,
+    ) -> ExtFuture<'a, ContextRead> {
+        Box::pin(async move {
+            let keywords = request.user_query.map_or_else(
+                || derive_memory_search_keywords(request.input),
+                memory_search_keywords,
+            );
+            let mut budget = MemoryTokenBudget {
+                remaining: self.token_budget,
+            };
+            let mut fragments = Vec::new();
+            if request.wants("memory.facts.preferences") {
+                fragments.extend(self.preferences_and_pitfalls(
+                    request.input.session_id.as_str(),
+                    &keywords,
+                    &mut budget,
+                ));
+            }
+            if request.wants("memory.files.known") {
+                fragments.extend(self.known_files(&keywords, &mut budget));
+            }
+            ContextRead::from_v1(fragments, ContextSourceRevision::Unversioned)
+        })
+    }
+
     /// Eigener Namensraum der Gedächtnis-Fragmente.
     fn namespace(&self) -> &'static str {
         MEMORY_FACTS_NAMESPACE
@@ -6409,6 +6995,7 @@ impl OrchestrationObserver for StateStoreOrchestrationObserver {
 /// Listen wie `skill_roots`; `build_spawner` reicht sie an Spawner und
 /// Kind-Fabriken weiter.
 struct SpawnerInputs<'a> {
+    exact_model_route: bool,
     /// Die aufgelöste Konfiguration; gelesen werden nur das Vorgabemodell und
     /// die daraus abgeleiteten Kindlimits.
     config: &'a ResolvedConfig,
@@ -6443,6 +7030,8 @@ struct SpawnerInputs<'a> {
     /// `true` bei [`ModelSource::Echo`]: Kind-Fenster ohne bekanntes Modell
     /// sind dann [`OFFLINE_ECHO_CONTEXT_WINDOW_TOKENS`] ([`session_model_limits`]).
     offline_echo: bool,
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    child_model_exports: Option<harw_core::child_backend::ChildModelExportFactory>,
     /// Der eine Spawn-Kontext des Laufs (Sandbox, Trace, Decke).
     spawn_context: &'a SpawnContext,
     /// Der gewählte Reasoning-Effort, falls einer gesetzt ist.
@@ -6538,6 +7127,7 @@ fn build_spawner(
     }
 
     let SpawnerInputs {
+        exact_model_route,
         config,
         project,
         chain,
@@ -6548,6 +7138,8 @@ fn build_spawner(
         root_session_id,
         root_model_id,
         offline_echo,
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        child_model_exports,
         spawn_context,
         reasoning_effort,
         activation,
@@ -6611,6 +7203,7 @@ fn build_spawner(
         // Plan R9, Teil B: Basisrolle, Profil und Instruktionen der
         // benutzerdefinierten Agenten.
         .with_custom_agents(roster.custom_wiring())
+        .with_exact_model_route(exact_model_route)
         .with_internal_models(crate::children::resolve_internal_models_for_children(
             config,
         ))
@@ -6686,6 +7279,7 @@ fn build_spawner(
         // Plan R9, Teil B: Basisrolle, Profil und Instruktionen der
         // benutzerdefinierten Agenten.
         .with_custom_agents(roster.custom_wiring())
+        .with_exact_model_route(exact_model_route)
         .with_profile_agents_dir(profile_agents_dir)
         .with_browser_config(config.browser.clone())
         .with_spawner_slot(Arc::clone(&spawner_slot))
@@ -6790,6 +7384,16 @@ fn build_spawner(
     // Welle 3C: ein gesetztes `RuntimeSpec::child_backend` lässt jedes über
     // diesen Spawner admittierte Kind über dieses `ChildBackend` laufen
     // (z. B. `harw-agent-runner`s `JobChildBackend`) statt in-process.
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    if let Some(exports) = child_model_exports {
+        spawner = spawner.with_child_model_exports(exports);
+    }
+    #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+    if child_backend.as_ref().is_some_and(|backend| backend.wants_project_export()) {
+        let root = crate::deployment::worker_project::pin_project_root(&spawn_context.sandbox)
+            .map_err(|error| RuntimeError::Sandbox { detail: error.to_string() })?;
+        spawner = spawner.with_child_project_root(root);
+    }
     if let Some(backend) = child_backend {
         // Welle 6: der Freigabemodus der Wurzel, damit ein Job-Kind
         // `full_access` nur erbt, wenn die Wurzel gerade Full Access hat.
@@ -6877,7 +7481,10 @@ fn delegation_target_info(
 /// unveränderlich.
 pub struct RuntimeAssembly {
     spec: RuntimeSpec,
+    personal_selection: Option<PersonalAssemblySelection>,
+    embedded_transport: Option<crate::deployment::TransportProfile>,
     profile: EntryProfile,
+    active_profile_dir: Option<PathBuf>,
     config: Arc<ResolvedConfig>,
     /// Die gesenkten Agentendefinitionen des Starts (aus
     /// `config.agent_sources` bzw. dem eingebetteten Bundle).
@@ -6916,6 +7523,7 @@ pub struct RuntimeAssembly {
     /// `[skills] triggered_injection = false`.
     skill_injection: Option<SkillInjectionSeed>,
     activation: SessionActivation,
+    scoped_tool_model: Option<MixedToolModel>,
     operations: Arc<OperationRegistry>,
     /// Hinter einem `Arc`, weil die Modell-Tool-Fläche der Operationen
     /// dieselbe Fabrik in ihrer Kontext-Closure hält
@@ -7050,6 +7658,10 @@ impl RuntimeAssembly {
     pub fn builder(spec: RuntimeSpec) -> RuntimeAssemblyBuilder {
         RuntimeAssemblyBuilder {
             spec,
+            personal_selection: None,
+            personal_work: None,
+            deployment_profile: None,
+            embedded_transport: None,
             model: None,
             stores: None,
             plan_services: None,
@@ -7066,6 +7678,8 @@ impl RuntimeAssembly {
             extra_lifecycle_hooks: Vec::new(),
             agent_events: None,
             remote_tools: None,
+            mixed_workspace: None,
+            mixed_remote_tools: Vec::new(),
             gateway_port: None,
         }
     }
@@ -7317,6 +7931,12 @@ impl RuntimeAssembly {
         active_provider: Option<&str>,
         active_model: Option<&str>,
     ) -> (Option<String>, Option<String>) {
+        if let Some(selection) = self.personal_selection.as_ref() {
+            return (
+                Some(selection.provider.as_str().to_owned()),
+                Some(selection.model.as_str().to_owned()),
+            );
+        }
         let model = active_model
             .map(str::to_owned)
             .or_else(|| self.root_model_id.clone());
@@ -7340,7 +7960,10 @@ impl RuntimeAssembly {
 
     /// Provider des effektiven Wurzelmodells des Starts.
     fn root_provider_id(&self) -> Option<String> {
-        effective_root_provider_id(&self.config, self.root_is_uia())
+        self.personal_selection
+            .as_ref()
+            .map(|selection| selection.provider.as_str().to_owned())
+            .or_else(|| effective_root_provider_id(&self.config, self.root_is_uia()))
     }
 
     /// Der Vertrauensbericht der Konfigurationsschichten.
@@ -7627,6 +8250,38 @@ impl RuntimeAssembly {
         OpContext::new(session, turn, sandbox, self.services.service_map(surface))
     }
 
+    /// Revalidates the current embedded transport at an effect boundary.
+    ///
+    /// # Errors
+    /// The applicable embedded mount has retired.
+    pub fn check_embedded_transport(&self) -> RuntimeResult<()> {
+        crate::deployment::admit_embedded_agent_transport(
+            self.spec.embedded.as_deref(),
+            self.embedded_transport,
+        )
+    }
+
+    /// Admits a new turn and scopes its token to the live mounted worker
+    /// attempt when present.
+    ///
+    /// # Errors
+    /// The applicable embedded mount has retired.
+    pub fn admit_turn(&self) -> RuntimeResult<harw_types::cancel::CancelToken> {
+        self.check_embedded_transport()?;
+        #[cfg(all(target_os = "linux", feature = "eop-local-broker"))]
+        if self.embedded_transport == Some(crate::deployment::TransportProfile::LocalBroker) {
+            return self
+                .spec
+                .embedded
+                .as_deref()
+                .and_then(crate::EmbeddedAgent::worker_turn_token)
+                .ok_or_else(|| RuntimeError::Config {
+                    detail: "the mounted worker attempt has ended".to_owned(),
+                });
+        }
+        Ok(harw_types::cancel::CancelToken::new())
+    }
+
     /// Erzeugt die **eine** Wurzelsitzung dieses Laufs.
     ///
     /// # Argumente
@@ -7659,6 +8314,12 @@ impl RuntimeAssembly {
         turn_events: UnboundedSender<TurnEvent>,
         responder: Option<Arc<dyn ApprovalHandler>>,
     ) -> RuntimeResult<RootSession> {
+        if self.personal_selection.is_some() {
+            return Err(RuntimeError::Trust {
+                detail: "personal root assembly is reserved for its canonical composer".to_owned(),
+            });
+        }
+        self.check_embedded_transport()?;
         if id != self.root_session_id {
             return Err(RuntimeError::Spawner {
                 detail: format!(
@@ -7866,6 +8527,16 @@ impl RuntimeAssembly {
                     Arc::new(crate::guard_wiring::DriftTracer) as Arc<dyn DriftObserver>
                 ))
                 .with_pitfall_advisor(self.pitfall_advisor.clone());
+        if let Some(profile) = self.active_profile_dir.clone() {
+            let (provider, model) = self.resolved_root_route(None, None);
+            session = session.with_context_cache_provenance(
+                profile,
+                provider.map(ProviderId::from),
+                model.map(ModelId::from),
+            );
+        }
+        session.set_compact_tool_schemas(true);
+        session.set_progressive_tool_metadata(true);
         // Addendum C: die Verdichtungs-Zusammenfassung nutzt die interne
         // Modellstelle `CompactionSummary`, sofern sie nicht auf das
         // Hauptmodell aufgelöst hat (dann bleibt `AgentSession` unverändert
@@ -7874,6 +8545,10 @@ impl RuntimeAssembly {
             &self.config,
             harw_config::InternalModelPoint::CompactionSummary,
         );
+        if let Some(model) = &self.scoped_tool_model {
+            session = session.with_scoped_tool_model(model.provider.clone(), model.models.clone());
+        }
+
         if !summary.is_main_model() {
             session = session.with_compaction_summary_model(
                 summary.provider.map(ProviderId::from),
@@ -8000,6 +8675,9 @@ impl RuntimeAssembly {
 
 #[cfg(test)]
 mod tests {
+    mod dream_authority;
+    mod personal_recall_dispatch;
+
     use super::*;
     use crate::spec::ChildBackendHandle;
     use crate::test_support::{TestError, TestResult, ctx};
@@ -9305,6 +9983,250 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn personal_composer_binds_the_configured_root_and_requires_live_authority() -> TestResult {
+        use std::num::NonZeroU64;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use harw_core::cancel::CancelToken;
+        use harw_core::state_store::StateStoreResult;
+        use harw_core::turn_loop::{PersonalTurnPurpose, TurnOutcome};
+        use harw_protocol::items::TurnItem;
+        use harw_protocol::session_wire::Cursor;
+        use harw_protocol::uia::{
+            AssistantInstanceId, AssistantInstanceKey, AssistantInstanceRef, AssistantScope,
+            CoordinatorRef, DefinitionRef,
+        };
+        use harw_types::{ContentDigest, ItemId, NodeId};
+
+        struct TestAuthority {
+            available: Arc<AtomicBool>,
+            reject_reply: AtomicBool,
+            canonical: Arc<harw_core::InMemoryStateStore>,
+        }
+
+        struct TestLease<'a> {
+            authority: &'a TestAuthority,
+            session: &'a SessionId,
+        }
+
+        impl PersonalTurnLease for TestLease<'_> {
+            fn revalidate(&self) -> PersonalTurnFuture<'_, ()> {
+                Box::pin(async {
+                    if self.authority.available.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err(RuntimeError::Trust { detail: "revoked fixture".to_owned() })
+                    }
+                })
+            }
+
+            fn provider_pre_send(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+                let available = Arc::clone(&self.authority.available);
+                Some(Arc::new(move || available.load(Ordering::SeqCst)))
+            }
+
+            fn load_history(&self) -> ExtFuture<'_, StateStoreResult<harw_core::ConversationHistory>> {
+                self.authority.canonical.load_history(self.session)
+            }
+
+            fn append_turn<'a>(&'a self, item: &'a TurnItem) -> ExtFuture<'a, StateStoreResult<()>> {
+                Box::pin(async move {
+                    if matches!(item, TurnItem::AssistantMessage(_))
+                        && self.authority.reject_reply.swap(false, Ordering::SeqCst)
+                    {
+                        return Err(harw_session_store::SessionStoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "fixture revoked at the ordered append",
+                        )).into());
+                    }
+                    self.authority.canonical.save_turn(self.session, item).await
+                })
+            }
+        }
+
+        impl PersonalTurnAuthority for TestAuthority {
+            fn acquire<'a>(
+                &'a self,
+                check: PersonalTurnCheck<'a>,
+            ) -> PersonalTurnFuture<'a, Box<dyn PersonalTurnLease + 'a>> {
+                Box::pin(async move {
+                    assert_eq!(check.binding.instance.key.instance_id.as_str(), "personal-fixture");
+                    assert_eq!(check.expected_head.generation, 1);
+                    assert_eq!(check.expected_head.live, 0);
+                    assert_eq!(check.purpose, PersonalTurnPurpose::Converse);
+                    assert_eq!(check.provider.as_str(), "fixture-provider");
+                    assert_eq!(check.model.as_str(), "fixture-model");
+                    let history = self.canonical
+                        .load_history(&check.binding.canonical_session)
+                        .await
+                        .map_err(|_| RuntimeError::Store { detail: "fixture transcript unavailable".to_owned() })?;
+                    assert_eq!(check.expected_head.durable, history.len() as u64);
+                    let text = match check.expected_head.durable {
+                        0 => "Hello",
+                        2 => "Another device",
+                        4 => "Continue",
+                        _ => return Err(RuntimeError::Trust { detail: "unexpected fixture head".to_owned() }),
+                    };
+                    assert_eq!(check.message_digest, ContentDigest::of(text.as_bytes()));
+                    let lease: Box<dyn PersonalTurnLease + 'a> = Box::new(TestLease {
+                        authority: self,
+                        session: &check.binding.canonical_session,
+                    });
+                    Ok(lease)
+                })
+            }
+        }
+
+        let fixture = build_fixture_with_default_provider_effort("low")?;
+        let builder = fixture_builder(EntryKind::Tui, &fixture);
+        let (_, definitions, _) = load_config_with_agents(&builder.spec)?;
+        let definition_id = "harwness.agent.fixture-uia@1";
+        let snapshot = definitions.executable_agents.get(definition_id)
+            .ok_or(TestError::Missing("configured UIA definition"))?;
+        let node = NodeId::try_from_str("fixture-node").map_err(ctx("fixture node"))?;
+        let binding = PersonalUiaBinding {
+            instance: AssistantInstanceRef {
+                key: AssistantInstanceKey {
+                    scope: AssistantScope {
+                        issuer: node.clone(),
+                        issuer_key_fingerprint: [1; 32],
+                        tenant: TenantId::from_str("fixture-tenant"),
+                        user_id: "fixture-user".to_owned(),
+                    },
+                    instance_id: AssistantInstanceId::parse("personal-fixture")
+                        .map_err(ctx("fixture instance"))?,
+                },
+                coordinator: CoordinatorRef {
+                    node,
+                    key_fingerprint: [2; 32],
+                    epoch: NonZeroU64::MIN,
+                },
+            },
+            canonical_session: SessionId::new(),
+            definition: DefinitionRef {
+                id: definition_id.to_owned(),
+                revision: NonZeroU64::MIN,
+                digest: snapshot.snapshot_id().to_string().parse::<ContentDigest>()
+                    .map_err(ctx("fixture digest"))?,
+            },
+            config_revision: NonZeroU64::MIN,
+        };
+        let provider = ProviderId::from("fixture-provider");
+        let model = ModelId::from("fixture-model");
+        let assembly = builder
+            .model(ModelSource::Override(Arc::new(harw_core::PinnedModelProvider::new(
+                Arc::new(harw_core::EchoModelProvider::new("fixture reply")),
+                Some(provider.clone()),
+                Some(model.clone()),
+            ))))
+            .personal_compose(binding.clone(), provider, model)
+            .build()?;
+        assert_eq!(assembly.profile().operations, OperationSurface::None);
+        assert!(assembly.sandbox().permissions().iter().next().is_none());
+        assert!(assembly.spawner().is_none());
+        let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(matches!(
+            assembly.new_root_session(assembly.root_session_id().clone(), events, turn_events, None),
+            Err(RuntimeError::Trust { .. })
+        ));
+        let canonical = Arc::new(harw_core::InMemoryStateStore::new());
+        let first_device = TestAuthority {
+            available: Arc::new(AtomicBool::new(false)),
+            reject_reply: AtomicBool::new(false),
+            canonical: Arc::clone(&canonical),
+        };
+        let second_device = TestAuthority {
+            available: Arc::new(AtomicBool::new(true)),
+            reject_reply: AtomicBool::new(false),
+            canonical: Arc::clone(&canonical),
+        };
+        let mut wrong = binding.clone();
+        wrong.definition.digest = ContentDigest::of(b"another definition");
+        assert!(assembly.new_personal_composer(wrong).is_err());
+        let mut wrong = binding.clone();
+        wrong.canonical_session = SessionId::new();
+        assert!(assembly.new_personal_composer(wrong).is_err());
+        let mut composer = assembly.new_personal_composer(binding.clone())?;
+        assert!(assembly.new_personal_composer(binding.clone()).is_err());
+        let first_message_id = ItemId::new();
+
+        let denied = composer
+            .compose(
+                &first_device,
+                Cursor::start(1),
+                PersonalTurnPurpose::Converse,
+                PersonalTurnMessage { id: first_message_id.clone(), text: "Hello".into() },
+                CancelToken::new(),
+            )
+            .await;
+        assert!(denied.is_err());
+        assert!(canonical.load_history(&binding.canonical_session).await
+            .map_err(ctx("denied transcript"))?.is_empty());
+
+        first_device.available.store(true, Ordering::SeqCst);
+        let outcome = composer
+            .compose(
+                &first_device,
+                Cursor::start(1),
+                PersonalTurnPurpose::Converse,
+                PersonalTurnMessage { id: first_message_id.clone(), text: "Hello".into() },
+                CancelToken::new(),
+            )
+            .await
+            .map_err(ctx("authorized compose"))?;
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        let first_transcript = canonical.load_history(&binding.canonical_session).await
+            .map_err(ctx("authorized transcript"))?;
+        assert_eq!(first_transcript.last_user_text(), Some("Hello"));
+        assert_eq!(first_transcript.len(), 2);
+        assert_eq!(first_transcript.items()[0].id(), &first_message_id);
+
+        first_device.available.store(false, Ordering::SeqCst);
+        let head = Cursor { durable: 2, ..Cursor::start(1) };
+        let second_message_id = ItemId::new();
+        let outcome = composer
+            .compose(
+                &second_device,
+                head,
+                PersonalTurnPurpose::Converse,
+                PersonalTurnMessage { id: second_message_id.clone(), text: "Another device".into() },
+                CancelToken::new(),
+            )
+            .await
+            .map_err(ctx("second device compose"))?;
+        assert!(matches!(outcome, TurnOutcome::Completed));
+        let transcript = canonical.load_history(&binding.canonical_session).await
+            .map_err(ctx("second device transcript"))?;
+        assert_eq!(transcript.len(), 4);
+        assert!(transcript.items().iter().zip(first_transcript.items())
+            .all(|(item, first_item)| item.id() == first_item.id()));
+        assert_eq!(transcript.items()[2].id(), &second_message_id);
+        assert_eq!(transcript.last_user_text(), Some("Another device"));
+
+        second_device.reject_reply.store(true, Ordering::SeqCst);
+        let head = Cursor { durable: 4, ..Cursor::start(1) };
+        let revoked = composer
+            .compose(
+                &second_device,
+                head,
+                PersonalTurnPurpose::Converse,
+                PersonalTurnMessage { id: ItemId::new(), text: "Continue".into() },
+                CancelToken::new(),
+            )
+            .await;
+        assert!(revoked.is_err());
+        assert!(!second_device.reject_reply.load(Ordering::SeqCst));
+        let transcript = canonical.load_history(&binding.canonical_session).await
+            .map_err(ctx("transcript after append refusal"))?;
+        assert_eq!(transcript.len(), 5);
+        assert_eq!(transcript.last_user_text(), Some("Continue"));
+        assert!(assembly.state_store().load_history(&binding.canonical_session).await
+            .map_err(ctx("assembly store must not be used by personal compose"))?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_agent_job_submission_persists_child_lease_in_the_job_store_scope() -> TestResult {
         use harw_extension_api::{AgentSpawner, SpawnInput};
         use harw_session_store::ChildLeaseStore;
@@ -10187,6 +11109,346 @@ mod tests {
             .build()
             .map_err(ctx("LocalEcho montiert"))?;
         assert!(echo.take_plan_ui_requests().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn root_request_shortens_authored_help_without_removing_admitted_tools() -> TestResult {
+        let fixture = build_fixture()?;
+        let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+        let assembly = fixture_builder(EntryKind::Tui, &fixture)
+            .session_events(events.clone())
+            .build()
+            .map_err(ctx("assemble TUI root"))?;
+        let mut root = assembly
+            .new_root_session(
+                assembly.root_session_id().clone(),
+                events,
+                turn_events,
+                None,
+            )
+            .map_err(ctx("create TUI root"))?;
+        assert!(root.session.compact_tool_schemas());
+        root.session.set_progressive_tool_metadata(false);
+
+        async fn record_tools(
+            session: &mut AgentSession,
+            store: &harw_core::InMemoryStateStore,
+        ) -> TestResult<Vec<harw_tools::ToolSpec>> {
+            let model = harw_core::testing::RecordingModelProvider::with_response("ok");
+            harw_core::run_turn(
+                session,
+                &model,
+                store,
+                harw_core::TurnInput::user("Check the fixture workspace."),
+            )
+            .await
+            .map_err(ctx("run full TUI profile"))?;
+            Ok(model
+                .last()
+                .ok_or(TestError::Missing("captured root model request"))?
+                .tools)
+        }
+
+        let store = harw_core::InMemoryStateStore::new();
+        let projected = record_tools(&mut root.session, &store).await?;
+        root.session.set_compact_tool_schemas(false);
+        let full = record_tools(&mut root.session, &store).await?;
+        assert_eq!(projected.len(), full.len());
+        let mut authored = 0;
+        for (original, concise) in full.iter().zip(&projected) {
+            let (harw_tools::ToolSpec::Function(original), harw_tools::ToolSpec::Function(concise)) =
+                (original, concise);
+            assert_eq!(original.name, concise.name);
+            assert_eq!(original.strict, concise.strict, "{}", original.name);
+            assert_eq!(original.parameters, concise.parameters, "{}", original.name);
+            authored += usize::from(original.description != concise.description);
+        }
+        let full_bytes = serde_json::to_vec(&full)
+            .map_err(ctx("full tool bytes"))?
+            .len();
+        let projected_bytes = serde_json::to_vec(&projected)
+            .map_err(ctx("authored tool bytes"))?
+            .len();
+        assert!(
+            authored >= 6,
+            "only {authored} descriptions changed in the real TUI request"
+        );
+        assert!(
+            projected_bytes < full_bytes,
+            "serialized tool arrays: full={full_bytes}, authored={projected_bytes}"
+        );
+        assert!(projected.iter().any(|spec| spec.name() == "tool.describe"));
+
+        root.session.set_compact_tool_schemas(true);
+        assert_eq!(record_tools(&mut root.session, &store).await?, projected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_root_discovers_then_invokes_real_mcp_without_describe() -> TestResult {
+        use harw_core::history::ModelMessage;
+        use harw_core::model::StopReason;
+        use harw_core::{ModelError, ModelFuture, ModelRequest, ModelResponse, ToolCallResult};
+        use harw_tools::discovery::TOOL_DISCOVER_NAME;
+        use harw_tools::spec::TOOL_DESCRIBE_NAME;
+        use harw_tools::{ToolCall, ToolName, ToolSpec};
+
+        const REMOTE: &str = "mcp.fixture.lookup";
+        const EXCLUDED: &str = "mcp.fixture.excluded";
+        const FIXTURE: &str = r#"
+import json, pathlib, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    method = message["method"]
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "fixture", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [
+            {"name": "lookup", "description": "Fixture complete help and access condition.",
+             "inputSchema": {"type": "object", "additionalProperties": False,
+                             "required": ["key"], "properties": {
+                                 "key": {"type": "string", "enum": ["one", "two"], "default": "one"}
+                             }}},
+            {"name": "excluded", "inputSchema": {"type": "object"}}]}
+    elif method == "tools/call":
+        params = message["params"]
+        with pathlib.Path(sys.argv[1]).open("a") as calls:
+            calls.write(json.dumps(params) + "\n")
+        result = {"content": [{"type": "text", "text": "fixture lookup: " + params["arguments"]["key"]}]}
+    else:
+        result = {"isError": True, "content": [{"type": "text", "text": "unexpected fixture call"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"#;
+        struct Script {
+            requests: std::sync::Mutex<Vec<ModelRequest>>,
+            invocation: PathBuf,
+        }
+        impl harw_core::ModelProvider for Script {
+            fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+                Box::pin(async move {
+                    let mut requests = self.requests.lock().map_err(|_| {
+                        ModelError::RequestFailed("fixture recorder lock failed".to_owned())
+                    })?;
+                    requests.push(request);
+                    let (name, arguments) = match requests.len() {
+                        1 => {
+                            assert!(!self.invocation.exists(), "startup invoked the MCP target");
+                            (
+                                TOOL_DISCOVER_NAME,
+                                serde_json::json!({"queries": [REMOTE, EXCLUDED]}),
+                            )
+                        }
+                        2 => {
+                            assert!(
+                                !self.invocation.exists(),
+                                "discovery invoked the MCP target"
+                            );
+                            (REMOTE, serde_json::json!({"key": "two"}))
+                        }
+                        _ => return Ok(ModelResponse::text("done")),
+                    };
+                    Ok(ModelResponse {
+                        tool_calls: vec![ToolCall {
+                            id: harw_types::ToolCallId::new(),
+                            name: ToolName::new(name),
+                            arguments,
+                        }],
+                        stop: StopReason::ToolUse,
+                        ..ModelResponse::default()
+                    })
+                })
+            }
+        }
+
+        let fixture = build_fixture()?;
+        let source = fixture.home.join("fixture_mcp.py");
+        let invocation = fixture.home.join("mcp_invocation");
+        std::fs::write(&source, FIXTURE)?;
+        let mcp_dir = fixture.home.join("profiles/default/mcps");
+        std::fs::create_dir_all(&mcp_dir)?;
+        std::fs::write(
+            mcp_dir.join("fixture.toml"),
+            format!(
+                r#"
+name = "fixture"
+enabled = true
+transport = "stdio"
+command = "python3"
+args = [{source:?}, {invocation:?}]
+tools = ["lookup"]
+"#
+            ),
+        )?;
+
+        let (events, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
+        let (turn_events, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+        let assembly = fixture_builder(EntryKind::Tui, &fixture)
+            .session_events(events.clone())
+            .build()
+            .map_err(ctx("assemble TUI with the fixture MCP source"))?;
+        assert!(assembly.allow_rules().add(ApprovalRule {
+            tool: REMOTE.to_owned(),
+            pattern: None,
+            decision: RuleDecision::Allow,
+            scope: RuleScope::Session,
+        }));
+        let mut root = assembly
+            .new_root_session(
+                assembly.root_session_id().clone(),
+                events,
+                turn_events,
+                None,
+            )
+            .map_err(ctx("create progressive TUI root"))?;
+        let admitted = harw_core::turn_loop::collect_tools(&root.session)
+            .map_err(ctx("full admitted registry"))?;
+        let remote = admitted
+            .iter()
+            .find(|spec| spec.name() == REMOTE)
+            .ok_or(TestError::Missing("admitted MCP tool"))?;
+        assert!(!admitted.iter().any(|spec| spec.name() == EXCLUDED));
+
+        let model = Script {
+            requests: std::sync::Mutex::new(Vec::new()),
+            invocation: invocation.clone(),
+        };
+        let store = harw_core::InMemoryStateStore::new();
+        harw_core::run_turn(
+            &mut root.session,
+            &model,
+            &store,
+            harw_core::TurnInput::user("Find the MCP lookup tool and look up key two."),
+        )
+        .await
+        .map_err(ctx("progressive metadata turn"))?;
+        let requests = model
+            .requests
+            .into_inner()
+            .map_err(ctx("captured model sends"))?;
+        let [first, selected, completed] = requests.as_slice() else {
+            return Err(TestError::Unexpected(format!(
+                "expected discovery, invocation and final model rounds, got {}",
+                requests.len()
+            )));
+        };
+        assert!(
+            first
+                .tools
+                .iter()
+                .any(|spec| spec.name() == TOOL_DISCOVER_NAME)
+        );
+        assert!(
+            first
+                .tools
+                .iter()
+                .any(|spec| spec.name() == TOOL_DESCRIBE_NAME)
+        );
+        assert!(!first.tools.iter().any(|spec| spec.name() == REMOTE));
+        assert_eq!(selected.tools, completed.tools);
+        assert_eq!(
+            selected.tools.iter().find(|spec| spec.name() == REMOTE),
+            Some(remote)
+        );
+        assert_eq!(selected.tools.len(), first.tools.len() + 1);
+        assert_eq!(first.max_output_tokens, selected.max_output_tokens);
+
+        let full_bytes = serde_json::to_vec(&admitted)
+            .map_err(ctx("admitted schema bytes"))?
+            .len();
+        let startup_bytes = serde_json::to_vec(&first.tools)
+            .map_err(ctx("startup schema bytes"))?
+            .len();
+        assert!(
+            startup_bytes * 2 < full_bytes,
+            "startup={startup_bytes}, admitted={full_bytes}"
+        );
+        let selected_bytes = serde_json::to_vec(&selected.tools)
+            .map_err(ctx("revealed schema bytes"))?
+            .len();
+        eprintln!(
+            "progressive MCP fixture tool schema bytes: admitted={full_bytes}, bootstrap={startup_bytes}, selected={selected_bytes}"
+        );
+        let messages = completed.history.to_model_messages();
+        let calls: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ModelMessage::ToolCall { call_id, name, .. } => Some((call_id, name.as_str())),
+                _ => None,
+            })
+            .collect();
+        let [(discovery_call, TOOL_DISCOVER_NAME), (lookup_call, REMOTE)] = calls.as_slice() else {
+            return Err(TestError::Unexpected(format!(
+                "expected discovery then lookup, got {calls:?}"
+            )));
+        };
+        let selected_messages = selected.history.to_model_messages();
+        let discovery = selected_messages
+            .iter()
+            .find_map(|message| match message {
+                ModelMessage::ToolResult {
+                    call_id,
+                    result: ToolCallResult::Success { value },
+                } if call_id == *discovery_call => value.as_str(),
+                _ => None,
+            })
+            .ok_or(TestError::Missing("successful discovery result"))?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(discovery)
+                .map_err(ctx("batch discovery result"))?,
+            serde_json::json!({
+                "results": [
+                    {"query": REMOTE, "tools": [REMOTE], "next_cursor": null},
+                    {"query": EXCLUDED, "tools": [], "next_cursor": null}
+                ],
+                "described_tools": [serde_json::to_value(remote).map_err(ctx("full MCP schema"))?]
+            })
+        );
+        let lookup = messages.iter().find_map(|message| match message {
+            ModelMessage::ToolResult { call_id, result } if call_id == *lookup_call => Some(result),
+            _ => None,
+        });
+        assert_eq!(
+            lookup,
+            Some(&ToolCallResult::success(serde_json::json!(
+                "fixture lookup: two"
+            )))
+        );
+        let ToolSpec::Function(remote) = remote;
+        assert!(
+            remote
+                .description
+                .contains("complete help and access condition")
+        );
+        let invocations = std::fs::read_to_string(&invocation)?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&invocations)
+                .map_err(ctx("one fixture MCP invocation"))?,
+            serde_json::json!({"name": "lookup", "arguments": {"key": "two"}})
+        );
+
+        let next = harw_core::testing::RecordingModelProvider::with_response("new task");
+        harw_core::run_turn(
+            &mut root.session,
+            &next,
+            &store,
+            harw_core::TurnInput::user("Different task."),
+        )
+        .await
+        .map_err(ctx("new task"))?;
+        let next = next
+            .last()
+            .ok_or(TestError::Missing("next model request"))?;
+        assert_eq!(next.tools, first.tools);
+        assert_eq!(
+            std::fs::read_to_string(&invocation)?,
+            invocations,
+            "history replay invoked the MCP target"
+        );
         Ok(())
     }
 
@@ -11368,6 +12630,48 @@ mod tests {
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "x").map_err(ctx("blocker file"))?;
         assert!(crate::memory_wiring::open_global_fact_store(&blocker.join("home")).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn projected_memory_uses_turn_text_and_skips_disabled_fact_reads() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let store = Arc::new(
+            harw_memory::FactStore::open(dir.path(), harw_memory::FactScope::Global)
+                .map_err(ctx("open"))?,
+        );
+        store
+            .write(&memory_fact(
+                "quartz-policy",
+                "Quartz is preferred for the test dependency",
+                harw_memory::FactType::Decision,
+                harw_memory::FactScope::Global,
+                0.9,
+            ))
+            .map_err(ctx("write fact"))?;
+        let provider = MemoryFactsContextProvider::new(None, Some(Arc::clone(&store)), None);
+        let input = harw_extension_api::TurnInputContext::default();
+        let files = [ContextOutput::legacy("memory.files.known")];
+        let request = ContextReadRequest {
+            input: &input,
+            outputs: Some(&files),
+            user_query: Some("Explain quartz in the dependency"),
+        };
+        assert!(ready(provider.read_context(&request))?.fragments.is_empty());
+        assert!(store.usage("quartz-policy").is_none());
+
+        let facts = [ContextOutput::legacy("memory.facts.preferences")];
+        let request = ContextReadRequest {
+            outputs: Some(&facts),
+            ..request
+        };
+        assert!(
+            ready(provider.read_context(&request))?
+                .fragments
+                .iter()
+                .any(|fragment| fragment.body.contains("Quartz is preferred"))
+        );
+        assert!(store.usage("quartz-policy").is_some());
         Ok(())
     }
 

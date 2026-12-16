@@ -369,6 +369,29 @@ pub trait GoalStore: Send + Sync {
         self.apply(action, actor)
     }
 
+    /// Apply a decision derived from a particular goal revision. Pass `None`
+    /// only when the operation observed an empty store. Compare the captured
+    /// revision inside the write guard, even when a UI refresh has advanced
+    /// the shared handle since the caller read the goal.
+    ///
+    /// # Errors
+    /// [`PlanError::StoreContended`] on a stale decision. Other errors and
+    /// atomicity guarantees are those of [`Self::apply_guarded`].
+    fn apply_at_revision(
+        &self,
+        expected: Option<u64>,
+        action: GoalAction,
+        actor: &str,
+    ) -> PlanResult<GoalEvent> {
+        self.apply_guarded(action, actor, &|goal| {
+            if goal.map(|goal| goal.revision) == expected {
+                Ok(())
+            } else {
+                Err(PlanError::StoreContended)
+            }
+        })
+    }
+
     /// Gibt die Event-History zurück.
     ///
     /// # Arguments
@@ -651,11 +674,23 @@ fn all_verification_satisfied(steps: &[VerificationStep], evidence: &[&EvidenceR
 /// Kriterien definiert sind), blockierenden Knoten und Vorschlägen für nächste
 /// Schritte.
 pub fn evaluate_goal(goal: &Goal, plan: &Plan) -> GoalReport {
-    let completed_evidence: Vec<&EvidenceRef> = plan
-        .nodes
+    evaluate_evidence(goal, Some(plan), &[])
+}
+
+/// Evaluate a goal for interactive review or the WorkDriver. The caller
+/// supplies only its visible plan, if any. This report never changes status.
+#[must_use]
+pub fn evaluate_goal_with_evidence(goal: &Goal, plan: Option<&Plan>) -> GoalReport {
+    evaluate_evidence(goal, plan, &goal.evidence)
+}
+
+fn evaluate_evidence(goal: &Goal, plan: Option<&Plan>, direct: &[EvidenceRef]) -> GoalReport {
+    let nodes = plan.map(|plan| plan.nodes.as_slice()).unwrap_or_default();
+    let completed_evidence: Vec<&EvidenceRef> = nodes
         .iter()
         .filter(|n| n.status == PlanNodeStatus::Completed)
         .flat_map(|n| n.evidence.iter())
+        .chain(direct)
         .collect();
 
     let mut criteria_met = Vec::new();
@@ -684,7 +719,7 @@ pub fn evaluate_goal(goal: &Goal, plan: &Plan) -> GoalReport {
     let blocking_nodes: Vec<TaskId> = if criteria_open.is_empty() {
         Vec::new()
     } else {
-        plan.nodes
+        nodes
             .iter()
             .filter(|n| matches!(n.status, PlanNodeStatus::Ready | PlanNodeStatus::Blocked))
             .map(|n| n.id.clone())

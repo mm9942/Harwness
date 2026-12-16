@@ -89,6 +89,14 @@ impl Printer {
                         EntryKind::Tool { name, state } => {
                             out.push(format!("* {name} {}", tool_word(*state)))
                         }
+                        EntryKind::Notice(text) => {
+                            let text: String = text
+                                .chars()
+                                .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+                                .collect();
+                            out.extend(wrap("background: ", &text, self.width));
+                        }
+                        EntryKind::Reasoning(_) => {}
                         EntryKind::Error(text) => out.extend(wrap("! ", text, self.width)),
                     }
                 }

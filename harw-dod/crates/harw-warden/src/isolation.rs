@@ -131,6 +131,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use harw_dod_warden::{ActionAllowlist, NetworkIsolator, WardenError, WardenResult};
+use harw_dod_warden_proto::{CgroupKernelId, CgroupTarget};
 use harw_types::CgroupId;
 
 use crate::seccomp::AllowedSyscall;
@@ -221,7 +222,12 @@ pub struct SandboxNeeds {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NftOperation<'a> {
     /// Isoliert die cgroup (idempotent, eine Transaktion).
-    Isolate(&'a NftCgroupTarget),
+    Isolate {
+        /// Geprüfter Pfad, Kettenname und Ebene.
+        target: &'a NftCgroupTarget,
+        /// Verifizierte Kernel-ID aus der unabhängigen Autorisierung.
+        kernel_id: CgroupKernelId,
+    },
     /// Hebt die Isolation der cgroup auf (idempotent, eine Transaktion).
     Release(&'a NftCgroupTarget),
 }
@@ -788,7 +794,11 @@ impl NetfilterBackend for NftCommandBackend {
 
     fn apply(&self, operation: NftOperation<'_>) -> WardenResult<()> {
         match operation {
-            NftOperation::Isolate(target) => self.run(&isolate_command_args(target)),
+            // Das nft-Kommando akzeptiert nur den cgroup-Pfad. Der Warden
+            // beobachtet den signierten Kernel-Wert nach dem Aufruf erneut.
+            NftOperation::Isolate { target, kernel_id: _signed_kernel_id } => {
+                self.run(&isolate_command_args(target))
+            }
             NftOperation::Release(target) => self.run(&release_command_args(target)),
         }
     }
@@ -994,8 +1004,8 @@ impl<B: NetfilterBackend> NetworkIsolator for NftNetworkIsolator<B> {
     /// Trennt die cgroup vom Netz (ein- und ausgehend).
     ///
     /// # Arguments
-    /// - `cgroup` (`&CgroupId`): die zu isolierende cgroup; sie muss
-    ///   existieren, weil `nft` den Pfad beim Einfügen auflöst.
+    /// - `signed_target` (`&CgroupTarget`): das signierte Ziel-Tripel; die
+    ///   cgroup muss für das pfadbasierte `nft`-Backend existieren.
     ///
     /// # Returns
     /// `Ok(())`, sobald die Regeln aktiv sind.
@@ -1006,16 +1016,92 @@ impl<B: NetfilterBackend> NetworkIsolator for NftNetworkIsolator<B> {
     /// - [`WardenError::Io`]: Wurzel nicht unter [`CGROUP2_MOUNT`]
     ///   (`InvalidInput`, kein Backend-Aufruf) oder ein Fehler des Backends
     ///   (siehe Moduldoku, „Fehlerbilder“).
-    fn isolate(&self, cgroup: &CgroupId) -> WardenResult<()> {
+    fn isolate(&self, signed_target: &CgroupTarget) -> WardenResult<()> {
+        let cgroup = &signed_target.path;
         let target = self.target(cgroup)?;
         self.backend
-            .apply(NftOperation::Isolate(&target))
+            .apply(NftOperation::Isolate {
+                target: &target,
+                kernel_id: signed_target.kernel_id,
+            })
             .inspect_err(|error| self.log_failure("isolate", cgroup, error))
     }
 
     /// Entfernt die Isolations-Chains dieser cgroup (idempotent).
     fn release_isolation(&self, cgroup: &CgroupId) -> WardenResult<()> {
         self.release(cgroup)
+    }
+}
+
+/// Production native nft path. It accepts only the identity carried by the
+/// Warden's verified proof and confirms both rules over the same bounded socket.
+pub struct NativeNetworkIsolator {
+    netlink: harw_dod_nft::NftNetlink,
+    cgroup_parent: Vec<String>,
+}
+
+impl NativeNetworkIsolator {
+    pub fn open(cgroup_root: &Path) -> WardenResult<Self> {
+        let cgroup_parent = parent_segments(cgroup_root).ok_or_else(|| {
+            WardenError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid native cgroup root",
+            ))
+        })?;
+        let netlink = harw_dod_nft::NftNetlink::open().map_err(io::Error::from)?;
+        Ok(Self {
+            netlink,
+            cgroup_parent,
+        })
+    }
+
+    fn rule(
+        &self,
+        target: &harw_dod_warden_proto::CgroupTarget,
+    ) -> WardenResult<harw_dod_nft::CgroupRule> {
+        let path = NftCgroupTarget::resolve(&self.cgroup_parent, &target.path)?;
+        harw_dod_nft::CgroupRule::new(
+            target.kernel_id.get(),
+            u32::try_from(path.level()).map_err(io::Error::other)?,
+            &path.chain_stem,
+        )
+        .map_err(|error| WardenError::Io(error.into()))
+    }
+
+    fn unbound() -> WardenError {
+        WardenError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "network action requires a signed kernel target",
+        ))
+    }
+}
+
+impl NetworkIsolator for NativeNetworkIsolator {
+    fn isolate(&self, _: &CgroupTarget) -> WardenResult<()> {
+        Err(Self::unbound())
+    }
+
+    fn release_isolation(&self, _: &CgroupId) -> WardenResult<()> {
+        Err(Self::unbound())
+    }
+
+    fn isolate_checked_target(
+        &self,
+        target: &harw_dod_warden_proto::CgroupTarget,
+        verify_target: &dyn Fn() -> bool,
+    ) -> WardenResult<()> {
+        self.netlink
+            .isolate_checked(&self.rule(target)?, verify_target)
+            .map_err(|error| match error {
+                harw_dod_nft::NftError::TargetChanged => WardenError::TargetChanged,
+                other => WardenError::Io(other.into()),
+            })
+    }
+
+    fn release_target(&self, target: &harw_dod_warden_proto::CgroupTarget) -> WardenResult<()> {
+        self.netlink
+            .release_verified(&self.rule(target)?)
+            .map_err(|error| WardenError::Io(error.into()))
     }
 }
 
@@ -1040,7 +1126,7 @@ impl DisabledNetworkIsolator {
 }
 
 impl NetworkIsolator for DisabledNetworkIsolator {
-    fn isolate(&self, _cgroup: &CgroupId) -> WardenResult<()> {
+    fn isolate(&self, _target: &CgroupTarget) -> WardenResult<()> {
         Err(Self::refused())
     }
 
@@ -1075,6 +1161,14 @@ mod tests {
 
     fn cgroup(id: &str) -> TestResult<CgroupId> {
         CgroupId::try_from_str(id).map_err(ctx("non-empty id"))
+    }
+
+    fn signed_target(id: &str) -> TestResult<CgroupTarget> {
+        Ok(CgroupTarget::new(
+            cgroup(id)?,
+            CgroupKernelId::new(KERNEL_ID).map_err(ctx("kernel id"))?,
+            at(-60)?,
+        ))
     }
 
     fn words(line: &str) -> Vec<String> {
@@ -1120,8 +1214,11 @@ mod tests {
 
         fn apply(&self, operation: NftOperation<'_>) -> WardenResult<()> {
             let entry = match operation {
-                NftOperation::Isolate(target) => {
-                    format!("isolate {} level {}", target.path(), target.level())
+                NftOperation::Isolate { target, kernel_id } => {
+                    format!(
+                        "isolate {} level {} kernel {}",
+                        target.path(), target.level(), kernel_id.get(),
+                    )
                 }
                 NftOperation::Release(target) => {
                     format!("release {} level {}", target.path(), target.level())
@@ -1268,7 +1365,7 @@ mod tests {
             too_long.as_str(),
             too_long_multi.as_str(),
         ] {
-            let result = isolator.isolate(&cgroup(id)?);
+            let result = isolator.isolate(&signed_target(id)?);
             assert!(
                 matches!(result, Err(WardenError::InvalidCgroupId)),
                 "id {id:?} must be rejected"
@@ -1282,7 +1379,7 @@ mod tests {
         let isolator = NftNetworkIsolator::from_cgroup_root(Path::new("/tmp/fixture"))
             .with_nft_binary("/nonexistent/harw-test-nft");
         assert_eq!(
-            io_kind(isolator.isolate(&cgroup("job-1")?))?,
+            io_kind(isolator.isolate(&signed_target("job-1")?))?,
             ErrorKind::InvalidInput
         );
         assert_eq!(
@@ -1306,7 +1403,7 @@ mod tests {
     #[test]
     fn test_missing_nft_binary_reports_not_found() -> TestResult {
         let isolator = NftNetworkIsolator::new().with_nft_binary("/nonexistent/harw-test-nft");
-        let Err(WardenError::Io(err)) = isolator.isolate(&cgroup("job-1")?) else {
+        let Err(WardenError::Io(err)) = isolator.isolate(&signed_target("job-1")?) else {
             return Err(TestError::Unexpected(
                 "missing nft must fail with Io".to_owned(),
             ));
@@ -1323,7 +1420,7 @@ mod tests {
     fn test_non_linux_reports_unsupported() -> TestResult {
         let isolator = NftNetworkIsolator::new();
         assert_eq!(
-            io_kind(isolator.isolate(&cgroup("job-1")?))?,
+            io_kind(isolator.isolate(&signed_target("job-1")?))?,
             ErrorKind::Unsupported
         );
         Ok(())
@@ -1407,7 +1504,7 @@ mod tests {
             Path::new("/sys/fs/cgroup/harw.slice"),
         );
         isolator
-            .isolate(&cgroup("job-1")?)
+            .isolate(&signed_target("job-1")?)
             .map_err(ctx("isolate"))?;
         isolator
             .release_isolation(&cgroup("job-1")?)
@@ -1415,7 +1512,7 @@ mod tests {
         assert_eq!(
             backend.applied()?,
             vec![
-                "isolate harw.slice/job-1 level 2".to_owned(),
+                format!("isolate harw.slice/job-1 level 2 kernel {KERNEL_ID}"),
                 "release harw.slice/job-1 level 2".to_owned(),
             ]
         );
@@ -1429,7 +1526,7 @@ mod tests {
             NftNetworkIsolator::with_backend(backend.clone(), Path::new("/sys/fs/cgroup"));
         for id in ["a;b", "../x", "a b", "a//b"] {
             assert!(matches!(
-                isolator.isolate(&cgroup(id)?),
+                isolator.isolate(&signed_target(id)?),
                 Err(WardenError::InvalidCgroupId)
             ));
             assert!(matches!(
@@ -1439,7 +1536,7 @@ mod tests {
         }
         let foreign = NftNetworkIsolator::with_backend(backend.clone(), Path::new("/srv/cgroups"));
         assert_eq!(
-            io_kind(foreign.isolate(&cgroup("job-1")?))?,
+            io_kind(foreign.isolate(&signed_target("job-1")?))?,
             ErrorKind::InvalidInput
         );
         assert!(backend.applied()?.is_empty());
@@ -1452,11 +1549,11 @@ mod tests {
         let isolator =
             NftNetworkIsolator::with_backend(backend.clone(), Path::new("/sys/fs/cgroup"));
         assert_eq!(
-            io_kind(isolator.isolate(&cgroup("job-1")?))?,
+            io_kind(isolator.isolate(&signed_target("job-1")?))?,
             ErrorKind::PermissionDenied
         );
         // Der Versuch ist trotzdem genau einmal beim Backend angekommen.
-        assert_eq!(backend.applied()?, vec!["isolate job-1 level 1".to_owned()]);
+        assert_eq!(backend.applied()?, vec![format!("isolate job-1 level 1 kernel {KERNEL_ID}")]);
         Ok(())
     }
 
@@ -1496,7 +1593,7 @@ mod tests {
     fn test_disabled_isolator_refuses_everything_without_sandbox_needs() -> TestResult {
         let disabled = DisabledNetworkIsolator;
         assert_eq!(
-            io_kind(disabled.isolate(&cgroup("job-1")?))?,
+            io_kind(disabled.isolate(&signed_target("job-1")?))?,
             ErrorKind::Unsupported
         );
         assert_eq!(
@@ -1661,7 +1758,7 @@ mod tests {
         assert_eq!(
             backend.applied()?,
             vec![
-                "isolate harw.slice/job-1 level 2".to_owned(),
+                format!("isolate harw.slice/job-1 level 2 kernel {KERNEL_ID}"),
                 "release harw.slice/job-1 level 2".to_owned(),
             ]
         );
@@ -1738,7 +1835,7 @@ mod tests {
         assert_eq!(
             backend.applied()?,
             vec![
-                "isolate harw.slice/job-1 level 2".to_owned(),
+                format!("isolate harw.slice/job-1 level 2 kernel {KERNEL_ID}"),
                 "release harw.slice/job-1 level 2".to_owned(),
             ]
         );

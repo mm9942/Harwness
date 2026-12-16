@@ -688,15 +688,20 @@ pub(crate) fn apply_approval(remote_dir: &Path, tenant: &str, pending: &Pending)
     std::fs::create_dir_all(remote_dir)
         .map_err(|error| format!("{} nicht anlegbar: {error}", remote_dir.display()))?;
     let registry = DeviceRegistry::new(remote_dir);
-    require_absent_record(&registry, &record)?;
-    let peers_path = remote_dir.join(PEERS_FILE);
-    let mut text = approval_peers_text(&peers_path)?;
-    if !require_exact_pin(&text, pending)? {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+    {
+        #[cfg(target_os = "linux")]
+        let _policy = registry.lock_policy_for_write()
+            .map_err(|error| format!("Geräte-Policy nicht sperrbar: {error}"))?;
+        require_absent_record(&registry, &record)?;
+        let peers_path = remote_dir.join(PEERS_FILE);
+        let mut text = approval_peers_text(&peers_path)?;
+        if !require_exact_pin(&text, pending)? {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("{}|{}\n", pending.node_id, hex_of(&pending.public_key)));
+            write_private_atomic(&peers_path, text.as_bytes())?;
         }
-        text.push_str(&format!("{}|{}\n", pending.node_id, hex_of(&pending.public_key)));
-        write_private_atomic(&peers_path, text.as_bytes())?;
     }
     registry
         .enroll(&record)
@@ -717,28 +722,25 @@ pub(crate) fn apply_approval(remote_dir: &Path, tenant: &str, pending: &Pending)
     Ok(())
 }
 
+mod client_route;
+
 /// Öffentliche Serverseite des Profils (nur öffentliche Werte).
 #[derive(Clone)]
 pub(crate) struct ServerIdentity {
     pub node_id: String,
     pub public_key_hex: String,
     pub endpoint: String,
-    /// Datei mit dem Onion-Locator (wird bei jedem Profil neu gelesen).
-    pub onion_locator_file: std::path::PathBuf,
+    /// Only static listeners publish this file. Managed listeners retain a
+    /// signed Client record separately in this profile's publication fence.
+    pub onion_locator_file: Option<PathBuf>,
+    pub rollover_config: Option<PathBuf>,
     /// Öffentliche Admin-URL (aus `[admin] public_url`), falls gesetzt.
     pub admin_url: Option<String>,
 }
 
 impl ServerIdentity {
-    fn onion(&self) -> Option<String> {
-        let text = std::fs::read_to_string(&self.onion_locator_file).ok()?;
-        let text = text.trim();
-        (text.len() <= 100 && text.contains(".onion:") && text.bytes().all(|b| b.is_ascii_graphic()))
-            .then(|| text.to_owned())
-    }
-
     /// Profil-JSON, wie `parseServerProfile` der App es erwartet.
-    pub(crate) fn profile_json(&self) -> String {
+    fn profile_json(&self, remote: &Path, tenant: &str) -> Result<String, &'static str> {
         let mut profile = json!({
             "version": 1,
             "label": format!("Harw {}", self.node_id),
@@ -746,20 +748,26 @@ impl ServerIdentity {
             "server_node_id": self.node_id,
             "server_public_key_hex": self.public_key_hex,
         });
-        if let Some(onion) = self.onion() {
+        if let Some(onion) = self.client_onion(remote, tenant)? {
             profile["onion"] = json!(onion);
         }
         if let Some(url) = &self.admin_url {
             profile["admin_url"] = json!(url);
         }
-        profile.to_string()
+        Ok(profile.to_string())
     }
 
     /// `harw://profile?req=<id>&data=<base64url Profil>`.
-    pub(crate) fn deep_link(&self, request_id: &str) -> String {
-        format!(
+    pub(crate) fn deep_link(
+        &self,
+        request_id: &str,
+        remote: &Path,
+        tenant: &str,
+    ) -> Result<String, &'static str> {
+        let profile = self.profile_json(remote, tenant)?;
+        Ok(format!(
             "harw://profile?req={request_id}&data={}",
-            data_encoding::BASE64URL_NOPAD.encode(self.profile_json().as_bytes())
-        )
+            data_encoding::BASE64URL_NOPAD.encode(profile.as_bytes())
+        ))
     }
 }

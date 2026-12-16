@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="onboarding_title">Welcome to %1$s</string>
+    <string name="onboarding_intro">Choose how to get started. You can skip setup and continue later in Settings.</string>
+    <string name="onboarding_connect_title">Connect to your computer or server</string>
+    <string name="onboarding_connect_detail">Use a QR code or profile to pair with %1$s on your computer or server. Agents, jobs, Codex and Claude run there.</string>
+    <string name="onboarding_connect_action">Set up connection</string>
+    <string name="onboarding_provider_title">Use your own provider</string>
+    <string name="onboarding_provider_detail">Enter an API key for OpenAI, Anthropic, OpenRouter or another provider. Your device stores the key in encrypted form.</string>
+    <string name="onboarding_provider_action">Set up provider</string>
+    <string name="onboarding_local_title">Load a local model</string>
+    <string name="onboarding_local_detail">Download or import a GGUF model to keep your model and chat history on this device.</string>
+    <string name="onboarding_local_action">Open local models</string>
+    <string name="onboarding_skip_action">Skip setup</string>
+</resources>

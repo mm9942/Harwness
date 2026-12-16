@@ -110,6 +110,8 @@ fn chat_passes_a_detail_preference() -> TestResult {
     let mut history = harw_core::ConversationHistory::new();
     history.push(harw_protocol::TurnItem::UserMessage(
         harw_protocol::UserMessageItem {
+            files: Vec::new(),
+            file_context: String::new(),
             id: harw_types::ItemId::new(),
             content: vec![
                 harw_protocol::ContentPart::Media {

@@ -1,0 +1,1262 @@
+//! Private, exact-device grant storage for one explicitly provisioned UIA.
+//! The operator adapter owns approval of changes. The membership authority
+//! owns their recipient's identity, including concurrent registry revocation.
+
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io::{self, Read},
+    num::NonZeroU64,
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    path::Path,
+    sync::Arc,
+};
+
+use harw_fsutil::{
+    AtomicWriteOptions, AtomicWriteOutcome, OpenMode, ensure_owned_directory, ensure_private_regular,
+    open_beneath, open_dir_nofollow, same_file_at, write_atomic_at_with_outcome,
+};
+use harw_protocol::uia::{AssistantCapability, AssistantInstanceKey, AssistantInstanceRef};
+use harw_types::{ContentDigest, DeviceId, NodeId};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AssistantDeviceGrant, AssistantGrantAuthority, HostError, membership::VerifiedUserMembership,
+};
+
+const VERSION: u8 = 1;
+const MAX_RECORD_BYTES: u64 = 8 * 1024;
+const LOCK: &str = ".uia-grants.lock";
+
+/// The trusted roster's ordered read boundary. Hold the authoritative
+/// membership and enrolled device/pin policies through `operation`, with
+/// the same locks used to revoke or rotate the binding. Callbacks that
+/// only check a cache or a previously returned row cannot implement this.
+pub trait AssistantMembershipGate: Send + Sync {
+    fn with_current_member(
+        &self,
+        member: &VerifiedUserMembership,
+        operation: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError>;
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantRow {
+    version: u8,
+    instance: AssistantInstanceKey,
+    coordinator: NodeId,
+    coordinator_key: [u8; 32],
+    device: DeviceId,
+    node: NodeId,
+    key_fingerprint: [u8; 32],
+    membership_revision: u64,
+    revision: NonZeroU64,
+    expires_at: Timestamp,
+    capabilities: Vec<AssistantCapability>,
+    revoked: bool,
+}
+
+/// Local maintenance view of the exact durable device slot, including expired
+/// records and revoked tombstones used for revision compare-and-set.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PersonalUiaGrantState {
+    pub node: NodeId,
+    pub key_fingerprint: [u8; 32],
+    pub membership_revision: u64,
+    pub revision: NonZeroU64,
+    pub expires_at: Timestamp,
+    pub capabilities: Vec<AssistantCapability>,
+    pub revoked: bool,
+}
+
+impl GrantRow {
+    fn matches_member(&self, member: &VerifiedUserMembership) -> bool {
+        self.device == member.device
+            && self.node == member.node
+            && self.key_fingerprint == member.key_fingerprint
+            && self.membership_revision == member.issued_revision
+    }
+
+    fn permits_delivery(
+        &self,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        capability: AssistantCapability,
+    ) -> bool {
+        self.revision == revision
+            && self.expires_at == expires_at
+            && match capability {
+                AssistantCapability::SendMessage => {
+                    self.capabilities
+                        .contains(&AssistantCapability::ReadConversation)
+                        && self
+                            .capabilities
+                            .contains(&AssistantCapability::SendMessage)
+                }
+                AssistantCapability::DelegateTasks => permits_personal_cycle(&self.capabilities),
+                AssistantCapability::ReadPersonaRevision => {
+                    permits_persona_revision(&self.capabilities)
+                }
+                AssistantCapability::ReadConversation | AssistantCapability::ObserveActivity => {
+                    self.capabilities.contains(&capability)
+                }
+                _ => false,
+            }
+    }
+
+}
+
+enum GrantRead {
+    Lookup,
+    Delivery,
+}
+
+/// A grant provider mounted against one local coordinator and named UIA.
+/// Records retain the stable owner and coordinator pin across restarts.
+/// The live coordinator epoch comes from the independently composed host.
+pub struct PersonalUiaGrantStore {
+    directory: File,
+    key: AssistantInstanceKey,
+    coordinator_node: NodeId,
+    coordinator_key: [u8; 32],
+    live_epoch: Option<NonZeroU64>,
+    membership: Arc<dyn AssistantMembershipGate>,
+}
+
+impl PersonalUiaGrantStore {
+    /// Open an existing private directory for this assistant's grants.
+    pub fn open(
+        path: &Path,
+        instance: AssistantInstanceRef,
+        membership: Arc<dyn AssistantMembershipGate>,
+    ) -> Result<Self, HostError> {
+        Self::from_directory(File::from(open_dir_nofollow(path)?), instance, membership)
+    }
+
+    /// Use a directory already pinned by the trusted coordinator.
+    pub fn from_directory(
+        directory: File,
+        instance: AssistantInstanceRef,
+        membership: Arc<dyn AssistantMembershipGate>,
+    ) -> Result<Self, HostError> {
+        instance.validate().map_err(|_| denied())?;
+        Self::from_bound_directory(
+            directory,
+            instance.key,
+            instance.coordinator.node,
+            instance.coordinator.key_fingerprint,
+            Some(instance.coordinator.epoch),
+            membership,
+        )
+    }
+
+    /// Open offline operator maintenance for a stable coordinator binding.
+    /// The caller orders mutations against the authoritative local roster and
+    /// its independent device and peer-pin policies. This handle writes only
+    /// presentation grants and cannot authorize live requests.
+    pub fn from_maintenance_directory(
+        directory: File,
+        key: AssistantInstanceKey,
+        coordinator_node: NodeId,
+        coordinator_key: [u8; 32],
+        membership: Arc<dyn AssistantMembershipGate>,
+    ) -> Result<Self, HostError> {
+        key.scope.validate().map_err(|_| denied())?;
+        if !valid_identifier(coordinator_node.as_str()) || coordinator_key == [0; 32] {
+            return Err(denied());
+        }
+        Self::from_bound_directory(
+            directory, key, coordinator_node, coordinator_key, None, membership,
+        )
+    }
+
+    fn from_bound_directory(
+        directory: File,
+        key: AssistantInstanceKey,
+        coordinator_node: NodeId,
+        coordinator_key: [u8; 32],
+        live_epoch: Option<NonZeroU64>,
+        membership: Arc<dyn AssistantMembershipGate>,
+    ) -> Result<Self, HostError> {
+        ensure_owned_directory(&directory)?;
+        if directory.metadata()?.mode() & 0o077 != 0 {
+            return Err(HostError::Storage("personal UIA grant directory is not private".into()));
+        }
+        Ok(Self { directory, key, coordinator_node, coordinator_key, live_epoch, membership })
+    }
+
+    /// Read one exact local maintenance slot without creating a lock or file.
+    /// The mutation methods still check the expected revision under the lock.
+    pub fn administrative_state(
+        &self,
+        device: &DeviceId,
+    ) -> Result<Option<PersonalUiaGrantState>, HostError> {
+        if self.live_epoch.is_some() {
+            return Err(denied());
+        }
+        let name = self.record_name(device)?;
+        Ok(self.read_row(device, Path::new(&name))?.map(|row| PersonalUiaGrantState {
+            node: row.node,
+            key_fingerprint: row.key_fingerprint,
+            membership_revision: row.membership_revision,
+            revision: row.revision,
+            expires_at: row.expires_at,
+            capabilities: row.capabilities,
+            revoked: row.revoked,
+        }))
+    }
+
+    /// Hold a previously reviewed local SendMessage grant while publishing one
+    /// recall disclosure. The owner command already holds the exact enrolled
+    /// membership and catalog guards. This maintenance path grants no live
+    /// request authority.
+    ///
+    /// # Errors
+    /// Rejects live grant readers, stale or revoked grants, and lock contention.
+    pub fn with_current_maintenance_recall_grant<T>(
+        &self,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        publish: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        if self.live_epoch.is_some() || !self.valid_member(member) {
+            return Err(HostError::Revoked);
+        }
+        let _lock = self.read_lock(GrantRead::Delivery)?;
+        let row = self.current_row(member)?.ok_or(HostError::Revoked)?;
+        if !row.permits_delivery(revision, expires_at, AssistantCapability::SendMessage) {
+            return Err(HostError::Revoked);
+        }
+        publish()
+    }
+
+    /// Save a grant or replacement after explicit trusted owner authorization.
+    /// The caller supplies authoritative recipient membership and the expected
+    /// previous grant revision. Existing revocations survive key rotation and
+    /// are replaced only by an explicitly approved higher grant revision.
+    pub fn grant(
+        &self,
+        member: &VerifiedUserMembership,
+        expected: Option<NonZeroU64>,
+        expires_at: Timestamp,
+        capabilities: &[AssistantCapability],
+    ) -> Result<NonZeroU64, HostError> {
+        self.publish_grant(member, expected, expires_at, capabilities, true)
+    }
+
+    /// Publish under already-held exact coordinator and catalog authorization.
+    /// Refuse a busy grant slot without waiting in the opposite lock order.
+    pub fn try_publish_coordinator_grant(
+        &self,
+        member: &VerifiedUserMembership,
+        expected: Option<NonZeroU64>,
+        expires_at: Timestamp,
+        capabilities: &[AssistantCapability],
+    ) -> Result<NonZeroU64, HostError> {
+        if self.live_epoch.is_none() {
+            return Err(denied());
+        }
+        self.publish_grant(member, expected, expires_at, capabilities, false)
+    }
+
+    fn publish_grant(
+        &self,
+        member: &VerifiedUserMembership,
+        expected: Option<NonZeroU64>,
+        expires_at: Timestamp,
+        capabilities: &[AssistantCapability],
+        wait: bool,
+    ) -> Result<NonZeroU64, HostError> {
+        if !self.valid_member(member)
+            || !valid_capabilities(capabilities)
+            || (self.live_epoch.is_none() && !matches!(capabilities, [AssistantCapability::Discover]))
+        {
+            return Err(denied());
+        }
+        self.with_member(member, || {
+            let _lock = self.mutation_lock(wait)?;
+            if Timestamp::now() >= expires_at {
+                return Err(denied());
+            }
+            let name = self.record_name(&member.device)?;
+            let previous = self.read_row(&member.device, Path::new(&name))?;
+            if previous.as_ref().map(|row| row.revision) != expected {
+                return Err(changed());
+            }
+            let revision = next_revision(expected)?;
+            self.write_row(&name, &GrantRow {
+                version: VERSION,
+                instance: self.key.clone(),
+                coordinator: self.coordinator_node.clone(),
+                coordinator_key: self.coordinator_key,
+                device: member.device.clone(),
+                node: member.node.clone(),
+                key_fingerprint: member.key_fingerprint,
+                membership_revision: member.issued_revision,
+                revision,
+                expires_at,
+                capabilities: capabilities.to_vec(),
+                revoked: false,
+            })?;
+            Ok(revision)
+        })
+    }
+
+    /// Revoke one exact device grant after trusted owner authorization. An
+    /// already retired device can still be revoked. The tombstone preserves
+    /// the revision fence for any later explicitly approved replacement.
+    pub fn revoke(&self, device: &DeviceId, expected: NonZeroU64) -> Result<NonZeroU64, HostError> {
+        let _lock = self.lock()?;
+        let name = self.record_name(device)?;
+        let mut row = self.read_row(device, Path::new(&name))?.ok_or(HostError::NotFound)?;
+        if row.revision != expected {
+            return Err(changed());
+        }
+        if row.revoked {
+            return Ok(row.revision);
+        }
+        row.revision = next_revision(Some(expected))?;
+        row.revoked = true;
+        self.write_row(&name, &row)?;
+        Ok(row.revision)
+    }
+
+    fn valid_member(&self, member: &VerifiedUserMembership) -> bool {
+        member.tenant == self.key.scope.tenant
+            && member.user_id == self.key.scope.user_id
+            && member.issued_revision != 0
+            && member.key_fingerprint != [0; 32]
+            && valid_identifier(member.device.as_str())
+            && valid_identifier(member.node.as_str())
+    }
+
+    fn matches_live_instance(&self, instance: &AssistantInstanceRef) -> bool {
+        self.live_epoch == Some(instance.coordinator.epoch)
+            && self.key == instance.key
+            && self.coordinator_node == instance.coordinator.node
+            && self.coordinator_key == instance.coordinator.key_fingerprint
+    }
+
+    fn with_member<T>(
+        &self,
+        member: &VerifiedUserMembership,
+        operation: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let mut operation = Some(operation);
+        let mut result = None;
+        self.membership.with_current_member(member, &mut || {
+            let operation = operation.take().ok_or(HostError::Revoked)?;
+            result = Some(operation());
+            Ok(())
+        })?;
+        result.ok_or(HostError::Revoked)?
+    }
+
+    fn current_row(&self, member: &VerifiedUserMembership) -> Result<Option<GrantRow>, HostError> {
+        let name = self.record_name(&member.device)?;
+        Ok(self.read_row(&member.device, Path::new(&name))?.filter(|row| {
+            !row.revoked && row.matches_member(member) && Timestamp::now() < row.expires_at
+        }))
+    }
+
+    fn record_name(&self, device: &DeviceId) -> Result<String, HostError> {
+        if !valid_identifier(device.as_str()) {
+            return Err(denied());
+        }
+        let bytes = serde_json::to_vec(&("harw.uia.device-grant/v1", &self.key, device))
+            .map_err(|_| HostError::Storage("could not encode personal UIA grant key".into()))?;
+        Ok(format!("grant-{}.json", ContentDigest::of(&bytes)))
+    }
+
+    fn read_row(&self, device: &DeviceId, name: &Path) -> Result<Option<GrantRow>, HostError> {
+        let directory = self.directory.as_fd();
+        let file = match open_beneath(directory, name, OpenMode::read_only()) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        ensure_private_regular(&file)?;
+        let before = file.metadata()?;
+        if before.nlink() != 1 || before.len() > MAX_RECORD_BYTES {
+            return Err(corrupt());
+        }
+        let mut bytes = Vec::new();
+        (&file).take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+        let after = file.metadata()?;
+        if bytes.len() as u64 != before.len()
+            || after.nlink() != 1
+            || after.len() != before.len()
+            || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+            || !same_file_at(directory, name, &file)?
+        {
+            return Err(corrupt());
+        }
+        let row: GrantRow = serde_json::from_slice(&bytes).map_err(|_| corrupt())?;
+        if row.version != VERSION
+            || row.instance != self.key
+            || row.coordinator != self.coordinator_node
+            || row.coordinator_key != self.coordinator_key
+            || row.device != *device
+            || !valid_identifier(row.node.as_str())
+            || row.key_fingerprint == [0; 32]
+            || row.membership_revision == 0
+            || !valid_capabilities(&row.capabilities)
+        {
+            return Err(corrupt());
+        }
+        Ok(Some(row))
+    }
+
+    fn write_row(&self, name: &str, row: &GrantRow) -> Result<(), HostError> {
+        let bytes = serde_json::to_vec(row).map_err(|_| corrupt())?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(corrupt());
+        }
+        match write_atomic_at_with_outcome(
+            self.directory.as_fd(),
+            OsStr::new(name),
+            &bytes,
+            AtomicWriteOptions::private(),
+        )? {
+            AtomicWriteOutcome::Committed => Ok(()),
+            AtomicWriteOutcome::DurabilityUncertain(_) => Err(HostError::Storage(
+                "personal UIA grant was replaced but its durability is uncertain".into(),
+            )),
+        }
+    }
+
+    fn read_lock(&self, purpose: GrantRead) -> Result<File, HostError> {
+        let directory = self.directory.as_fd();
+        let name = Path::new(LOCK);
+        // Initial lookup runs on a blocking worker and can establish the lock
+        // file. A protected delivery must never create it or wait for a writer.
+        let mode = match purpose {
+            GrantRead::Lookup => OpenMode {
+                create: true,
+                ..OpenMode::read_write()
+            },
+            GrantRead::Delivery => OpenMode::read_only(),
+        };
+        let lock = open_beneath(directory, name, mode)?;
+        ensure_private_regular(&lock)?;
+        match purpose {
+            GrantRead::Lookup => lock.lock_shared()?,
+            GrantRead::Delivery => lock.try_lock_shared().map_err(|_| HostError::Revoked)?,
+        }
+        if lock.metadata()?.nlink() != 1 || !same_file_at(directory, name, &lock)? {
+            return Err(corrupt());
+        }
+        Ok(lock)
+    }
+
+    fn lock(&self) -> Result<File, HostError> {
+        self.mutation_lock(true)
+    }
+
+    fn mutation_lock(&self, wait: bool) -> Result<File, HostError> {
+        let directory = self.directory.as_fd();
+        let name = Path::new(LOCK);
+        let lock = open_beneath(
+            directory,
+            name,
+            OpenMode { create: true, ..OpenMode::read_write() },
+        )?;
+        ensure_private_regular(&lock)?;
+        if wait {
+            lock.lock()?;
+        } else {
+            lock.try_lock()
+                .map_err(|_| HostError::Busy("personal UIA grant is busy".into()))?;
+        }
+        if lock.metadata()?.nlink() != 1 || !same_file_at(directory, name, &lock)? {
+            return Err(corrupt());
+        }
+        Ok(lock)
+    }
+}
+
+impl AssistantGrantAuthority for PersonalUiaGrantStore {
+    fn current_grant(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+    ) -> Result<Option<AssistantDeviceGrant>, HostError> {
+        if !self.matches_live_instance(instance) || !self.valid_member(member) {
+            return Ok(None);
+        }
+        match self.with_member(member, || {
+            let _lock = self.read_lock(GrantRead::Lookup)?;
+            Ok(self.current_row(member)?.map(|row| AssistantDeviceGrant {
+                instance: instance.clone(),
+                member: member.clone(),
+                revision: row.revision,
+                expires_at: row.expires_at,
+                capabilities: row.capabilities,
+            }))
+        }) {
+            Err(HostError::Revoked) => Ok(None),
+            result => result,
+        }
+    }
+
+    fn with_current_send(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        commit: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if !self.matches_live_instance(instance) || !self.valid_member(member) {
+            return Err(HostError::Revoked);
+        }
+        self.with_member(member, || {
+            let _lock = self.lock()?;
+            let row = self.current_row(member)?.ok_or(HostError::Revoked)?;
+            if !row.permits_delivery(revision, expires_at, AssistantCapability::SendMessage) {
+                return Err(HostError::Revoked);
+            }
+            commit()
+        })
+    }
+
+    fn with_current_delivery(
+        &self,
+        instance: &AssistantInstanceRef,
+        member: &VerifiedUserMembership,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        capability: AssistantCapability,
+        deliver: &mut dyn FnMut() -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        if !self.matches_live_instance(instance) || !self.valid_member(member) {
+            return Err(HostError::Revoked);
+        }
+        self.with_member(member, || {
+            let _lock = self.read_lock(GrantRead::Delivery)?;
+            let row = self.current_row(member)?.ok_or(HostError::Revoked)?;
+            if !row.permits_delivery(revision, expires_at, capability) {
+                return Err(HostError::Revoked);
+            }
+            deliver()
+        })
+    }
+
+}
+
+fn next_revision(previous: Option<NonZeroU64>) -> Result<NonZeroU64, HostError> {
+    match previous {
+        Some(revision) => revision.checked_add(1).ok_or_else(changed),
+        None => Ok(NonZeroU64::MIN),
+    }
+}
+
+/// Check the exact delegation bundle shared by the host and local operator.
+/// An independent persona revision read cannot replace any required right.
+#[must_use]
+pub fn permits_personal_cycle(capabilities: &[AssistantCapability]) -> bool {
+    use AssistantCapability::{
+        DelegateTasks, Discover, ObserveActivity, ReadConversation, ReadPersonaRevision,
+        SendMessage,
+    };
+
+    let required = [
+        Discover,
+        ReadConversation,
+        SendMessage,
+        ObserveActivity,
+        DelegateTasks,
+    ];
+    let optional = usize::from(capabilities.contains(&ReadPersonaRevision));
+    capabilities.len() == required.len() + optional
+        && required.iter().all(|cap| capabilities.contains(cap))
+}
+
+pub(crate) fn permits_persona_revision(capabilities: &[AssistantCapability]) -> bool {
+    capabilities.contains(&AssistantCapability::ReadPersonaRevision)
+        && valid_capabilities(capabilities)
+}
+
+fn valid_capabilities(capabilities: &[AssistantCapability]) -> bool {
+    use AssistantCapability::{
+        DelegateTasks, Discover, ObserveActivity, ReadConversation, ReadPersonaRevision,
+        SendMessage,
+    };
+
+    if capabilities.contains(&DelegateTasks) {
+        return permits_personal_cycle(capabilities);
+    }
+    let allowed = [
+        Discover,
+        ReadConversation,
+        SendMessage,
+        ObserveActivity,
+        ReadPersonaRevision,
+    ];
+    !capabilities.is_empty()
+        && capabilities.len() <= allowed.len()
+        && (!capabilities.contains(&ReadPersonaRevision) || capabilities.contains(&Discover))
+        && capabilities.iter().enumerate().all(|(index, capability)| {
+            allowed.contains(capability) && !capabilities[..index].contains(capability)
+        })
+}
+
+fn valid_identifier(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && value.trim() == value
+        && !value.chars().any(|ch| ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+fn denied() -> HostError {
+    HostError::Denied("personal UIA grant is unavailable".into())
+}
+
+fn changed() -> HostError {
+    HostError::Busy("personal UIA grant revision changed".into())
+}
+
+fn corrupt() -> HostError {
+    HostError::Storage("invalid personal UIA grant storage".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt as _, sync::{Mutex, mpsc}};
+
+    use harw_protocol::uia::{AssistantInstanceId, AssistantScope, CoordinatorRef};
+    use harw_types::TenantId;
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    struct Roster(Mutex<Option<VerifiedUserMembership>>);
+
+    impl AssistantMembershipGate for Roster {
+        fn with_current_member(
+            &self,
+            member: &VerifiedUserMembership,
+            operation: &mut dyn FnMut() -> Result<(), HostError>,
+        ) -> Result<(), HostError> {
+            let current = self.0.lock().map_err(|_| HostError::Revoked)?;
+            if current.as_ref() != Some(member) {
+                return Err(HostError::Revoked);
+            }
+            operation()
+        }
+    }
+
+    fn fixture() -> TestResult<(
+        tempfile::TempDir, AssistantInstanceRef, VerifiedUserMembership, Arc<Roster>,
+    )> {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        let instance = AssistantInstanceRef {
+            key: AssistantInstanceKey {
+                scope: AssistantScope {
+                    issuer: NodeId::try_from_str("issuer")?,
+                    issuer_key_fingerprint: [1; 32],
+                    tenant: TenantId::try_from_str("tenant")?,
+                    user_id: "owner".into(),
+                },
+                instance_id: AssistantInstanceId::parse("uia-example")?,
+            },
+            coordinator: CoordinatorRef {
+                node: NodeId::try_from_str("coordinator")?,
+                key_fingerprint: [2; 32],
+                epoch: NonZeroU64::MIN,
+            },
+        };
+        let member = VerifiedUserMembership {
+            user_id: instance.key.scope.user_id.clone(),
+            tenant: instance.key.scope.tenant.clone(),
+            device: DeviceId::try_from_str("phone")?,
+            node: NodeId::try_from_str("phone-node")?,
+            key_fingerprint: [3; 32],
+            issued_revision: 10,
+        };
+        let roster = Arc::new(Roster(Mutex::new(Some(member.clone()))));
+        Ok((directory, instance, member, roster))
+    }
+
+    #[test]
+    fn cycle_requires_all_five_explicit_grants_under_live_membership() -> TestResult {
+        use AssistantCapability::{
+            Configure, DelegateTasks, Discover, ObserveActivity, ReadConversation, SendMessage,
+        };
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store =
+            PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let all = [
+            Discover,
+            ReadConversation,
+            SendMessage,
+            ObserveActivity,
+            DelegateTasks,
+        ];
+        let expiry = Timestamp::MAX;
+        for missing in 0..4 {
+            let mut partial = all.to_vec();
+            partial.remove(missing);
+            assert!(store.grant(&member, None, expiry, &partial).is_err());
+        }
+        for extra in [DelegateTasks, Configure] {
+            let mut invalid = all;
+            invalid[0] = extra;
+            assert!(store.grant(&member, None, expiry, &invalid).is_err());
+        }
+        let ordinary = store.grant(&member, None, expiry, &all[..4])?;
+        let mut effects = 0;
+        let mut deliver = |revision, deadline| {
+            store.with_current_delivery(
+                &instance,
+                &member,
+                revision,
+                deadline,
+                DelegateTasks,
+                &mut || {
+                    assert!(roster.0.try_lock().is_err());
+                    effects += 1;
+                    Ok(())
+                },
+            )
+        };
+        assert!(deliver(ordinary, expiry).is_err());
+        let approved = store.grant(&member, Some(ordinary), expiry, &all)?;
+        assert!(deliver(ordinary, expiry).is_err());
+        assert!(deliver(approved, Timestamp::UNIX_EPOCH).is_err());
+        {
+            let _publishing = store.lock()?;
+            assert!(deliver(approved, expiry).is_err());
+        }
+        deliver(approved, expiry)?;
+        *roster.0.lock().map_err(|_| HostError::Revoked)? = None;
+        assert!(deliver(approved, expiry).is_err());
+        *roster.0.lock().map_err(|_| HostError::Revoked)? = Some(member.clone());
+        store.revoke(&member.device, approved)?;
+        assert!(deliver(approved, expiry).is_err());
+        assert_eq!(effects, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn persona_revision_requires_discovery_and_the_exact_live_device_grant() -> TestResult {
+        use AssistantCapability::{
+            Configure, DelegateTasks, Discover, ObserveActivity, ReadConversation,
+            ReadPersonaRevision, SendMessage,
+        };
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store =
+            PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let expiry = Timestamp::MAX;
+        for invalid in [
+            &[ReadPersonaRevision][..],
+            &[
+                ReadConversation,
+                SendMessage,
+                ObserveActivity,
+                ReadPersonaRevision,
+            ],
+            &[Discover, ReadPersonaRevision, ReadPersonaRevision],
+            &[Discover, ReadPersonaRevision, Configure],
+        ] {
+            assert!(store.grant(&member, None, expiry, invalid).is_err());
+        }
+        let prior = store.grant(&member, None, expiry, &[Discover, ObserveActivity])?;
+        let mut delivered = 0;
+        let mut check = |revision, deadline, capability| {
+            store.with_current_delivery(
+                &instance,
+                &member,
+                revision,
+                deadline,
+                capability,
+                &mut || {
+                    assert!(roster.0.try_lock().is_err());
+                    delivered += 1;
+                    Ok(())
+                },
+            )
+        };
+        assert!(check(prior, expiry, ReadPersonaRevision).is_err());
+        let approved = store.try_publish_coordinator_grant(
+            &member,
+            Some(prior),
+            expiry,
+            &[Discover, ReadPersonaRevision],
+        )?;
+        assert!(check(prior, expiry, ReadPersonaRevision).is_err());
+        assert!(check(approved, Timestamp::UNIX_EPOCH, ReadPersonaRevision).is_err());
+        for other in [
+            ReadConversation,
+            SendMessage,
+            ObserveActivity,
+            DelegateTasks,
+            Configure,
+        ] {
+            assert!(check(approved, expiry, other).is_err());
+        }
+        let mut changed = member.clone();
+        changed.issued_revision += 1;
+        *roster.0.lock().map_err(|_| HostError::Revoked)? = Some(changed);
+        assert!(check(approved, expiry, ReadPersonaRevision).is_err());
+        *roster.0.lock().map_err(|_| HostError::Revoked)? = Some(member.clone());
+        check(approved, expiry, ReadPersonaRevision)?;
+        store.revoke(&member.device, approved)?;
+        assert!(check(approved, expiry, ReadPersonaRevision).is_err());
+        assert_eq!(delivered, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn persona_revision_never_substitutes_for_a_cycle_permission() -> TestResult {
+        use AssistantCapability::{
+            Configure, DelegateTasks, Discover, ObserveActivity, ReadConversation,
+            ReadPersonaRevision, SendMessage,
+        };
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let expiry = Timestamp::MAX;
+        let mut capabilities = vec![
+            Discover,
+            ReadConversation,
+            SendMessage,
+            ObserveActivity,
+            DelegateTasks,
+        ];
+        assert!(!permits_persona_revision(&capabilities));
+        capabilities.push(ReadPersonaRevision);
+        for missing in 0..4 {
+            let mut partial = capabilities.clone();
+            partial.remove(missing);
+            assert!(store.grant(&member, None, expiry, &partial).is_err());
+        }
+        for extra in [ReadPersonaRevision, DelegateTasks, Configure] {
+            let mut invalid = capabilities.clone();
+            invalid.push(extra);
+            assert!(store.grant(&member, None, expiry, &invalid).is_err());
+        }
+        let revision = store.grant(&member, None, expiry, &capabilities)?;
+        let mut delivered = Vec::new();
+        for capability in [ReadPersonaRevision, DelegateTasks] {
+            store.with_current_delivery(
+                &instance,
+                &member,
+                revision,
+                expiry,
+                capability,
+                &mut || {
+                    delivered.push(capability);
+                    Ok(())
+                },
+            )?;
+        }
+        assert_eq!(delivered, [ReadPersonaRevision, DelegateTasks]);
+        Ok(())
+    }
+
+    #[test]
+    fn activity_delivery_requires_its_own_current_exact_device_grant() -> TestResult {
+        use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let expiry = Timestamp::MAX;
+        let history = store.grant(
+            &member,
+            None,
+            expiry,
+            &[Discover, ReadConversation, SendMessage],
+        )?;
+        let activity = store.grant(&member, Some(history), expiry, &[Discover, ObserveActivity])?;
+        let mut delivered = 0;
+        let mut send = || {
+            delivered += 1;
+            Ok(())
+        };
+        assert!(matches!(
+            store.with_current_delivery(
+                &instance,
+                &member,
+                history,
+                expiry,
+                ObserveActivity,
+                &mut send,
+            ),
+            Err(HostError::Revoked)
+        ));
+        assert!(matches!(
+            store.with_current_delivery(
+                &instance,
+                &member,
+                activity,
+                expiry,
+                ReadConversation,
+                &mut send,
+            ),
+            Err(HostError::Revoked)
+        ));
+        assert!(matches!(
+            store.with_current_send(&instance, &member, activity, expiry, &mut send,),
+            Err(HostError::Revoked)
+        ));
+        let mut other_member = member.clone();
+        other_member.key_fingerprint = [9; 32];
+        assert!(matches!(
+            store.with_current_delivery(
+                &instance,
+                &other_member,
+                activity,
+                expiry,
+                ObserveActivity,
+                &mut send,
+            ),
+            Err(HostError::Revoked)
+        ));
+        store.with_current_delivery(
+            &instance,
+            &member,
+            activity,
+            expiry,
+            ObserveActivity,
+            &mut send,
+        )?;
+        store.revoke(&member.device, activity)?;
+        assert!(matches!(
+            store.with_current_delivery(
+                &instance,
+                &member,
+                activity,
+                expiry,
+                ObserveActivity,
+                &mut send,
+            ),
+            Err(HostError::Revoked)
+        ));
+        assert_eq!(delivered, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn activity_delivery_allows_concurrent_grant_lookup_for_another_device() -> TestResult {
+        use std::time::Duration;
+
+        use AssistantCapability::ObserveActivity;
+
+        const WAIT: Duration = Duration::from_secs(5);
+        let (directory, instance, phone, roster) = fixture()?;
+        let publisher = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let tablet = VerifiedUserMembership {
+            device: DeviceId::try_from_str("tablet")?,
+            node: NodeId::try_from_str("tablet-node")?,
+            key_fingerprint: [4; 32],
+            issued_revision: 11,
+            ..phone.clone()
+        };
+        // Independent roster guards avoid serializing the reads in the fixture.
+        // Both stores still open the same per-instance grant lock.
+        let reader = PersonalUiaGrantStore::open(
+            directory.path(),
+            instance.clone(),
+            Arc::new(Roster(Mutex::new(Some(tablet.clone())))),
+        )?;
+        let expiry = Timestamp::MAX;
+        let revision = publisher.grant(&phone, None, expiry, &[ObserveActivity])?;
+        let expected = reader.grant(&tablet, None, expiry, &[ObserveActivity])?;
+
+        std::thread::scope(|scope| -> TestResult {
+            let (entered, waiting) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let target = &instance;
+            let delivery = scope.spawn(move || {
+                publisher.with_current_delivery(
+                    target,
+                    &phone,
+                    revision,
+                    expiry,
+                    ObserveActivity,
+                    &mut || {
+                        entered.send(()).map_err(|_| corrupt())?;
+                        resume.recv_timeout(WAIT).map_err(|_| {
+                            HostError::Busy("grant lookup blocked during delivery".into())
+                        })
+                    },
+                )
+            });
+            waiting.recv_timeout(WAIT)?;
+            let grant = reader
+                .current_grant(&instance, &tablet)?
+                .ok_or("lost tablet grant")?;
+            let released = release.send(());
+            delivery.join().map_err(|_| "delivery panicked")??;
+            released?;
+            assert!(grant.member == tablet);
+            assert_eq!(grant.revision, expected);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn grant_lookup_allows_delivery_but_excludes_replacement() -> TestResult {
+        use AssistantCapability::ObserveActivity;
+
+        let (directory, instance, member, roster) = fixture()?;
+        let reader =
+            PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let writer = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let expiry = Timestamp::MAX;
+        let revision = writer.grant(&member, None, expiry, &[ObserveActivity])?;
+        let replace = || {
+            writer.try_publish_coordinator_grant(
+                &member,
+                Some(revision),
+                expiry,
+                &[ObserveActivity],
+            )
+        };
+        let mut deliveries = 0;
+        let mut deliver = || {
+            reader.with_current_delivery(
+                &instance,
+                &member,
+                revision,
+                expiry,
+                ObserveActivity,
+                &mut || {
+                    deliveries += 1;
+                    Ok(())
+                },
+            )
+        };
+        {
+            let _lookup = reader.read_lock(GrantRead::Lookup)?;
+            deliver()?;
+            assert!(matches!(replace(), Err(HostError::Busy(_))));
+        }
+        assert!(replace()? > revision);
+        assert!(matches!(deliver(), Err(HostError::Revoked)));
+        assert_eq!(deliveries, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_scope_revision_and_explicit_grant_survive_restart() -> TestResult {
+        use AssistantCapability::{Configure, Discover, ReadConversation, SendMessage};
+
+        let (directory, instance, member, roster) = fixture()?;
+        let store = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let expiry = Timestamp::MAX;
+        assert!(store.current_grant(&instance, &member)?.is_none());
+        assert!(store.grant(&member, None, expiry, &[Configure]).is_err());
+        assert!(store.grant(&member, None, expiry, &[Discover, Discover]).is_err());
+        assert!(store.grant(&member, None, Timestamp::UNIX_EPOCH, &[Discover]).is_err());
+        let first = store.grant(&member, None, expiry, &[Discover, SendMessage])?;
+        assert!(matches!(store.with_current_delivery(
+            &instance, &member, first, expiry, ReadConversation, &mut || {
+                Err(HostError::Protocol("ungranted history reached transport".into()))
+            },
+        ), Err(HostError::Revoked)));
+        assert!(store.grant(&member, None, expiry, &[Discover]).is_err());
+        let mut committed = false;
+        assert!(matches!(
+            store.with_current_send(&instance, &member, first, expiry, &mut || {
+                committed = true;
+                Ok(())
+            }),
+            Err(HostError::Revoked)
+        ));
+        assert!(!committed);
+
+        let second = store.grant(&member, Some(first), expiry, &[ReadConversation, SendMessage])?;
+        {
+            let _lock = store.lock()?;
+            assert!(matches!(store.with_current_delivery(
+                &instance, &member, second, expiry, ReadConversation, &mut || {
+                    Err(HostError::Protocol("delivery passed a busy write lock".into()))
+                },
+            ), Err(HostError::Revoked)));
+        }
+        store.with_current_delivery(
+            &instance, &member, second, expiry, ReadConversation, &mut || Ok(()),
+        )?;
+        let mut new_instance = instance.clone();
+        new_instance.coordinator.epoch = second;
+        let restarted = PersonalUiaGrantStore::open(directory.path(), new_instance.clone(), roster.clone())?;
+        assert!(restarted.current_grant(&instance, &member)?.is_none());
+        assert_eq!(
+            restarted.current_grant(&new_instance, &member)?.ok_or("lost grant")?.revision,
+            second,
+        );
+        let mut other = new_instance.clone();
+        other.key.scope.issuer_key_fingerprint = [9; 32];
+        assert!(restarted.current_grant(&other, &member)?.is_none());
+        let mut rotated = member.clone();
+        rotated.key_fingerprint = [4; 32];
+        rotated.issued_revision += 1;
+        {
+            let mut current = roster.0.lock().map_err(|_| "roster unavailable")?;
+            *current = Some(rotated.clone());
+        }
+        assert!(restarted.current_grant(&new_instance, &member)?.is_none());
+        assert!(restarted.current_grant(&new_instance, &rotated)?.is_none());
+
+        // Membership/key rotation does not grant the new device access.
+        let revoked = restarted.revoke(&member.device, second)?;
+        assert!(restarted.grant(&rotated, Some(second), expiry, &[Discover]).is_err());
+        let restored = restarted.grant(&rotated, Some(revoked), expiry, &[Discover])?;
+        let view = restarted.current_grant(&new_instance, &rotated)?.ok_or("lost replacement")?;
+        assert_eq!(view.revision, restored);
+        assert_eq!(view.capabilities, vec![Discover]);
+        Ok(())
+    }
+
+    #[test]
+    fn offline_maintenance_is_read_only_until_grant_and_cannot_authorize_live_requests() -> TestResult {
+        use AssistantCapability::{Discover, ReadConversation};
+
+        let (directory, instance, member, roster) = fixture()?;
+        let maintenance = PersonalUiaGrantStore::from_maintenance_directory(
+            File::from(open_dir_nofollow(directory.path())?),
+            instance.key.clone(),
+            instance.coordinator.node.clone(),
+            instance.coordinator.key_fingerprint,
+            roster.clone(),
+        )?;
+        assert!(maintenance.administrative_state(&member.device)?.is_none());
+        assert!(std::fs::read_dir(directory.path())?.next().is_none());
+        let expiry = Timestamp::MAX;
+        assert!(maintenance.grant(&member, None, expiry, &[Discover, ReadConversation]).is_err());
+        assert!(maintenance
+            .grant(&member, None, expiry, &[Discover, AssistantCapability::ReadPersonaRevision])
+            .is_err());
+        let added = maintenance.grant(&member, None, expiry, &[Discover])?;
+        assert!(maintenance.current_grant(&instance, &member)?.is_none());
+        let mut sent = false;
+        assert!(matches!(maintenance.with_current_send(&instance, &member, added, expiry, &mut || {
+            sent = true;
+            Ok(())
+        }), Err(HostError::Revoked)));
+        assert!(!sent);
+
+        let live = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        assert!(live.administrative_state(&member.device).is_err());
+        let active = live.current_grant(&instance, &member)?.ok_or("missing presentation grant")?;
+        assert_eq!(active.capabilities, vec![Discover]);
+        assert!(maintenance.revoke(&member.device, added.checked_add(1).ok_or("revision")?).is_err());
+        let revoked = maintenance.revoke(&member.device, added)?;
+        let state = maintenance.administrative_state(&member.device)?.ok_or("missing tombstone")?;
+        assert_eq!(state.revision, revoked);
+        assert!(state.revoked);
+        assert!(live.current_grant(&instance, &member)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_recall_publication_holds_exact_send_grant_against_revocation() -> TestResult {
+        use AssistantCapability::{Discover, ReadConversation, SendMessage};
+
+        let (directory, instance, member, roster) = fixture()?;
+        let live = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let maintenance = PersonalUiaGrantStore::from_maintenance_directory(
+            File::from(open_dir_nofollow(directory.path())?),
+            instance.key,
+            instance.coordinator.node,
+            instance.coordinator.key_fingerprint,
+            roster.clone(),
+        )?;
+        let expiry = Timestamp::MAX;
+        let revision = live.grant(
+            &member,
+            None,
+            expiry,
+            &[Discover, ReadConversation, SendMessage],
+        )?;
+        assert!(matches!(
+            live.with_current_maintenance_recall_grant(&member, revision, expiry, || Ok(())),
+            Err(HostError::Revoked),
+        ));
+
+        roster.with_current_member(&member, &mut || {
+            maintenance.with_current_maintenance_recall_grant(&member, revision, expiry, || {
+                assert!(matches!(live.mutation_lock(false), Err(HostError::Busy(_))));
+                Ok(())
+            })
+        })?;
+
+        let revoked = maintenance.revoke(&member.device, revision)?;
+        assert!(matches!(
+            maintenance
+                .with_current_maintenance_recall_grant(&member, revision, expiry, || Ok(()),),
+            Err(HostError::Revoked),
+        ));
+        let replaced = live.grant(
+            &member,
+            Some(revoked),
+            expiry,
+            &[Discover, ReadConversation],
+        )?;
+        assert!(matches!(
+            maintenance
+                .with_current_maintenance_recall_grant(&member, replaced, expiry, || Ok(()),),
+            Err(HostError::Revoked),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn held_send_and_file_revocation_share_one_order() -> TestResult {
+        use AssistantCapability::{ReadConversation, SendMessage};
+
+        let (directory, instance, member, roster) = fixture()?;
+        let writer = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster.clone())?;
+        let revoker = PersonalUiaGrantStore::open(directory.path(), instance.clone(), roster)?;
+        let expiry = Timestamp::MAX;
+        let initial = writer.grant(&member, None, expiry, &[ReadConversation, SendMessage])?;
+
+        std::thread::scope(|scope| -> TestResult {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let writer = &writer;
+            let instance = &instance;
+            let member = &member;
+            let writing = scope.spawn(move || {
+                writer.with_current_send(instance, member, initial, expiry, &mut || {
+                    entered_tx.send(()).map_err(|_| corrupt())?;
+                    release_rx.recv().map_err(|_| corrupt())
+                })
+            });
+            entered_rx.recv()?;
+
+            // A separate store handle opens the exact lock used by revoke.
+            // Test the lock while the admitted commit is still paused.
+            let lock_result = open_beneath(
+                revoker.directory.as_fd(), Path::new(LOCK), OpenMode::read_write(),
+            ).map(|probe| probe.try_lock().is_err());
+            let revoking = scope.spawn(move || revoker.revoke(&member.device, initial));
+            release_tx.send(())?;
+            assert!(lock_result?);
+            writing.join().map_err(|_| "writer panicked")??;
+            let revoked = revoking.join().map_err(|_| "revoker panicked")??;
+            assert!(revoked > initial);
+            Ok(())
+        })?;
+
+        assert!(writer.current_grant(&instance, &member)?.is_none());
+        let mut committed = false;
+        assert!(matches!(
+            writer.with_current_send(&instance, &member, initial, expiry, &mut || {
+                committed = true;
+                Ok(())
+            }),
+            Err(HostError::Revoked)
+        ));
+        assert!(!committed);
+        Ok(())
+    }
+}

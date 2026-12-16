@@ -55,6 +55,7 @@ pub use harw_types::WorkId;
 pub use harw_job_core::JobRuntimeError as JobError;
 
 pub mod coordinator;
+pub mod detached;
 pub mod host;
 pub mod lanes;
 pub mod offer;

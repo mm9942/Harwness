@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_pending_question_count">
+        <item quantity="one">%s solicitud de DoD abierta</item>
+        <item quantity="other">%s solicitudes de DoD abiertas</item>
+    </plurals>
+    <string name="dod_pending_question_overflow">99+</string>
+    <string name="dod_inbox_search_page">Buscar en esta página</string>
+    <string name="dod_inbox_filter_all">Todas</string>
+    <string name="dod_inbox_filter_open">Abiertas</string>
+    <string name="dod_inbox_filter_unconfirmed">Sin confirmar</string>
+    <string name="dod_inbox_filter_answered">Respondidas</string>
+    <string name="dod_inbox_no_matches">No hay resultados en esta página.</string>
+    <string name="dod_answer_allow">Permitir este caso</string>
+    <string name="dod_answer_low">Tratar como leve</string>
+    <string name="dod_answer_normal">Aplicar el triaje normal</string>
+    <string name="dod_answer_confirm_skip">¿Omitir el triaje de DoD en este caso?</string>
+    <string name="dod_answer_confirm_normal">¿Solicitar el triaje normal de DoD?</string>
+    <string name="dod_answer_skip_effect">«%1$s» y «%2$s» omiten el triaje en este caso. Mientras DoD recuerde el mismo hallazgo sin cambios, puede omitir las preguntas repetidas. El hallazgo y su gravedad se conservan. Ninguna opción concede acceso a la red ni crea una excepción permanente.</string>
+</resources>

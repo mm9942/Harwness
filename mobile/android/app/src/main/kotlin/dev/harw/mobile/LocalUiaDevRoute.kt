@@ -8,17 +8,25 @@ import android.graphics.Bitmap
 import android.system.Os
 import android.system.OsConstants
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.Surface
 import androidx.compose.ui.Alignment
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -38,8 +46,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.compose.ui.unit.dp
@@ -80,7 +92,13 @@ internal class PinDigits {
     private val bytes = ByteArray(16)
     var count by mutableIntStateOf(0)
         private set
-    fun add(digit: Int) { if (count < bytes.size && digit in 0..9) bytes[count++] = (0x30 + digit).toByte() }
+    fun canAdd(pinLength: Int?): Boolean = count < bytes.size && (pinLength == null || count < pinLength)
+    fun add(digit: Int) {
+        val index = count
+        if (index >= bytes.size || digit !in 0..9) return
+        bytes[index] = (0x30 + digit).toByte()
+        count = index + 1
+    }
     fun erase() { if (count > 0) bytes[--count] = 0 }
     fun clear() { bytes.fill(0); count = 0 }
     fun take(): ByteArray = bytes.copyOf(count).also { clear() }
@@ -97,7 +115,11 @@ internal sealed interface DevUiaView {
         val recovering: Boolean = false,
         val disableBiometric: Boolean = false,
         val autoBiometric: Boolean = false,
-    ) : DevUiaView
+        val changePin: Boolean = false,
+        val pinLength: Int? = null,
+    ) : DevUiaView {
+        val needsConfirmation get() = new || changePin
+    }
     data object OfferBiometric : DevUiaView
     data object Authorized : DevUiaView
     class Parked(val stopExact: (() -> Unit)?) : DevUiaView
@@ -122,7 +144,7 @@ private data class DevUiaBinding(
     }
 }
 
-internal enum class VaultAccess { Vault, AppStart, EnableBiometrics, DisableBiometrics, ConfirmPin }
+internal enum class VaultAccess { Vault, AppStart, EnableBiometrics, DisableBiometrics, ConfirmPin, ChangePin }
 
 /** Scoped authentication presentation. No unlocked state is serialized. */
 internal class LocalUiaDevSession(
@@ -146,6 +168,7 @@ internal class LocalUiaDevSession(
     private var nativePromptVisible = false
     @Volatile private var biometricAvailability = VaultBiometricAvailability.Unavailable
     @Volatile private var biometricSupported = false
+    @Volatile private var pinLength: Int? = null
 
     private val biometricEnabled: Boolean
         get() = biometricSupported && biometricAvailability == VaultBiometricAvailability.Enrolled
@@ -168,6 +191,7 @@ internal class LocalUiaDevSession(
                 startupStage = VaultPinEnrollmentStage.Claim
                 val disk = existing?.let { AndroidVaultPinStateStore.reopenAssistantEnrollment(app, it) }
                 val registration = disk?.read()?.registration
+                val length = disk?.pinLength()
                 val resumeGate = if (disk != null &&
                     (registration === VaultPinRegistration.Provisioning || registration is VaultPinRegistration.Recovering)
                 ) {
@@ -184,6 +208,7 @@ internal class LocalUiaDevSession(
                     registered = existing
                     biometricSupported = canUseBiometric
                     biometricAvailability = slotState
+                    pinLength = length
                     projection.value = when (registration) {
                         null, VaultPinRegistration.Fresh -> if (access == VaultAccess.Vault) DevUiaView.Gate(new = true, prompt = true)
                             else DevUiaView.Stop(app.getString(R.string.pin_settings_requires_vault))
@@ -208,11 +233,37 @@ internal class LocalUiaDevSession(
         if (fence.active() && gate != null) projection.value = gate.copy(prompt = true)
     }
 
+    fun enterPinDigit(gate: DevUiaView.Gate, digit: Int, confirming: Boolean, activity: Activity?) {
+        val submit = synchronized(guard) {
+            if (!fence.active() || projection.value !== gate) return
+            val digits = if (confirming) confirmation else pin
+            digits.add(digit)
+            !confirming && gate.pinLength == digits.count
+        }
+        if (submit) authenticate(activity)
+    }
+
+    fun changePinFromLock() = synchronized(guard) {
+        val gate = projection.value as? DevUiaView.Gate ?: return@synchronized
+        if (!fence.active() || !gate.biometric || gate.changePin) return@synchronized
+        clearDigits()
+        projection.value = pinGate(prompt = true, change = true)
+    }
+
+    fun cancelPinChange(): Boolean = synchronized(guard) {
+        if (access == VaultAccess.ChangePin || (projection.value as? DevUiaView.Gate)?.changePin != true) {
+            return@synchronized false
+        }
+        clearDigits()
+        projection.value = pinGate(prompt = true)
+        true
+    }
+
     fun authenticate(activity: Activity?) {
         val next = synchronized(guard) {
             val gate = projection.value as? DevUiaView.Gate ?: return
             if (!fence.active() || !gate.prompt || pin.count !in 8..16 ||
-                (gate.new && confirmation.count !in 8..16)
+                (gate.needsConfirmation && confirmation.count !in 8..16)
             ) return
             val first = pin.take()
             val second = confirmation.take()
@@ -226,8 +277,8 @@ internal class LocalUiaDevSession(
             try {
                 requireCurrent()
                 // Do not create any journal or hardware key for mismatched PINs.
-                if (enroll && !java.security.MessageDigest.isEqual(entered, confirmed)) {
-                    showGate(true, "Die PINs stimmen nicht überein.")
+                if (gate.needsConfirmation && !java.security.MessageDigest.isEqual(entered, confirmed)) {
+                    showGate(enroll, "Die PINs stimmen nicht überein.", change = gate.changePin)
                     return@launch
                 }
                 val current = getBinding(enroll) ?: return@launch
@@ -235,6 +286,10 @@ internal class LocalUiaDevSession(
                 if (!enroll && !resume) {
                     checkNotNull(scope)
                     if (access == VaultAccess.Vault && interceptParked(current.native, scope)) return@launch
+                }
+                if (gate.changePin) {
+                    authenticatePinChange(current, activity, entered, confirmed)
+                    return@launch
                 }
                 var bioSetupFailed = false
                 var bioShutdown: VaultBiometricAvailability? = null
@@ -295,6 +350,7 @@ internal class LocalUiaDevSession(
                     return@launch
                 }
                 if (action == VaultPinAction.Unlocked) {
+                    pinLength = entered.size
                     biometricAvailability = current.biometric.availability()
                     if ((enroll || resume) && biometricManagement() == VaultBiometricAvailability.Eligible) {
                         synchronized(guard) {
@@ -340,6 +396,35 @@ internal class LocalUiaDevSession(
             next.second.fill(0)
             next.third.fill(0)
         }
+    }
+
+    private suspend fun authenticatePinChange(
+        owner: DevUiaBinding, activity: Activity?, entered: ByteArray, confirmed: ByteArray,
+    ) {
+        try {
+            val grant = activity?.let {
+                requestBioGrant(it, owner.biometric::prepareUnlock, owner.biometric::showUnlock, owner.biometric::cancel)
+            }
+            if (grant != null) grant.use {
+                requireCurrent()
+                if (owner.pin.changePinWithBiometric(entered, confirmed, grant) == VaultPinAction.PinChanged) {
+                    requireCurrent()
+                    pinLength = entered.size
+                    if (access == VaultAccess.ChangePin) synchronized(guard) {
+                        if (fence.active()) projection.value = DevUiaView.Authorized
+                    } else {
+                        showGate(false, app.getString(R.string.workspace_pin_changed))
+                    }
+                    return
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Return to the scoped keypad without claiming that the write completed.
+        }
+        pinLength = null
+        showGate(false, app.getString(R.string.workspace_pin_change_failed), change = true)
     }
 
     /** Never preserve an unlocked route across pause; only its own locked system prompt may overlap. */
@@ -556,7 +641,7 @@ internal class LocalUiaDevSession(
         check(fence.active())
         if (access == VaultAccess.AppStart) check(readAppPinProfile(app) == profile)
         else check(LocalUiaDevCapability.current(app) == profile ||
-            (access == VaultAccess.ConfirmPin && readAppPinProfile(app) == profile))
+            ((access == VaultAccess.ConfirmPin || access == VaultAccess.ChangePin) && readAppPinProfile(app) == profile))
     }
 
     private fun getBinding(enroll: Boolean): DevUiaBinding? {
@@ -593,10 +678,15 @@ internal class LocalUiaDevSession(
     private fun publishFreshPinGate() = synchronized(guard) {
         if (fence.active()) {
             clearDigits()
+            if (access == VaultAccess.ChangePin && !biometricEnabled) {
+                projection.value = DevUiaView.Stop(app.getString(R.string.workspace_pin_change_failed))
+                return@synchronized
+            }
             projection.value = pinGate(
                 prompt = true, optIn = access == VaultAccess.EnableBiometrics,
                 disable = access == VaultAccess.DisableBiometrics,
                 auto = access == VaultAccess.Vault || access == VaultAccess.AppStart,
+                change = access == VaultAccess.ChangePin,
             )
         }
     }
@@ -750,19 +840,22 @@ internal class LocalUiaDevSession(
 
     private fun pinGate(
         prompt: Boolean = false, info: String? = null, optIn: Boolean = false, disable: Boolean = false,
-        auto: Boolean = false,
+        auto: Boolean = false, change: Boolean = false,
     ): DevUiaView.Gate = DevUiaView.Gate(
         new = false, prompt = prompt, info = info, optIn = optIn,
-        biometric = !optIn && !disable && access != VaultAccess.ConfirmPin && biometricEnabled,
+        biometric = !optIn && !disable && !change && access != VaultAccess.ConfirmPin && biometricEnabled,
         disableBiometric = disable, autoBiometric = auto,
+        changePin = change,
+        pinLength = pinLength.takeIf { !optIn && !disable && !change && (access == VaultAccess.Vault || access == VaultAccess.AppStart) },
     )
 
     private fun showGate(
         new: Boolean, info: String, recovering: Boolean = false, optIn: Boolean = false, disable: Boolean = false,
+        change: Boolean = false,
     ) = synchronized(guard) {
         if (fence.active()) {
             projection.value = if (new || recovering) DevUiaView.Gate(new, true, info, recovering = recovering)
-                else pinGate(prompt = true, info = info, optIn = optIn, disable = disable)
+                else pinGate(prompt = true, info = info, optIn = optIn, disable = disable, change = change)
         }
     }
 
@@ -834,8 +927,7 @@ internal fun LocalUiaDevScreen(
     cloudWorkConnection: HarwConnection? = null,
     ownerStillCurrent: () -> Boolean = { false },
     authorizingWorkApproval: Boolean = false,
-    onDecideWork: (LocalUiaWorkLink, String, Long, String, uniffi.harw_mobile_ffi.ApprovalDecision, () -> Boolean) -> Unit =
-        { _, _, _, _, _, _ -> },
+    onRespondWork: (LocalUiaWorkLink, String, Long, ChatApprovalResponse, () -> Boolean) -> Unit,
 ) {
     val view by session.view.collectAsState()
     val room = (view as? DevUiaView.Ready)?.chat
@@ -877,7 +969,7 @@ internal fun LocalUiaDevScreen(
         LocalUiaWorkConversation(
             link = openCloud.link, state = cloudWorkHostState, connection = cloudWorkConnection,
             allowed = { permitsCloud(selectedCloud) }, authorizingApproval = true,
-            onDecide = { _, _, _, _ -> }, onBack = { cloudTask.openSession = null },
+            onBack = { cloudTask.openSession = null },
             windowOverride = openCloud.window, expectLocal = false,
         )
         return
@@ -912,9 +1004,9 @@ internal fun LocalUiaDevScreen(
                 connection = connection,
                 allowed = ::allowed,
                 authorizingApproval = authorizingWorkApproval,
-                onDecide = { id, generation, approval, decision ->
+                onRespond = { id, generation, response ->
                     if (allowed()) {
-                        onDecideWork(searchedWork.link, id, generation, approval, decision) {
+                        onRespondWork(searchedWork.link, id, generation, response) {
                             search.showingWork && search.work === searchedWork && allowed()
                         }
                     }
@@ -949,9 +1041,9 @@ internal fun LocalUiaDevScreen(
         LocalUiaWorkConversation(
             link = workLink, state = workHostState, connection = workConnection,
             allowed = { mayUseWork(workLink.generation) }, authorizingApproval = authorizingWorkApproval,
-            onDecide = { id, generation, approval, decision ->
+            onRespond = { id, generation, response ->
                 if (mayUseWork(workLink.generation)) {
-                    onDecideWork(workLink, id, generation, approval, decision) {
+                    onRespondWork(workLink, id, generation, response) {
                         work.detail && work.link === workLink && mayUseWork(workLink.generation)
                     }
                 }
@@ -1059,6 +1151,11 @@ internal fun LocalUiaDevScreen(
             }
             is DevUiaView.Ready -> {
                 var libraryOpen by remember(showing, startInLibrary) { mutableStateOf(startInLibrary) }
+                // Keep the explicit local model while navigating to the
+                // Library and back, but never persist private room selection
+                // in Android saved state or across a retired lease.
+                var chosenModel by remember(showing.chat, lease) { mutableStateOf<uniffi.harw_mobile_ffi.LocalModel?>(null) }
+                var choosingModel by remember(showing.chat, lease) { mutableStateOf(false) }
                 showing.biometricNotice?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
                 if (libraryOpen) {
                     // Only explicit Library navigation obtains its port. Opening
@@ -1130,8 +1227,6 @@ internal fun LocalUiaDevScreen(
                     }
                     return@Column
                 }
-                var chosenModel by remember(showing.chat, lease) { mutableStateOf<uniffi.harw_mobile_ffi.LocalModel?>(null) }
-                var choosingModel by remember(showing.chat, lease) { mutableStateOf(false) }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     TextButton(onClick = { libraryOpen = true }) { Text("Private Library") }
                     TextButton(
@@ -1140,31 +1235,60 @@ internal fun LocalUiaDevScreen(
                     ) { Text(chosenModel?.label ?: "Modell wählen") }
                 }
                 if (choosingModel) {
-                    val installed by produceState<List<uniffi.harw_mobile_ffi.LocalModel>?>(null, showing) {
+                    val manager = remember(context) { ModelManager(ModelStore(context.applicationContext)) }
+                    val download by ModelDownloads.state.collectAsState()
+                    val activeModel by produceState<String?>(null, showing) {
                         value = optionalVisionChoices {
+                            withContext(Dispatchers.IO) {
+                                val app = context.applicationContext
+                                uniffi.harw_mobile_ffi.ProviderStore(app.filesDir.path, AndroidPlatformKeystore(app))
+                                    .use { it.homeInfo().takeIf { info -> info.activeProvider == "local-gguf" }?.activeModel }
+                            }
+                        }
+                    }
+
+                    val catalog by produceState<Result<List<uniffi.harw_mobile_ffi.LocalModel>>?>(null, showing) {
+                        value = try {
                             withContext(Dispatchers.IO) {
                                 val app = context.applicationContext
                                 val dir = ModelStore(app).modelsDir()
                                 uniffi.harw_mobile_ffi.configureLocalModelsDir(app.filesDir.path, dir.path)
-                                uniffi.harw_mobile_ffi.localModels(dir.path).filter {
+                                Result.success(uniffi.harw_mobile_ffi.localModels(dir.path).filter {
                                     it.state == uniffi.harw_mobile_ffi.ModelFileState.COMPLETE
-                                }
+                                })
                             }
-                        }.orEmpty()
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            Result.failure(error)
+                        }
                     }
+                    val installed = catalog?.getOrNull().orEmpty()
                     AlertDialog(
                         onDismissRequest = { choosingModel = false },
-                        title = { Text("Modell für diesen Assistenten") },
+                        title = { Text("Privater Assistent · lokales Modell") },
                         text = {
                             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
                                 when {
-                                    installed == null -> Text("Modelle werden geladen …")
-                                    installed.orEmpty().isEmpty() -> Text("Keine lokalen Modelle installiert.")
+                                    catalog == null -> Text("Modelle werden geladen …")
+                                    catalog?.isFailure == true -> Text("Lokaler Modellkatalog konnte nicht geladen werden.")
+                                    installed.isEmpty() -> Text("Keine lokalen Modelle installiert.")
                                 }
                                 TextButton(onClick = { chosenModel = null; choosingModel = false }) {
                                     Text("Aktives lokales Modell verwenden")
                                 }
-                                installed.orEmpty().forEach { model ->
+                                Text("Dieser Raum verwendet ausschließlich lokale GGUF-Modelle. Private Nachrichten werden nicht an API-Anbieter gesendet.")
+                                val configured = installed.firstOrNull { it.id == (chosenModel?.id ?: activeModel) }
+                                if (configured != null) {
+                                    ProjectorBlock(
+                                        configured, manager, download,
+                                        (roomState as? UiaRoomState.Open)?.permitsSend != true,
+                                        requestDownload = { file ->
+                                            if (ownerStillCurrent() && session.allowsLocalAction()) ModelDownloads.start(context, file)
+                                        },
+                                    )
+                                }
+                                installed.forEach { model ->
                                     TextButton(onClick = { chosenModel = model; choosingModel = false }) {
                                         Text(model.label)
                                     }
@@ -1291,8 +1415,10 @@ internal fun PinPad(
 ) {
     var confirming by remember(gate) { mutableStateOf(false) }
     val digits = if (confirming) session.confirmation else session.pin
+    val digitEnabled = gate.prompt && digits.canAdd(gate.pinLength)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val availableHeight = maxHeight
+        val keySize = ((maxWidth - 68.dp) / 3).coerceIn(48.dp, 72.dp)
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).heightIn(min = availableHeight)
                 .padding(horizontal = 24.dp, vertical = 18.dp),
@@ -1302,45 +1428,110 @@ internal fun PinPad(
             Column(
                 Modifier.widthIn(max = 340.dp).fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(if (confirming) "PIN wiederholen" else "Harw-PIN", style = MaterialTheme.typography.headlineSmall)
-                Text(if (digits.count == 0) "8–16 Ziffern" else "•".repeat(digits.count),
-                    style = MaterialTheme.typography.bodyLarge)
+                Text(stringResource(when {
+                    confirming -> R.string.workspace_pin_repeat
+                    gate.changePin -> R.string.workspace_pin_new
+                    else -> R.string.workspace_pin_title
+                }), style = MaterialTheme.typography.headlineMedium)
+                Text(if (digits.count == 0) stringResource(R.string.workspace_pin_length) else "•".repeat(digits.count),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = if (digits.count == 0) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary)
                 gate.info?.let { Text(it) }
                 for (row in listOf(listOf(1, 2, 3), listOf(4, 5, 6), listOf(7, 8, 9))) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        for (digit in row) OutlinedButton(onClick = { digits.add(digit) }, Modifier.weight(1f)) {
-                            Text(digit.toString())
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        for (digit in row) {
+                            PinDigitButton(digit, Modifier.weight(1f), keySize, digitEnabled) {
+                                session.enterPinDigit(gate, digit, confirming, activity)
+                            }
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = {
                         if (confirming) {
                             session.confirmation.clear()
                             confirming = false
-                        } else onCancel()
-                    }, Modifier.weight(1f)) { Text("Abbrechen") }
-                    OutlinedButton(onClick = { digits.add(0) }, Modifier.weight(1f)) { Text("0") }
-                    TextButton(onClick = digits::erase, Modifier.weight(1f)) { Text("Löschen") }
+                        } else if (!session.cancelPinChange()) onCancel()
+                    }, Modifier.weight(1f)) { Text(stringResource(R.string.workspace_pin_cancel)) }
+                    PinDigitButton(0, Modifier.weight(1f), keySize, digitEnabled) {
+                        session.enterPinDigit(gate, 0, confirming, activity)
+                    }
+                    TextButton(onClick = digits::erase, Modifier.weight(1f)) { Text(stringResource(R.string.workspace_pin_delete)) }
                 }
                 Button(onClick = {
-                    if (gate.new && !confirming) confirming = true else session.authenticate(activity)
-                }, modifier = Modifier.fillMaxWidth(), enabled = digits.count >= 8) {
-                    Text(when {
-                        gate.new && !confirming -> "Weiter"
-                        gate.new -> "Einrichten"
-                        gate.disableBiometric -> "Biometrie deaktivieren"
-                        gate.optIn -> "Mit Harw-PIN bestätigen"
-                        else -> "Entsperren"
-                    })
+                    if (gate.needsConfirmation && !confirming) confirming = true else session.authenticate(activity)
+                }, modifier = Modifier.fillMaxWidth(), enabled = gate.pinLength?.let { digits.count == it } ?: (digits.count >= 8)) {
+                    Text(stringResource(when {
+                        gate.needsConfirmation && !confirming -> R.string.workspace_pin_continue
+                        gate.changePin -> R.string.workspace_pin_change_biometric
+                        gate.new -> R.string.workspace_pin_set_up
+                        gate.disableBiometric -> R.string.workspace_pin_disable_biometric
+                        gate.optIn -> R.string.workspace_pin_confirm
+                        else -> R.string.workspace_pin_unlock
+                    }))
                 }
                 if (gate.biometric && activity != null) {
                     TextButton(onClick = { session.biometricUnlock(activity) }, Modifier.fillMaxWidth()) {
                         Text(stringResource(R.string.pin_biometric_login))
                     }
+                    TextButton(onClick = session::changePinFromLock, Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.workspace_pin_change_biometric))
+                    }
                 }
+            }
+        }
+    }
+}
+
+internal fun insidePinDigit(width: Int, height: Int, x: Float, y: Float): Boolean {
+    val radius = minOf(width, height) / 2f
+    val dx = x - width / 2f
+    val dy = y - height / 2f
+    return radius > 0f && dx * dx + dy * dy <= radius * radius
+}
+
+// Compose may extend a small touch target past the drawn edge. Filter both ends
+// of a tap before clickable handles it, leaving drag events to the scroll view.
+private fun Modifier.limitPinDigitTouches(): Modifier = pointerInput(Unit) {
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            for (change in event.changes) {
+                if (change.pressed == change.previousPressed) continue
+                if (!insidePinDigit(size.width, size.height, change.position.x, change.position.y)) change.consume()
+            }
+        }
+    }
+}
+
+@Composable
+private fun PinDigitButton(
+    digit: Int, modifier: Modifier, keySize: androidx.compose.ui.unit.Dp, enabled: Boolean, onClick: () -> Unit,
+) {
+    val interactions = remember { MutableInteractionSource() }
+    val pressed by interactions.collectIsPressedAsState()
+    val colors = MaterialTheme.colorScheme
+    val diameter = (keySize - 4.dp).coerceAtLeast(48.dp)
+    Box(modifier.height(keySize), contentAlignment = Alignment.Center) {
+        Surface(
+            modifier = Modifier.widthIn(max = diameter).aspectRatio(1f)
+                .clip(CircleShape)
+                .limitPinDigitTouches()
+                .clickable(
+                    interactionSource = interactions, indication = null, enabled = enabled, role = Role.Button,
+                ) { if (enabled) onClick() },
+            shape = CircleShape,
+            color = if (enabled && pressed) colors.primaryContainer else colors.surfaceContainerHigh,
+            contentColor = when {
+                !enabled -> colors.onSurfaceVariant
+                pressed -> colors.onPrimaryContainer
+                else -> colors.onSurface
+            },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(digit.toString(), style = MaterialTheme.typography.headlineSmall)
             }
         }
     }

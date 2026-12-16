@@ -18,16 +18,12 @@
 //! `nft_socket`. `lo` bringt der Test selbst hoch (`RTM_NEWLINK` über
 //! `NETLINK_ROUTE`), iproute2 ist nicht nötig.
 //!
-//! # Seiteneffekte
-//! Der Test startet sich selbst mit `unshare --net` in einem frischen
-//! Netzwerk-Namespace neu: der nftables-Regelsatz des Hosts bleibt
-//! unberührt. Nur die temporäre cgroup `harw-dod-nft-test-<pid>` entsteht
-//! direkt unter der cgroup2-Wurzel; der Test verschiebt sich kurz hinein
-//! und wieder zurück und entfernt sie am Ende (auch bei Fehlschlag).
-//!
-//! ```text
-//! sudo -E cargo test -p harw-dod-nft --test kernel -- --ignored --test-threads=1
-//! ```
+//! # Disposable kernel environment
+//! Run the compiled ignored test from an explicitly delegated leaf cgroup
+//! named `harw-dod-*`. Set `HARW_DOD_NFT_TEST_DELEGATION` to that exact
+//! absolute cgroup directory. The test only creates its own child there.
+//! It relaunches itself with `unshare --net` and verifies the new namespace
+//! identity before enabling loopback or opening the netfilter socket.
 
 #![cfg(target_os = "linux")]
 
@@ -49,8 +45,8 @@ harw_test_support::define_test_error!(
     Nft(harw_dod_nft::NftError) => "nft"
 );
 
-/// Markiert den Neustart im privaten Netzwerk-Namespace.
-const IN_NETNS: &str = "HARW_DOD_NFT_KERNEL_TEST_IN_NETNS";
+const PARENT_NETNS: &str = "HARW_DOD_NFT_KERNEL_TEST_PARENT_NETNS";
+const DELEGATION: &str = "HARW_DOD_NFT_TEST_DELEGATION";
 
 /// Name dieses Tests (für `--exact` beim Neustart).
 const TEST_NAME: &str = "test_real_kernel_isolates_and_releases_a_temporary_cgroup";
@@ -61,8 +57,8 @@ const RECV_WAIT: Duration = Duration::from_millis(300);
 #[test]
 #[ignore = "root only: creates a temporary cgroup and changes nftables in a private network namespace"]
 fn test_real_kernel_isolates_and_releases_a_temporary_cgroup() -> TestResult {
-    if std::env::var_os(IN_NETNS).is_some() {
-        run_in_private_netns()
+    if let Some(parent) = std::env::var_os(PARENT_NETNS) {
+        run_in_private_netns(&parent)
     } else {
         rerun_in_private_netns()
     }
@@ -71,13 +67,16 @@ fn test_real_kernel_isolates_and_releases_a_temporary_cgroup() -> TestResult {
 // Startet diesen Test in einem frischen Netzwerk-Namespace neu.
 fn rerun_in_private_netns() -> TestResult {
     require_root()?;
+    let mount = cgroup2_mount()?;
+    test_delegation(&mount)?;
     let exe = std::env::current_exe()?;
+    let parent = netns_identity(Path::new("/proc/self/ns/net"))?;
     let status = Command::new("unshare")
         .arg("--net")
         .arg("--")
         .arg(exe)
         .args([TEST_NAME, "--exact", "--ignored", "--test-threads=1"])
-        .env(IN_NETNS, "1")
+        .env(PARENT_NETNS, parent)
         .status()
         .map_err(ctx("start unshare (util-linux)"))?;
     if status.success() {
@@ -90,17 +89,31 @@ fn rerun_in_private_netns() -> TestResult {
 }
 
 // Der eigentliche Test (im privaten Netzwerk-Namespace).
-fn run_in_private_netns() -> TestResult {
+fn run_in_private_netns(parent: &std::ffi::OsStr) -> TestResult {
     require_root()?;
-    loopback_up()?;
+    let current = netns_identity(Path::new("/proc/self/ns/net"))?;
+    if parent == std::ffi::OsStr::new(&current)
+        || netns_identity(Path::new("/proc/1/ns/net")).is_ok_and(|initial| initial == current)
+    {
+        return Err(TestError::Unexpected(
+            "test requires a private network namespace".to_owned(),
+        ));
+    }
     let mount = cgroup2_mount()?;
-    let home = own_cgroup(&mount)?;
+    let home = test_delegation(&mount)?;
+    let level = home
+        .strip_prefix(&mount)
+        .map_err(ctx("compute cgroup level"))?
+        .components()
+        .count()
+        + 1;
+    let level = u32::try_from(level).map_err(ctx("convert cgroup level"))?;
+    loopback_up()?;
     let name = format!("harw-dod-nft-test-{}", std::process::id());
-    let cgroup = TempCgroup::create(&mount, &name, home)?;
+    let cgroup = TempCgroup::create(&name, home)?;
     let kernel_id = fs::metadata(&cgroup.path)?.ino();
     let suffix = hex(name.as_bytes());
-    // Direkt unter der cgroup2-Wurzel: Ebene 1.
-    let rule = CgroupRule::new(kernel_id, 1, &suffix)?;
+    let rule = CgroupRule::new(kernel_id, level, &suffix)?;
 
     // Die cgroup eines Sockets steht bei seiner Erzeugung fest.
     let outside_rx = receiver()?;
@@ -114,8 +127,8 @@ fn run_in_private_netns() -> TestResult {
     assert!(delivered(&inside_tx, &outside_rx, b"before-out")?);
     assert!(delivered(&outside_tx, &inside_rx, b"before-in")?);
 
-    nft.isolate(&rule)?;
-    nft.isolate(&rule)?;
+    nft.isolate_verified(&rule)?;
+    nft.isolate_verified(&rule)?;
     assert!(
         !delivered(&inside_tx, &outside_rx, b"isolated-out")?,
         "the output chain must drop packets of the cgroup's sockets"
@@ -129,8 +142,8 @@ fn run_in_private_netns() -> TestResult {
         "sockets outside the cgroup keep their network"
     );
 
-    nft.release(&rule)?;
-    nft.release(&rule)?;
+    nft.release_verified(&rule)?;
+    nft.release_verified(&rule)?;
     nft.release_chains(&suffix)?;
     assert!(delivered(&inside_tx, &outside_rx, b"released-out")?);
     assert!(delivered(&outside_tx, &inside_rx, b"released-in")?);
@@ -144,6 +157,28 @@ fn run_in_private_netns() -> TestResult {
     Ok(())
 }
 
+fn netns_identity(path: &Path) -> io::Result<String> {
+    let ns = fs::metadata(path)?;
+    Ok(format!("{}:{}", ns.dev(), ns.ino()))
+}
+
+fn test_delegation(mount: &Path) -> TestResult<PathBuf> {
+    let home = own_cgroup(mount)?;
+    let explicit = std::env::var_os(DELEGATION).map(PathBuf::from);
+    if explicit.as_deref() != Some(home.as_path())
+        || !home
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.starts_with("harw-dod-"))
+        || home == mount
+    {
+        return Err(TestError::Unexpected(
+            "current cgroup must be the exact disposable harw-dod-* delegation".to_owned(),
+        ));
+    }
+    Ok(home)
+}
+
 // Verlangt die effektive uid 0 (`/proc/self/status`, Zeile `Uid:`).
 fn require_root() -> TestResult {
     let status = fs::read_to_string("/proc/self/status")?;
@@ -155,7 +190,7 @@ fn require_root() -> TestResult {
         Ok(())
     } else {
         Err(TestError::Unexpected(
-            "this test needs root (run with sudo, see the module docs)".to_owned(),
+            "this disposable test needs effective UID 0 in its user namespace".to_owned(),
         ))
     }
 }
@@ -310,8 +345,8 @@ struct TempCgroup {
 }
 
 impl TempCgroup {
-    fn create(mount: &Path, name: &str, home: PathBuf) -> TestResult<Self> {
-        let path = mount.join(name);
+    fn create(name: &str, home: PathBuf) -> TestResult<Self> {
+        let path = home.join(name);
         fs::create_dir(&path)?;
         Ok(Self { path, home })
     }

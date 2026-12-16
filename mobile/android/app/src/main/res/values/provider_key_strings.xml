@@ -1,0 +1,4 @@
+<resources>
+    <string name="provider_key_enter">Enter API key</string>
+    <string name="provider_key_replace">Change API key</string>
+</resources>

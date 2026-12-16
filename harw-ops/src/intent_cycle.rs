@@ -55,10 +55,9 @@
 //! store.
 
 use std::collections::BTreeMap;
-use std::io;
 use std::sync::Arc;
 
-use harw_job_runtime::{Budget, Job, JobKind, JobScope, JobState, RetryPolicy, StoredJob, WorkId};
+use harw_job_runtime::{JobState, StoredJob, WorkId};
 use harw_macros::operation;
 use harw_operations::{OpContext, OpError, OpOutput};
 use harw_plan_bridge::{
@@ -66,27 +65,14 @@ use harw_plan_bridge::{
     INTENT_CYCLE_JOB_KIND, ReadOnlyCycleSpec,
 };
 use harw_session_store::{CancelRequest, JobListQuery, JobStore, SessionStoreError};
-use harw_types::{ApprovalActor, Principal, TenantId};
-use jiff::{SignedDuration, Timestamp};
+use harw_types::ApprovalActor;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-/// Schema version of [`IntentCycleJobInput`].
-pub const INTENT_CYCLE_INPUT_SCHEMA_VERSION: u32 = 1;
-
-/// Wall-clock budget of one cycle job.
-const INTENT_CYCLE_MAX_WALL_SECS: i64 = 30 * 60;
-
-/// Attempts: two (the original claim plus one reclaim). Consumed wall time and
-/// tokens are persisted lease-fenced by `JobStore::record_usage` and flushed by
-/// the worker's token ledger, so a reclaim after a lost lease resumes the
-/// fenced checkpoint with the already consumed budget rather than a fresh one.
-/// Usage whose write failed is left as a durable marker: a reclaim first
-/// settles any unresolved usage marker, and an unsettleable marker fails the
-/// job instead of granting fresh budget.
-/// Provider outages are still retried inside the claim by the job worker; a
-/// crash with the second attempt spent leaves the cycle non-terminal for an
-/// explicit operator `/retry`.
-const INTENT_CYCLE_MAX_ATTEMPTS: u32 = 2;
+use harw_plan_bridge::cycle_job::build_ready_cycle_job;
+pub use harw_plan_bridge::cycle_job::{
+    INTENT_CYCLE_INPUT_SCHEMA_VERSION, IntentCycleJobInput, is_intent_cycle_job,
+};
 
 /// Upper bound (characters) of an acceptance criterion name.
 const MAX_CRITERION_NAME_CHARS: usize = 128;
@@ -345,76 +331,6 @@ fn no_command_surface(name: &str) -> OpError {
     ))
 }
 
-// ── Payload ──────────────────────────────────────────────────────────────────
-
-/// Typed input of an intent-cycle job (`StoredJob::input`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IntentCycleJobInput {
-    /// [`INTENT_CYCLE_INPUT_SCHEMA_VERSION`].
-    pub schema_version: u32,
-    /// Id of the cycle record (equals the job id).
-    pub cycle_id: String,
-    /// Id of the revision-1 intent.
-    pub intent_id: String,
-    /// The approved spec.
-    pub spec: ReadOnlyCycleSpec,
-    /// Principal id that requested the cycle.
-    pub requested_by: String,
-    /// Tenant scope of the caller (H12), if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant: Option<TenantId>,
-    /// Canonical workspace root the cycle was approved for (the caller's
-    /// sandbox binding). The job worker refuses to run the cycle against
-    /// any other root; `None` is refused as well (fail closed).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_root: Option<std::path::PathBuf>,
-    /// Project memories root (`<project>/.harw/memories`) the worker may learn
-    /// into and recall from. Absent ⇒ no learning, no recall (fail-closed).
-    ///
-    /// Trusted: only `intent_cycle.start` writes this value, taken from the
-    /// operator's resolved home context (`harw_home::ResolvedHomeContext`).
-    /// It is never a tool argument — [`IntentCycleStartArgs`] has no such
-    /// field and `deny_unknown_fields` refuses a smuggled one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub learning_root: Option<std::path::PathBuf>,
-}
-
-impl IntentCycleJobInput {
-    /// Decodes the input of a stored intent-cycle job.
-    ///
-    /// # Errors
-    /// [`io::ErrorKind::InvalidData`] for another kind or a schema mismatch.
-    pub fn from_job(record: &StoredJob) -> io::Result<Self> {
-        if !is_intent_cycle_job(record) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "job {} is not an {INTENT_CYCLE_JOB_KIND} job",
-                    record.job.id
-                ),
-            ));
-        }
-        let input: Self = serde_json::from_value(record.input.clone())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if input.schema_version != INTENT_CYCLE_INPUT_SCHEMA_VERSION
-            || input.cycle_id != record.job.id.as_str()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "intent cycle input does not belong to this job",
-            ));
-        }
-        Ok(input)
-    }
-}
-
-/// `true` for a job of kind [`INTENT_CYCLE_JOB_KIND`].
-#[must_use]
-pub fn is_intent_cycle_job(record: &StoredJob) -> bool {
-    matches!(&record.job.kind, JobKind::Custom(name) if name == INTENT_CYCLE_JOB_KIND)
-}
-
 /// Builds the spec from the arguments (narrowing limits only).
 ///
 /// # Errors
@@ -553,8 +469,9 @@ async fn intent_cycle_start(
         learning_root: ctx
             .service::<Arc<harw_home::ResolvedHomeContext>>()
             .map(|home| home.project_home.memories_dir()),
+        personal_execution: None,
     };
-    let record = admission_record(ctx, principal, work_id, &input, args.token_budget)?;
+    let record = admission_record(ctx, work_id, &input, args.token_budget)?;
     let job_id = record.job.id.clone();
     jobs.admit(&record).map_err(|error| {
         OpError::Execution(format!("could not admit the intent_cycle job: {error}"))
@@ -578,54 +495,13 @@ async fn intent_cycle_start(
 
 fn admission_record(
     ctx: &OpContext,
-    principal: &Principal,
     work_id: WorkId,
     input: &IntentCycleJobInput,
     token_budget: Option<u64>,
 ) -> Result<StoredJob, OpError> {
     let now = Timestamp::now();
-    let budget = Budget {
-        max_tokens: token_budget,
-        max_wall: Some(SignedDuration::from_secs(INTENT_CYCLE_MAX_WALL_SECS)),
-        max_tool_calls: None,
-    };
-    let mut job = Job::new(
-        work_id,
-        JobKind::Custom(INTENT_CYCLE_JOB_KIND.to_owned()),
-        budget,
-        RetryPolicy {
-            max_attempts: INTENT_CYCLE_MAX_ATTEMPTS,
-            base_delay: SignedDuration::from_secs(30),
-            factor: 2.0,
-            max_delay: SignedDuration::from_secs(300),
-            jitter: 0.0,
-        },
-        now,
-    );
-    job.mark_ready(now)
-        .map_err(|error| OpError::Execution(format!("intent_cycle job: {error}")))?;
-    let binding = ctx.sandbox().workspace();
-    let payload = serde_json::to_value(input)
-        .map_err(|error| OpError::Execution(format!("intent_cycle payload: {error}")))?;
-    Ok(StoredJob {
-        job,
-        scope: JobScope::new(
-            binding.tenant().clone(),
-            binding.workspace().clone(),
-            ApprovalActor::Operator {
-                id: principal.id().to_owned(),
-            },
-        ),
-        input: payload,
-        submitted_at: now,
-        not_before: now,
-        lease: None,
-        lease_epoch: 0,
-        completion: None,
-        cancellation: None,
-        revision: 0,
-        trace: None,
-    })
+    build_ready_cycle_job(ctx.sandbox().workspace(), work_id, input, token_budget, now, now)
+        .map_err(|error| OpError::Execution(format!("intent_cycle job: {error}")))
 }
 
 fn load_cycle_job(
@@ -1140,7 +1016,7 @@ mod tests {
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
     use harw_authority::{PermissionSet, SandboxSpec, WorkspaceRegistration, WorkspaceRegistry};
-    use harw_job_runtime::LeaseToken;
+    use harw_job_runtime::{JobKind, JobScope, LeaseToken};
     use harw_operations::context::ServiceMap;
     use harw_operations::{OpInput, Operation};
     use harw_plan_bridge::{
@@ -1148,7 +1024,7 @@ mod tests {
         ObservationCategory, admit_cycle, apply_observations, build_observation,
     };
     use harw_types::{
-        IngressSurface, PermissionTier, PrincipalKind, SessionId, TurnId, WorkspaceId,
+        IngressSurface, PermissionTier, Principal, PrincipalKind, SessionId, TenantId, TurnId, WorkspaceId,
     };
 
     struct Fixture {
@@ -1202,12 +1078,7 @@ mod tests {
         if let Some(home) = &home {
             services.insert(Arc::clone(home));
         }
-        services.insert(Principal::trusted_ingress(
-            PrincipalKind::Model,
-            "model:explorer",
-            IngressSurface::Cli,
-            PermissionTier::Operator,
-        ));
+        services.insert(model_principal());
         let op_ctx = OpContext::new(SessionId::new(), TurnId::new(), sandbox, services);
         let op_ctx = match tenant {
             Some(tenant) => op_ctx.with_tenant(TenantId::from_str(tenant)),
@@ -1265,7 +1136,7 @@ mod tests {
         assert_eq!(input.cycle_id, id.as_str());
         assert_eq!(input.spec.limits.max_transitions, 8);
         assert!(input.spec.plan(&input.intent_id).is_ok());
-        assert_eq!(record.job.retry.max_attempts, INTENT_CYCLE_MAX_ATTEMPTS);
+        assert_eq!(record.job.retry.max_attempts, 2);
         Ok(())
     }
 
@@ -1371,18 +1242,7 @@ mod tests {
         assert_eq!(input.tenant, Some(TenantId::from_str("test-tenant")));
 
         // A job of another tenant, admitted directly into the same store.
-        let mut foreign = admission_record(
-            &fx.ctx,
-            &Principal::trusted_ingress(
-                PrincipalKind::Model,
-                "model:explorer",
-                IngressSurface::Cli,
-                PermissionTier::Operator,
-            ),
-            WorkId::new(),
-            &input,
-            None,
-        )
+        let mut foreign = admit_fixture_variant(&fx.ctx, input)
         .map_err(ctx("foreign record"))?;
         foreign.scope = JobScope::new(
             TenantId::from_str("other-tenant"),
@@ -1419,18 +1279,7 @@ mod tests {
         let id = job_id(&output)?;
         let record = fx.jobs.get(&id).map_err(ctx("job"))?;
         let input = IntentCycleJobInput::from_job(&record).map_err(ctx("input"))?;
-        let mut other = admission_record(
-            &fx.ctx,
-            &Principal::trusted_ingress(
-                PrincipalKind::Model,
-                "model:explorer",
-                IngressSurface::Cli,
-                PermissionTier::Operator,
-            ),
-            WorkId::new(),
-            &input,
-            None,
-        )
+        let mut other = admit_fixture_variant(&fx.ctx, input)
         .map_err(ctx("other record"))?;
         other.scope = JobScope::new(
             TenantId::from_str("test-tenant"),
@@ -1704,6 +1553,7 @@ mod tests {
             tenant: None,
             workspace_root: None,
             learning_root: Some(PathBuf::from("/project/.harw/memories")),
+            personal_execution: None,
         };
         let mut value = serde_json::to_value(&input).map_err(ctx("encode"))?;
         let object = value
@@ -1755,6 +1605,16 @@ mod tests {
         .await
     }
 
+    fn admit_fixture_variant(
+        ctx: &OpContext,
+        mut input: IntentCycleJobInput,
+    ) -> Result<StoredJob, OpError> {
+        let work_id = WorkId::new();
+        input.cycle_id = work_id.as_str().to_owned();
+        input.intent_id = format!("intent-{}", work_id.as_str());
+        admission_record(ctx, work_id, &input, None)
+    }
+
     /// Kopie des Auftrags `id` unter anderer Bindung (und optional anderer Art).
     fn admit_variant(
         fx: &Fixture,
@@ -1766,7 +1626,7 @@ mod tests {
         let record = fx.jobs.get(id).map_err(ctx("job"))?;
         let input = IntentCycleJobInput::from_job(&record).map_err(ctx("input"))?;
         let mut variant =
-            admission_record(&fx.ctx, &model_principal(), WorkId::new(), &input, None)
+            admit_fixture_variant(&fx.ctx, input)
                 .map_err(ctx("variant record"))?;
         variant.scope = JobScope::new(
             TenantId::from_str(tenant),

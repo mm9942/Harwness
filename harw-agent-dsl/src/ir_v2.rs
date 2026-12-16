@@ -42,9 +42,14 @@ use crate::context_program::SectionStrength;
 use crate::diagnostics::Diagnostic;
 use crate::ids::{DefinitionId, Version};
 use crate::roles::AgentRoleId;
+use crate::persona::PersonaDefinition;
 
 /// Schema label of [`AgentIr`].
 pub const AGENT_IR_SCHEMA: &str = "harwness.agent-ir/v2";
+
+/// Runner capability for artifacts that contain typed persona metadata.
+/// Legacy definitions do not require this extension.
+pub const PERSONA_IR_CAPABILITY: &str = "agent-ir-persona-v1";
 
 /// Domain tag of the v7 snapshot hash.
 pub const AGENT_IR_SNAPSHOT_DOMAIN: &str = "harwness.agent-ir.snapshot/v7";
@@ -1068,8 +1073,11 @@ pub struct ExecutionRequirements {
     pub process_exec: bool,
     /// A tool that acts on the host outside the sandbox is admitted.
     pub host_access: bool,
-    /// Network access.
+    /// Model/tool network egress.
     pub network: NetworkRequirement,
+    /// A separately provisioned job-scoped encrypted IPC broker is required.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_broker: bool,
     /// A tool that writes (workspace or elsewhere) is admitted.
     pub filesystem_write: bool,
     /// Sandbox guarantee levels.
@@ -1126,6 +1134,7 @@ impl ExecutionRequirements {
             process_exec: self.process_exec || child.process_exec,
             host_access: self.host_access || child.host_access,
             network: self.network.widest(&child.network),
+            local_broker: self.local_broker,
             filesystem_write: self.filesystem_write || child.filesystem_write,
             sandbox: self.sandbox.strongest(child.sandbox),
             resources: self.resources,
@@ -1163,6 +1172,9 @@ pub struct AgentIr {
     pub name: Option<String>,
     /// Description.
     pub description: Option<String>,
+    /// Typed persona metadata. Absent metadata contributes no canonical bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<PersonaDefinition>,
     /// Authoritative role.
     pub role: AgentRoleId,
     /// Non-empty specialization.
@@ -1267,13 +1279,22 @@ impl AgentIr {
         self
     }
 
-    /// `true` if [`Self::snapshot`] is present and equals a fresh
-    /// computation (same domain, same digest).
+    /// `true` if this IR uses the supported schema and its snapshot equals a
+    /// fresh computation (same domain, same digest).
     #[must_use]
     pub fn verify_snapshot(&self) -> bool {
-        self.snapshot
-            .as_ref()
-            .is_some_and(|snapshot| *snapshot == self.compute_snapshot())
+        self.schema == AGENT_IR_SCHEMA
+            && self.has_valid_persona_role()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| *snapshot == self.compute_snapshot())
+    }
+
+    /// The role and persona must also agree at trust boundaries that decode an IR.
+    #[must_use]
+    pub fn has_valid_persona_role(&self) -> bool {
+        self.persona.is_none() || self.role == AgentRoleId::UserInterface
     }
 
     /// The skill names, resolution order.
@@ -1548,6 +1569,7 @@ mod tests {
             process_exec: true,
             filesystem_write: true,
             network: NetworkRequirement::ProxyOnly,
+            local_broker: true,
             sandbox: SandboxRequirementLevels {
                 filesystem: RequirementLevel::Required,
                 network: RequirementLevel::BestEffort,
@@ -1569,6 +1591,7 @@ mod tests {
         assert!(union.process_exec && union.filesystem_write && !union.host_access);
         assert_eq!(union.targets, child.targets);
         assert_eq!(union.network, NetworkRequirement::ProxyOnly);
+        assert!(!union.local_broker);
         assert_eq!(union.sandbox.filesystem, RequirementLevel::Required);
         assert_eq!(union.sandbox.network, RequirementLevel::BestEffort);
         assert_eq!(union.sandbox.no_new_privs, RequirementLevel::NotNeeded);

@@ -52,6 +52,8 @@ impl TranscriptReader {
             options.read(true);
             options.open(path).map_err(SessionStoreError::Io)?
         };
+        // Metadata repair may reopen the transcript after the catalog lookup.
+        crate::store::check_session_file(&file.metadata()?)?;
         Ok(Self {
             reader: BufReader::new(file),
             snapshot_remaining: None,
@@ -112,6 +114,13 @@ impl TranscriptReader {
             }
         }
         true
+    }
+
+    pub(crate) fn sync_snapshot_data(&self) -> SessionStoreResult<()> {
+        self.reader
+            .get_ref()
+            .sync_data()
+            .map_err(SessionStoreError::Io)
     }
 
     fn read_line_bounded(&mut self) -> SessionStoreResult<Option<String>> {

@@ -85,6 +85,15 @@ pub struct SessionServeConfig {
     /// Tier the hosted sessions run at; it cuts their sandbox rights
     /// (`permissions_for_tier`). Default: operator, like `local_principal`.
     pub tier: PermissionTier,
+    #[cfg(target_os = "linux")]
+    local_dod: Option<LocalDodMount>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+struct LocalDodMount {
+    owner: harw_runtime::dod_watch::DodOwnerHandle,
+    allow_answer: bool,
 }
 
 impl SessionServeConfig {
@@ -112,6 +121,49 @@ impl SessionServeConfig {
             home: home.to_path_buf(),
             cwd: cwd.to_path_buf(),
             tier: PermissionTier::Operator,
+            #[cfg(target_os = "linux")]
+            local_dod: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_local_dod(
+        mut self,
+        owner: Option<harw_runtime::dod_watch::DodOwnerHandle>,
+        dispatch: &harw_config::DodDispatchSection,
+    ) -> Self {
+        self.local_dod = owner.filter(|owner| dispatch.local_read && owner.as_local().is_some()).map(|owner| LocalDodMount {
+            owner,
+            allow_answer: dispatch.local_answer,
+        });
+        self
+    }
+
+    fn local_dod(&self, uid: u32, tenant: Option<harw_types::TenantId>)
+        -> Option<Arc<harw_session_host::dod_read::LocalDodService>>
+    {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (uid, tenant);
+            None
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use harw_session_host::dod_read::{DodAnswerProvider, LocalDodService};
+            let mount = self.local_dod.as_ref()?;
+            let answer: Option<DodAnswerProvider> = mount.allow_answer.then(|| {
+                let owner = mount.owner.clone();
+                let provider: DodAnswerProvider = Arc::new(move |actor, request, current| {
+                    owner.answer(actor, request, || current(), |decision| current.decide(decision))
+                });
+                provider
+            });
+            let home = self.home.clone();
+            let owner = mount.owner.clone();
+            let read = Arc::new(move |request, options| {
+                crate::dod_session_view::snapshot(&home, request, options, Some(&owner))
+            });
+            Some(Arc::new(LocalDodService::new(uid, tenant, read, answer)))
         }
     }
 }
@@ -127,8 +179,9 @@ pub struct GatewayCoreFactory {
     /// Tier of the connection the sessions are hosted for; it cuts the
     /// session's sandbox rights (`permissions_for_tier`), never widens them.
     tier: PermissionTier,
-    /// Approval actor override (remote ingress: the one device allowed to
-    /// resolve approvals). `None` = the local owner's `uid:<euid>`.
+    /// Actor for new approval records. Without an override the creator's
+    /// authenticated actor takes precedence over the local owner fallback.
+    /// The host authorizes the responding connection separately.
     actor: Option<ApprovalActor>,
     /// Per-session working directory (shared-profile mode); `None` or a
     /// `None` answer falls back to `cwd`.
@@ -374,11 +427,14 @@ pub(crate) async fn start_shared(
     if let Some(parent) = config.socket.parent() {
         private_dir(parent)?;
     }
-    let mut uds = UdsConfig::new(&config.socket, own_uid());
+    let uid = own_uid();
+    let mut uds = UdsConfig::new(&config.socket, uid);
+    let local_dod = config.local_dod(uid, Some(tenant.clone()));
     uds.tenant = Some(tenant);
     let server = harw_session_daemon::UdsServer::bind(uds)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .with_local_dod(local_dod);
     let (shutdown, rx) = watch::channel(false);
     let task = tokio::spawn(server.run(host, rx));
     Ok(SessionIngress {
@@ -439,7 +495,8 @@ pub async fn start_with_driver(
         UdsConfig::new(&config.socket, uid),
     )
     .await
-    .map_err(|error| format!("session ingress {}: {error}", config.socket.display()))?;
+    .map_err(|error| format!("session ingress {}: {error}", config.socket.display()))?
+    .with_local_dod(config.local_dod(uid, None));
     let (shutdown, rx) = watch::channel(false);
     let task = tokio::spawn(daemon.run(rx));
     Ok(SessionIngress {
@@ -719,6 +776,7 @@ mod tests {
             .await?;
         let submitted = first
             .submit(SubmitParams {
+                files: Vec::new(),
                 session_id: session.clone(),
                 text: "hi".to_owned(),
                 expect_head: ack.head,

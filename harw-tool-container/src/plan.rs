@@ -46,6 +46,8 @@ use crate::env::{DEFAULT_ENV_ALLOW, check_key, check_value, engine_environment};
 use crate::error::ContainerPolicyError;
 use crate::hostpath::HostPath;
 use crate::image::ImageRef;
+#[cfg(target_os = "linux")]
+use crate::mount::WorkerBrokerSocket;
 use crate::mount::{ExpectedMount, Mount};
 use crate::profile::Profile;
 use crate::readback::{Dimension, Enforcement, InspectFacts, Readback, verify};
@@ -304,10 +306,14 @@ pub struct Expected {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage<'a> {
+    /// Read rootless mode from the same configured engine used by the job.
+    Rootless,
     /// `create`: the container exists but nothing runs yet.
     Create,
     /// `inspect`: read back what the engine actually applied.
     Inspect(&'a ContainerId),
+    /// Lookup by the generated name to reconcile a lost create result.
+    InspectRun,
     /// `start --attach`: run the workload and stream its output. Only with a
     /// [`VerifiedContainer`], which [`ContainerPlan::authorize_start`] hands
     /// out after identity, read-back and source revalidation all hold.
@@ -365,12 +371,15 @@ pub struct ContainerPlan {
     connection: Option<String>,
     create: Vec<String>,
     name: String,
+    owner: String,
+    run_id: String,
     profile: Profile,
     image: ImageRef,
     timeout_s: u32,
     expected: Expected,
     mounts: Vec<Mount>,
     approval: String,
+    worker_origin: Option<(String, String)>,
     /// Digest of the whole create vector: names this plan for its tokens.
     fingerprint: String,
 }
@@ -383,6 +392,49 @@ impl ContainerPlan {
     /// (an extra writable mount in the hermetic profile, an environment key
     /// off the allowlist, a workspace in a denied tree).
     pub fn build(config: &RunConfig, request: &RunRequest) -> Result<Self, ContainerPolicyError> {
+        Self::build_with_mount(config, request, None)
+    }
+
+    /// Plans an admitted broker worker. The socket belongs to the job owner,
+    /// and the command comes from the embedded child dispatcher.
+    ///
+    /// # Errors
+    /// Only a local hermetic plan without supplemental mounts is accepted.
+    #[cfg(target_os = "linux")]
+    pub fn for_broker_worker(
+        config: &RunConfig,
+        request: &RunRequest,
+        socket: &WorkerBrokerSocket,
+        source: &str,
+        child_session: &str,
+    ) -> Result<Self, ContainerPolicyError> {
+        if request.profile != Profile::Hermetic
+            || config.connection.is_some()
+            || config.cache_volume.is_some()
+            || !config.extra_mounts.is_empty()
+        {
+            return Err(ContainerPolicyError::InvalidMount(
+                "worker needs a local hermetic plan without extra mounts",
+            ));
+        }
+        check_label_value(source, "worker source")?;
+        check_label_value(child_session, "worker child session")?;
+        Self::build_with_mount(
+            config,
+            request,
+            Some((
+                Mount::worker_broker(socket),
+                (source.to_owned(), child_session.to_owned()),
+            )),
+        )
+    }
+
+    fn build_with_mount(
+        config: &RunConfig,
+        request: &RunRequest,
+        broker_mount: Option<(Mount, (String, String))>,
+    ) -> Result<Self, ContainerPolicyError> {
+        let worker_origin = broker_mount.as_ref().map(|(_, origin)| origin.clone());
         let profile = request.profile;
         let limits = profile.limits();
         let timeout_s = request
@@ -407,6 +459,7 @@ impl ContainerPlan {
             }
             mounts.push(extra.clone());
         }
+        mounts.extend(broker_mount.map(|(mount, _)| mount));
 
         // A bind source was resolved and checked on THIS host. With
         // `--connection` the engine runs elsewhere and resolves the same
@@ -441,6 +494,12 @@ impl ContainerPlan {
             args.push(format!("--connection={connection}"));
         }
         args.extend(["create", "--rm", "--pull=never"].map(str::to_owned));
+        if let Some((source, child)) = &worker_origin {
+            args.push("--interactive".to_owned());
+            args.push("--entrypoint=/opt/harw-worker/runner".to_owned());
+            args.push(format!("--label=harw.worker-source={source}"));
+            args.push(format!("--label=harw.worker-child={child}"));
+        }
         args.push(format!("--name={name}"));
         if let Some(cidfile) = &config.cidfile {
             args.push(format!("--cidfile={cidfile}"));
@@ -487,19 +546,42 @@ impl ContainerPlan {
             fingerprint: argv_sha256_hex(&args),
             create: args,
             name,
+            owner: config.owner.clone(),
+            run_id: config.run_id.clone(),
             profile,
             image: request.image.clone(),
             timeout_s,
             expected,
             mounts,
             approval,
+            worker_origin,
         })
+    }
+
+    /// Whether the admitted worker entry owns this plan's broker endpoint.
+    #[must_use]
+    pub fn has_worker_broker(&self) -> bool {
+        self.worker_origin.is_some()
+    }
+
+    /// Existing admitting manager source and exact child session.
+    #[must_use]
+    pub fn worker_origin(&self) -> Option<(&str, &str)> {
+        self.worker_origin
+            .as_ref()
+            .map(|(source, child)| (source.as_str(), child.as_str()))
     }
 
     /// The engine executable (absolute path).
     #[must_use]
     pub fn executable(&self) -> &str {
         &self.executable
+    }
+
+    /// The operator-configured engine connection, if selected.
+    #[must_use]
+    pub fn connection(&self) -> Option<&str> {
+        self.connection.as_deref()
     }
 
     /// The `create` argument vector, one element per argument.
@@ -525,7 +607,16 @@ impl ContainerPlan {
             args.push(format!("--connection={connection}"));
         }
         let id = match stage {
+            Stage::Rootless => {
+                args.extend(["info", "--format", "{{.Host.Security.Rootless}}"].map(str::to_owned));
+                return Ok(args);
+            }
             Stage::Create => return Ok(self.create.clone()),
+            Stage::InspectRun => {
+                args.extend(["inspect", "--type=container", "--"].map(str::to_owned));
+                args.push(self.name.clone());
+                return Ok(args);
+            }
             Stage::Inspect(id) => {
                 args.extend(["inspect", "--type=container"].map(str::to_owned));
                 id
@@ -535,10 +626,13 @@ impl ContainerPlan {
                     return Err(ContainerPolicyError::NotVerifiedForThisPlan);
                 }
                 args.extend(["start", "--attach"].map(str::to_owned));
+                if self.has_worker_broker() {
+                    args.push("--interactive".to_owned());
+                }
                 verified.id()
             }
             Stage::Remove(id) => {
-                args.extend(["rm", "--force"].map(str::to_owned));
+                args.extend(["rm", "--force", "--ignore"].map(str::to_owned));
                 id
             }
         };
@@ -597,6 +691,21 @@ impl ContainerPlan {
     /// [`ContainerPolicyError::InvalidMount`] when a source changed.
     pub fn revalidate_sources(&self) -> Result<(), ContainerPolicyError> {
         self.mounts.iter().try_for_each(Mount::revalidate)
+    }
+
+    /// The exact owner and run labels persisted for cleanup.
+    #[must_use]
+    pub fn run_owner(&self) -> (&str, &str) {
+        (&self.owner, &self.run_id)
+    }
+
+    /// Verifies recovered ownership before using a name lookup's immutable ID.
+    #[must_use]
+    pub fn matches_run(&self, name: &str, owner: &str, run_id: &str, profile: &str) -> bool {
+        name.strip_prefix('/').unwrap_or(name) == self.name
+            && owner == self.owner
+            && run_id == self.run_id
+            && profile == self.profile.as_str()
     }
 
     /// The container name (`harw-<run id>`). It labels the container for
@@ -749,6 +858,49 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_worker_socket_is_exact_and_generic_workspace_stays_socket_free() -> TestResult {
+        use std::{fs, os::unix::fs::DirBuilderExt as _};
+        with_real_plan("workera", |_, base| {
+            let staging = base.join("broker");
+            fs::DirBuilder::new().mode(0o700).create(&staging)?;
+            let (endpoint, _listener) = WorkerBrokerSocket::bind(&staging)?;
+            assert!(HostPath::canonicalize(&staging.to_string_lossy()).is_err());
+            let ws = HostPath::canonicalize(&base.join("ws").to_string_lossy())?;
+            let config = RunConfig::new("/usr/bin/podman", &ws, "workera", "ses1")?;
+            let request = request(Profile::Hermetic)?;
+            let plan = ContainerPlan::for_broker_worker(
+                &config,
+                &request,
+                &endpoint,
+                "manager-inc-a",
+                "child-a",
+            )?;
+            let id = cid()?;
+            let valid = id_facts(&plan, &id);
+            let token = plan
+                .authorize_start(&id, &valid)
+                .map_err(|e| crate::test_support::TestError::Unexpected(format!("{e:?}")))?;
+            assert!(plan.create_args().iter().any(|arg| arg == "--network=none"));
+            let start = plan.stage_args(Stage::Start(&token))?;
+            assert!(start.iter().any(|arg| arg == "--interactive"));
+            assert!(
+                ContainerPlan::build(&config, &request)?
+                    .stage_args(Stage::Start(&token))
+                    .is_err()
+            );
+            let mut absent = valid.clone();
+            if let Some(mounts) = &mut absent.mounts {
+                mounts.pop();
+            }
+            assert!(plan.authorize_start(&id, &absent).is_err());
+            fs::remove_file(staging.join("broker.sock"))?;
+            assert!(plan.authorize_start(&id, &valid).is_err());
+            Ok(())
+        })
     }
 
     #[test]

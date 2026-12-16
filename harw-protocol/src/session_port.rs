@@ -75,6 +75,19 @@ pub trait SessionPort: Send + Sync {
     fn detach(&self, session: SessionId) -> PortFuture<'_, ()>;
     fn history(&self, params: HistoryParams) -> PortFuture<'_, Vec<FrameEnvelope>>;
     fn submit(&self, params: SubmitParams) -> PortFuture<'_, SubmitResult>;
+    /// Submit a hub-reserved text turn on this separately authenticated owner connection.
+    fn submit_fleet_turn(
+        &self,
+        _params: crate::fleet_turn::FleetTurnRequest,
+    ) -> PortFuture<'_, crate::fleet_turn::FleetTurnReceipt> {
+        unsupported(crate::fleet_turn::METHOD)
+    }
+    /// Recover the original owner receipt without a new submission.
+    fn fleet_turn_receipt(
+        &self, _prior: crate::fleet_turn::FleetTurnReceiptRef,
+    ) -> PortFuture<'_, crate::fleet_turn::FleetTurnReceipt> {
+        unsupported(crate::fleet_turn::RECEIPT_METHOD)
+    }
     fn interrupt(&self, params: InterruptParams) -> PortFuture<'_, ()>;
     fn resume(&self, session: SessionId) -> PortFuture<'_, ()>;
     fn close(&self, session: SessionId) -> PortFuture<'_, ()>;
@@ -155,6 +168,14 @@ pub trait SessionPort: Send + Sync {
     ) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_WITH_RECALL)
     }
+    fn cloud_assistant_models(&self) -> PortFuture<'_, Vec<String>> {
+        unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_MODELS)
+    }
+    fn cloud_assistant_submit_model(
+        &self, _params: crate::session_wire::CloudAssistantModelSubmitV1,
+    ) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
+        unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_SUBMIT_MODEL)
+    }
     fn cloud_assistant_revoke(&self) -> PortFuture<'_, crate::session_wire::CloudAssistantSnapshot> {
         unsupported(crate::methods::METHOD_CLOUD_ASSISTANT_REVOKE)
     }
@@ -173,6 +194,33 @@ pub trait SessionPort: Send + Sync {
         unsupported(crate::methods::METHOD_MANUAL_CLOUD_WORK)
     }
 
+    /// Independently admitted DoD snapshot; optional on all existing ports.
+    fn dod_snapshot(&self, _request: crate::dod::SnapshotRequest) -> PortFuture<'_, crate::dod::Snapshot> {
+        unsupported(crate::methods::METHOD_DOD_SNAPSHOT)
+    }
+
+    /// Independently granted triage-routing answer, not a tool/defense approval.
+    fn dod_answer(&self, _request: crate::dod::AnswerRequest) -> PortFuture<'_, crate::dod::AnswerReceipt> {
+        unsupported(crate::methods::METHOD_DOD_ASK_ANSWER)
+    }
+
+    /// Look up the retained receipt for an exact prior request. An absent
+    /// receipt leaves the answer outcome unknown.
+    fn dod_answer_receipt(
+        &self, _request: crate::dod::AnswerRequest,
+    ) -> PortFuture<'_, Option<crate::dod::AnswerReceipt>> {
+        unsupported(crate::methods::METHOD_DOD_ASK_RECEIPT)
+    }
+
+    /// Read-only file operations bound to an admitted Onion session.
+    fn cloud_files(&self, _command: crate::cloud_files::FilesCommand) -> PortFuture<'_, crate::cloud_files::FilesReply> {
+        unsupported(crate::methods::METHOD_CLOUD_FILES)
+    }
+
+    fn cloud_file_chunk(&self, _request: crate::cloud_files::ChunkRequest) -> PortFuture<'_, crate::cloud_files::FileChunk> {
+        unsupported(crate::methods::METHOD_CLOUD_FILE_CHUNK)
+    }
+
     /// Explicit Cloud Library operations, never implicit session-media access.
     fn cloud_library(
         &self, _command: crate::cloud_library::CloudLibraryCommandV1,
@@ -184,6 +232,22 @@ pub trait SessionPort: Send + Sync {
     fn projects(&self, _params: ProjectsParams) -> PortFuture<'_, ProjectsResult> {
         unsupported(METHOD_SESSION_PROJECTS)
     }
+    fn file_begin(&self, _params: crate::session_wire::FileBeginParams) -> PortFuture<'_, crate::session_wire::FileUploadState> {
+        unsupported(crate::methods::METHOD_FILE_BEGIN)
+    }
+
+    fn file_chunk(&self, _params: crate::session_wire::FileChunkParams) -> PortFuture<'_, crate::session_wire::FileUploadState> {
+        unsupported(crate::methods::METHOD_FILE_CHUNK)
+    }
+
+    fn file_finish(&self, _params: crate::session_wire::FileFinishParams) -> PortFuture<'_, crate::session_wire::SessionFileRef> {
+        unsupported(crate::methods::METHOD_FILE_FINISH)
+    }
+
+    fn file_read(&self, _params: crate::session_wire::FileReadParams) -> PortFuture<'_, crate::session_wire::FileReadResult> {
+        unsupported(crate::methods::METHOD_FILE_READ)
+    }
+
     /// Read bounded parts from one exact, authorized session attachment.
     fn session_media_preview(
         &self,

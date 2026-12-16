@@ -23,4 +23,11 @@ class ServerProfileScopeTest {
     fun replacingThePinAtTheSameEndpointChangesTheScope() {
         assertNotEquals(profile.windowKey(), profile.copy(serverPublicKeyHex = "10".repeat(1952)).windowKey())
     }
+    @Test
+    fun oldExportReleaseIsRemovedFromTheDisplayName() {
+        assertEquals("Harw Tor", serverProfileLabel("Harw Tor 0.4.2"))
+        assertEquals("Harw Tor", serverProfileLabel("Harw Tor 0.4.7"))
+        assertEquals("Workstation 1.2.3", serverProfileLabel("Workstation 1.2.3"))
+        assertEquals("Harw Tor Office", serverProfileLabel("Harw Tor Office"))
+    }
 }

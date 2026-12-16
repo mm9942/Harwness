@@ -1008,7 +1008,7 @@ fn content_bytes(parts: &[ContentPart]) -> u64 {
 /// Nutzlast-Bytes eines Items, wie sie [`estimate_history_bytes`] zählt.
 fn model_item_bytes(item: &TurnItem) -> u64 {
     let payload = match item {
-        TurnItem::UserMessage(message) => content_bytes(&message.content),
+        TurnItem::UserMessage(message) => content_bytes(&message.content).saturating_add(message.file_context.len() as u64),
         TurnItem::AssistantMessage(message) => content_bytes(&message.content),
         TurnItem::ToolCall(call) => (call.call_id.as_str().len() as u64)
             .saturating_add(call.tool_name.len() as u64)
@@ -1016,6 +1016,8 @@ fn model_item_bytes(item: &TurnItem) -> u64 {
         TurnItem::ToolResult(result) => {
             (result.call_id.as_str().len() as u64).saturating_add(json_len(&result.result))
         }
+        TurnItem::BackgroundResult(item) =>
+            crate::context_budget::background_result_data(item.result.body()).len() as u64,
         TurnItem::Reasoning(_) | TurnItem::Error(_) => return 0,
     };
     payload.saturating_add(MESSAGE_FRAMING_BYTES)
@@ -1409,6 +1411,12 @@ fn render_item(out: &mut String, item: &TurnItem) {
             out.push_str("Error: ");
             out.push_str(&error.message);
             out.push('\n');
+        }
+        TurnItem::BackgroundResult(item) => {
+            if item.result.is_valid() {
+                out.push_str(&crate::context_budget::background_result_data(item.result.body()));
+                out.push('\n');
+            }
         }
         TurnItem::Reasoning(_) => {}
     }
@@ -2019,7 +2027,8 @@ fn progress_note_item(
                             .replace('\n', " ")
                     ));
                 }
-                TurnItem::UserMessage(_) | TurnItem::ToolResult(_) | TurnItem::Reasoning(_) => {}
+                TurnItem::UserMessage(_) | TurnItem::ToolResult(_) | TurnItem::Reasoning(_)
+                | TurnItem::BackgroundResult(_) => {}
             }
         }
     }
@@ -2062,6 +2071,8 @@ mod tests {
 
     fn user(text: &str) -> TurnItem {
         TurnItem::UserMessage(UserMessageItem {
+            files: Vec::new(),
+            file_context: String::new(),
             id: ItemId::new(),
             content: vec![ContentPart::Text {
                 text: text.to_owned(),

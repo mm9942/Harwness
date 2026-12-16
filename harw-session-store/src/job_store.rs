@@ -8,8 +8,8 @@
 //! keeps the Harwness semantics: the public request/response types, the
 //! trusted-actor provenance (`ApprovalActor`), approval sidecars under
 //! `jobs/approvals/`, `unblock`/`deny_blocked`/`retry`/`mark_ready`, and the
-//! redacted [`JobLifecycleEvent`] publication. Public API and on-disk layout
-//! and format are unchanged, so existing data stays readable.
+//! redacted [`JobLifecycleEvent`] publication. Existing records stay readable.
+//! A personal release temporarily uses a versioned approval envelope.
 //!
 //! Every mutation verifies the current lease token and fencing epoch, so an
 //! expired or restarted worker cannot overwrite a job reclaimed by another
@@ -28,6 +28,8 @@
 //! `Pending`-Job frei (`Pending → Ready`, idempotent für `Ready`); `reclaim`
 //! holt einen einzelnen `Running`-Job wie der Massen-Reclaim zurück.
 
+mod driver_approval;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,7 +41,10 @@ use harw_job_store::{
     Conflict, LEASE_EXPIRED_EXHAUSTED_REASON, RecordLock, RecordStore, StaleLease, StoreError,
     mechanics, validate_id,
 };
-use harw_types::{ApprovalActor, WorkId};
+use harw_types::{
+    ApprovalActor, ContentDigest, IngressSurface, PermissionTier, Principal, PrincipalKind, TenantId,
+    WorkId, WorkspaceId,
+};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +52,16 @@ use crate::error::{SessionStoreError, SessionStoreResult};
 
 /// Sidecar kind (`jobs/approvals/<id>.json`) of [`JobApproval`] records.
 const APPROVALS_KIND: &str = "approvals";
+
+/// One bounded discovery ledger per local human and workspace. Its entries
+/// are declined proposal IDs only, with no executable job or approval data.
+const WORK_DRIVER_DECLINES_KIND: &str = "work-driver-declines";
+const MAX_WORK_DRIVER_DECLINES: usize = 64;
+
+/// Immutable canonical workspace binding written before detached admission.
+pub const WORK_DRIVER_LAUNCHES: &str = "work-driver-launches";
+/// Optional Personal UIA route paired with a detached workspace binding.
+pub const WORK_DRIVER_PERSONAL_ROUTES: &str = "work-driver-personal-routes";
 
 /// Reason recorded when an explicit [`JobStore::reclaim`] exhausts the retry
 /// budget (unchanged wire text).
@@ -171,6 +186,12 @@ pub struct CancelRequest {
     pub reason: String,
 }
 
+enum CancelTarget {
+    Active,
+    Blocked,
+    ActiveOrBlocked,
+}
+
 /// Atomic cancellation result, including the old worker lease that an outer
 /// supervisor should signal after the durable fence has been persisted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -190,6 +211,45 @@ pub struct RetryRequest {
     pub retried_by: ApprovalActor,
 }
 
+/// One operator review of a parked personal WorkDriver. The typed viewer
+/// renders the questions from these exact checkpoint bytes. An identifier
+/// selects a decision and grants no permission on its own.
+pub struct WorkDriverPause {
+    pub approval_id: String,
+    pub checkpoint: Vec<u8>,
+    workspace: [u8; 32],
+}
+
+impl WorkDriverPause {
+    /// Character bound used by existing WorkDriver completion summaries.
+    pub const SUMMARY_CHARS: usize = 600;
+
+    /// Reproduce the bounded completion text from the full private question.
+    #[must_use]
+    pub fn summary(question: &str) -> String {
+        if question.chars().count() <= Self::SUMMARY_CHARS {
+            return question.to_owned();
+        }
+        let mut summary: String = question.chars().take(Self::SUMMARY_CHARS - 1).collect();
+        summary.push('…');
+        summary
+    }
+
+    /// Check the exact canonical root of the local work session.
+    #[must_use]
+    pub fn in_workspace(&self, cwd: &Path) -> bool {
+        &self.workspace == work_driver_workspace_digest(cwd).as_bytes()
+    }
+}
+
+/// Workspace half of a local WorkDriver launch binding.
+#[must_use]
+pub fn work_driver_workspace_digest(cwd: &Path) -> ContentDigest {
+    let mut bytes = b"harw/work-driver/local-launch-workspace/v1\0".to_vec();
+    bytes.extend_from_slice(cwd.as_os_str().as_encoded_bytes());
+    ContentDigest::of(&bytes)
+}
+
 /// Durable record of who approved a `Blocked → Ready` transition and why.
 ///
 /// # Beschreibung
@@ -203,6 +263,10 @@ pub struct JobApproval {
     pub work_id: WorkId,
     pub approved_at: Timestamp,
     pub approved_by: ApprovalActor,
+    /// Fence held by the blocked record when it was released. Older rows
+    /// remain readable but cannot prove a particular resumed claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unblocked_lease_epoch: Option<u64>,
     /// Optional operator free text, e.g. why the job was approved.
     pub note: Option<String>,
     /// The job record revision produced by the unblocking transition, so a
@@ -284,6 +348,179 @@ impl JobStore {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Reads declined WorkDriver proposal IDs for the authenticated local TUI
+    /// operator and its trusted tenant/workspace. These entries suppress only
+    /// automatic discovery prompts and carry no authority to admit work.
+    /// Call on a blocking thread.
+    ///
+    /// # Errors
+    /// Invalid principal, malformed sidecar or filesystem error.
+    pub fn read_work_driver_declines(
+        &self,
+        principal: &Principal,
+        tenant: &TenantId,
+        workspace: &WorkspaceId,
+    ) -> SessionStoreResult<Vec<WorkId>> {
+        let scope = work_driver_decline_scope(principal, tenant, workspace)?;
+        match self.existing_store()? {
+            Some(store) => load_work_driver_declines(&store, &scope),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Remembers one explicit negative response for the given proposal revision.
+    /// The caller provides the authenticated principal and trusted workspace
+    /// from the prompt. Concurrent writers merge under the existing exclusive
+    /// store lock. Adding an entry beyond the limit evicts the oldest one.
+    /// Call on a blocking thread.
+    ///
+    /// # Errors
+    /// Invalid principal/proposal, contended lock after bounded retries,
+    /// malformed sidecar or filesystem error.
+    pub fn record_work_driver_decline(
+        &self,
+        principal: &Principal,
+        tenant: &TenantId,
+        workspace: &WorkspaceId,
+        proposal: &WorkId,
+    ) -> SessionStoreResult<()> {
+        let scope = work_driver_decline_scope(principal, tenant, workspace)?;
+        let proposal_digest = proposal
+            .as_str()
+            .strip_prefix("work-driver-")
+            .and_then(|digest| digest.parse::<ContentDigest>().ok());
+        if proposal_digest.is_none() {
+            return Err(SessionStoreError::UnsafeJobPath(proposal.as_str().to_owned()));
+        }
+        let store = self.store()?;
+        let mut attempt = 0;
+        let _lock = loop {
+            match store.lock(&scope) {
+                Ok(lock) => break lock,
+                Err(StoreError::Contended { .. }) if attempt < HOLD_LOCK_RETRIES => {
+                    attempt += 1;
+                    std::thread::sleep(HOLD_LOCK_RETRY_PAUSE * attempt);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let mut declines = load_work_driver_declines(&store, &scope)?;
+        declines.retain(|id| id != proposal);
+        declines.push(proposal.clone());
+        let overflow = declines.len().saturating_sub(MAX_WORK_DRIVER_DECLINES);
+        drop(declines.drain(..overflow));
+        let bytes = serde_json::to_vec(&declines)?;
+        store.write_sidecar_checked(WORK_DRIVER_DECLINES_KIND, &scope, &bytes, || Ok(()))
+    }
+
+    /// Checks whether an admitted WorkDriver job needs host launch validation.
+    /// Either sidecar requires the check, including a partial preparation. The
+    /// host alone can validate the binding. This returns no route data.
+    ///
+    /// # Errors
+    /// Unsafe IDs, unavailable stores or unreadable sidecars.
+    pub fn has_work_driver_launch_metadata(&self, work_id: &WorkId) -> SessionStoreResult<bool> {
+        let id = validate_id(work_id.as_str())?;
+        let store = self
+            .existing_store()?
+            .ok_or_else(|| SessionStoreError::JobNotFound {
+                work_id: work_id.clone(),
+            })?;
+        Ok(store.read_sidecar(WORK_DRIVER_LAUNCHES, id)?.is_some()
+            || store
+                .read_sidecar(WORK_DRIVER_PERSONAL_ROUTES, id)?
+                .is_some())
+    }
+
+    /// Exclude personal or ambiguous launches before projecting a stored job
+    /// into a generic profile overview. Does not authorize a caller or return
+    /// route data. The caller still enforces tenant and capability checks.
+    ///
+    /// # Errors
+    /// Unsafe IDs, unavailable stores or unreadable launch metadata.
+    pub fn is_ordinary_profile_job(&self, record: &StoredJob) -> SessionStoreResult<bool> {
+        let kind = match &record.job.kind {
+            harw_job_core::JobKind::Custom(name) => name.as_str(),
+            _ => return Ok(true),
+        };
+        if !matches!(kind, "intent_cycle" | "work_driver") {
+            return Ok(true);
+        }
+        let Some(input) = record.input.as_object() else {
+            return Ok(false);
+        };
+        // Same presence rule as the Intent Cycle launcher, including null.
+        if input.contains_key("personal_execution") {
+            return Ok(false);
+        }
+        let id = validate_id(record.job.id.as_str())?;
+        let store = self
+            .existing_store()?
+            .ok_or_else(|| SessionStoreError::JobNotFound {
+                work_id: record.job.id.clone(),
+            })?;
+        if kind == "intent_cycle" {
+            // Preparation precedes admission. A missing input marker alone
+            // cannot make a partially prepared personal cycle public.
+            return Ok(store.read_sidecar("personal-intent-cycles", id)?.is_none()
+                && store.read_sidecar("personal-cycle-launches", id)?.is_none());
+        }
+        if store
+            .read_sidecar(WORK_DRIVER_PERSONAL_ROUTES, id)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let Ok(admitted) = input
+            .get("admitted_launch_digest")
+            .map(|value| serde_json::from_value::<ContentDigest>(value.clone()))
+            .transpose()
+        else {
+            return Ok(false);
+        };
+        let Some(binding) = store.read_sidecar(WORK_DRIVER_LAUNCHES, id)? else {
+            // A legacy proposal with both sidecars lost is ambiguous. Direct
+            // jobs with worker-generated IDs need no launch sidecar.
+            let proposal = id
+                .strip_prefix("work-driver-")
+                .is_some_and(|suffix| suffix.parse::<ContentDigest>().is_ok());
+            return Ok(admitted.is_none() && !proposal);
+        };
+        // Ordinary launches bind one workspace digest. Personal ones append
+        // a second digest for the route, even if its sidecar was later lost.
+        Ok(binding.len() == 32 && admitted.is_none_or(|pin| pin == ContentDigest::of(&binding)))
+    }
+
+    /// Commit to the launcher's immutable workspace binding, which also
+    /// covers the exact Personal UIA origin when present. The host must still
+    /// verify both sidecars and its current authority. A fresh direct enqueue
+    /// may precede creation of the store.
+    ///
+    /// # Errors
+    /// Unsafe IDs, unreadable metadata or a partial Personal UIA preparation.
+    pub fn work_driver_launch_digest(
+        &self,
+        work_id: &WorkId,
+    ) -> SessionStoreResult<Option<ContentDigest>> {
+        let id = validate_id(work_id.as_str())?;
+        let Some(store) = self.existing_store()? else {
+            return Ok(None);
+        };
+        if let Some(binding) = store.read_sidecar(WORK_DRIVER_LAUNCHES, id)? {
+            return Ok(Some(ContentDigest::of(&binding)));
+        }
+        if store
+            .read_sidecar(WORK_DRIVER_PERSONAL_ROUTES, id)?
+            .is_some()
+        {
+            return Err(SessionStoreError::CorruptJob {
+                work_id: work_id.clone(),
+                detail: "WorkDriver personal origin lacks a launch binding".into(),
+            });
+        }
+        Ok(None)
     }
 
     /// Reads a WorkDriver checkpoint for observation, without claiming it.
@@ -377,6 +614,28 @@ impl JobStore {
         }
     }
 
+    /// Protect one short endpoint admission with the live job record lock
+    /// without renewing the lease or rewriting the record.
+    pub fn with_admitted_endpoint_attempt<T>(
+        &self,
+        work_id: &WorkId,
+        attempt: u32,
+        lease_epoch: u64,
+        commitment: ContentDigest,
+        effect: impl FnOnce(&StoredJob) -> T,
+    ) -> SessionStoreResult<Option<T>> {
+        let id = validate_id(work_id.as_str())?;
+        let Some(store) = self.existing_store()? else {
+            return Ok(None);
+        };
+        let _lock = store.lock(id)?;
+        let record = store.load(id)?;
+        if !record.admits_endpoint_attempt(attempt, lease_epoch, commitment, Timestamp::now()) {
+            return Ok(None);
+        }
+        Ok(Some(effect(&record)))
+    }
+
     /// Lists an eventually-consistent snapshot. Point mutations take a
     /// per-record lock; list readers deliberately do not serialize every job.
     pub fn list(&self, query: &JobListQuery) -> SessionStoreResult<JobPage> {
@@ -407,10 +666,36 @@ impl JobStore {
 
     /// Atomically acquires a new fenced lease for a Ready, eligible job.
     pub fn claim(&self, work_id: &WorkId, request: &ClaimRequest) -> SessionStoreResult<JobClaim> {
+        self.claim_select(work_id, request, None, || Ok(()))
+    }
+
+    /// Acquire a lease only if the caller's authorized durable record still
+    /// matches under the same lock that establishes the lease.
+    pub fn claim_exact(
+        &self,
+        expected: &StoredJob,
+        request: &ClaimRequest,
+    ) -> SessionStoreResult<JobClaim> {
+        self.claim_select(&expected.job.id, request, Some(expected), || Ok(()))
+    }
+
+    fn claim_select(
+        &self,
+        work_id: &WorkId,
+        request: &ClaimRequest,
+        expected: Option<&StoredJob>,
+        before_publish: impl FnOnce() -> SessionStoreResult<()>,
+    ) -> SessionStoreResult<JobClaim> {
         if request.lease_ttl <= SignedDuration::ZERO {
             return Err(SessionStoreError::InvalidJobLeaseTtl);
         }
-        let (claim, revision) = self.with_locked(work_id, |record| {
+        let acquire = |record: &mut StoredJob| {
+            if expected.is_some_and(|expected| expected != &*record) {
+                return Err(SessionStoreError::JobClaimChanged {
+                    work_id: work_id.clone(),
+                });
+            }
+            let release = self.driver_claim_release(record, request.now)?;
             let nonce = WorkId::new().as_str().to_owned();
             let claim = mechanics::claim(
                 record,
@@ -419,8 +704,21 @@ impl JobStore {
                 request.now,
                 nonce,
             )?;
+            if let Some(release) = release {
+                // Both the staged and plain forms describe the same durable
+                // Ready release if the claim itself fails before its rename.
+                self.store()?.write_sidecar_checked::<SessionStoreError>(
+                    APPROVALS_KIND,
+                    work_id.as_str(),
+                    &release,
+                    || Ok(()),
+                )?;
+            }
             Ok((claim, record.revision))
-        })?;
+        };
+        let (claim, revision) =
+            self.store()?
+                .update_locked_checked(work_id.as_str(), acquire, before_publish)?;
         self.publish(JobLifecycleEvent {
             work_id: claim.job.id.clone(),
             state: claim.job.state,
@@ -550,20 +848,52 @@ impl JobStore {
         work_id: &WorkId,
         request: &CompleteRequest,
     ) -> SessionStoreResult<JobCompletion> {
+        self.complete_checked(work_id, request, |_| true)
+    }
+
+    /// Like [`Self::complete`], with an additional pre-rename check under the
+    /// job lock. The predicate receives the actual fenced lease deadline.
+    /// It must not take authority locks or call back into this store.
+    ///
+    /// # Errors
+    /// The errors of [`Self::complete`], or [`SessionStoreError::JobCompletionRefused`]
+    /// if the predicate rejects publication. A refusal emits no lifecycle event.
+    pub fn complete_checked(
+        &self,
+        work_id: &WorkId,
+        request: &CompleteRequest,
+        publish: impl FnOnce(Timestamp) -> bool,
+    ) -> SessionStoreResult<JobCompletion> {
         if request.token.work_id != *work_id {
             return Err(SessionStoreError::LeaseTokenMismatch {
                 work_id: work_id.clone(),
             });
         }
-        let (completion, revision) = self.with_locked(work_id, |record| {
-            let completion = mechanics::complete(
-                record,
-                &request.token,
-                request.completed_at,
-                request.outcome.clone(),
-            )?;
-            Ok((completion, record.revision))
-        })?;
+        let deadline = std::cell::Cell::new(Timestamp::MIN);
+        let (completion, revision) = self.store()?.update_locked_checked(
+            work_id.as_str(),
+            |record| {
+                // A successful completion consumes the lease.
+                if let Some(lease) = &record.lease {
+                    deadline.set(lease.expires_at);
+                }
+                let completion = mechanics::complete(
+                    record,
+                    &request.token,
+                    request.completed_at,
+                    request.outcome.clone(),
+                )?;
+                Ok((completion, record.revision))
+            },
+            || {
+                if !publish(deadline.get()) {
+                    return Err(SessionStoreError::JobCompletionRefused {
+                        work_id: work_id.clone(),
+                    });
+                }
+                Ok(())
+            },
+        )?;
         self.publish(JobLifecycleEvent {
             work_id: work_id.clone(),
             state: mechanics::outcome_state(&request.outcome),
@@ -582,32 +912,105 @@ impl JobStore {
         work_id: &WorkId,
         request: &CancelRequest,
     ) -> SessionStoreResult<CancellationTransition> {
-        if request.reason.trim().is_empty() {
-            return Err(SessionStoreError::InvalidJobCancellationReason);
+        self.cancel_selected(work_id, request, CancelTarget::Active)
+    }
+
+    /// Stop a job even if its worker has just parked it for input. The caller
+    /// must be authorized to cancel active work and deny blocked work. Select
+    /// the transition under the same record lock that persists the stop.
+    ///
+    /// # Errors
+    /// As for [`Self::cancel`] and [`Self::deny_blocked`]. Final outcomes
+    /// cannot be replaced.
+    pub fn cancel_or_deny_blocked(
+        &self,
+        work_id: &WorkId,
+        request: &CancelRequest,
+    ) -> SessionStoreResult<CancellationTransition> {
+        self.cancel_selected(work_id, request, CancelTarget::ActiveOrBlocked)
+    }
+
+    /// Can the profile worker consider this Ready WorkDriver in the supplied
+    /// canonical workspace? A direct enqueue needs no workspace sidecar.
+    /// The claim repeats the launch and checkpoint checks under the job lock.
+    ///
+    /// # Errors
+    /// Missing records, unreadable metadata or inconsistent launch evidence.
+    pub fn work_driver_ready_for_serve(
+        &self,
+        work: &WorkId,
+        cwd: Option<&Path>,
+    ) -> SessionStoreResult<bool> {
+        let store = self
+            .existing_store()?
+            .ok_or_else(|| SessionStoreError::JobNotFound {
+                work_id: work.clone(),
+            })?;
+        let row = store.load(work.as_str())?;
+        if row.job.state != JobState::Ready
+            || !matches!(&row.job.kind, harw_job_core::JobKind::Custom(name) if name == "work_driver")
+        {
+            return Ok(false);
         }
-        let transition = self.with_locked(work_id, |record| {
-            let cancelled = mechanics::cancel(
-                record,
-                JobCancellation {
-                    cancelled_at: request.cancelled_at,
-                    cancelled_by: request.cancelled_by.clone(),
-                    reason: request.reason.clone(),
-                },
-            )?;
-            Ok(CancellationTransition {
-                work_id: work_id.clone(),
-                previous_state: cancelled.previous_state,
-                prior_lease: cancelled.prior_lease,
-                completion: cancelled.completion,
-                revision: record.revision,
-            })
-        })?;
-        self.publish(JobLifecycleEvent {
-            work_id: transition.work_id.clone(),
-            state: JobState::Cancelled,
-            revision: transition.revision,
-        });
-        Ok(transition)
+        Ok(match driver_launch(&row, &store)? {
+            DriverLaunch::Direct => true,
+            DriverLaunch::Local(workspace) => {
+                cwd.is_some_and(|path| work_driver_workspace_digest(path).as_bytes() == &workspace)
+            }
+            DriverLaunch::Personal { .. } => false,
+        })
+    }
+
+    /// Bind the whole displayed pause to the original launch and checkpoint.
+    /// Returns `None` for ordinary jobs and outside an active pause.
+    ///
+    /// # Errors
+    /// Damaged or missing personal state cannot fall back to a bare Work ID.
+    pub fn work_driver_pause(
+        &self,
+        record: &StoredJob,
+    ) -> SessionStoreResult<Option<WorkDriverPause>> {
+        if record.job.state != JobState::Blocked
+            || !matches!(&record.job.kind, harw_job_core::JobKind::Custom(name) if name == "work_driver")
+        {
+            return Ok(None);
+        }
+        let work = &record.job.id;
+        let mismatch = || SessionStoreError::JobApprovalMismatch {
+            work_id: work.clone(),
+        };
+        let store = self.existing_store()?.ok_or_else(mismatch)?;
+        let DriverLaunch::Personal { binding, workspace } = driver_launch(record, &store)? else {
+            return Ok(None);
+        };
+
+        let (checkpoint, question) = parked_checkpoint(record, &store)?;
+        if record.job.attempts != 0
+            || record.lease.is_some()
+            || record.cancellation.is_some()
+            || !matches!(
+                &record.completion,
+                Some(JobCompletion { completed_at, outcome: JobOutcome::Blocked { reason } })
+                    if *completed_at == record.job.updated_at
+                        && !reason.trim().is_empty()
+                        && question.as_deref().is_none_or(|question| {
+                            WorkDriverPause::summary(question) == *reason
+                        })
+            )
+        {
+            return Err(mismatch());
+        }
+        let digest = ContentDigest::of(&serde_json::to_vec(&(
+            "harw/personal-work-driver/pause/v1",
+            record,
+            binding,
+            ContentDigest::of(&checkpoint),
+        ))?);
+        Ok(Some(WorkDriverPause {
+            approval_id: format!("{work}@{digest}"),
+            checkpoint,
+            workspace,
+        }))
     }
 
     /// Returns a `Blocked` job (e.g. paused for an approval) to `Ready`,
@@ -635,6 +1038,8 @@ impl JobStore {
     ///
     /// # Errors
     /// - [`SessionStoreError::JobNotBlocked`]: the job is in another state.
+    /// - [`SessionStoreError::JobApprovalMismatch`]: personal WorkDriver
+    ///   pauses require [`Self::unblock_reviewed`] with the displayed ID.
     /// - [`SessionStoreError::JobNotFound`], [`SessionStoreError::CorruptJob`]
     ///   (the record is quarantined), [`SessionStoreError::JobLockContended`],
     ///   [`SessionStoreError::UnsafeJobPath`], [`SessionStoreError::Io`],
@@ -652,31 +1057,85 @@ impl JobStore {
         actor: ApprovalActor,
         note: Option<String>,
     ) -> SessionStoreResult<JobLifecycleEvent> {
-        let event = self.with_locked(work_id, |record| {
+        self.unblock_reviewed(work_id, None, now, actor, note)
+    }
+
+    /// Like [`Self::unblock`], with the reviewed ID for a personal WorkDriver.
+    /// No checkpoint writer can replace its questions under this job lock.
+    /// For an exact personal decision the approval slot is synced first.
+    /// The record rename selects the visible decision across interruption.
+    ///
+    /// # Errors
+    /// As for [`Self::unblock`]. A missing or stale personal ID, or an ID
+    /// supplied for an ordinary job, leaves both record and release unchanged.
+    /// Failure to stage a personal release leaves the job blocked. If the
+    /// final sync fails, reopen the job to find the committed decision.
+    pub fn unblock_reviewed(
+        &self,
+        work_id: &WorkId,
+        approval_id: Option<&str>,
+        now: Timestamp,
+        actor: ApprovalActor,
+        note: Option<String>,
+    ) -> SessionStoreResult<JobLifecycleEvent> {
+        self.unblock_reviewed_checked(work_id, approval_id, now, actor, note, || Ok(()))
+    }
+
+    fn unblock_reviewed_checked(
+        &self,
+        work_id: &WorkId,
+        approval_id: Option<&str>,
+        now: Timestamp,
+        actor: ApprovalActor,
+        note: Option<String>,
+        before_publish: impl FnOnce() -> SessionStoreResult<()>,
+    ) -> SessionStoreResult<JobLifecycleEvent> {
+        let prepare = |record: &mut StoredJob| {
             if record.job.state != JobState::Blocked {
                 return Err(SessionStoreError::JobNotBlocked {
                     work_id: work_id.clone(),
                     state: record.job.state,
                 });
             }
+            let pause = self.work_driver_pause(record)?;
+            if pause.as_ref().map(|pause| pause.approval_id.as_str()) != approval_id
+                || (pause.is_some()
+                    && (now < record.job.updated_at
+                        || !matches!(&actor, ApprovalActor::Operator { .. })))
+            {
+                return Err(SessionStoreError::JobApprovalMismatch {
+                    work_id: work_id.clone(),
+                });
+            }
+            let approval = JobApproval {
+                work_id: work_id.clone(),
+                unblocked_lease_epoch: Some(record.lease_epoch),
+                approved_at: now,
+                approved_by: actor,
+                note,
+                revision: record.revision.saturating_add(1),
+            };
+            if let Some(pause) = pause {
+                self.stage_driver_release(record, &pause.approval_id, approval.clone())?;
+            }
             record.job.state = JobState::Ready;
             record.job.updated_at = now;
             record.lease = None;
             record.completion = None;
-            record.revision = record.revision.saturating_add(1);
-            Ok(JobLifecycleEvent {
-                work_id: work_id.clone(),
-                state: JobState::Ready,
-                revision: record.revision,
-            })
-        })?;
-        self.persist_approval(&JobApproval {
+            record.revision = approval.revision;
+            Ok(approval)
+        };
+        let approval =
+            self.store()?
+                .update_locked_checked(work_id.as_str(), prepare, before_publish)?;
+        if approval_id.is_none() {
+            self.persist_approval(&approval)?;
+        }
+        let event = JobLifecycleEvent {
             work_id: work_id.clone(),
-            approved_at: now,
-            approved_by: actor,
-            note,
-            revision: event.revision,
-        })?;
+            state: JobState::Ready,
+            revision: approval.revision,
+        };
         self.publish(event.clone());
         Ok(event)
     }
@@ -686,25 +1145,25 @@ impl JobStore {
     /// # Returns
     /// `Some(approval)` from the most recent [`JobStore::unblock`] call for
     /// this `work_id`, or `None` if the job has never been approved.
+    /// A staged personal release becomes visible only with its matching
+    /// durable Ready row. Reading it never claims, publishes or writes.
     ///
     /// # Errors
     /// [`SessionStoreError::Io`] or [`SessionStoreError::Serde`] if the
-    /// sidecar exists but cannot be read or decoded.
+    /// sidecar exists but cannot be read or decoded. A changed record,
+    /// checkpoint or launch can invalidate a staged personal decision.
     ///
     /// # Concurrency
     /// Lock-free read, like [`JobStore::list`]; may race a concurrent
     /// [`JobStore::unblock`] and observe either the old or the new sidecar.
+    /// If a concurrent claim replaces a staged release during the read,
+    /// the reader can get [`SessionStoreError::JobApprovalMismatch`].
     pub fn get_approval(&self, work_id: &WorkId) -> SessionStoreResult<Option<JobApproval>> {
         validate_id(work_id.as_str())?;
         let Some(store) = self.existing_store()? else {
             return Ok(None);
         };
-        match store.read_sidecar(APPROVALS_KIND, work_id.as_str())? {
-            Some(bytes) => serde_json::from_slice::<JobApproval>(&bytes)
-                .map(Some)
-                .map_err(SessionStoreError::from),
-            None => Ok(None),
-        }
+        self.read_approval(&store, work_id)
     }
 
     /// Denies a job that is `Blocked` awaiting an approval, transitioning it
@@ -750,16 +1209,45 @@ impl JobStore {
         work_id: &WorkId,
         request: &CancelRequest,
     ) -> SessionStoreResult<CancellationTransition> {
+        self.cancel_selected(work_id, request, CancelTarget::Blocked)
+    }
+
+    fn cancel_selected(
+        &self,
+        work_id: &WorkId,
+        request: &CancelRequest,
+        target: CancelTarget,
+    ) -> SessionStoreResult<CancellationTransition> {
         if request.reason.trim().is_empty() {
             return Err(SessionStoreError::InvalidJobCancellationReason);
         }
         let transition = self.with_locked(work_id, |record| {
             let previous_state = record.job.state;
-            if previous_state != JobState::Blocked {
-                return Err(SessionStoreError::JobNotDeniable {
-                    work_id: work_id.clone(),
-                    state: previous_state,
-                });
+            match (target, previous_state) {
+                (CancelTarget::Blocked | CancelTarget::ActiveOrBlocked, JobState::Blocked) => {}
+                (CancelTarget::Blocked, state) => {
+                    return Err(SessionStoreError::JobNotDeniable {
+                        work_id: work_id.clone(),
+                        state,
+                    });
+                }
+                _ => {
+                    let cancelled = mechanics::cancel(
+                        record,
+                        JobCancellation {
+                            cancelled_at: request.cancelled_at,
+                            cancelled_by: request.cancelled_by.clone(),
+                            reason: request.reason.clone(),
+                        },
+                    )?;
+                    return Ok(CancellationTransition {
+                        work_id: work_id.clone(),
+                        previous_state: cancelled.previous_state,
+                        prior_lease: cancelled.prior_lease,
+                        completion: cancelled.completion,
+                        revision: record.revision,
+                    });
+                }
             }
 
             let prior_lease = record.lease.take();
@@ -1165,10 +1653,7 @@ impl JobStore {
         RecordStore::open_existing_ambient(&self.root).map_err(SessionStoreError::from)
     }
 
-    /// Atomically writes (or overwrites) the [`JobApproval`] sidecar for
-    /// `approval.work_id`. Called after the job's own `Blocked → Ready`
-    /// transition is already durable, so this failing never leaves the job
-    /// record itself inconsistent — only the audit sidecar is affected.
+    /// Atomically store an ordinary approval after its durable Ready transition.
     fn persist_approval(&self, approval: &JobApproval) -> SessionStoreResult<()> {
         let bytes = serde_json::to_vec(approval)?;
         self.store()?
@@ -1196,6 +1681,207 @@ impl JobStore {
         let id = validate_id(work_id.as_str())?;
         Ok(self.records_dir().join(id).with_extension("json"))
     }
+}
+
+// Only interpret the fence fields at this boundary. The reviewed selector
+// also binds the entire checkpoint, including every worker question.
+fn parked_checkpoint(
+    record: &StoredJob,
+    store: &RecordStore<StoredJob>,
+) -> SessionStoreResult<(Vec<u8>, Option<String>)> {
+    #[derive(Deserialize)]
+    struct Parked {
+        schema_version: u32,
+        work_id: WorkId,
+        paused_lease_epoch: u64,
+        paused_question: Option<String>,
+        updated_at: Timestamp,
+    }
+
+    let mismatch = || SessionStoreError::JobApprovalMismatch {
+        work_id: record.job.id.clone(),
+    };
+    let checkpoint = store
+        .read_sidecar("work_driver", record.job.id.as_str())?
+        .ok_or_else(mismatch)?;
+    let parked: Parked = serde_json::from_slice(&checkpoint).map_err(|_| mismatch())?;
+    if parked.schema_version != 1
+        || parked.work_id != record.job.id
+        || parked.paused_lease_epoch == 0
+        || parked.paused_lease_epoch != record.lease_epoch
+        || parked.updated_at < record.submitted_at
+        || parked.updated_at > record.job.updated_at
+    {
+        return Err(mismatch());
+    }
+    Ok((checkpoint, parked.paused_question))
+}
+
+enum DriverLaunch {
+    Direct,
+    Local([u8; 32]),
+    Personal {
+        workspace: [u8; 32],
+        binding: ContentDigest,
+    },
+}
+
+// A Goal with an expected revision and a standalone Plan can both have
+// proposal IDs without a host launch. Keep profile visibility conservative,
+// and make the same narrower distinction for unblock, serve and claim.
+fn driver_launch(
+    record: &StoredJob,
+    store: &RecordStore<StoredJob>,
+) -> SessionStoreResult<DriverLaunch> {
+    let mismatch = || SessionStoreError::JobApprovalMismatch {
+        work_id: record.job.id.clone(),
+    };
+    let id = record.job.id.as_str();
+    let launch = store.read_sidecar(WORK_DRIVER_LAUNCHES, id)?;
+    let route = store.read_sidecar(WORK_DRIVER_PERSONAL_ROUTES, id)?;
+    let pin = record.input.get("admitted_launch_digest");
+    if pin.is_some_and(|value| {
+        launch.as_deref().is_none_or(|bytes| {
+            serde_json::from_value::<ContentDigest>(value.clone()).ok()
+                != Some(ContentDigest::of(bytes))
+        })
+    }) {
+        return Err(mismatch());
+    }
+    if let Some(route) = route {
+        let launch = launch.ok_or_else(mismatch)?;
+        if launch.len() != 64 || launch[32..] != ContentDigest::of(&route).as_bytes()[..] {
+            return Err(mismatch());
+        }
+        return Ok(DriverLaunch::Personal {
+            workspace: launch[..32].try_into().map_err(|_| mismatch())?,
+            binding: ContentDigest::of(&launch),
+        });
+    }
+    if !record.input.is_object()
+        || record.input.get("personal_execution").is_some()
+        || !ordinary_driver_checkpoint(record, store)?
+        || driver_approval::personal_release(store, &record.job.id)?
+    {
+        return Err(mismatch());
+    }
+    if let Some(launch) = launch {
+        return Ok(DriverLaunch::Local(
+            launch.as_slice().try_into().map_err(|_| mismatch())?,
+        ));
+    }
+    let proposal = id
+        .strip_prefix("work-driver-")
+        .is_some_and(|suffix| suffix.parse::<ContentDigest>().is_ok());
+    if proposal
+        && (record.job.state == JobState::Blocked || record.lease_epoch != 0)
+        && !direct_driver_resume(record)
+    {
+        return Err(mismatch());
+    }
+    Ok(DriverLaunch::Direct)
+}
+
+// The caller has already ruled out both launch sidecars. No marker, even a
+// null or malformed one, may be reinterpreted as a direct admission.
+fn direct_driver_resume(record: &StoredJob) -> bool {
+    let Some(input) = record.input.as_object() else {
+        return false;
+    };
+    let target = match (input.get("goal_id"), input.get("target")) {
+        (Some(goal), None) => goal.as_str().is_some_and(|id| !id.trim().is_empty()),
+        (None, Some(plan)) => {
+            plan.get("plan_id")
+                .and_then(|id| id.as_str())
+                .is_some_and(|id| !id.trim().is_empty())
+                && plan
+                    .get("plan_revision")
+                    .is_some_and(serde_json::Value::is_u64)
+        }
+        _ => false,
+    };
+    if !target
+        || input.contains_key("personal_execution")
+        || input.contains_key("admitted_launch_digest")
+        || input.get("schema_version").and_then(|v| v.as_u64()) != Some(1)
+        || !input.get("spec").is_some_and(serde_json::Value::is_object)
+        || !input
+            .get("orchestrator_role")
+            .is_some_and(serde_json::Value::is_string)
+        || !matches!(record.scope.submitter(), ApprovalActor::Operator { id }
+            if input.get("requested_by").and_then(|v| v.as_str()) == Some(id.as_str()))
+        || record.lease_epoch == 0
+        || record.lease.is_some()
+        || record.cancellation.is_some()
+    {
+        return false;
+    }
+    match record.job.state {
+        JobState::Blocked => matches!(
+            &record.completion,
+            Some(JobCompletion { completed_at, outcome: JobOutcome::Blocked { .. } })
+                if *completed_at == record.job.updated_at
+        ),
+        JobState::Ready => record.completion.is_none(),
+        _ => false,
+    }
+}
+
+// Older jobs have no immutable launch pin. The presence of either personal
+// field (even null) must still prevent a fallback to the profile worker.
+fn ordinary_driver_checkpoint(
+    record: &StoredJob,
+    store: &RecordStore<StoredJob>,
+) -> SessionStoreResult<bool> {
+    // Setup can block before the first round has written a checkpoint.
+    let Some(bytes) = store.read_sidecar("work_driver", record.job.id.as_str())? else {
+        return Ok(true);
+    };
+    let state: serde_json::Value = serde_json::from_slice(&bytes)?;
+    Ok(
+        state.get("schema_version").and_then(|v| v.as_u64()) == Some(1)
+            && state.get("work_id").and_then(|v| v.as_str()) == Some(record.job.id.as_str())
+            && state
+                .get("iteration")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|n| u32::try_from(n).is_ok())
+            && state.get("workers").is_none_or(serde_json::Value::is_array)
+            && state.get("paused_lease_epoch").is_none()
+            && state.get("paused_question").is_none()
+            && state.get("updated_at").is_some_and(|value| {
+                serde_json::from_value::<Timestamp>(value.clone())
+                    .is_ok_and(|at| record.submitted_at <= at && at <= record.job.updated_at)
+            }),
+    )
+}
+
+fn work_driver_decline_scope(
+    principal: &Principal,
+    tenant: &TenantId,
+    workspace: &WorkspaceId,
+) -> SessionStoreResult<String> {
+    if principal.kind() != PrincipalKind::Human
+        || principal.surface() != IngressSurface::Tui
+        || principal.tier() < PermissionTier::Operator
+    {
+        return Err(SessionStoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "WorkDriver prompt suppression requires a local TUI operator",
+        )));
+    }
+    let mut bytes = b"harw/work-driver/decline-scope/v1\0".to_vec();
+    serde_json::to_writer(&mut bytes, &(principal.id(), tenant, workspace))?;
+    Ok(format!("work-driver-declines-{}", ContentDigest::of(&bytes)))
+}
+
+fn load_work_driver_declines(
+    store: &RecordStore<StoredJob>,
+    scope: &str,
+) -> SessionStoreResult<Vec<WorkId>> {
+    let Some(bytes) = store.read_sidecar(WORK_DRIVER_DECLINES_KIND, scope)? else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn map_job_error(work_id: &WorkId, error: JobRuntimeError) -> SessionStoreError {
@@ -1326,6 +2012,86 @@ mod tests {
             revision: 0,
             trace: None,
         })
+    }
+
+    #[test]
+    fn ordinary_profile_job_rejects_partial_or_ambiguous_launches() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let jobs = JobStore::new(temp.path());
+        let mut direct = record("direct")?;
+        direct.job.kind = JobKind::Custom("work_driver".into());
+        jobs.admit(&direct)?;
+        let metadata = jobs.store()?;
+        let ordinary = [11_u8; 32];
+        let pin = ContentDigest::of(&ordinary);
+        let mut pinned = direct.clone();
+        pinned.input["admitted_launch_digest"] = serde_json::json!(pin);
+        assert!(jobs.is_ordinary_profile_job(&direct)?);
+        assert!(!jobs.is_ordinary_profile_job(&pinned)?);
+        let mut proposal = direct.clone();
+        proposal.job.id = WorkId::from_str(format!("work-driver-{pin}"));
+        assert!(!jobs.is_ordinary_profile_job(&proposal)?);
+
+        let write = |kind, bytes: &[u8]| {
+            metadata
+                .write_sidecar(kind, direct.job.id.as_str(), bytes)
+                .map_err(ctx("fixture sidecar"))
+        };
+        write(WORK_DRIVER_LAUNCHES, &ordinary)?;
+        assert!(jobs.is_ordinary_profile_job(&direct)?);
+        assert!(jobs.is_ordinary_profile_job(&pinned)?);
+        write(WORK_DRIVER_LAUNCHES, &[12; 32])?;
+        assert!(!jobs.is_ordinary_profile_job(&pinned)?);
+        for bytes in [&[1_u8; 31][..], &[2_u8; 64][..]] {
+            write(WORK_DRIVER_LAUNCHES, bytes)?;
+            assert!(!jobs.is_ordinary_profile_job(&direct)?);
+            let mut matching = direct.clone();
+            matching.input["admitted_launch_digest"] = serde_json::json!(ContentDigest::of(bytes));
+            assert!(!jobs.is_ordinary_profile_job(&matching)?);
+        }
+        write(WORK_DRIVER_LAUNCHES, &ordinary)?;
+        write(WORK_DRIVER_PERSONAL_ROUTES, b"private origin")?;
+        assert!(!jobs.is_ordinary_profile_job(&pinned)?);
+
+        for kind in ["personal-intent-cycles", "personal-cycle-launches"] {
+            let mut cycle = record(kind)?;
+            cycle.job.kind = JobKind::Custom("intent_cycle".into());
+            jobs.admit(&cycle)?;
+            assert!(jobs.is_ordinary_profile_job(&cycle)?);
+            metadata
+                .write_sidecar(kind, cycle.job.id.as_str(), b"partial")
+                .map_err(ctx("cycle sidecar"))?;
+            assert!(!jobs.is_ordinary_profile_job(&cycle)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_claim_refuses_changed_ready_input_without_acquiring_a_lease() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let store = JobStore::new(temp.path());
+        let reviewed = record("targeted-claim")?;
+        let mut current = reviewed.clone();
+        current.input = serde_json::json!({"task": "different"});
+        store.admit(&current)?;
+        let request = ClaimRequest {
+            worker_id: "targeted-worker".into(),
+            lease_ttl: SignedDuration::from_secs(60),
+            now: Timestamp::now(),
+        };
+        assert!(matches!(
+            store.claim_exact(&reviewed, &request),
+            Err(SessionStoreError::JobClaimChanged { .. })
+        ));
+        assert_eq!(store.get(&reviewed.job.id)?, current);
+        let acquired = store.claim_exact(&current, &request)?;
+        assert_eq!(acquired.job.id, current.job.id);
+        assert_eq!(acquired.token.epoch, 1);
+        assert!(matches!(
+            store.claim_exact(&current, &request),
+            Err(SessionStoreError::JobClaimChanged { .. })
+        ));
+        Ok(())
     }
 
     fn sample_trace() -> TraceContext {
@@ -1745,6 +2511,491 @@ mod tests {
         Ok(job)
     }
 
+    const DRIVER_ROUTE: &[u8] = b"fixture origin";
+
+    fn admit_personal_driver(jobs: &JobStore, root: &Path) -> TestResult<StoredJob> {
+        let mut job = record("personal-approval")?;
+        job.job.kind = JobKind::Custom("work_driver".into());
+        job.job.retry.max_attempts = 1;
+        let mut launch = work_driver_workspace_digest(root).as_bytes().to_vec();
+        launch.extend_from_slice(ContentDigest::of(DRIVER_ROUTE).as_bytes());
+        job.input["admitted_launch_digest"] = serde_json::json!(ContentDigest::of(&launch));
+        jobs.admit(&job)?;
+        let metadata = jobs.store()?;
+        for (kind, bytes) in [
+            (WORK_DRIVER_LAUNCHES, launch.as_slice()),
+            (WORK_DRIVER_PERSONAL_ROUTES, DRIVER_ROUTE),
+        ] {
+            metadata
+                .write_sidecar(kind, job.job.id.as_str(), bytes)
+                .map_err(ctx("fixture sidecar"))?;
+        }
+        Ok(job)
+    }
+
+    fn park_personal_driver(jobs: &JobStore, id: &WorkId, question: &str) -> TestResult<StoredJob> {
+        let claim = claim_for(jobs, id, Timestamp::now())?;
+        let checkpoint = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "work_id": id,
+            "iteration": 1,
+            "paused_lease_epoch": claim.token.epoch,
+            "updated_at": Timestamp::now(),
+            "paused_question": question,
+        }))?;
+        jobs.write_work_driver_state(&claim.token, &checkpoint)?;
+        jobs.complete(
+            id,
+            &CompleteRequest {
+                token: claim.token,
+                completed_at: Timestamp::now(),
+                outcome: JobOutcome::Blocked {
+                    reason: WorkDriverPause::summary(question),
+                },
+            },
+        )?;
+        Ok(jobs.get(id)?)
+    }
+
+    #[test]
+    fn personal_work_driver_approval_fences_the_question_and_repeated_pause() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let jobs = JobStore::new(temp.path());
+        let job = admit_personal_driver(&jobs, temp.path())?;
+        let id = &job.job.id;
+        let metadata = jobs.store()?;
+        let write = |kind, bytes: &[u8]| {
+            metadata
+                .write_sidecar(kind, id.as_str(), bytes)
+                .map_err(ctx("fixture sidecar"))
+        };
+        let park = |question: &str| park_personal_driver(&jobs, id, question);
+        let review = |row: &StoredJob| -> TestResult<WorkDriverPause> {
+            jobs.work_driver_pause(row)?
+                .ok_or(TestError::Missing("parked personal step"))
+        };
+        let answer = |selector: Option<&str>, note: &str| {
+            JobStore::new(temp.path()).unblock_reviewed(
+                id,
+                selector,
+                Timestamp::now(),
+                job.scope.submitter().clone(),
+                Some(note.to_owned()),
+            )
+        };
+
+        let prefix = "A".repeat(900);
+        let first = park(&format!("{prefix} Choose an input"))?;
+        let inspected = review(&first)?;
+        assert!(inspected.in_workspace(temp.path()));
+        assert!(!inspected.in_workspace(&temp.path().join("elsewhere")));
+        let selected = Some(inspected.approval_id.as_str());
+        assert!(answer(None, "bare").is_err());
+
+        // Either changed text alone invalidates the displayed identifier,
+        // even at the exact same lease epoch, revision and timestamp.
+        let mut changed = first.clone();
+        let completion = changed
+            .completion
+            .as_mut()
+            .ok_or(TestError::Missing("pause"))?;
+        completion.outcome = JobOutcome::Blocked {
+            reason: "Changed input".into(),
+        };
+        assert!(jobs.work_driver_pause(&changed).is_err());
+        let mut changed: serde_json::Value = serde_json::from_slice(&inspected.checkpoint)?;
+        // This edit is beyond the summary limit. Both summaries still match.
+        changed["paused_question"] = serde_json::json!(format!("{prefix} Choose an output"));
+        write("work_driver", &serde_json::to_vec(&changed)?)?;
+        assert_ne!(review(&first)?.approval_id, inspected.approval_id);
+        assert!(answer(selected, "wrong checkpoint").is_err());
+        write("work_driver", &inspected.checkpoint)?;
+        assert_eq!(jobs.get(id)?, first);
+        assert!(jobs.get_approval(id)?.is_none());
+        answer(selected, "first")?;
+        let release = jobs.get_approval(id)?;
+        assert!(release.is_some());
+
+        let second = park("Choose an output")?;
+        let next = review(&second)?;
+        assert_ne!(inspected.approval_id, next.approval_id);
+        assert!(matches!(
+            answer(selected, "late answer"),
+            Err(SessionStoreError::JobApprovalMismatch { .. })
+        ));
+        assert_eq!(jobs.get(id)?, second);
+        assert_eq!(jobs.get_approval(id)?, release);
+        let current = Some(next.approval_id.as_str());
+        answer(current, "second")?;
+        assert!(answer(current, "duplicate").is_err());
+        let latest = jobs
+            .get_approval(id)?
+            .ok_or(TestError::Missing("release"))?;
+        assert_eq!(latest.note.as_deref(), Some("second"));
+        assert_eq!(latest.unblocked_lease_epoch, Some(second.lease_epoch));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_personal_release_reopens_exactly_once_and_rejects_stale_evidence() -> TestResult
+    {
+        let temp = tempfile::tempdir()?;
+        let sink = Arc::new(RecordingSink::default());
+        let reopen = || JobStore::new_with_event_sink(temp.path(), sink.clone());
+        let jobs = reopen();
+        let id = admit_personal_driver(&jobs, temp.path())?.job.id;
+        let metadata = jobs.store()?;
+        let read = || -> TestResult<Vec<u8>> {
+            metadata
+                .read_sidecar(APPROVALS_KIND, id.as_str())
+                .map_err(ctx("read approval slot"))?
+                .ok_or(TestError::Missing("approval slot"))
+        };
+        let write = |kind, bytes: &[u8]| {
+            metadata
+                .write_sidecar(kind, id.as_str(), bytes)
+                .map_err(ctx("change fixture"))
+        };
+        let mut first_slot: Option<Vec<u8>> = None;
+        for round in 1..=2 {
+            let blocked = park_personal_driver(&jobs, &id, "Which version?")?;
+            let selector = jobs
+                .work_driver_pause(&blocked)?
+                .ok_or(TestError::Missing("pause"))?;
+            let prior = jobs.get_approval(&id)?;
+            let before = recorded_events(&sink);
+            let request = || ClaimRequest {
+                worker_id: "resumed".into(),
+                now: Timestamp::now(),
+                lease_ttl: SignedDuration::from_secs(60),
+            };
+            // Refuse the record rename after the decision slot and Ready temp
+            // have synced. No prospective answer may reach this blocked job.
+            let interrupted = jobs.unblock_reviewed_checked(
+                &id,
+                Some(&selector.approval_id),
+                Timestamp::now(),
+                operator(),
+                Some("uncommitted".into()),
+                || {
+                    let contender = reopen();
+                    assert_eq!(contender.get_approval(&id)?, prior);
+                    assert!(matches!(
+                        contender.cancel_or_deny_blocked(
+                            &id,
+                            &CancelRequest {
+                                cancelled_at: Timestamp::now(),
+                                cancelled_by: operator(),
+                                reason: "stop".into(),
+                            },
+                        ),
+                        Err(SessionStoreError::JobLockContended { .. })
+                    ));
+                    Err(SessionStoreError::Io(std::io::Error::other("before Ready")))
+                },
+            );
+            assert!(matches!(interrupted, Err(SessionStoreError::Io(_))));
+            assert_eq!(reopen().get(&id)?, blocked);
+            assert_eq!(reopen().get_approval(&id)?, prior);
+            assert!(serde_json::from_slice::<JobApproval>(&read()?).is_err());
+            assert!(reopen().claim(&id, &request()).is_err());
+            assert_eq!(recorded_events(&sink), before);
+
+            let note = format!("approved-{round}");
+            let event = reopen().unblock_reviewed(
+                &id,
+                Some(&selector.approval_id),
+                Timestamp::now(),
+                operator(),
+                Some(note.clone()),
+            )?;
+            let ready = reopen().get(&id)?;
+            let stage = read()?;
+            assert!(serde_json::from_slice::<JobApproval>(&stage).is_err());
+            let approval = reopen()
+                .get_approval(&id)?
+                .ok_or(TestError::Missing("release"))?;
+            assert_eq!(approval.note.as_ref(), Some(&note));
+            assert_eq!(approval.revision, event.revision);
+            assert_eq!(reopen().get_approval(&id)?.as_ref(), Some(&approval));
+            assert_eq!(read()?, stage);
+
+            let refused = || -> TestResult {
+                assert!(reopen().get_approval(&id).is_err());
+                assert!(reopen().claim_exact(&ready, &request()).is_err());
+                assert!(reopen().claim(&id, &request()).is_err());
+                assert_eq!(reopen().get(&id)?, ready);
+                Ok(())
+            };
+            let mut unknown = serde_json::to_value(&approval)?;
+            unknown["work_driver_approval_v2"] = serde_json::json!(true);
+            write(APPROVALS_KIND, &serde_json::to_vec(&unknown)?)?;
+            refused()?;
+            let mut changed: serde_json::Value = serde_json::from_slice(&stage)?;
+            changed["release"]["note"] = serde_json::json!("substituted");
+            write(APPROVALS_KIND, &serde_json::to_vec(&changed)?)?;
+            refused()?;
+            if let Some(first) = first_slot.as_deref() {
+                write(APPROVALS_KIND, first)?;
+                refused()?;
+            }
+            write(APPROVALS_KIND, &stage)?;
+            write(WORK_DRIVER_PERSONAL_ROUTES, b"revoked route")?;
+            refused()?;
+            write(WORK_DRIVER_PERSONAL_ROUTES, DRIVER_ROUTE)?;
+            write("work_driver", b"{}")?;
+            refused()?;
+            write("work_driver", &selector.checkpoint)?;
+            assert_eq!(recorded_events(&sink).len(), before.len() + 1);
+            if round == 1 {
+                // Normalization succeeded, but the live claim never committed.
+                let failed = jobs.claim_select(&id, &request(), Some(&ready), || {
+                    Err(SessionStoreError::Io(std::io::Error::other(
+                        "before Running",
+                    )))
+                });
+                assert!(matches!(failed, Err(SessionStoreError::Io(_))));
+                assert_eq!(serde_json::from_slice::<JobApproval>(&read()?)?, approval);
+                assert_eq!(reopen().get(&id)?, ready);
+                assert_eq!(reopen().get_approval(&id)?.as_ref(), Some(&approval));
+                assert_eq!(recorded_events(&sink).len(), before.len() + 1);
+                write(WORK_DRIVER_PERSONAL_ROUTES, b"revoked route")?;
+                assert!(jobs.claim_exact(&ready, &request()).is_err());
+                assert_eq!(jobs.get(&id)?, ready);
+                write(WORK_DRIVER_PERSONAL_ROUTES, DRIVER_ROUTE)?;
+                // Keep the entire fence and timestamp, change only the
+                // private question after normalization and a failed claim.
+                let mut changed: serde_json::Value = serde_json::from_slice(&selector.checkpoint)?;
+                changed["paused_question"] = serde_json::json!("Different question");
+                write("work_driver", &serde_json::to_vec(&changed)?)?;
+                refused()?;
+                write("work_driver", &selector.checkpoint)?;
+                first_slot = Some(stage);
+                continue;
+            }
+
+            // Race the public claim paths. Only one may promote and run.
+            let gate = std::sync::Barrier::new(2);
+            let (left, right) = std::thread::scope(|scope| {
+                let left = scope.spawn(|| {
+                    gate.wait();
+                    reopen().claim_exact(&ready, &request())
+                });
+                gate.wait();
+                let right = reopen().claim(&id, &request());
+                (left.join(), right)
+            });
+            let left = left.map_err(|_| TestError::Unexpected("claim thread".into()))?;
+            assert_ne!(left.is_ok(), right.is_ok());
+            let granted = left.or(right)?;
+            assert_eq!(granted.token.epoch, ready.lease_epoch + 1);
+            assert_eq!(serde_json::from_slice::<JobApproval>(&read()?)?, approval);
+            assert_eq!(recorded_events(&sink).len(), before.len() + 2);
+            assert!(jobs.claim_exact(&ready, &request()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_goal_and_plan_claims_reject_unbound_personal_pauses() -> TestResult {
+        for plan in [false, true] {
+            for checkpoint in [false, true] {
+                let temp = tempfile::tempdir()?;
+                let jobs = JobStore::new(temp.path());
+                let mut job = record(&format!("work-driver-{}", ContentDigest::of(b"direct")))?;
+                job.job.kind = JobKind::Custom("work_driver".into());
+                job.input = serde_json::json!({
+                    "schema_version": 1,
+                    "spec": {},
+                    "orchestrator_role": "work-orchestrator",
+                    "requested_by": "test-operator",
+                });
+                if plan {
+                    job.input["target"] = serde_json::json!({"plan_id":"p", "plan_revision":1});
+                } else {
+                    job.input["goal_id"] = serde_json::json!("g");
+                }
+                jobs.admit(&job)?;
+                let id = &job.job.id;
+                let first = claim_for(&jobs, id, Timestamp::now())?;
+                let state = serde_json::json!({
+                    "schema_version": 1,
+                    "work_id": id,
+                    "iteration": 1,
+                    "updated_at": Timestamp::now(),
+                });
+                if checkpoint {
+                    jobs.write_work_driver_state(&first.token, &serde_json::to_vec(&state)?)?;
+                }
+                jobs.complete(
+                    id,
+                    &CompleteRequest {
+                        token: first.token,
+                        completed_at: Timestamp::now(),
+                        outcome: JobOutcome::Blocked {
+                            reason: "Which version?".into(),
+                        },
+                    },
+                )?;
+                jobs.unblock(id, Timestamp::now(), operator(), Some("15".into()))?;
+                let reopened = JobStore::new(temp.path());
+                let ready = reopened.get(id)?;
+                let request = ClaimRequest {
+                    worker_id: "serve".into(),
+                    now: Timestamp::now(),
+                    lease_ttl: SignedDuration::from_secs(60),
+                };
+                assert!(!reopened.is_ordinary_profile_job(&ready)?);
+                assert!(reopened.work_driver_ready_for_serve(id, None)?);
+                if checkpoint {
+                    // Same ID, valid direct-shaped input, even a matching flat
+                    // approval. A legacy personal checkpoint still rules out
+                    // the profile worker if both launch sidecars were lost.
+                    let metadata = jobs.store()?;
+                    let write = |value: &serde_json::Value| -> TestResult {
+                        metadata
+                            .write_sidecar("work_driver", id.as_str(), &serde_json::to_vec(value)?)
+                            .map_err(ctx("checkpoint fixture"))?;
+                        Ok(())
+                    };
+                    for (field, value) in [
+                        ("paused_lease_epoch", serde_json::json!(ready.lease_epoch)),
+                        ("paused_question", serde_json::json!("Which version?")),
+                        ("paused_lease_epoch", serde_json::Value::Null),
+                        ("paused_question", serde_json::Value::Null),
+                    ] {
+                        let mut marked = state.clone();
+                        marked[field] = value;
+                        write(&marked)?;
+                        assert!(matches!(
+                            reopened.work_driver_ready_for_serve(id, None),
+                            Err(SessionStoreError::JobApprovalMismatch { .. })
+                        ));
+                        assert!(reopened.claim_exact(&ready, &request).is_err());
+                        assert!(reopened.claim(id, &request).is_err());
+                        assert_eq!(reopened.get(id)?, ready);
+                    }
+                    write(&state)?;
+                }
+                assert!(reopened.work_driver_ready_for_serve(id, None)?);
+                let resumed = reopened.claim_exact(&ready, &request)?;
+                assert_eq!(resumed.token.epoch, ready.lease_epoch + 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_ready_without_a_release_cannot_inherit_a_personal_decision() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let jobs = JobStore::new(temp.path());
+        let id = admit_personal_driver(&jobs, temp.path())?.job.id;
+        let blocked = park_personal_driver(&jobs, &id, "Continue?")?;
+        let pause = jobs
+            .work_driver_pause(&blocked)?
+            .ok_or(TestError::Missing("pause"))?;
+        // Simulate the former write order and a stop before its first sidecar.
+        jobs.with_locked(&id, |row| {
+            row.job.state = JobState::Ready;
+            row.job.updated_at = Timestamp::now();
+            row.revision += 1;
+            row.completion = None;
+            Ok(())
+        })?;
+        let reopened = JobStore::new(temp.path());
+        let ready = reopened.get(&id)?;
+        let request = ClaimRequest {
+            worker_id: "late".into(),
+            now: Timestamp::now(),
+            lease_ttl: SignedDuration::from_secs(60),
+        };
+        assert!(reopened.claim(&id, &request).is_err());
+        assert!(reopened.claim_exact(&ready, &request).is_err());
+        assert!(
+            reopened
+                .unblock_reviewed(
+                    &id,
+                    Some(&pause.approval_id),
+                    Timestamp::now(),
+                    operator(),
+                    None,
+                )
+                .is_err()
+        );
+        assert_eq!(reopened.get(&id)?, ready);
+        assert!(reopened.get_approval(&id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_fences_staged_personal_release_on_both_sides_of_ready() -> TestResult {
+        for committed in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let jobs = JobStore::new(temp.path());
+            let id = admit_personal_driver(&jobs, temp.path())?.job.id;
+            let blocked = park_personal_driver(&jobs, &id, "Continue?")?;
+            let pause = jobs
+                .work_driver_pause(&blocked)?
+                .ok_or(TestError::Missing("pause"))?;
+            let decision = jobs.unblock_reviewed_checked(
+                &id,
+                Some(&pause.approval_id),
+                Timestamp::now(),
+                operator(),
+                Some("yes".into()),
+                || {
+                    if committed {
+                        Ok(())
+                    } else {
+                        Err(SessionStoreError::Io(std::io::Error::other("interrupted")))
+                    }
+                },
+            );
+            assert_eq!(decision.is_ok(), committed);
+            let prior = jobs.get(&id)?;
+            let stop = CancelRequest {
+                cancelled_at: Timestamp::now(),
+                cancelled_by: operator(),
+                reason: "stop".into(),
+            };
+            jobs.cancel_or_deny_blocked(&id, &stop)?;
+            let reopened = JobStore::new(temp.path());
+            assert_eq!(reopened.get_approval(&id)?.is_some(), committed);
+            let claim = ClaimRequest {
+                worker_id: "late".into(),
+                now: Timestamp::now(),
+                lease_ttl: SignedDuration::from_secs(60),
+            };
+            assert!(reopened.claim_exact(&prior, &claim).is_err());
+            assert!(reopened.claim(&id, &claim).is_err());
+            reopened.retry(
+                &id,
+                &RetryRequest {
+                    retried_at: Timestamp::now(),
+                    retried_by: operator(),
+                },
+            )?;
+            let retry = reopened.get(&id)?;
+            assert!(reopened.get_approval(&id).is_err());
+            assert!(reopened.claim_exact(&prior, &claim).is_err());
+            assert!(reopened.claim_exact(&retry, &claim).is_err());
+            assert!(reopened.claim(&id, &claim).is_err());
+            assert_eq!(reopened.get(&id)?, retry);
+            assert!(
+                reopened
+                    .unblock_reviewed(
+                        &id,
+                        Some(&pause.approval_id),
+                        Timestamp::now(),
+                        operator(),
+                        None,
+                    )
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn unblock_moves_a_blocked_job_to_ready_and_persists_the_approval_sidecar() -> TestResult {
         let temp = tempfile::tempdir()?;
@@ -1774,6 +3025,15 @@ mod tests {
         assert_eq!(approval.work_id, work_id);
         assert_eq!(approval.note.as_deref(), Some("looks fine"));
         assert_eq!(approval.revision, event.revision);
+        assert_eq!(approval.unblocked_lease_epoch, Some(persisted.lease_epoch));
+        let mut legacy = serde_json::to_value(&approval)?;
+        if let Some(fields) = legacy.as_object_mut() {
+            fields.remove("unblocked_lease_epoch");
+        }
+        let prior: JobApproval = serde_json::from_value(legacy)?;
+        assert_eq!(prior.unblocked_lease_epoch, None);
+        assert_eq!(prior.work_id, approval.work_id);
+        assert_eq!(prior.approved_by, approval.approved_by);
         assert!(matches!(
             approval.approved_by,
             ApprovalActor::Operator { ref id } if id == "operator-a"
@@ -1823,16 +3083,21 @@ mod tests {
         let work_id = WorkId::from_str("work-deny-blocked");
         store.admit(&blocked_record(work_id.as_str())?)?;
 
-        let transition = store.deny_blocked(
-            &work_id,
-            &CancelRequest {
-                cancelled_at: Timestamp::now(),
-                cancelled_by: ApprovalActor::Operator {
-                    id: "operator-a".to_owned(),
-                },
-                reason: "not safe to proceed".to_owned(),
+        let request = CancelRequest {
+            cancelled_at: Timestamp::now(),
+            cancelled_by: ApprovalActor::Operator {
+                id: "operator-a".to_owned(),
             },
-        )?;
+            reason: "not safe to proceed".to_owned(),
+        };
+        assert!(matches!(
+            store.cancel(&work_id, &request),
+            Err(SessionStoreError::JobNotCancellable {
+                state: JobState::Blocked,
+                ..
+            })
+        ));
+        let transition = store.deny_blocked(&work_id, &request)?;
 
         assert_eq!(transition.previous_state, JobState::Blocked);
         let persisted = store.get(&work_id)?;

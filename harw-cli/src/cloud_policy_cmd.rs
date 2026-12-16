@@ -8,12 +8,11 @@ use harw_fsutil::{OpenMode, ensure_private_regular, open_nofollow};
 use harw_runtime::deployment::cloud_placement::CloudWorkloadPolicy;
 use serde_json::json;
 
-use crate::cli::{CloudAction, CloudPolicyAction, GlobalArgs};
+use crate::cli::{CloudPolicyAction, GlobalArgs};
 use crate::output::{Printer, render_table};
 
 /// Execute an offline cloud operation without opening a control connection.
-pub(crate) fn run(global: &GlobalArgs, action: CloudAction) -> Result<(), String> {
-    let CloudAction::Policy { action } = action;
+pub(crate) fn run(global: &GlobalArgs, action: CloudPolicyAction) -> Result<(), String> {
     let (file, describe) = match action {
         CloudPolicyAction::Validate { file } => (file, false),
         CloudPolicyAction::Describe { file } => (file, true),
@@ -36,7 +35,10 @@ pub(crate) fn run(global: &GlobalArgs, action: CloudAction) -> Result<(), String
         for entry in policy.configured_nodes() {
             let node = entry.node().as_str();
             let profiles: Vec<_> = entry.profiles().map(|profile| profile.as_str()).collect();
-            let workloads: Vec<_> = entry.workloads().map(|workload| workload.as_str()).collect();
+            let workloads: Vec<_> = entry
+                .workloads()
+                .map(|workload| workload.as_str())
+                .collect();
             rows.push(vec![
                 node.to_owned(),
                 profiles.join(", "),

@@ -149,6 +149,7 @@ internal class UiaRoomPinBackend(
     internal fun openExistingWithBiometricGrant(
         scope: VaultPinScope,
         grant: AndroidVaultBiometricSlot.UnlockGrant,
+        replacePin: ((UiaRoomPinSlot, UiaRoomPinDevice, ByteArray, ByteArray) -> Unit)? = null,
     ): VaultPinProof {
         return try {
             if (scope != store.scope) return VaultPinProof.Unavailable
@@ -157,7 +158,16 @@ internal class UiaRoomPinBackend(
             try {
                 val device = devices.openExisting(scope)
                 grant.withAuthenticatedRoot(scope, slot) { root, biometricCiphertext ->
-                    dispatchAuthorizedRoot(scope, slot, device, mode, root, biometricCiphertext)
+                    val proof = dispatchAuthorizedRoot(scope, slot, device, mode, root, biometricCiphertext)
+                    if (proof is VaultPinProof.Granted && replacePin != null) {
+                        try {
+                            replacePin(slot, device, root, biometricCiphertext)
+                        } catch (failure: Throwable) {
+                            proof.session.revoke()
+                            throw failure
+                        }
+                    }
+                    proof
                 }
             } finally {
                 slot.ciphertext.fill(0)
@@ -175,6 +185,20 @@ internal class UiaRoomPinBackend(
         } finally {
             grant.close()
         }
+    }
+
+    fun changePinWithBiometricGrant(
+        scope: VaultPinScope, grant: AndroidVaultBiometricSlot.UnlockGrant, pin: ByteArray,
+        commit: (() -> Unit) -> Unit,
+    ): VaultPinProof = openExistingWithBiometricGrant(scope, grant) { slot, device, root, biometrics ->
+        val protector = VaultPinProtector(kdf, device)
+        val ciphertext = protector.seal(scope, pin.copyOf(), root)
+        try {
+            protector.withUnsealed(scope, pin.copyOf(), ciphertext) { verification ->
+                check(MessageDigest.isEqual(root, verification))
+            }
+            commit { store.replaceUiaPinAfterBiometric(slot, biometrics, ciphertext, pin.size) }
+        } finally { ciphertext.fill(0) }
     }
 
     private fun unwrapAndDispatch(
@@ -195,6 +219,7 @@ internal class UiaRoomPinBackend(
                 val opened = dispatchAuthorizedRoot(scope, slot, device, mode, root, onStage = onStage)
                 if (opened is VaultPinProof.Granted) {
                     unreturnedSession = opened.session
+                    runCatching { store.rememberPinLength(slot, mode, pin.size) }
                     // Publishing an optional slot is independent of PIN authority and only happens
                     // after the existing sealed room itself was opened from the verified PIN root.
                     enrollment?.finishAfterAuthenticatedPin(scope, slot, root)

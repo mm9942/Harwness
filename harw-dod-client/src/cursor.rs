@@ -96,8 +96,8 @@ pub struct FindingsSince {
     /// New lines in file order, oldest first.
     pub lines: Vec<FindingLine>,
     /// `true` when lines between the cursor and [`lines`](Self::lines) may
-    /// have been lost (rotation, unobserved restart); `lines` then holds the
-    /// whole tail, already processed lines included.
+    /// have been lost. Rotation and unobserved restart can return the whole
+    /// tail. An unstable verified capture holds the supplied cursor for retry.
     pub gap: bool,
     /// Where to continue: the position of the last v3 line read, else the
     /// cursor that was given.
@@ -170,6 +170,88 @@ pub fn lines_after(tail: FindingsTail, cursor: Option<&FindingsCursor>) -> Findi
             cursor: next,
             truncated,
         },
+    }
+}
+
+/// A bounded cursor page. Unlike FindingsSince, its cursor never advances
+/// past a row omitted by the page limit. Legacy rows cannot be replayed
+/// reliably; they are represented by a gap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingsReplayPage {
+    pub lines: Vec<FindingLine>,
+    pub cursor: Option<FindingsCursor>,
+    pub gap: bool,
+    pub more: bool,
+}
+
+/// Page the retained export with explicit continuity checks. Consumers must
+/// treat a gap as loss of coverage, not as a clean empty result. A cursor
+/// does not authenticate the export; the caller checks provenance.
+#[must_use]
+pub fn replay_page(
+    tail: FindingsTail,
+    after: Option<&FindingsCursor>,
+    limit: usize,
+) -> FindingsReplayPage {
+    let since = lines_after(tail, after);
+    let regressed = after
+        .zip(since.cursor.as_ref())
+        .is_some_and(|(old, head)| old.instance == head.instance && head.seq < old.seq);
+    let mut order = ReplayOrder {
+        cursor: after.cloned(),
+        gap: since.gap || regressed || (after.is_none() && since.truncated),
+        seen: after
+            .map(|cursor| cursor.instance.clone())
+            .into_iter()
+            .collect(),
+    };
+    let mut lines = Vec::new();
+    let mut more = false;
+    let limit = limit.clamp(1, 64);
+    for line in since.lines {
+        let Some(position) = FindingsCursor::of(&line) else {
+            order.gap = true;
+            continue;
+        };
+        if order
+            .cursor
+            .as_ref()
+            .is_some_and(|old| old.instance == position.instance && position.seq <= old.seq)
+        {
+            order.gap = true;
+            continue;
+        }
+        if lines.len() == limit {
+            more = true;
+            break;
+        }
+        order.observe(position);
+        lines.push(line);
+    }
+    FindingsReplayPage {
+        lines,
+        cursor: order.cursor,
+        gap: order.gap,
+        more,
+    }
+}
+
+struct ReplayOrder {
+    cursor: Option<FindingsCursor>,
+    gap: bool,
+    seen: std::collections::BTreeSet<String>,
+}
+
+impl ReplayOrder {
+    fn observe(&mut self, position: FindingsCursor) {
+        let continuous = match &self.cursor {
+            Some(old) if old.instance == position.instance => {
+                old.seq.checked_add(1) == Some(position.seq)
+            }
+            _ => self.seen.insert(position.instance.clone()) && position.seq == 1,
+        };
+        self.gap |= !continuous;
+        self.cursor = Some(position);
     }
 }
 
@@ -341,6 +423,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn replay_page_does_not_skip_the_next_page() -> TestResult {
+        let rows = vec![v3(OLD, 1)?, v3(OLD, 2)?, v3(OLD, 3)?, v3(NEW, 1)?];
+        let first = replay_page(tail(rows.clone()), None, 2);
+        assert_eq!(first.cursor, Some(cursor(OLD, 2)));
+        assert!(first.more && !first.gap);
+        let second = replay_page(tail(rows), first.cursor.as_ref(), 2);
+        assert_eq!(second.cursor, Some(cursor(NEW, 1)));
+        assert_eq!(second.lines.len(), 2);
+        assert!(!second.more && !second.gap);
+        Ok(())
+    }
+
+    #[test]
+    fn replay_page_flags_missing_sequences_and_legacy_rows() -> TestResult {
+        let rows = vec![v3(OLD, 1)?, v3(OLD, 3)?, v1("f-1")?];
+        let page = replay_page(tail(rows), Some(&cursor(OLD, 1)), 4);
+        assert!(page.gap);
+        assert_eq!(page.cursor, Some(cursor(OLD, 3)));
+        assert_eq!(page.lines.len(), 1);
+        Ok(())
+    }
+
     fn write_lines(path: &Path, lines: &[String]) -> std::io::Result<()> {
         let mut content = String::new();
         for line in lines {
@@ -382,6 +487,103 @@ mod tests {
 
         let missing = read_findings_since(&dir.path().join("absent"), None, MAX_TAIL_BYTES, now);
         assert!(missing.is_err_and(|error| error.is_not_found()));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod trusted_export_tests {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    use time::OffsetDateTime;
+
+    use crate::findings::{MAX_TAIL_BYTES, VerifiedFindingsExport};
+
+    #[test]
+    fn automatic_export_surfaces_torn_records_without_admitting_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let line = r#"{"finding_id":"legacy-1","host":"host-a","rule_id":"listener-new","severity":"high","summary":"fixture","observed_at":"1970-01-01T00:00:00Z"}"#;
+        fs::write(&path, line)?;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        let torn = export.read_tail(MAX_TAIL_BYTES, OffsetDateTime::UNIX_EPOCH)?;
+        assert!(torn.truncated && torn.lines.is_empty());
+        fs::write(&path, format!("{line}\n"))?;
+        let sealed = export.read_tail(MAX_TAIL_BYTES, OffsetDateTime::UNIX_EPOCH)?;
+        assert!(!sealed.truncated);
+        assert_eq!(sealed.lines.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_cursor_holds_on_invalid_newest_row_but_survives_retained_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("findings.jsonl");
+        let instance = "a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d";
+        let line = format!(
+            r#"{{"schema_version":3,"finding_id":"5e1f0c2a-7b3d-4c9e-8f10-000100000001","host":"host-a","rule_id":"listener-new","severity":"high","summary":"fixture","observed_at":"1970-01-01T00:00:00Z","instance":"{instance}","seq":1}}"#
+        );
+        let cursor = crate::FindingsCursor {
+            instance: instance.into(),
+            seq: 1,
+        };
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let export =
+            VerifiedFindingsExport::open(directory.path(), directory.path().metadata()?.uid())?;
+        fs::write(&path, format!("{line}\n{{invalid}}\n"))?;
+        let unstable = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(unstable.unstable && unstable.tail.truncated);
+        assert_eq!(unstable.tail.lines.len(), 1);
+        let retry = export.read_since(Some(&cursor), MAX_TAIL_BYTES, now)?;
+        assert!(retry.gap && retry.lines.is_empty());
+        assert_eq!(retry.cursor, Some(cursor.clone()));
+
+        fs::write(&path, format!("{line}\n"))?;
+        fs::write(path.with_extension("jsonl.1"), "")?;
+        fs::write(path.with_extension("jsonl.2"), "")?;
+        let retained = export.read_checked(MAX_TAIL_BYTES, now)?;
+        assert!(!retained.unstable && retained.tail.truncated);
+        assert!(!export.read_since(Some(&cursor), MAX_TAIL_BYTES, now)?.gap);
+        fs::remove_file(path.with_extension("jsonl.1"))?;
+        assert!(export.read_checked(MAX_TAIL_BYTES, now)?.unstable);
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_export_rejects_writable_files_and_replaced_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let path = parent.path().join("export");
+        fs::create_dir(&path)?;
+        let uid = fs::metadata(&path)?.uid();
+        let file = path.join("findings.jsonl");
+        fs::write(&file, "")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640))?;
+        let export = VerifiedFindingsExport::open(&path, uid)?;
+        assert!(
+            export
+                .read_since(None, MAX_TAIL_BYTES, OffsetDateTime::now_utc())
+                .is_ok()
+        );
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o660))?;
+        assert!(
+            export
+                .read_since(None, MAX_TAIL_BYTES, OffsetDateTime::now_utc())
+                .is_err()
+        );
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640))?;
+        fs::rename(&path, parent.path().join("old"))?;
+        fs::create_dir(&path)?;
+        fs::write(path.join("findings.jsonl"), "")?;
+        assert!(
+            export
+                .read_since(None, MAX_TAIL_BYTES, OffsetDateTime::now_utc())
+                .is_err()
+        );
         Ok(())
     }
 }

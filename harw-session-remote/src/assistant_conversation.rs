@@ -1,0 +1,648 @@
+//! Explicitly admitted, one-shot submission on the selected history carrier.
+
+use std::num::{NonZeroU16, NonZeroU64};
+use std::sync::Arc;
+use std::time::Duration;
+
+use harw_protocol::PortError;
+use harw_protocol::channel::{
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+};
+use harw_protocol::methods::METHOD_ASSISTANT_SUBMIT;
+use harw_protocol::session_wire::ClientCaps;
+use harw_protocol::uia::{
+    AssistantInstanceRef, AssistantSubmitProof, AssistantSubmitReply, AssistantSubmitRequest,
+};
+use harw_types::{ContentDigest, SessionId};
+use tokio::time::Instant;
+
+use crate::{
+    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryPage,
+    AssistantHistoryPageWithParts, AssistantHistoryPart, AssistantHistoryPartCursor,
+    AssistantSubmitReceiptHandle, ConnectCancellation, ConnectOptions,
+};
+
+pub use harw_protocol::uia::{AssistantSubmitOutcome, MAX_ASSISTANT_SUBMIT_TEXT_BYTES};
+
+const PROOF_TTL: Duration = Duration::from_secs(5 * 60);
+const SUBMIT_TIMEOUT: Duration = Duration::from_secs(4 * 60);
+pub(crate) const SUBMIT_CAPS: ClientCaps = ClientCaps {
+    observe: true,
+    steer: true,
+    ..ClientCaps::NONE
+};
+
+/// One verified Assistant carrier that explicitly negotiated history and submit.
+pub struct AssistantConversationConnection {
+    history: AssistantHistoryConnection,
+    proof: Option<LatestHistory>,
+}
+
+/// The selected conversation page and whether it currently admits one submit.
+pub struct AssistantConversationPage {
+    pub history: AssistantHistoryPage,
+    pub can_submit: bool,
+}
+
+/// The selected conversation page with optional text continuations.
+pub struct AssistantConversationPageWithParts {
+    pub history: AssistantHistoryPageWithParts,
+    pub can_submit: bool,
+}
+
+/// One message bound to the exact currently reviewed newest-page proof.
+/// The request identity can be retained separately for recovery.
+pub struct AssistantSubmitIntent {
+    instance: AssistantInstanceRef,
+    request: AssistantSubmitRequest,
+    proof: Arc<()>,
+    receipt: AssistantSubmitReceiptHandle,
+}
+
+impl AssistantSubmitIntent {
+    #[must_use]
+    pub fn receipt_handle(&self) -> AssistantSubmitReceiptHandle {
+        self.receipt.clone()
+    }
+}
+
+impl Drop for AssistantSubmitIntent {
+    fn drop(&mut self) {
+        self.receipt.purge_if_unsent();
+    }
+}
+
+/// A locally confirmed refusal before attempting to send an Assistant turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AssistantSubmissionError {
+    #[error("read the newest Assistant history before submitting")]
+    HistoryRequired,
+    #[error("invalid Assistant message")]
+    InvalidMessage,
+    #[error("Assistant conversation is unavailable")]
+    Unavailable,
+}
+
+struct LatestHistory {
+    instance: AssistantInstanceRef,
+    config_revision: NonZeroU64,
+    expires: Instant,
+    token: AssistantSubmitProof,
+    generation: Arc<()>,
+}
+
+impl LatestHistory {
+    fn matches(&self, instance: &AssistantInstanceRef, config_revision: NonZeroU64) -> bool {
+        &self.instance == instance && self.config_revision == config_revision
+    }
+
+    fn live(&self) -> bool {
+        Instant::now() < self.expires
+    }
+}
+
+impl AssistantConversationConnection {
+    pub(crate) fn new(history: AssistantHistoryConnection) -> Self {
+        Self { history, proof: None }
+    }
+
+    /// Authority epoch reported by the pinned coordinator during negotiation.
+    #[must_use]
+    pub fn coordinator_epoch(&self) -> u64 {
+        self.history.coordinator_epoch()
+    }
+
+    /// Whether this live carrier has an unconsumed newest-page proof.
+    #[must_use]
+    pub fn can_submit(&self) -> bool {
+        self.proof.as_ref().is_some_and(LatestHistory::live)
+            && self.history.channel().require_live().is_ok()
+    }
+
+    /// Read one page. Only the newest page can grant a fresh one-use proof;
+    /// the request supersedes any previous proof even when its reply is lost.
+    pub async fn history(
+        &mut self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantConversationPage, PortError> {
+        let page = self
+            .history_with_parts(expected, config_revision, before, limit, cancellation)
+            .await?;
+        Ok(AssistantConversationPage {
+            history: page.history.without_parts(),
+            can_submit: page.can_submit,
+        })
+    }
+
+    /// Like [`Self::history`], with optional cursors for [`Self::history_part`].
+    /// The same newest-page rule applies. Read fragments before changing pages.
+    pub async fn history_with_parts(
+        &mut self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        before: Option<&AssistantHistoryCursor>,
+        limit: NonZeroU16,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantConversationPageWithParts, PortError> {
+        let started = Instant::now();
+        if before.is_none() || self.proof.as_ref().is_some_and(|proof| !proof.matches(expected, config_revision)) {
+            self.proof = None;
+        }
+        let result = self.history.history_with_submit_proof(
+            expected, config_revision, before, limit, cancellation,
+        ).await;
+        let (history, proof) = match result {
+            Ok(page) => page,
+            Err(error) => {
+                self.proof = None;
+                return Err(error);
+            }
+        };
+        if let Some(token) = proof {
+            self.proof = Some(LatestHistory {
+                instance: expected.clone(),
+                config_revision,
+                expires: started + PROOF_TTL,
+                token,
+                generation: Arc::new(()),
+            });
+        }
+        Ok(AssistantConversationPageWithParts {
+            history,
+            can_submit: self.can_submit(),
+        })
+    }
+
+    /// Read only the next text fragment. This never obtains or renews a submit proof.
+    pub async fn history_part(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        cursor: &AssistantHistoryPartCursor,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantHistoryPart, PortError> {
+        self.history
+            .history_part(expected, config_revision, cursor, cancellation)
+            .await
+    }
+
+    /// Prepare one reviewed message and its recoverable request identity.
+    /// Preparing does not consume the proof or send anything.
+    pub fn prepare_submit(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        text: &str,
+    ) -> Result<AssistantSubmitIntent, AssistantSubmissionError> {
+        let channel = self.history.channel();
+        if channel.require_target(expected).is_err() {
+            return Err(AssistantSubmissionError::Unavailable);
+        }
+        let Some(proof) = self.proof.as_ref().filter(|proof| {
+            proof.matches(expected, config_revision) && proof.live()
+        }) else {
+            return Err(AssistantSubmissionError::HistoryRequired);
+        };
+        let request = AssistantSubmitRequest {
+            instance_id: expected.key.instance_id.clone(),
+            config_revision,
+            proof: proof.token,
+            request_id: SessionId::new().as_str().to_owned(),
+            text: text.to_owned(),
+        };
+        request.validate().map_err(|_| AssistantSubmissionError::InvalidMessage)?;
+        let receipt = AssistantSubmitReceiptHandle::new(
+            channel.receipt_source().clone(),
+            expected.clone(),
+            config_revision,
+            request.request_id.clone(),
+            ContentDigest::of(request.text.as_bytes()),
+        );
+        Ok(AssistantSubmitIntent {
+            instance: expected.clone(),
+            request,
+            proof: Arc::clone(&proof.generation),
+            receipt,
+        })
+    }
+
+    /// Attempt the exact prepared message once. A failed or uncorrelated
+    /// response yields RefreshRequired while the receipt identity is retained.
+    pub async fn submit_prepared(
+        &mut self,
+        intent: AssistantSubmitIntent,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantSubmitOutcome, AssistantSubmissionError> {
+        let channel = self.history.channel();
+        if cancellation.is_cancelled() || channel.require_target(&intent.instance).is_err() {
+            return Err(AssistantSubmissionError::Unavailable);
+        }
+        if !self.proof.as_ref().is_some_and(|proof| {
+            proof.matches(&intent.instance, intent.request.config_revision)
+                && proof.live()
+                && Arc::ptr_eq(&proof.generation, &intent.proof)
+        }) {
+            return Err(AssistantSubmissionError::HistoryRequired);
+        }
+        if !intent.receipt.begin_attempt() {
+            return Err(AssistantSubmissionError::Unavailable);
+        }
+        self.proof = None;
+
+        let mut attempt = SubmissionAttempt { channel, valid_reply: false };
+        let result: Result<AssistantSubmitReply, PortError> = tokio::select! {
+            biased;
+            () = intent.receipt.retired() => return Ok(AssistantSubmitOutcome::RefreshRequired),
+            reply = channel.call_assistant_with_timeout(
+                &intent.instance, METHOD_ASSISTANT_SUBMIT, &intent.request, SUBMIT_TIMEOUT, cancellation,
+            ) => reply,
+        };
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                if matches!(error, PortError::Denied(_) | PortError::Revoked | PortError::NotFound) {
+                    intent.receipt.purge();
+                }
+                return Ok(AssistantSubmitOutcome::RefreshRequired);
+            }
+        };
+        if !intent.receipt.is_recoverable()
+            || reply.request_id != intent.request.request_id
+            || reply.validate().is_err()
+        {
+            return Ok(AssistantSubmitOutcome::RefreshRequired);
+        }
+        if let AssistantSubmitOutcome::Completed {
+            user_message,
+            assistant_message,
+        } = &reply.outcome
+            && intent
+                .receipt
+                .confirm_completion(user_message, assistant_message)
+                .is_err()
+        {
+            return Ok(AssistantSubmitOutcome::RefreshRequired);
+        }
+        attempt.valid_reply = true;
+        Ok(reply.outcome)
+    }
+
+    /// Convenience for callers that do not need to retain a recovery handle.
+    pub async fn submit(
+        &mut self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        text: &str,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantSubmitOutcome, AssistantSubmissionError> {
+        let intent = self.prepare_submit(expected, config_revision, text)?;
+        self.submit_prepared(intent, cancellation).await
+    }
+}
+
+struct SubmissionAttempt<'a> {
+    channel: &'a crate::AssistantPresentationConnection,
+    valid_reply: bool,
+}
+
+impl Drop for SubmissionAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.valid_reply {
+            self.channel.retire();
+        }
+    }
+}
+
+pub(crate) fn connect_options() -> ConnectOptions {
+    let mut options = crate::assistant_history::connect_options();
+    options.client_label = "Harwness Assistant conversation".into();
+    options.requested_caps = Some(SUBMIT_CAPS);
+    options.features = vec![
+        ASSISTANT_HISTORY_FEATURE.into(),
+        ASSISTANT_SUBMIT_FEATURE.into(),
+        ASSISTANT_HISTORY_PART_FEATURE.into(),
+    ];
+    options
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::{SinkExt, StreamExt};
+    use harw_protocol::methods::{METHOD_ASSISTANT_HISTORY, METHOD_SESSION_HELLO};
+    use harw_protocol::session_wire::{HelloAck, HelloParams, SESSION_WIRE_MINOR};
+    use harw_protocol::uia::{
+        AssistantHistoryPage as WireHistoryPage, AssistantHistoryRequest, AssistantInstanceId,
+        AssistantInstanceKey, AssistantScope, CoordinatorRef,
+    };
+    use harw_session_ws::codec::{Inbound, decode, encode_response, ok_response};
+    use harw_session_ws::{Role, WebSocketStream, WsLimits};
+    use harw_types::{ContentDigest, ItemId, NodeId, TenantId};
+
+    use super::*;
+
+    fn selection() -> Result<AssistantInstanceRef, Box<dyn std::error::Error>> {
+        Ok(AssistantInstanceRef {
+            key: AssistantInstanceKey {
+                instance_id: AssistantInstanceId::parse("assistant-1")?,
+                scope: AssistantScope {
+                    issuer: NodeId::try_from_str("issuer")?,
+                    issuer_key_fingerprint: [1; 32],
+                    tenant: TenantId::try_from_str("tenant")?,
+                    user_id: "owner".into(),
+                },
+            },
+            coordinator: CoordinatorRef {
+                node: NodeId::try_from_str("coordinator")?,
+                key_fingerprint: [2; 32],
+                epoch: NonZeroU64::MIN,
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn submit_consumes_one_exact_proof_and_retires_on_uncorrelated_reply()
+        -> Result<(), Box<dyn std::error::Error>>
+    {
+        exercise_conversation(true).await
+    }
+
+    #[tokio::test]
+    async fn legacy_history_and_submit_ack_preserves_truncated_text_without_a_part_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        exercise_conversation(false).await
+    }
+
+    async fn exercise_conversation(
+        acknowledge_parts: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let expected = selection()?;
+        let selected = expected.clone();
+        let revision = NonZeroU64::MIN;
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (finish, held) = tokio::sync::oneshot::channel();
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let peer = tokio::spawn(async move {
+            let limits = WsLimits::default();
+            let hello = server.next().await.ok_or("missing hello")?.map_err(|_| "read hello")?;
+            let Inbound::Request(hello) = decode(hello, &limits).map_err(|_| "decode hello")? else {
+                return Err("expected hello");
+            };
+            let params: HelloParams = serde_json::from_value(hello.params).map_err(|_| "hello params")?;
+            assert_eq!(hello.method, METHOD_SESSION_HELLO);
+            assert_eq!(
+                params.features.as_slice(),
+                [
+                    ASSISTANT_HISTORY_FEATURE,
+                    ASSISTANT_SUBMIT_FEATURE,
+                    ASSISTANT_HISTORY_PART_FEATURE,
+                ]
+            );
+            assert_eq!(params.requested_caps, Some(SUBMIT_CAPS));
+            let mut ack = HelloAck {
+                wire_minor: SESSION_WIRE_MINOR,
+                features: vec![ASSISTANT_HISTORY_FEATURE.into()],
+                host_epoch: 1,
+                granted: ClientCaps::OBSERVE,
+            };
+            assert!(!crate::assistant_presentation::negotiated(&ack, &connect_options()));
+            ack.features.push(ASSISTANT_SUBMIT_FEATURE.into());
+            ack.granted = SUBMIT_CAPS;
+            // The original pair is sufficient, but history alone is not.
+            assert!(crate::assistant_presentation::negotiated(
+                &ack,
+                &connect_options()
+            ));
+            if acknowledge_parts {
+                ack.features.push(ASSISTANT_HISTORY_PART_FEATURE.into());
+                assert!(crate::assistant_presentation::negotiated(
+                    &ack,
+                    &connect_options()
+                ));
+            }
+            let reply = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "ack")?);
+            server.send(encode_response(&reply).map_err(|_| "encode hello ack")?)
+                .await.map_err(|_| "send hello ack")?;
+
+            for attempt in 0..3 {
+                let raw = server.next().await.ok_or("no history request")?.map_err(|_| "read request")?;
+                let Inbound::Request(request) = decode(raw, &limits).map_err(|_| "decode request")? else {
+                    return Err("expected history request");
+                };
+                assert_eq!(request.method, METHOD_ASSISTANT_HISTORY);
+                let query: AssistantHistoryRequest = serde_json::from_value(request.params)
+                    .map_err(|_| "history params")?;
+                assert!(query.before.is_none());
+                assert_eq!(query.config_revision, revision);
+                let proof = AssistantSubmitProof::from_opaque_digest(ContentDigest::of(&[attempt]));
+                let page = WireHistoryPage {
+                    instance: selected.clone(),
+                    config_revision: revision,
+                    messages: vec![crate::AssistantHistoryMessage {
+                        id: ItemId::from_str("reply"),
+                        role: crate::AssistantHistoryRole::Assistant,
+                        text: "a".repeat(harw_protocol::uia::MAX_ASSISTANT_HISTORY_TEXT_BYTES),
+                        truncated: true,
+                    }],
+                    next: None,
+                    submit_proof: Some(proof),
+                };
+                let reply = ok_response(request.id, serde_json::to_value(page).map_err(|_| "page")?);
+                server.send(encode_response(&reply).map_err(|_| "response")?)
+                    .await.map_err(|_| "send history page")?;
+
+                // A legacy peer must see submit immediately after the truncated page.
+                if acknowledge_parts && attempt == 0 {
+                    let raw = server
+                        .next()
+                        .await
+                        .ok_or("missing part")?
+                        .map_err(|_| "read part")?;
+                    let Inbound::Request(request) =
+                        decode(raw, &limits).map_err(|_| "decode part")?
+                    else {
+                        return Err("expected history part request");
+                    };
+                    assert_eq!(
+                        request.method,
+                        harw_protocol::methods::METHOD_ASSISTANT_HISTORY_PART
+                    );
+                    let part: harw_protocol::uia::AssistantHistoryPartRequest =
+                        serde_json::from_value(request.params).map_err(|_| "part params")?;
+                    let result = harw_protocol::uia::AssistantHistoryPart {
+                        instance: selected.clone(),
+                        config_revision: revision,
+                        item_id: part.item_id,
+                        role: part.role,
+                        offset: part.offset,
+                        text: "tail".into(),
+                        has_more: false,
+                    };
+                    let reply = ok_response(
+                        request.id,
+                        serde_json::to_value(result).map_err(|_| "part")?,
+                    );
+                    server
+                        .send(encode_response(&reply).map_err(|_| "response")?)
+                        .await
+                        .map_err(|_| "send part")?;
+                }
+
+                let raw = server.next().await.ok_or("no submit request")?.map_err(|_| "read request")?;
+                let Inbound::Request(request) = decode(raw, &limits).map_err(|_| "decode request")? else {
+                    return Err("expected submit request");
+                };
+                assert_eq!(request.method, METHOD_ASSISTANT_SUBMIT);
+                let submit: AssistantSubmitRequest = serde_json::from_value(request.params)
+                    .map_err(|_| "submit params")?;
+                assert!(submit.proof == proof);
+                assert_eq!(submit.config_revision, revision);
+                assert_eq!(submit.instance_id.as_str(), "assistant-1");
+                assert_eq!(submit.text, "Hello");
+                let outcome = if attempt == 1 {
+                    AssistantSubmitOutcome::RefreshRequired
+                } else {
+                    AssistantSubmitOutcome::Completed {
+                        user_message: ItemId::from_str("message-user"),
+                        assistant_message: ItemId::from_str("message-assistant"),
+                    }
+                };
+                let reply = AssistantSubmitReply {
+                    request_id: if attempt == 2 { "another-request".to_owned() } else { submit.request_id },
+                    outcome,
+                };
+                let reply = ok_response(request.id, serde_json::to_value(reply).map_err(|_| "reply")?);
+                server.send(encode_response(&reply).map_err(|_| "response")?)
+                    .await.map_err(|_| "send submit reply")?;
+            }
+            held.await.map_err(|_| "client fixture ended")?;
+            Ok::<_, &'static str>(())
+        });
+
+        let ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let node = expected.coordinator.node.clone();
+        let options = connect_options();
+        let remote = crate::conn::start(ws, &options, Some(node.clone()), false).await?;
+        assert!(crate::assistant_presentation::negotiated_connection(
+            &remote, &options
+        ));
+        let channel = crate::AssistantPresentationConnection::new(
+            remote, node, [2; 32], crate::assistant_submit_receipt::AssistantReceiptSource::fixture(),
+        );
+        assert!(channel.has_feature(ASSISTANT_HISTORY_FEATURE));
+        assert!(channel.has_feature(ASSISTANT_SUBMIT_FEATURE));
+        assert_eq!(
+            channel.has_feature(ASSISTANT_HISTORY_PART_FEATURE),
+            acknowledge_parts
+        );
+        let mut conversation = AssistantConversationConnection::new(AssistantHistoryConnection::new(channel));
+        let cancellation = ConnectCancellation::new();
+        assert!(matches!(
+            conversation.submit(&expected, revision, "Hello", &cancellation).await,
+            Err(AssistantSubmissionError::HistoryRequired)
+        ));
+        let page: crate::AssistantConversationPageWithParts = conversation
+            .history_with_parts(&expected, revision, None, NonZeroU16::MIN, &cancellation)
+            .await?;
+        assert!(page.can_submit);
+        let [message] = page.history.messages.as_slice() else {
+            return Err("expected one history message".into());
+        };
+        assert_eq!(message.id.as_str(), "reply");
+        assert_eq!(message.role, crate::AssistantHistoryRole::Assistant);
+        assert!(message.truncated && page.history.next.is_none());
+        assert_eq!(
+            message.text.len(),
+            harw_protocol::uia::MAX_ASSISTANT_HISTORY_TEXT_BYTES
+        );
+        assert!(message.text.bytes().all(|byte| byte == b'a'));
+        assert!(matches!(
+            conversation.submit(&expected, revision, "", &cancellation).await,
+            Err(AssistantSubmissionError::InvalidMessage)
+        ));
+        assert!(conversation.can_submit());
+        let intent = conversation.prepare_submit(&expected, revision, "Hello")?;
+        let expires = conversation.proof.as_ref().ok_or("missing proof")?.expires;
+        if acknowledge_parts {
+            let [Some(cursor)] = page.history.continuations.as_slice() else {
+                return Err("missing conversation continuation".into());
+            };
+            let part = conversation
+                .history_part(&expected, revision, cursor, &cancellation)
+                .await?;
+            assert_eq!(part.message.text, "tail");
+            assert!(!part.message.truncated && part.next.is_none());
+        } else {
+            assert!(matches!(page.history.continuations.as_slice(), [None]));
+        }
+        assert_eq!(
+            conversation.proof.as_ref().ok_or("lost proof")?.expires,
+            expires
+        );
+        // The prepared intent must still match the exact original generation.
+        let receipt = intent.receipt_handle();
+        let request_id = intent.request.request_id.clone();
+        assert!(!receipt.has_owner_work_reference());
+        assert!(receipt.export_owner_work_reference().is_err());
+        assert!(matches!(
+            conversation.submit_prepared(intent, &cancellation).await?,
+            AssistantSubmitOutcome::Completed { .. }
+        ));
+        let reference = receipt.export_owner_work_reference()?;
+        assert!(receipt.has_owner_work_reference());
+        assert!(reference.instance == expected);
+        assert_eq!(reference.config_revision, revision);
+        assert_eq!(reference.client_request_id.as_str(), request_id);
+        assert_eq!(reference.user_message.as_str(), "message-user");
+        assert_eq!(reference.assistant_message.as_str(), "message-assistant");
+        assert_eq!(reference.text_digest, ContentDigest::of(b"Hello"));
+        receipt.purge();
+        assert!(receipt.export_owner_work_reference().is_err());
+        assert!(!conversation.can_submit());
+        assert!(matches!(
+            conversation.submit(&expected, revision, "Hello", &cancellation).await,
+            Err(AssistantSubmissionError::HistoryRequired)
+        ));
+        let AssistantConversationPage {
+            history,
+            can_submit,
+        } = conversation
+            .history(&expected, revision, None, NonZeroU16::MIN, &cancellation)
+            .await?;
+        assert!(can_submit);
+        assert!(matches!(history.messages.as_slice(), [message] if message.truncated));
+        let intent = conversation.prepare_submit(&expected, revision, "Hello")?;
+        let receipt = intent.receipt_handle();
+        assert!(matches!(
+            conversation.submit_prepared(intent, &cancellation).await?,
+            AssistantSubmitOutcome::RefreshRequired
+        ));
+        assert!(!receipt.has_owner_work_reference());
+        assert!(!conversation.can_submit());
+        assert!(matches!(
+            conversation.submit(&expected, revision, "Hello", &cancellation).await,
+            Err(AssistantSubmissionError::HistoryRequired)
+        ));
+        let page = conversation.history(&expected, revision, None, NonZeroU16::MIN, &cancellation).await?;
+        assert!(page.can_submit);
+        let intent = conversation.prepare_submit(&expected, revision, "Hello")?;
+        let receipt = intent.receipt_handle();
+        assert!(matches!(
+            conversation.submit_prepared(intent, &cancellation).await?,
+            AssistantSubmitOutcome::RefreshRequired
+        ));
+        assert!(receipt.export_owner_work_reference().is_err());
+        assert!(!conversation.can_submit());
+        assert!(conversation.history(&expected, revision, None, NonZeroU16::MIN, &cancellation).await.is_err());
+        finish.send(()).map_err(|_| "server fixture ended")?;
+        peer.await??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod drop_ack;

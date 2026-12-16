@@ -135,7 +135,7 @@ fn gateway_session() -> SessionId {
     SessionId::from_str("gateway-session")
 }
 
-fn make_ctx(test_id: &str) -> TestResult<ToolExecutionContext> {
+pub(super) fn make_ctx(test_id: &str) -> TestResult<ToolExecutionContext> {
     let base = std::env::temp_dir()
         .join("harw_tool_remote_tests")
         .join(test_id);

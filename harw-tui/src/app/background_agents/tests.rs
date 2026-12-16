@@ -327,10 +327,12 @@ async fn a_finished_worker_reaches_the_parent_as_a_notice_with_an_auto_turn() ->
         collect_finished(&mut fx.app),
         "the completion notice is collected"
     );
-    let turn = take_auto_turn(&mut fx.app).ok_or(TestError::Missing("auto-turn"))?;
-    assert_eq!(turn, AUTO_TURN_PROMPT);
-    let text = attach_queued_notices(&mut fx.app, turn);
-    assert!(text.contains(child.as_str()), "{text}");
+    assert!(take_auto_turn(&mut fx.app));
+    assert!(!take_auto_turn(&mut fx.app));
+    assert!(pending_notices(&fx.app).is_empty(), "the spawner still owns delivery");
+    let records = fx.spawner.background_children().peek_notices(fx.session.id());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].child, child);
     Ok(())
 }
 
@@ -423,39 +425,31 @@ async fn a_finished_background_agent_starts_an_auto_turn_when_idle() -> TestResu
             if agent.agent_id == child.as_str()
                 && agent.summary.as_deref().is_some_and(|text| text.contains("fertig"))
     )));
-    let auto = take_auto_turn(&mut fx.app).ok_or(TestError::Missing("Auto-Turn im Leerlauf"))?;
-    assert_eq!(auto, AUTO_TURN_PROMPT);
-    let turn_text = attach_queued_notices(&mut fx.app, auto);
-    assert!(turn_text.starts_with("[Hintergrund-Agent root-orchestrator"));
-    assert!(turn_text.contains("fertig"));
-    assert!(turn_text.contains("Ergebnis des Orchestrators"));
-    assert!(turn_text.ends_with(AUTO_TURN_PROMPT));
-    // Einmal zugestellt: kein zweiter Auto-Turn.
-    assert!(take_auto_turn(&mut fx.app).is_none());
+    assert!(take_auto_turn(&mut fx.app));
+    let records = fx.spawner.background_children().peek_notices(fx.session.id());
+    let record = records.first().and_then(BackgroundNotice::record)
+        .ok_or(TestError::Missing("producer result"))?;
+    assert!(record.body().starts_with("[Hintergrund-Agent root-orchestrator"));
+    assert!(record.body().contains("Ergebnis des Orchestrators"));
+    assert!(!take_auto_turn(&mut fx.app));
     Ok(())
 }
 
 #[test]
-fn a_notice_while_busy_joins_the_next_turn_as_context() -> TestResult {
+fn a_notice_for_another_session_cannot_queue_or_start_a_turn() -> TestResult {
+    use harw_types::{ItemId, background_result::BackgroundSource};
     let mut fx = fixture(false)?;
-    enqueue_background_notice(
-        &mut fx.app,
-        "[Hintergrund-Agent root-orchestrator x fertig nach 3 s]\nErgebnis",
-        true,
-    );
-    // Die Nutzerin hat während des Turns schon weitergeschrieben: ihr Turn
-    // ist der nächste und trägt die Meldung als Kontext.
-    let turn_text = attach_queued_notices(&mut fx.app, "und jetzt?".to_owned());
-    assert!(turn_text.starts_with("[Hintergrund-Agent root-orchestrator x fertig"));
-    assert!(turn_text.ends_with("und jetzt?"));
-    assert!(
-        take_auto_turn(&mut fx.app).is_none(),
-        "kein zusätzlicher Auto-Turn"
-    );
-    // Eine Meldung ohne Auto-Turn wartet still auf den nächsten Turn.
-    enqueue_background_notice(&mut fx.app, "leise", false);
-    assert!(take_auto_turn(&mut fx.app).is_none());
-    assert!(attach_queued_notices(&mut fx.app, "t".to_owned()).starts_with("leise"));
+    let own = fx.app.session_id().clone();
+    let make = |recipient| BackgroundResult::capture(
+        recipient, BackgroundSource::OperatorShell { request: ItemId::new() }, "result".to_owned(),
+    ).unwrap();
+    assert!(!enqueue_background_notice(&mut fx.app, make(SessionId::new()), true));
+    assert!(!take_auto_turn(&mut fx.app));
+    let record = make(own);
+    assert!(enqueue_background_notice(&mut fx.app, record.clone(), false));
+    assert!(!enqueue_background_notice(&mut fx.app, record.clone(), true));
+    assert_eq!(pending_notices(&fx.app), vec![record]);
+    assert!(!take_auto_turn(&mut fx.app));
     Ok(())
 }
 
@@ -778,15 +772,13 @@ fn the_launch_result_carries_the_note_only_after_an_interrupted_start() {
 /// das Modell, auf dem das Kind lief.
 #[test]
 fn notice_first_line_names_the_child_model_route() -> TestResult {
-    let notice = harw_core::background_children::BackgroundNotice {
-        child: harw_types::SessionId::try_from_str("child-1").map_err(ctx("child id"))?,
-        parent: harw_types::SessionId::try_from_str("root").map_err(ctx("parent id"))?,
-        role: "matrix-game-master".to_owned(),
-        status: BackgroundStatus::Failed,
-        text: "Fehler".to_owned(),
-        elapsed: std::time::Duration::from_secs(81),
-        model_route: Some("anthropic/claude-opus-5-5".to_owned()),
-    };
+    let registry = BackgroundChildren::default();
+    let child = SessionId::from_str("child-1");
+    assert!(registry.register(&child, &SessionId::new(), "matrix-game-master", None));
+    registry.set_model_route(&child, Some("anthropic/claude-opus-5-5".to_owned()));
+    let mut notice = registry.finish(&child, BackgroundStatus::Failed, "failed".to_owned())
+        .ok_or(TestError::Missing("terminal result"))?;
+    notice.elapsed = Duration::from_secs(81);
     let text = format_notice(&notice);
     let first = text.lines().next().unwrap_or_default();
     assert_eq!(
@@ -797,43 +789,23 @@ fn notice_first_line_names_the_child_model_route() -> TestResult {
     Ok(())
 }
 
-// ── Export: eingespeiste Meldungen (Export 429) ───────────────────────────────
-
-/// Ein Auto-Turn samt Anweisung ist keine Nutzernachricht.
 #[test]
-fn auto_turn_text_exports_as_notice_not_as_user() {
+fn export_preserves_literal_notice_like_user_input_and_separate_typed_notice() -> TestResult {
     use crate::export::ExportEntry;
-    let text = format!(
-        "[Hintergrund-Agent matrix-game-master c1 fehlgeschlagen nach 81 s]\n[child_end …]\
-         {NOTICE_SEPARATOR}{AUTO_TURN_PROMPT}"
-    );
-    let entries = user_text_export_entries(&text);
-    assert_eq!(entries, vec![ExportEntry::Notice(text.clone())]);
-    // Die Anzeige-Überschreibung des Live-Auto-Turns ebenso.
-    let display = "↩ [Hintergrund-Agent matrix-game-master c1 fehlgeschlagen nach 81 s]";
-    assert_eq!(
-        user_text_export_entries(display),
-        vec![ExportEntry::Notice(display.to_owned())]
-    );
-}
+    use harw_types::{ItemId, background_result::BackgroundSource};
 
-/// Vor einem getippten Turn eingereihte Meldungen werden abgetrennt; der
-/// getippte Text bleibt `User`.
-#[test]
-fn queued_notices_are_split_from_the_typed_text() {
-    use crate::export::ExportEntry;
-    let text = format!("[Nachricht von explorer (c2)] Zwischenstand{NOTICE_SEPARATOR}weiter so");
-    assert_eq!(
-        user_text_export_entries(&text),
-        vec![
-            ExportEntry::Notice("[Nachricht von explorer (c2)] Zwischenstand".to_owned()),
-            ExportEntry::User("weiter so".to_owned()),
-        ]
-    );
-    assert_eq!(
-        user_text_export_entries("nun gut nutze das matrix game"),
-        vec![ExportEntry::User(
-            "nun gut nutze das matrix game".to_owned()
-        )]
-    );
+    let mut fx = fixture(false)?;
+    let text = "[Nachricht von Nutzer] literal";
+    fx.app.push_line(Role::User, text);
+    let result = BackgroundResult::capture(
+        fx.app.session_id().clone(),
+        BackgroundSource::OperatorShell { request: ItemId::new() },
+        "a background output".into(),
+    ).ok_or(TestError::Missing("background result"))?;
+    fx.app.push_background_result(&result);
+    assert!(fx.app.export_entries.ends_with(&[
+        ExportEntry::User(text.to_owned()),
+        ExportEntry::Notice("a background output".to_owned()),
+    ]));
+    Ok(())
 }

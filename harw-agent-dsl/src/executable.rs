@@ -40,6 +40,7 @@ use crate::error::DslError;
 use crate::ids::DefinitionId;
 use crate::resolved::{ResolutionTrace, ResolvedAgentDefinition};
 use crate::roles::AgentRoleId;
+use crate::persona::PersonaDefinition;
 
 /// Content-addressable identifier for a frozen [`ExecutableAgentIr`] snapshot.
 ///
@@ -328,6 +329,10 @@ pub struct ExecutableAgentIr {
     id: DefinitionId,
     /// Authoritative role of this agent (sealed enum, §3).
     role: AgentRoleId,
+    /// Typed metadata that does not alter prompt or authority assembly.
+    persona: Option<PersonaDefinition>,
+    /// Canonical definition name, carried only with a declared persona.
+    persona_name: Option<String>,
     /// Specialization identifier (§10); always non-empty after lowering.
     specialization: String,
     /// Authority ceiling after resolution (§7, §12).
@@ -648,7 +653,8 @@ const SNAPSHOT_HASH_DOMAIN: &str = "harwness.executable-ir.snapshot/v6";
 /// werden bei ihrer Teilstruktur eingefügt, nicht hinten angehängt — und jede
 /// solche Änderung erfordert eine Erhöhung von [`SNAPSHOT_HASH_DOMAIN`], weil
 /// sie sämtliche Digests verschiebt. Wer die Reihenfolge ändert, ändert die
-/// Adressierung aller Snapshots.
+/// Adressierung aller Snapshots. Die optionale Persona verwendet stattdessen
+/// einen markierten Anhang, der bei fehlender Persona keine Bytes beiträgt.
 ///
 /// ## Was bewusst nicht gehasht wird
 /// `trace` (enthält Wanduhr-Zeitstempel) und `snapshot_id` selbst bleiben außen
@@ -819,6 +825,16 @@ fn compute_snapshot_id(ir: &ExecutableAgentIr) -> SnapshotId {
     hash_str_vec(&mut hasher, &ir.return_pipeline.validators);
     hash_opt_str(&mut hasher, ir.return_pipeline.contract.as_deref());
 
+    if let Some(persona) = &ir.persona {
+        hash_str(&mut hasher, "harwness.executable-ir.persona/v1");
+        // The validated persona schema uses only structs, closed enums and
+        // scalar/list fields with deterministic JSON serialization.
+        hash_bytes(
+            &mut hasher,
+            &serde_json::to_vec(persona).unwrap_or_default(),
+        );
+        hash_opt_str(&mut hasher, ir.persona_name.as_deref());
+    }
     SnapshotId(hasher.finalize().to_hex().to_string())
 }
 
@@ -831,6 +847,18 @@ impl ExecutableAgentIr {
     /// Returns the authoritative role carried by this IR.
     pub fn role(&self) -> AgentRoleId {
         self.role
+    }
+
+    /// Returns the declared persona metadata.
+    #[must_use]
+    pub fn persona(&self) -> Option<&PersonaDefinition> {
+        self.persona.as_ref()
+    }
+
+    /// Returns the canonical name bound to this declared persona, if supplied.
+    #[must_use]
+    pub fn persona_name(&self) -> Option<&str> {
+        self.persona_name.as_deref()
     }
 
     /// Returns the non-empty specialization label.
@@ -1041,6 +1069,8 @@ impl ExecutableAgentIr {
         let mut ir = ExecutableAgentIr {
             id: self.id.clone(),
             role: self.role,
+            persona: self.persona.clone(),
+            persona_name: self.persona_name.clone(),
             specialization: self.specialization.clone(),
             authority,
             reasoning_effort: self.reasoning_effort.clone(),
@@ -1529,6 +1559,7 @@ impl ReturnPipeline {
 /// assert_eq!(ir.specialization(), "my-worker");
 /// ```
 pub fn lower(resolved: &ResolvedAgentDefinition) -> Result<ExecutableAgentIr, DslError> {
+    resolved.validate_persona()?;
     if resolved.specialization.is_empty() {
         return Err(DslError::Parse(format!(
             "cannot lower definition '{}': specialization field is empty (§10 requires non-empty specialization)",
@@ -1638,6 +1669,12 @@ pub fn lower(resolved: &ResolvedAgentDefinition) -> Result<ExecutableAgentIr, Ds
     let mut ir = ExecutableAgentIr {
         id: resolved.id.clone(),
         role: resolved.role,
+        persona: resolved.persona.clone(),
+        persona_name: resolved
+            .persona
+            .as_ref()
+            .and(resolved.name.as_ref())
+            .cloned(),
         specialization: resolved.specialization.clone(),
         authority: resolved.authority.clone(),
         reasoning_effort: resolved.reasoning_effort.clone(),
@@ -1679,6 +1716,8 @@ impl From<&crate::ir_v2::AgentIr> for ExecutableAgentIr {
         let mut view = ExecutableAgentIr {
             id: ir.id.clone(),
             role: ir.role,
+            persona: ir.persona.clone(),
+            persona_name: ir.persona.as_ref().and(ir.name.as_ref()).cloned(),
             specialization: ir.specialization.clone(),
             authority: AuthorityCeiling {
                 capabilities: ir.authority.capabilities.clone(),
@@ -1877,6 +1916,7 @@ mod tests {
             specialization: specialization.to_owned(),
             name: None,
             description: None,
+            persona: None,
             reasoning_effort: None,
             authority: AuthorityCeiling {
                 capabilities: vec!["filesystem.read".to_owned()],
@@ -1925,6 +1965,7 @@ mod tests {
         work_driver: Option<crate::ir_v2::WorkDriverSpec>,
     ) -> TestResult<crate::ir_v2::AgentIr> {
         Ok(crate::ir_v2::AgentIr {
+            persona: None,
             schema: crate::ir_v2::AGENT_IR_SCHEMA.to_owned(),
             id: make_id(id)?,
             version: make_version("1.0.0")?,

@@ -2867,6 +2867,62 @@ fn an_applied_suspension_resumes_after_a_restart() -> TestResult {
     Ok(())
 }
 
+/// A previous session recorded its own freeze request. The Warden has
+/// marked that same cgroup, but the kernel has yet to confirm the freeze.
+/// After restart, the marker still blocks the owner's resume. The job
+/// record describes the open suspension, independently of kernel readback.
+#[test]
+fn a_warden_hold_blocks_resume_after_restart_while_freezing() -> TestResult {
+    let fake = Arc::new(FakeCgroup::default());
+    let holds = Arc::new(FakeHolds::default());
+    let env = env_with_holds(&fake, &holds)?;
+    let mut old = stub_job_meta(
+        "job-restart-held",
+        JobState::Suspended,
+        "worker",
+        &[],
+        Some("u8"),
+    )?;
+    old.created_at = ago(60)?;
+    old.started_at = Some(old.created_at);
+    old.suspended_at = Some(ago(30)?);
+    old.suspend_phase = Some(SuspendPhase::Applied);
+    let dir = previous_session_record(&env, &old)?;
+    let leaf = "harw-job-u8";
+    fake.set_outside(leaf, true, false);
+    holds.hold(fake_kernel_id(leaf));
+
+    let (reloaded, _recorder) = restart(&env, &fake, &holds)?;
+    let owner = Caller::Agent("worker");
+    match reloaded.resume(&old.job_id, owner) {
+        Err(JobError::ContainmentHeld(job)) => assert_eq!(job, old.job_id.as_str()),
+        other => return Err(TestError::Unexpected(format!("{other:?}"))),
+    }
+
+    let status = reloaded
+        .status(&old.job_id, owner)
+        .map_err(ctx("owner status after refused resume"))?;
+    let listed = reloaded
+        .list(owner)
+        .into_iter()
+        .find(|job| job.meta.job_id == old.job_id)
+        .ok_or(TestError::Missing("listed job"))?;
+    let persisted = read_meta(&dir).ok_or(TestError::Missing("meta.json"))?;
+    for meta in [&status.meta, &listed.meta, &persisted] {
+        assert_eq!(meta.state, JobState::Detached);
+        assert!(meta.is_suspended());
+        assert_eq!(meta.suspended_at, old.suspended_at);
+        assert_eq!(meta.suspended_secs, old.suspended_secs);
+        assert_eq!(meta.suspend_phase, Some(SuspendPhase::Applied));
+    }
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    let probe = freezer_with_holds(&fake, &holds);
+    assert_eq!(probe.containment_held(leaf), Ok(true));
+    assert_eq!(probe.freeze_requested(leaf), Ok(true));
+    assert_eq!(probe.is_frozen(leaf), Ok(false));
+    Ok(())
+}
+
 /// The freeze worked, but its effect cannot be recorded (a deferred write
 /// error of the synced writer, armed right before the kernel freezes, after
 /// the intent was written): nothing is thawed. The job stays frozen and its

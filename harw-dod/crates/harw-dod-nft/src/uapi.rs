@@ -115,6 +115,8 @@ pub(crate) const NFT_REG_1: u32 = 1;
 
 /// `NFT_MSG_NEWTABLE` = 0 (`nf_tables.h:111`, `enum nf_tables_msg_types`).
 pub(crate) const NFT_MSG_NEWTABLE: u16 = 0;
+/// `NFT_MSG_GETTABLE` = 1 (enum nf_tables_msg_types in `nf_tables.h`).
+pub(crate) const NFT_MSG_GETTABLE: u16 = 1;
 /// `NFT_MSG_DELTABLE` = 2 (`nf_tables.h:113`).
 pub(crate) const NFT_MSG_DELTABLE: u16 = 2;
 /// `NFT_MSG_NEWCHAIN` = 3 (`nf_tables.h:114`).

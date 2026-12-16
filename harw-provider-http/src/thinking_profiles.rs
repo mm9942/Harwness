@@ -4,6 +4,7 @@
 //! https://docs.z.ai/guides/capabilities/thinking-mode,
 //! https://docs.z.ai/guides/tools/stream-tool, and
 //! https://api-docs.deepseek.com/guides/thinking_mode.
+//! Grok 4.6 effort range: https://docs.x.ai/developers/models/grok-4.6.
 //! A matching model name on a proxy does not establish its wire contract.
 
 use harw_core::ModelError;
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 enum Profile {
     Glm53,
     DeepSeek,
+    Grok46,
 }
 
 fn profile(base_url: &str, model: &str) -> Option<Profile> {
@@ -29,6 +31,7 @@ fn profile(base_url: &str, model: &str) -> Option<Profile> {
     }
     let path = url.path().trim_end_matches('/');
     match (url.host_str()?, path, model) {
+        ("api.x.ai", "/v1", "grok-4.6" | "grok-4.6-latest") => Some(Profile::Grok46),
         ("api.z.ai", "/api/paas/v4" | "/api/coding/paas/v4", "glm-5.3") => Some(Profile::Glm53),
         ("api.deepseek.com", "" | "/v1", "deepseek-flash" | "deepseek-v4-pro") => {
             Some(Profile::DeepSeek)
@@ -39,7 +42,10 @@ fn profile(base_url: &str, model: &str) -> Option<Profile> {
 
 /// Whether the official route documents replay of assistant reasoning content.
 pub(crate) fn supports_reasoning_content(base_url: &str, model: &str) -> bool {
-    profile(base_url, model).is_some()
+    matches!(
+        profile(base_url, model),
+        Some(Profile::Glm53 | Profile::DeepSeek)
+    )
 }
 
 /// Apply documented options after generic Chat Completions serialization.
@@ -61,6 +67,21 @@ pub(crate) fn apply_options(
     let Some(profile) = profile(base_url, model) else {
         return Ok(());
     };
+    let object = body.as_object_mut().ok_or_else(|| {
+        ModelError::RequestFailed("thinking options require a JSON request object".to_owned())
+    })?;
+    // Keep xAI's default and explicit provider opt-outs. Only clamp an
+    // already requested effort to Grok 4.6's documented range.
+    if profile == Profile::Grok46 {
+        if let Some(value) = object.get_mut("reasoning_effort") {
+            match value.as_str() {
+                Some("minimal") => *value = Value::from("low"),
+                Some("max") => *value = Value::from("xhigh"),
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
     let wire_effort = match (profile, effort) {
         (_, None) => None,
         (_, Some(ReasoningEffort::Low)) => Some("low"),
@@ -69,11 +90,8 @@ pub(crate) fn apply_options(
         (_, Some(ReasoningEffort::Minimal)) => Some("low"),
         (_, Some(ReasoningEffort::Medium)) => Some("high"),
         (Profile::DeepSeek, Some(ReasoningEffort::Xhigh)) => Some("high"),
-        (Profile::Glm53, Some(ReasoningEffort::Xhigh)) => Some("max"),
+        (_, Some(ReasoningEffort::Xhigh)) => Some("max"),
     };
-    let object = body.as_object_mut().ok_or_else(|| {
-        ModelError::RequestFailed("thinking options require a JSON request object".to_owned())
-    })?;
     let thinking = object.entry("thinking").or_insert_with(|| json!({}));
     let thinking = thinking.as_object_mut().ok_or_else(|| {
         ModelError::RequestFailed("thinking options require a JSON thinking object".to_owned())
@@ -84,17 +102,13 @@ pub(crate) fn apply_options(
     } else {
         object.remove("reasoning_effort");
     }
-    match profile {
-        Profile::Glm53 => {
-            if stream && has_tools {
-                object.insert("tool_stream".to_owned(), Value::Bool(true));
-            }
-        }
-        Profile::DeepSeek => {
-            // The official API accepts but ignores these in thinking mode.
-            for field in ["temperature", "presence_penalty", "frequency_penalty"] {
-                object.remove(field);
-            }
+    if profile == Profile::Glm53 && stream && has_tools {
+        object.insert("tool_stream".to_owned(), Value::Bool(true));
+    }
+    if profile == Profile::DeepSeek {
+        // The official API accepts but ignores these in thinking mode.
+        for field in ["temperature", "presence_penalty", "frequency_penalty"] {
+            object.remove(field);
         }
     }
     Ok(())
@@ -103,6 +117,40 @@ pub(crate) fn apply_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok46_preserves_stream_and_respects_disabled_effort() -> Result<(), ModelError> {
+        const DIRECT: &str = "https://api.x.ai/v1";
+        for model in ["grok-4.6", "grok-4.6-latest"] {
+            assert!(!supports_reasoning_content(DIRECT, model));
+            for (effort, expected) in [
+                (ReasoningEffort::Minimal, "low"),
+                (ReasoningEffort::Low, "low"),
+                (ReasoningEffort::Medium, "medium"),
+                (ReasoningEffort::High, "high"),
+                (ReasoningEffort::Xhigh, "xhigh"),
+                (ReasoningEffort::Max, "xhigh"),
+            ] {
+                let mut wire = json!({"stream": true, "reasoning_effort": effort.to_string()});
+                apply_options(&mut wire, DIRECT, model, Some(effort), true, true)?;
+                assert_eq!(wire, json!({"stream": true, "reasoning_effort": expected}));
+            }
+            for effort in [None, Some(ReasoningEffort::Max)] {
+                let mut wire = json!({"stream": false});
+                apply_options(&mut wire, DIRECT, model, effort, false, false)?;
+                assert_eq!(wire, json!({"stream": false}));
+            }
+        }
+        for (url, model) in [
+            ("https://api.x.ai.proxy.example/v1", "grok-4.6"),
+            ("https://api.x.ai/v2", "grok-4.6"),
+            ("http://api.x.ai/v1", "grok-4.6"),
+            (DIRECT, "grok-4.6-custom"),
+        ] {
+            assert_eq!(profile(url, model), None);
+        }
+        Ok(())
+    }
 
     #[test]
     fn official_routes_only() {

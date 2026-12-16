@@ -62,8 +62,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use harw_dod_signals::Actor;
-use harw_types::CgroupId;
+use harw_dod_signals::{Actor, SecurityEvent};
+use harw_types::{CgroupId, ContentDigest};
 
 /// Default upper bound of cached cgroup directories.
 pub const DEFAULT_MAX_ENTRIES: usize = 8192;
@@ -338,6 +338,8 @@ pub fn resolve_actor_cgroup(
 pub struct CgroupKids {
     // Resolved path -> kernel id, `None` when ambiguous.
     by_path: BTreeMap<String, Option<u64>>,
+    // Exact normalized events received on the authenticated probe socket.
+    probe_events: HashMap<ContentDigest, u64>,
 }
 
 impl CgroupKids {
@@ -360,6 +362,29 @@ impl CgroupKids {
                 }
             }
         }
+    }
+
+    /// Retain the exact normalized probe event corresponding to a raw kernel ID.
+    pub(crate) fn record_probe_event(&mut self, event: &SecurityEvent, kid: u64) {
+        if kid != 0
+            && self.probe_events.len() < MAX_BATCH_KIDS
+            && let Ok(bytes) = serde_json::to_vec(event)
+        {
+            self.probe_events.insert(ContentDigest::of(&bytes), kid);
+        }
+    }
+
+    /// Check both the exact event and the batch's unambiguous resolution.
+    pub(crate) fn attests(&self, event: &SecurityEvent, kid: u64) -> bool {
+        event
+            .actor
+            .as_ref()
+            .and_then(|actor| actor.cgroup.as_ref())
+            .and_then(|path| self.kid_of(path.as_str()))
+            == Some(kid)
+            && serde_json::to_vec(event).is_ok_and(|bytes| {
+                self.probe_events.get(&ContentDigest::of(&bytes)) == Some(&kid)
+            })
     }
 
     /// The kernel id `path` was resolved from in this batch.

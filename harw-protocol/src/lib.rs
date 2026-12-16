@@ -5,17 +5,28 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent_tools;
 pub mod agent_tree;
+pub mod channel;
 pub mod approvals;
+pub mod cloud_files;
 pub mod cloud_library;
+pub mod dod;
+pub mod e2ee;
 pub mod events;
+pub mod fleet_turn;
+pub mod fleet_process;
 pub mod items;
 pub mod media;
 pub mod methods;
+pub mod onion_rollover;
 pub mod orchestration;
 pub mod owner_placement;
 pub mod session_port;
 pub mod session_wire;
+pub mod operator_command;
+pub mod terminal;
+pub mod uia;
 pub mod wire;
 
 pub use agent_tree::{
@@ -45,3 +56,5 @@ pub use wire::{
 // Test-Fehlertyp (Bible R087/R165/R182), nur für Tests.
 #[cfg(test)]
 mod test_support;
+
+pub mod internal_probe;

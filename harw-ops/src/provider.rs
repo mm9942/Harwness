@@ -891,20 +891,16 @@ pub(crate) fn handle_uia_switch_core(
     let mut lifecycle_warning: Option<String> = None;
     let resolved_model = match model {
         Some(requested_model) => {
-            let configured =
-                crate::model::configured_model(&config, &requested_model).ok_or_else(|| {
-                    OpError::InvalidArguments(format!("unknown model: {requested_model}"))
-                })?;
-            let model_provider = configured_provider(&config, &configured.provider)
-                .map(|(canonical, _)| canonical)
-                .unwrap_or(configured.provider.as_str());
-            if model_provider != canonical_target {
-                return Err(OpError::InvalidArguments(format!(
-                    "model '{requested_model}' is not available on UIA provider '{canonical_target}' \
-                     (model belongs to provider '{model_provider}'); \
-                     use `/uia-model switch <id>` for a compatible UIA model"
-                )));
-            }
+            // The caller already resolved aliases. Recheck that exact pair
+            // against this snapshot before changing the controller or profile.
+            let configured = crate::model::configured_uia_model(
+                &config,
+                &requested_model,
+                Some(&canonical_target),
+            )
+            .ok_or_else(|| {
+                OpError::InvalidArguments("UIA-Modell und Provider passen nicht zusammen.".into())
+            })?;
             // Wie beim generischen Wechsel: ein abgeschaltetes Modell wird vor
             // jeder Mutation abgelehnt, ein abgekündigtes nur mit Warnung.
             lifecycle_warning =

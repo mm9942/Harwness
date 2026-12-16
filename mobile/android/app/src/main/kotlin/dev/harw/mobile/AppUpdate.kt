@@ -42,50 +42,56 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
-import java.security.MessageDigest
-import kotlin.coroutines.coroutineContext
 
 /** Update-Dienst der App (upd.harw.dev): Manifest, SSE-Strom und APK-Download. */
-internal const val UpdateBase = "https://upd.harw.dev"
 private const val UpdatePrefs = "harw_update"
 private const val UpdateChannel = "harw_updates"
 private const val UpdateJobId = 7411
 internal const val ExtraOpenUpdate = "dev.harw.mobile.OPEN_UPDATE"
 
-internal data class UpdateInfo(
-    val versionCode: Int,
-    val versionName: String,
-    val notes: String,
-    val apkUrl: String,
-    val sha256: String,
-    val size: Long,
-)
-
-internal fun parseUpdate(json: String): UpdateInfo? = try {
+internal fun parseUpdate(json: String): UpdateInfo? = runCatching {
     val o = JSONObject(json)
     val url = o.getString("apkUrl")
-    // Nur der eigene Dienst darf Pakete liefern.
-    if (!url.startsWith("$UpdateBase/apk/")) null
-    else UpdateInfo(
+    val channel = AppReleaseChannel.entries.firstOrNull { it.wire == o.optString("channel", "stable") }
+        ?: return@runCatching null
+    UpdateInfo(
         o.getInt("versionCode"), o.optString("versionName"), o.optString("notes"),
-        url, o.getString("sha256").lowercase(), o.optLong("size"),
-    )
-} catch (_: Exception) {
-    null
-}
+        url, o.getString("sha256").lowercase(), o.optLong("size"), channel,
+    ).takeIf { it.validPackage() }
+}.getOrNull()
 
 internal object AppUpdates {
     val pending = MutableStateFlow<UpdateInfo?>(null)
+    private val selected = MutableStateFlow(AppReleaseChannel.Stable)
+    val channel = selected.asStateFlow()
+
+    fun restoreChannel(context: Context) {
+        val stored = prefs(context).getString("channel", null)
+        selected.value = AppReleaseChannel.entries.firstOrNull { it.wire == stored } ?: AppReleaseChannel.Stable
+    }
+
+    @Synchronized
+    fun selectChannel(context: Context, next: AppReleaseChannel) {
+        if (selected.value == next) return
+        prefs(context).edit().putString("channel", next.wire).apply()
+        pending.value = null
+        available.value = null
+        context.getSystemService(NotificationManager::class.java)?.cancel(UpdateJobId)
+        selected.value = next
+    }
+
 
     /** Neueste bekannte Version, die neuer ist als die installierte (auch nach "Später"); für die Einstellungen. */
     val available = MutableStateFlow<UpdateInfo?>(null)
@@ -98,46 +104,70 @@ internal object AppUpdates {
 
     private fun prefs(context: Context) = context.getSharedPreferences(UpdatePrefs, Context.MODE_PRIVATE)
 
-    fun fetchLatest(): UpdateInfo? = try {
-        val c = URL("$UpdateBase/v1/latest").openConnection() as HttpURLConnection
-        c.connectTimeout = 10_000; c.readTimeout = 15_000
-        c.inputStream.bufferedReader().use { parseUpdate(it.readText()) }
+    fun fetchLatest(release: AppReleaseChannel = selected.value): UpdateInfo? = try {
+        val c = URL(release.path("latest")).openConnection() as HttpURLConnection
+        try {
+            c.connectTimeout = 10_000
+            c.readTimeout = 15_000
+            c.useCaches = false
+            c.instanceFollowRedirects = false
+            if (c.responseCode != HttpURLConnection.HTTP_OK) throw java.io.IOException("Update feed unavailable")
+            c.inputStream.bufferedReader().use { parseUpdate(it.readText())?.takeIf { info -> info.channel == release } }
+        } finally {
+            c.disconnect()
+        }
     } catch (_: Exception) {
         null
     }
 
     /** Setzt das Angebot, wenn es neuer ist und nicht innerhalb der letzten 24 h auf "Später" gestellt wurde. */
+    @Synchronized
     fun consider(context: Context, info: UpdateInfo, force: Boolean = false) {
-        if (info.versionCode <= installedCode(context)) { pending.value = null; available.value = null; return }
-        available.value = info
-        val p = prefs(context)
-        val snoozed = p.getInt("snooze_code", 0) == info.versionCode &&
-            System.currentTimeMillis() - p.getLong("snooze_at", 0) < 24 * 3600_000L
-        if (!snoozed || force) pending.value = info
+        if (info.channel != selected.value) return
+        val offer = newestUpdate(selected.value, installedCode(context), available.value, info)
+        available.value = offer
+        pending.value = pendingUpdate(offer, pending.value, offer != null && isSnoozed(context, offer), force)
     }
 
+    private fun isSnoozed(context: Context, info: UpdateInfo): Boolean {
+        val p = prefs(context)
+        return updateSnoozed(
+            info.versionCode, p.getInt("${info.channel.wire}_snooze_code", 0),
+            p.getLong("${info.channel.wire}_snooze_at", 0), System.currentTimeMillis(),
+        )
+    }
+
+    @Synchronized
     fun snooze(context: Context, info: UpdateInfo) {
-        prefs(context).edit().putInt("snooze_code", info.versionCode).putLong("snooze_at", System.currentTimeMillis()).apply()
+        if (info != pending.value) return
+        val p = prefs(context)
+        p.edit().putInt("${info.channel.wire}_snooze_code", info.versionCode)
+            .putLong("${info.channel.wire}_snooze_at", System.currentTimeMillis()).apply()
         pending.value = null
+        if (p.getInt("${info.channel.wire}_notified_code", 0) == info.versionCode) {
+            context.getSystemService(NotificationManager::class.java)?.cancel(UpdateJobId)
+        }
     }
 
     /** SSE: bleibt offen, bis die Coroutine endet; Verbindungsabbrüche werden mit Pause wiederholt. */
-    suspend fun listen(context: Context) {
-        val job = coroutineContext.job
+    suspend fun listen(context: Context, release: AppReleaseChannel) {
         withContext(Dispatchers.IO) {
             var wait = 3_000L
-            while (isActive) {
+            while (isActive && selected.value == release) {
                 var conn: HttpURLConnection? = null
                 try {
-                    conn = URI.create("$UpdateBase/v1/events").toURL().openConnection() as HttpURLConnection
+                    conn = URI.create(release.path("events")).toURL().openConnection() as HttpURLConnection
                     conn.connectTimeout = 10_000
                     conn.readTimeout = 70_000
                     conn.setRequestProperty("Accept", "text/event-stream")
-                    val c = conn
-                    job.invokeOnCompletion { c.disconnect() }
-                    c.inputStream.bufferedReader().useLines { lines ->
+                    conn.useCaches = false
+                    conn.instanceFollowRedirects = false
+                    if (conn.responseCode != HttpURLConnection.HTTP_OK) throw java.io.IOException("Update stream unavailable")
+                    conn.inputStream.bufferedReader().useLines { lines ->
                         wait = 3_000L
-                        consumeUpdateEvents(context, lines)
+                        consumeUpdateEvents(lines, { isActive && selected.value == release }) { raw ->
+                            parseUpdate(raw)?.takeIf { it.channel == release }?.let { consider(context, it) }
+                        }
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -146,18 +176,6 @@ internal object AppUpdates {
                 if (!isActive) break
                 delay(wait)
                 wait = (wait * 2).coerceAtMost(60_000L)
-            }
-        }
-    }
-
-    private fun consumeUpdateEvents(context: Context, lines: Sequence<String>) {
-        var event = ""
-        for (line in lines) {
-            when {
-                line.startsWith("event:") -> event = line.removePrefix("event:").trim()
-                line.startsWith("data:") && event == "update" ->
-                    parseUpdate(line.removePrefix("data:").trim())?.let { consider(context, it) }
-                line.isEmpty() -> event = ""
             }
         }
     }
@@ -175,13 +193,23 @@ internal object AppUpdates {
     }
 
     /** Benachrichtigung, wenn die App nicht offen ist; pro Version nur einmal. */
+    @Synchronized
     fun notify(context: Context, info: UpdateInfo) {
+        // A job or push may be the first to observe a release while this app is open.
+        // Update the visible offer even when Android notifications are disabled.
+        if (info.channel != selected.value) return
+        consider(context, info)
+        if (info != available.value || isSnoozed(context, info)) return
         val p = prefs(context)
-        if (p.getInt("notified_code", 0) >= info.versionCode) return
-        val nm = context.getSystemService(NotificationManager::class.java)
+        if (p.getInt("${info.channel.wire}_notified_code", 0) >= info.versionCode) return
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
         nm.createNotificationChannel(NotificationChannel(UpdateChannel, "App-Updates", NotificationManager.IMPORTANCE_DEFAULT))
+        if (!nm.areNotificationsEnabled() ||
+            nm.getNotificationChannel(UpdateChannel)?.importance == NotificationManager.IMPORTANCE_NONE
+        ) return
+        // Model download notifications also open MainActivity. Extras do not identify a PendingIntent.
         val open = PendingIntent.getActivity(
-            context, 0,
+            context, UpdateJobId,
             Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 .putExtra(ExtraOpenUpdate, true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
@@ -195,36 +223,49 @@ internal object AppUpdates {
             .build()
         try {
             nm.notify(UpdateJobId, n)
-            p.edit().putInt("notified_code", info.versionCode).apply()
+            p.edit().putInt("${info.channel.wire}_notified_code", info.versionCode).apply()
         } catch (_: SecurityException) {
         }
     }
 
-    /** Lädt die APK, prüft SHA-256 und gibt die Datei zurück (null bei Fehler). */
-    suspend fun download(context: Context, info: UpdateInfo, onProgress: (Float) -> Unit): File? = withContext(Dispatchers.IO) {
-        try {
-            val dir = File(context.cacheDir, "updates").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
-            val out = File(dir, "harw-${info.versionCode}.apk")
-            val c = URL(info.apkUrl).openConnection() as HttpURLConnection
-            c.connectTimeout = 15_000; c.readTimeout = 30_000
-            val total = c.contentLengthLong.takeIf { it > 0 } ?: info.size
-            val md = MessageDigest.getInstance("SHA-256")
-            var done = 0L
-            c.inputStream.use { input ->
-                out.outputStream().use { os ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        os.write(buf, 0, n); md.update(buf, 0, n); done += n
-                        if (total > 0) onProgress((done.toFloat() / total).coerceIn(0f, 1f))
+    private val downloadLock = Mutex()
+
+    /** Der Installer darf nur das weiterhin ausgewählte und geprüfte Paket öffnen. */
+    fun current(info: UpdateInfo): Boolean =
+        info.channel == selected.value && info == pending.value && info == available.value
+
+    suspend fun download(
+        context: Context,
+        info: UpdateInfo,
+        onProgress: (Float) -> Unit,
+    ): File? = withContext(Dispatchers.IO) {
+        downloadLock.withLock {
+            var connection: HttpURLConnection? = null
+            try {
+                verifiedUpdatePackage(
+                    File(context.cacheDir, "updates"),
+                    info,
+                    active = { isActive && current(info) },
+                    progress = onProgress,
+                    installed = installedCode(context),
+                ) {
+                    val request = URL(info.apkUrl).openConnection() as HttpURLConnection
+                    connection = request
+                    request.connectTimeout = 15_000
+                    request.readTimeout = 30_000
+                    request.instanceFollowRedirects = false
+                    if (request.responseCode != HttpURLConnection.HTTP_OK) {
+                        throw java.io.IOException("Update download rejected")
                     }
+                    request.inputStream
                 }
+            } catch (_: java.io.IOException) {
+                null
+            } catch (_: SecurityException) {
+                null
+            } finally {
+                connection?.disconnect()
             }
-            val hex = md.digest().joinToString("") { "%02x".format(it) }
-            if (hex != info.sha256) { out.delete(); null } else out
-        } catch (_: Exception) {
-            null
         }
     }
 
@@ -262,20 +303,36 @@ internal class UpdateCheckJob : JobService() {
 
 /** Hält die Verbindung zum Update-Strom, solange die App sichtbar ist, und zeigt das Update-Fenster. */
 @Composable
-internal fun UpdateHost(openRequested: Boolean) {
+internal fun UpdateHost(refresh: Long) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    LaunchedEffect(lifecycle) {
+    val release by AppUpdates.channel.collectAsState()
+    // A previous blocking SSE read must never hold up a resume or notification tap.
+    LaunchedEffect(lifecycle, release, refresh) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            launch(Dispatchers.IO) {
-                AppUpdates.fetchLatest()?.let { AppUpdates.consider(context, it, force = openRequested) }
+            var wait = 0L
+            while (isActive && AppUpdates.channel.value == release) {
+                val latest = withContext(Dispatchers.IO) { AppUpdates.fetchLatest(release) }
+                if (latest != null) AppUpdates.consider(context, latest)
+                wait = nextUpdateCheckDelay(wait, latest != null)
+                delay(wait)
             }
-            AppUpdates.listen(context)
+        }
+    }
+    LaunchedEffect(lifecycle, release) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            AppUpdates.listen(context, release)
         }
     }
     val info by AppUpdates.pending.collectAsState()
-    val offer = info ?: return
+    val offer = info?.takeIf { it.channel == release } ?: return
+    androidx.compose.runtime.key(offer) { UpdateDialog(context, offer) }
+}
+
+@Composable
+private fun UpdateDialog(context: Context, offer: UpdateInfo) {
     val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var showNotes by remember(offer.versionCode) { mutableStateOf(false) }
     var progress by remember(offer.versionCode) { mutableFloatStateOf(-1f) }
     var message by remember(offer.versionCode) { mutableStateOf<String?>(null) }
@@ -309,12 +366,32 @@ internal fun UpdateHost(openRequested: Boolean) {
             TextButton(
                 enabled = !busy,
                 onClick = {
-                    message = null; progress = 0f
+                    if (progress >= 0f || !AppUpdates.current(offer)) return@TextButton
+                    message = null
+                    progress = 0f
                     scope.launch {
                         val file = AppUpdates.download(context, offer) { progress = it }
                         progress = -1f
-                        if (file == null) message = "Download fehlgeschlagen oder Prüfsumme falsch."
-                        else if (!AppUpdates.install(context, file)) message = "Erlaube der App die Installation und tippe dann erneut auf Jetzt installieren."
+                        if (!AppUpdates.current(offer)) return@launch
+                        if (file == null) {
+                            message = "Download fehlgeschlagen oder Prüfsumme falsch."
+                            return@launch
+                        }
+                        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                            message = "Die APK wurde geprüft. Tippe erneut auf Jetzt installieren."
+                            return@launch
+                        }
+                        message = try {
+                            synchronized(AppUpdates) {
+                                if (!AppUpdates.current(offer)) return@launch
+                                if (AppUpdates.install(context, file)) null
+                                else "Erlaube die Installation und tippe erneut auf Jetzt installieren. Die geprüfte APK bleibt gespeichert."
+                            }
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            "Auf diesem Gerät ist kein Paket-Installer verfügbar."
+                        } catch (_: SecurityException) {
+                            "Android hat die Installation blockiert."
+                        }
                     }
                 },
             ) { Text("Jetzt installieren") }

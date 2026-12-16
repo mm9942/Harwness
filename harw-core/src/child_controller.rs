@@ -1119,6 +1119,58 @@ struct ControllerChildIo<'a> {
 }
 
 impl crate::child_backend::ChildIo for ControllerChildIo<'_> {
+    fn model_export(
+        &self,
+        admission: crate::child_backend::ChildModelAdmission,
+    ) -> Option<crate::child_backend::ChildModelExport> {
+        let record = self.spawner.child_record(&self.child)?;
+        if record.status != ChildStatus::Running || record.role != self.role {
+            return None;
+        }
+        let root = self.spawner.root_for(&record.child)?;
+        let cancel = self.spawner.child_cancel_token(&record.child)?;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let expires = record.lease_expires_at;
+        let admission: crate::child_backend::ChildModelAdmission = Arc::new(move || {
+            !cancel.is_cancelled() && Timestamp::now() < expires && admission()
+        });
+        let route = (self.spawner.child_model_exports.as_ref()?)(&record, admission.clone())?;
+        Some(crate::child_backend::ChildModelExport {
+            route,
+            admission,
+            root,
+            parent: record.parent,
+            child: record.child,
+            role: record.role,
+        })
+    }
+
+    fn project_export(&self) -> Option<crate::child_backend::ChildProjectGrant> {
+        let root = self.spawner.child_project_root.as_ref()?;
+        let record = self.spawner.child_record(&self.child)?;
+        if record.status != ChildStatus::Running || record.role != self.role {
+            return None;
+        }
+        let sandbox = self.spawner.child_sandbox(&record.child)?;
+        if sandbox.workspace() != &root.workspace
+            || !sandbox.permissions().contains(harw_authority::Permission::ReadWorkspace)
+            || !self.spawner.backend_rights(&record.child, &record.parent).tools.contains("fs.read")
+        {
+            return None;
+        }
+        let grant = crate::child_backend::ChildProjectGrant {
+            root: root.clone(),
+            cancel: self.spawner.child_cancel_token(&record.child)?,
+            parent: record.parent,
+            child: record.child,
+            role: record.role,
+            expires_at: record.lease_expires_at,
+        };
+        grant.is_current().then_some(grant)
+    }
+
     fn on_event(&self, event_json: serde_json::Value) {
         let observer = self.spawner.progress_observer();
         observer.on_progress(&self.child);
@@ -2531,6 +2583,8 @@ pub struct ManagedAgentSpawner {
     /// the in-process session below. `None` (the default) keeps every
     /// existing behavior unchanged.
     child_backend: Option<Arc<dyn crate::child_backend::ChildBackend>>,
+    child_model_exports: Option<crate::child_backend::ChildModelExportFactory>,
+    child_project_root: Option<crate::child_backend::ChildProjectRoot>,
     /// Freigabemodus der Wurzel dieses Baums (dieselbe Zelle, der die
     /// Kind-Ketten über `ApprovalModeCell::follower` folgen). Liest er
     /// [`harw_extension_api::ApprovalMode::FullAccess`], bekommt ein über [`Self::child_backend`]
@@ -3292,6 +3346,8 @@ impl ManagedAgentSpawner {
             child_approvals: Arc::new(crate::child_approval::ChildApprovalRelay::default()),
             // Wave 3, part 3C.
             child_backend: None,
+            child_model_exports: None,
+            child_project_root: None,
             approval_mode: None,
         }
     }
@@ -3308,6 +3364,23 @@ impl ManagedAgentSpawner {
         backend: Arc<dyn crate::child_backend::ChildBackend>,
     ) -> Self {
         self.child_backend = Some(backend);
+        self
+    }
+
+    /// Retains the parent assembly's resolved project root for admitted children.
+    #[must_use]
+    pub fn with_child_project_root(mut self, root: crate::child_backend::ChildProjectRoot) -> Self {
+        self.child_project_root = Some(root);
+        self
+    }
+
+    /// Enables exact provider exports for locally admitted backend children.
+    #[must_use]
+    pub fn with_child_model_exports(
+        mut self,
+        exports: crate::child_backend::ChildModelExportFactory,
+    ) -> Self {
+        self.child_model_exports = Some(exports);
         self
     }
 
@@ -4319,6 +4392,73 @@ impl ManagedAgentSpawner {
             .lock()
             .ok()
             .and_then(|active| active.get(child.as_str()).cloned())
+    }
+
+    fn admits_sealed_child_info_locked(
+        &self,
+        active: &BTreeMap<String, ChildRecord>,
+        root: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+    ) -> bool {
+        active.get(child.as_str()).is_some_and(|record| {
+            &record.parent == parent
+                && record.status == ChildStatus::Running
+                && Timestamp::now() < record.lease_expires_at
+                && Self::root_from_active(active, child).as_ref() == Some(root)
+                && self
+                    .child_cancel_token(child)
+                    .is_some_and(|token| !token.is_cancelled())
+        })
+    }
+
+    /// Check the controller's current lease for informational ingress.
+    #[must_use]
+    pub fn admits_sealed_child_info(
+        &self,
+        root: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+    ) -> bool {
+        self.active
+            .lock()
+            .is_ok_and(|active| self.admits_sealed_child_info_locked(&active, root, child, parent))
+    }
+
+    /// Identify the exact background transcript row before recording its
+    /// association with the sealed frame.
+    pub fn sealed_child_info_digest(
+        &self,
+        root: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+        info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
+    ) -> Option<harw_types::ContentDigest> {
+        let active = self.active.lock().ok()?;
+        if !self.admits_sealed_child_info_locked(&active, root, child, parent) {
+            return None;
+        }
+        self.comms.sealed_info_digest(child, parent, info)
+    }
+
+    /// Queue already authenticated information while holding the current
+    /// child lease through the inbox mutation.
+    pub fn post_sealed_child_info(
+        &self,
+        root: &SessionId,
+        child: &SessionId,
+        parent: &SessionId,
+        info: &harw_protocol::e2ee::child_info::SealedChildInfo<'_>,
+        expected_digest: harw_types::ContentDigest,
+    ) -> bool {
+        let Ok(active) = self.active.lock() else {
+            return false;
+        };
+        self.admits_sealed_child_info_locked(&active, root, child, parent)
+            && self
+                .comms
+                .post_sealed_info(child, parent, info, std::time::Instant::now(), Some(expected_digest))
+                .is_ok()
     }
 
     /// Friert die minimalen, nicht-autorisierenden Rekonstruktionsdaten eines
@@ -9532,15 +9672,14 @@ impl AgentSpawner for ManagedAgentSpawner {
         self.background
             .peek_notices(parent)
             .iter()
-            .map(|notice| harw_extension_api::PendingBackgroundNotice {
-                child: notice.child.clone(),
-                text: notice.model_text(),
-            })
+            .filter_map(crate::background_children::BackgroundNotice::record)
+            .chain(self.comms.pending_results(parent))
             .collect()
     }
 
-    fn acknowledge_background_notices(&self, parent: &SessionId, children: &[SessionId]) {
-        self.background.ack_notices(parent, children);
+    fn acknowledge_background_notices(&self, parent: &SessionId, ids: &[harw_types::ItemId]) {
+        self.background.acknowledge_results(parent, ids);
+        self.comms.acknowledge_results(parent, ids);
     }
 
     fn running_background_children(&self, parent: &SessionId) -> usize {
@@ -9968,6 +10107,7 @@ specialization = "child-controller-test"
             specialization: raw.specialization,
             name: raw.name,
             description: raw.description,
+            persona: None,
             reasoning_effort: raw.reasoning_effort,
             authority: AuthorityCeiling::default(),
             trace: ResolutionTrace { steps: Vec::new() },

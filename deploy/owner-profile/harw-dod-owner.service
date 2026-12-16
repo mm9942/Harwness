@@ -1,0 +1,26 @@
+[Unit]
+Description=Harw DoD unprivileged Owner dispatcher
+After=harw-sentinel.service
+
+[Service]
+Type=exec
+User=harw-dod-owner
+Group=harw-dod-owner
+SupplementaryGroups=harw-dod-readers
+RuntimeDirectory=harw-dod-owner
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=@RELEASE@/harw-dod-owner --socket /run/harw-dod-owner/owner.sock --decision-dir /var/lib/harw-dod-watch/decisions --mode notify
+Restart=on-failure
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/harw-dod-watch/owner
+InaccessiblePaths=-/var/lib/harw-dod/spool -/run/harw/sentinel.sock -/run/harw/warden.sock
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -50,7 +50,7 @@ use crate::raw::RawAgentDefinition;
 pub fn parse_toml(source: &str) -> Result<RawAgentDefinition, DslError> {
     // Direkte Deserialisierung; toml::from_str gibt bei Syntaxfehlern DslError::Toml zurück.
     // Eine separate erste Validierungsphase entfällt, da toml::from_str beide Fehlerarten abdeckt.
-    toml::from_str::<RawAgentDefinition>(source).map_err(|e| {
+    let raw = toml::from_str::<RawAgentDefinition>(source).map_err(|e| {
         let msg = e.to_string();
         // Syntaxfehler → DslError::Parse; Strukturfehler → DslError::Toml
         if msg.contains("TOML parse error") || msg.contains("unexpected") {
@@ -58,7 +58,9 @@ pub fn parse_toml(source: &str) -> Result<RawAgentDefinition, DslError> {
         } else {
             DslError::Toml(msg)
         }
-    })
+    })?;
+    raw.validate_persona_source()?;
+    Ok(raw)
 }
 
 #[cfg(test)]

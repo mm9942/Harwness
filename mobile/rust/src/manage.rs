@@ -92,6 +92,14 @@ impl MobileCore {
     ) -> Result<ManageRunResult, MobileError> {
         check_line(&line)?;
         check_client_msg_id(&client_msg_id)?;
+        // The narrow owner grant has its own link-bound review and confirmation path.
+        if line.starts_with("/models set uia ")
+            && self.feature_granted(features::UIA_MODELS_STEPUP_V1)
+        {
+            return Err(denied(
+                "Bitte das UIA-Modell unter Modelle & Provider → Cloud → UIA auswählen.",
+            ));
+        }
         let params = CommandRunParams {
             session_id: parse_session(session_id)?,
             line,

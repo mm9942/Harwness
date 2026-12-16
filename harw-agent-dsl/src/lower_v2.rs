@@ -49,7 +49,7 @@ use time::OffsetDateTime;
 
 use crate::bind::{BoundContextProgram, CONTEXT_PROGRAM_KEY, ContextProgramLibrary};
 use crate::diagnostics::{
-    Diagnostic, DiagnosticCode, Diagnostics, Severity, SourceFile, SourceIndex, codes, parse_source,
+    Diagnostic, DiagnosticCode, Diagnostics, Severity, SourceFile, SourceIndex, codes,
 };
 use crate::error::DslError;
 use crate::ids::DefinitionId;
@@ -320,7 +320,9 @@ pub fn diagnostic_for_error(
     target: &DefinitionId,
 ) -> Diagnostic {
     let owner = match error {
-        DslError::SchemaMismatch { of, .. } | DslError::InvalidSkill { of, .. } => of.to_string(),
+        DslError::SchemaMismatch { of, .. }
+        | DslError::InvalidSkill { of, .. }
+        | DslError::InvalidPersona { of, .. } => of.to_string(),
         _ => target.to_string(),
     };
     let index = SourceIndex::new(files, Some(owner.as_str()));
@@ -335,7 +337,7 @@ pub fn diagnostic_for_error(
 /// Parses, resolves and lowers `target_id` from `sources.files`.
 ///
 /// # Description
-/// Every file is parsed with [`parse_source`] (syntax and structure errors
+/// Every file is parsed with [`crate::diagnostics::parse_source`] (syntax and structure errors
 /// with spans), all files form the layer stack for
 /// [`resolve_definition`] (errors mapped by [`diagnostic_for_error`]), and
 /// the result is lowered by [`lower_v2`]. `now` stamps the resolution trace.
@@ -347,22 +349,66 @@ pub fn compile_agent(
     sources: &LowerSources<'_>,
     now: OffsetDateTime,
 ) -> Result<AgentIr, Diagnostics> {
-    let mut diagnostics = Diagnostics::new();
-    let mut layers: Vec<(crate::layers::DefinitionLayer, RawAgentDefinition)> =
-        Vec::with_capacity(sources.files.len());
-    for file in sources.files {
-        match parse_source(file) {
-            Ok(raw) => layers.push((file.layer, raw)),
-            Err(errors) => diagnostics.extend(errors),
+    ParsedAgentSources::parse(*sources)?.compile(target_id, now)
+}
+
+/// An immutable source set parsed once for a batch of target definitions.
+///
+/// Each target still resolves its own layers, context bindings and trace timestamp.
+/// This borrows the exact source files and loaders for the duration of the batch.
+pub struct ParsedAgentSources<'a> {
+    sources: LowerSources<'a>,
+    layers: Vec<(crate::layers::DefinitionLayer, RawAgentDefinition)>,
+    declared_ids: Vec<Option<String>>,
+}
+
+impl<'a> ParsedAgentSources<'a> {
+    /// Parse all files and retain their original order for diagnostics.
+    ///
+    /// # Errors
+    /// Reports syntax and structure errors from every malformed file.
+    pub fn parse(sources: LowerSources<'a>) -> Result<Self, Diagnostics> {
+        let mut diagnostics = Diagnostics::new();
+        let mut layers = Vec::with_capacity(sources.files.len());
+        let mut declared_ids = Vec::with_capacity(sources.files.len());
+        for file in sources.files {
+            match crate::diagnostics::parse_source_with_id(file) {
+                Ok((raw, id)) => {
+                    layers.push((file.layer, raw));
+                    declared_ids.push(id);
+                }
+                Err(errors) => diagnostics.extend(errors),
+            }
         }
+        if diagnostics.has_errors() {
+            return Err(diagnostics);
+        }
+        Ok(Self {
+            sources,
+            layers,
+            declared_ids,
+        })
     }
-    if diagnostics.has_errors() {
-        return Err(diagnostics);
+
+    /// Definition IDs in the original source file order, including layer overrides.
+    pub fn ids(&self) -> impl ExactSizeIterator<Item = &DefinitionId> {
+        self.layers.iter().map(|(_, raw)| &raw.id)
     }
-    let resolved = resolve_definition(target_id, &layers, now).map_err(|error| {
-        Diagnostics::from(diagnostic_for_error(&error, sources.files, target_id))
-    })?;
-    lower_v2(&resolved, sources)
+
+    /// Resolve and lower one target against the parsed source set.
+    ///
+    /// # Errors
+    /// Reports resolver or lowering errors for this target.
+    pub fn compile(
+        &self,
+        target_id: &DefinitionId,
+        now: OffsetDateTime,
+    ) -> Result<AgentIr, Diagnostics> {
+        let resolved = resolve_definition(target_id, &self.layers, now).map_err(|error| {
+            Diagnostics::from(diagnostic_for_error(&error, self.sources.files, target_id))
+        })?;
+        lower_v2_indexed(&resolved, &self.sources, Some(&self.declared_ids))
+    }
 }
 
 /// Lowering context: span index plus collected diagnostics.
@@ -1866,14 +1912,26 @@ pub fn lower_v2(
     resolved: &ResolvedAgentDefinition,
     sources: &LowerSources<'_>,
 ) -> Result<AgentIr, Diagnostics> {
+    lower_v2_indexed(resolved, sources, None)
+}
+
+fn lower_v2_indexed(
+    resolved: &ResolvedAgentDefinition,
+    sources: &LowerSources<'_>,
+    declared_ids: Option<&[Option<String>]>,
+) -> Result<AgentIr, Diagnostics> {
     let target = resolved.id.to_string();
-    let index = SourceIndex::new(sources.files, Some(target.as_str()));
+    let index =
+        SourceIndex::new(sources.files, Some(target.as_str())).with_declared_ids(declared_ids);
     let target_files = index.target_files();
     let mut cx = Cx {
         index,
         diagnostics: Diagnostics::new(),
     };
 
+    if let Err(error) = resolved.validate_persona() {
+        cx.push_error(&error);
+    }
     if resolved.specialization.trim().is_empty() {
         cx.report(
             &codes::SCHEMA_EMPTY_SPECIALIZATION,
@@ -1944,6 +2002,7 @@ pub fn lower_v2(
         version: resolved.version.clone(),
         name: resolved.name.clone(),
         description: resolved.description.clone(),
+        persona: resolved.persona.clone(),
         role: resolved.role,
         specialization: resolved.specialization.clone(),
         reasoning_effort,

@@ -62,11 +62,9 @@ A.may_depend_on = ["*"]
 # Lock-Datei). `Cargo.lock` kennt keine Plattform- oder Feature-Filter; die
 # Hülle ist also eine Überschätzung. Deshalb stehen hier die Crates, deren
 # Name auf `-sys` endet, die aber keinen C-Code bauen.
-# Grenze: Tabellen `[target.'cfg(..)'.…]` sieht die Hülle nicht. J-Crates,
-# die ihre plattformspezifischen Abhängigkeiten nur dort deklarieren
-# (z. B. harw-job-linux: rustix, landlock, …), prüft diese Regel damit
-# nicht wirksam (Grenze des Workspace-Graphen, siehe
-# xtask/src/gate_arch.rs).
+# TCB-Hüllen berücksichtigen zusätzlich aufgelöste Manifestkanten aus
+# `[target.'cfg(..)'.…]`. Die gewöhnliche J-Schichtprüfung folgt weiterhin
+# den normalen und Build-Kanten des Workspace-Graphen.
 [sys_crates]
 forbid_for_tcb = true
 
@@ -328,6 +326,14 @@ layer = "D"
 tcb = true
 [packages."harw-dod-workspace"]
 layer = "D"
+# PL-100 WP 3.2: independent authorization and signing for the Warden.
+[packages."harw-escalator"]
+layer = "D"
+tcb = true
+# Reconciles exact Warden receipts in the protected Escalator journal.
+[packages."harw-escalator-audit"]
+layer = "D"
+tcb = true
 [packages."harw-sentinel"]
 layer = "D"
 [packages."harw-probe-fs"]
@@ -359,6 +365,10 @@ layer = "A"
 [packages."harw-channel-telegram-transport"]
 layer = "A"
 [packages."harw-cli"]
+layer = "A"
+# Owner-controlled Cloud Files publishing and SQLite state for read-only
+# access from the session host.
+[packages."harw-cloud-files"]
 layer = "A"
 [packages."harw-core"]
 layer = "A"
@@ -491,6 +501,10 @@ layer = "A"
 layer = "A"
 [packages."harw-node-listener"]
 layer = "A"
+# Composes authenticated gateway terminal grants with the fixed-profile Linux
+# launcher. The trampoline, cgroup and process primitives stay in layer J.
+[packages."harw-terminal"]
+layer = "A"
 [packages."harw-mobile-core"]
 layer = "A"
 [packages."harw-mobile-term"]
@@ -500,6 +514,9 @@ layer = "A"
 [packages."harw-session-daemon"]
 layer = "A"
 [packages."harw-tailscale"]
+layer = "A"
+# Phone VPN composition uses the application-layer Onion relay adapter.
+[packages."harw-vpn"]
 layer = "A"
 [packages."harw-web"]
 layer = "A"
@@ -516,6 +533,7 @@ layer = "A"
 [tcb."harw-warden"]
 allowed_internal = [
     "harw-completions",
+    "harw-dod-nft",
     "harw-dod-warden",
     "harw-dod-warden-proto",
     "harw-macros",
@@ -537,6 +555,27 @@ allowed_internal = ["harw-macros", "harw-types"]
 # Abhängigkeit (harw-test-support nur als Dev-Abhängigkeit).
 [tcb."harw-dod-nft"]
 allowed_internal = []
+
+[tcb."harw-escalator"]
+allowed_internal = [
+    "harw-dod-ladder",
+    "harw-dod-rules",
+    "harw-dod-sentinel",
+    "harw-dod-signals",
+    "harw-dod-warden",
+    "harw-dod-warden-proto",
+    "harw-escalator-audit",
+    "harw-fsutil",
+    "harw-types",
+]
+
+[tcb."harw-escalator-audit"]
+allowed_internal = [
+    "harw-dod-sentinel",
+    "harw-dod-warden-proto",
+    "harw-fsutil",
+    "harw-types",
+]
 
 [tcb."harw-dod-readfs"]
 allowed_internal = ["harw-dod-cap", "harw-macros"]

@@ -1,0 +1,9 @@
+# Harwness integration
+
+Files first: migrate MobileFileSource to common channel handle, preserve exact per-export grants, 64KiB chunks, 256MiB max, openat2 confinement, connection-bound tickets, SHA256 and per-chunk revocation. No blind ticket reuse. Existing chat survives concurrent Files test expanded.
+
+DoD second: mobile manage_call currently uses active SessionPort; migrate read/answer to independently admitted channel, one supervisor/read model per enabled node, reuse snapshot/feed/journal/receipt DTOs. UI + notifications consume shared state; stale/unknown distinct from healthy; no new Warden authority. Existing connected notification polling initially; FCM separate optional project. DoD Answer remains triage; privileged actions separate independent authorization.
+
+Session: preserve single writer, cursor replay and actor-bound approvals; migrate TUI U03/U04 to same ports; local adapters in-process. Query/history bulk later. Context C04 typed attachment reference with origin/revision/digest/session grant, not automatic agent file access; context stays untrusted. Terminal T1–T3 use own channel per active PTY; existing 16KiB frame, offsets, bounded dimensions; no endpoint until PTY and grants tested. Output gap explicit, ambiguous input never replay, non-root account and exact cgroup cleanup, no agent access. Operator command separate from R18 and PTY; job control/events split, preserve attempt fencing. Assistant/library separate domain grants and storage boundaries, no E2EE claims.
+
+Android: Rust owns manager; UniFFI typed states/leases; Kotlin no duplicate reconnect; foreground service owns platform lifetime, explicit disconnect vs detach. Protected VPN path never falls back, network generation fences stale callbacks. CLI/TUI/SDK same typed ports and diagnostics; local no socket. Root Hub direct owner connection uses existing independent proofs and directory, no generic relay. Existing owner-placement service migration separate review.

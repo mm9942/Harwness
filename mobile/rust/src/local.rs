@@ -83,31 +83,48 @@ pub(crate) async fn open_local(
     features: Vec<String>,
     device: crate::device_tools::DeviceHandles,
 ) -> Result<Backend, MobileError> {
-    use crate::{home::AppHome, providers::ProviderStore};
+    use crate::home::AppHome;
 
     let home = AppHome::open(&files_dir)?;
     home.install_process_home()?;
+    open_local_home(home, keystore, features, device).await
+}
+
+#[cfg(feature = "local-host")]
+async fn open_local_home(
+    home: crate::home::AppHome,
+    keystore: Arc<dyn PlatformKeystore>,
+    features: Vec<String>,
+    device: crate::device_tools::DeviceHandles,
+) -> Result<Backend, MobileError> {
+    use crate::providers::ProviderStore;
+
     let store = ProviderStore::from_parts(home.clone(), keystore);
     let resolver = store.resolver().clone();
     let model_home = home.clone();
     let selection = home.active_route()?;
-    let fingerprint = projector_fingerprint(&home);
+    let fingerprint = projector_fingerprint(&home, selection.as_ref());
     let revision = provider_revision(&home, selection.as_ref());
     let resolver_for_build = resolver.clone();
-    let built = load_model(move || build_active_model(&model_home, &resolver_for_build))
+    let selected = selection.clone();
+    let built = load_model(move || build_selected_model(&model_home, &resolver_for_build, selected.as_ref()))
         .await
-        .map_err(|_| host_task_failed())??;
+        .map_err(|_| host_task_failed())?;
+    let current = match built {
+        Ok(provider) => (ModelCacheKey::Route(selection), fingerprint, revision, provider),
+        // A removed model or unavailable credential must not hide local
+        // transcripts or block selection of a working per-chat model.
+        // The next turn loads exactly its selected route and reports its own
+        // provider error if that route is still unavailable.
+        Err(_) => unloaded_chat_provider(),
+    };
     // The host keeps this wrapper for its whole life: a later provider/model
     // activation is picked up by the next turn (see `SwitchingModel`).
     let model = Arc::new(SwitchingModel {
         home: home.clone(),
+        baseline_persona: crate::uia::effective_session_persona(&home, None)?,
         resolver,
-        current: tokio::sync::Mutex::new((
-            ModelCacheKey::Route(selection),
-            fingerprint,
-            revision,
-            built,
-        )),
+        current: tokio::sync::Mutex::new(current),
     });
     // The device tools follow the profile switch (off by default for the on-device model).
     let (shell, files) = device;
@@ -164,20 +181,24 @@ fn matches_uia_home(home: &crate::home::AppHome, files: &std::path::Path) -> boo
 /// The host builds its model once; without this wrapper a provider activated
 /// later (another route, or the on-device GGUF) would not reach the running
 /// host. Before every turn the wrapper compares the active route and model of
-/// the app home with the one it was built for and rebuilds on a change. The
-/// per-session model ids of the request are cleared: the app-level selection
-/// is what the owner picked on the phone.
+/// the app home with the one it was built for and rebuilds on a change.
+/// Ordinary chat bindings are resolved from the profile's session assignments;
+/// the request's model IDs are cleared only after choosing the concrete route.
 #[cfg(feature = "local-host")]
 pub(crate) struct SwitchingModel {
     home: crate::home::AppHome,
+    baseline_persona: Option<String>,
     resolver: crate::secrets::KeystoreSecretResolver,
-    current: tokio::sync::Mutex<(
-        ModelCacheKey,
-        Option<ProjectorFingerprint>,
-        Option<blake3::Hash>,
-        CachedProvider,
-    )>,
+    current: tokio::sync::Mutex<ProviderCache>,
 }
+
+#[cfg(feature = "local-host")]
+type ProviderCache = (
+    ModelCacheKey,
+    Option<ProjectorFingerprint>,
+    Option<ProviderRevision>,
+    CachedProvider,
+);
 
 #[cfg(feature = "local-host")]
 #[derive(PartialEq, Eq)]
@@ -189,8 +210,10 @@ enum ModelCacheKey {
 }
 
 #[cfg(feature = "local-host")]
+#[derive(Clone)]
 enum CachedProvider {
-    Other(Arc<dyn harw_core::ModelProvider>),
+    Api(Arc<dyn harw_core::ModelProvider>),
+    Unavailable,
     Local {
         model: Arc<harw_llama::LocalGgufProvider>,
         vision_files: Option<VisionFiles>,
@@ -202,7 +225,8 @@ enum CachedProvider {
 impl CachedProvider {
     fn for_chat(&self) -> Arc<dyn harw_core::ModelProvider> {
         match self {
-            Self::Other(model) => Arc::clone(model),
+            Self::Api(model) => Arc::clone(model),
+            Self::Unavailable => Arc::new(NoModel),
             Self::Local { model, .. } => model.clone(),
         }
     }
@@ -338,20 +362,33 @@ static MODEL_REVISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 type ProjectorFingerprint = (String, u64, Option<std::time::SystemTime>);
 
 #[cfg(feature = "local-host")]
-fn projector_fingerprint(home: &crate::home::AppHome) -> Option<ProjectorFingerprint> {
-    let model_id = home.active_local_model().ok()??;
+fn projector_fingerprint(
+    home: &crate::home::AppHome,
+    selection: Option<&(String, String)>,
+) -> Option<ProjectorFingerprint> {
+    let (provider, model_id) = selection?;
+    if provider != crate::home::LOCAL_ROUTE_ID {
+        return None;
+    }
     let dir = home.local_models_dir()?;
-    let path = crate::models::vision_path_in(std::path::Path::new(&dir), &model_id)?;
+    let path = crate::models::vision_path_in(std::path::Path::new(&dir), model_id)?;
     let meta = std::fs::metadata(&path).ok()?;
     Some((path, meta.len(), meta.modified().ok()))
 }
 
-/// The active provider's app-managed route file is atomically replaced on edit.
+#[cfg(feature = "local-host")]
+#[derive(Debug, PartialEq, Eq)]
+struct ProviderRevision {
+    route: Option<blake3::Hash>,
+    credentials: u64,
+}
+
+/// A route edit or an app-keystore update invalidates an online backend.
 #[cfg(feature = "local-host")]
 fn provider_revision(
     home: &crate::home::AppHome,
     selection: Option<&(String, String)>,
-) -> Option<blake3::Hash> {
+) -> Option<ProviderRevision> {
     use std::io::Read;
     let (provider, _) = selection?;
     if provider == crate::home::LOCAL_ROUTE_ID
@@ -362,13 +399,50 @@ fn provider_revision(
         return None;
     }
     let path = home.providers_dir().join(format!("{provider}.toml"));
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(64 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() <= 64 * 1024).then(|| blake3::hash(&bytes))
+    let route = std::fs::File::open(path).ok().and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= 64 * 1024).then(|| blake3::hash(&bytes))
+    });
+    Some(ProviderRevision {
+        route,
+        credentials: crate::secrets::route_credential_epoch(),
+    })
+}
+
+#[cfg(all(test, feature = "local-host"))]
+#[test]
+fn provider_revision_changes_when_only_the_keystore_slot_is_updated()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::secrets::{KeystoreSecretResolver, route_slot, test_support::MemoryKeystore};
+    use zeroize::Zeroizing;
+
+    let directory = tempfile::tempdir()?;
+    let home = crate::home::AppHome::open(directory.path())?;
+    let selection = ("test-provider".to_owned(), "example-model".to_owned());
+    let slot = route_slot(&selection.0);
+    let route = home.providers_dir().join("test-provider.toml");
+    let config = format!("name = 'test-provider'\nauth = 'secrets:{slot}'\n");
+    std::fs::write(&route, config.as_bytes())?;
+    let settings = KeystoreSecretResolver::new(MemoryKeystore::new());
+    settings
+        .store(&slot, Zeroizing::new(b"fixture-one".to_vec()))
+        .map_err(|error| error.diagnostic())?;
+    let before = provider_revision(&home, Some(&selection)).ok_or("missing provider revision")?;
+
+    settings
+        .store(&slot, Zeroizing::new(b"fixture-two".to_vec()))
+        .map_err(|error| error.diagnostic())?;
+    let after = provider_revision(&home, Some(&selection)).ok_or("missing provider revision")?;
+    assert_eq!(std::fs::read(route)?, config.as_bytes());
+    assert_eq!(before.route, after.route);
+    assert_ne!(before, after);
+
+    settings.remove(&slot).map_err(|error| error.diagnostic())?;
+    let removed = provider_revision(&home, Some(&selection)).ok_or("missing provider revision")?;
+    assert_eq!(after.route, removed.route);
+    assert_ne!(after, removed);
+    Ok(())
 }
 
 #[cfg(feature = "local-host")]
@@ -437,9 +511,13 @@ impl SwitchingModel {
             return Err(missing());
         }
         if current.0 != wanted || !crate::uia_room::is_pinned_local(&current.3.for_chat(), &id) {
-            // Release the old model before mapping another; share the same
-            // cache lock as the coding host.
-            current.3 = CachedProvider::Other(Arc::new(NoModel));
+            // No remapping while another chat or Library still owns the old
+            // model. Cancellation of a waiting caller does not cancel workers.
+            LOCAL_INFERENCE.wait_idle().await;
+            if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1) {
+                return Err(local_vision_busy());
+            }
+            *current = unloaded_chat_provider();
             let home = self.home.clone();
             let selected = id.clone();
             let built = load_model(move || build_local_assistant_gguf(&home, &selected))
@@ -480,7 +558,10 @@ impl SwitchingModel {
             // operation finishes. Don't retain two GGUF mappings in the cache.
             LOCAL_INFERENCE.wait_idle().await;
             if cancel.is_cancelled() { return Err(Cancelled); }
-            current.3 = CachedProvider::Other(Arc::new(NoModel));
+            if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1) {
+                return Err(Busy);
+            }
+            *current = (ModelCacheKey::Route(None), None, None, CachedProvider::Unavailable);
             let home = self.home.clone();
             let id = selected.0.clone();
             // Keep remapping exclusion with the blocking loader even if
@@ -585,6 +666,77 @@ impl SwitchingModel {
         crate::session_title::complete_response(output)
     }
 
+    /// Explicit Library choices from the current profile. A revision of zero
+    /// represents an installed pair, not an assertion that it is loaded.
+    pub(crate) fn library_vision_choices(&self) -> Result<Vec<crate::LocalVisionChoice>, MobileError> {
+        if !harw_llama::engine_available() {
+            return Ok(Vec::new());
+        }
+        let Some(dir) = self.home.local_models_dir() else { return Ok(Vec::new()); };
+        let active = harw_home::active_profile_name(self.home.home());
+        if harw_home::profile_dir(self.home.home(), &active).ok().as_deref() != Some(self.home.profile_dir()) {
+            return Err(MobileError::Disconnected);
+        }
+        let loaded = self.local_vision_choices().unwrap_or_default();
+        let mut choices = Vec::new();
+        for model in crate::models::local_models(dir)?.into_iter().take(256) {
+            if self.library_vision_files(&model.id).is_none() { continue; }
+            let choice = loaded.iter().find(|choice| choice.model_id == model.id).cloned()
+                .unwrap_or(crate::LocalVisionChoice {
+                    model_id: model.id, effective_parallelism: 1, loaded_revision: 0,
+                });
+            choices.push(choice);
+        }
+        Ok(choices)
+    }
+
+    fn library_vision_files(&self, id: &str) -> Option<VisionFiles> {
+        let active = harw_home::active_profile_name(self.home.home());
+        if harw_home::profile_dir(self.home.home(), &active).ok().as_deref() != Some(self.home.profile_dir()) {
+            return None;
+        }
+        let dir = self.home.local_models_dir()?;
+        let projector = crate::models::vision_path_in(std::path::Path::new(&dir), id)?;
+        let model = crate::models::model_path(dir, id.to_owned()).ok()?;
+        vision_files(&model, Some(&projector))
+    }
+
+    /// The remote Library explicitly requests one installed local GGUF. It
+    /// does not activate a profile route or access the private vault.
+    pub(crate) async fn describe_installed_library_vision(
+        &self,
+        choice: &crate::LocalVisionChoice,
+        images: Vec<(u64, Arc<[u8]>)>,
+        cancel: &harw_types::cancel::CancelToken,
+        on_result: &(dyn Fn(harw_llama::LocalImageDescription) + Send + Sync),
+    ) -> Result<(), MobileError> {
+        let unavailable = || MobileError::Session {
+            detail: "Das gewählte Vision-Modell ist nicht verfügbar. Bitte Auswahl aktualisieren.".into(),
+        };
+        if choice.loaded_revision != 0 || images.len() != 1 || cancel.is_cancelled() {
+            return Err(unavailable());
+        }
+        let expected = self.library_vision_files(&choice.model_id).ok_or_else(unavailable)?;
+        let selected = Some((crate::home::LOCAL_ROUTE_ID.to_owned(), choice.model_id.clone()));
+        let current = self.cached_provider_for(selected).await.map_err(|_| unavailable())?;
+        let _mapping = Arc::clone(&LOCAL_MODEL_LIFECYCLE).try_lock_owned()
+            .map_err(|_| local_vision_busy())?;
+        let CachedProvider::Local { model, vision_files: Some(files), .. } = &current.3 else {
+            return Err(unavailable());
+        };
+        if files != &expected || self.library_vision_files(&choice.model_id).as_ref() != Some(&expected)
+            || !model.supports_vision() || cancel.is_cancelled()
+        {
+            return Err(unavailable());
+        }
+        let result = model.describe_selected_images(images, cancel, on_result).await;
+        LOCAL_INFERENCE.wait_idle().await;
+        if self.library_vision_files(&choice.model_id).as_ref() != Some(&expected) || cancel.is_cancelled() {
+            return Err(unavailable());
+        }
+        result.map_err(|_| unavailable())
+    }
+
     pub(crate) fn local_vision_choices(
         &self,
     ) -> Result<Vec<crate::LocalVisionChoice>, MobileError> {
@@ -677,27 +829,36 @@ impl SwitchingModel {
     }
 
     async fn provider(&self) -> Result<Arc<dyn harw_core::ModelProvider>, harw_core::ModelError> {
+        let selection = self.home.active_route()
+            .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?;
+        Ok(self.cached_provider_for(selection).await?.3.for_chat())
+    }
+
+    async fn cached_provider_for(
+        &self,
+        selection: Option<(String, String)>,
+    ) -> Result<tokio::sync::MutexGuard<'_, ProviderCache>, harw_core::ModelError> {
         let failed = |detail: String| harw_core::ModelError::RequestFailed(detail);
-        let wanted = self
-            .home
-            .active_route()
-            .map_err(|e| failed(e.to_string()))?;
-        let fingerprint = projector_fingerprint(&self.home);
-        let revision = provider_revision(&self.home, wanted.as_ref());
-        let wanted = ModelCacheKey::Route(wanted);
+        let fingerprint = projector_fingerprint(&self.home, selection.as_ref());
+        let revision = provider_revision(&self.home, selection.as_ref());
+        let wanted = ModelCacheKey::Route(selection.clone());
         let mut current = self.current.lock().await;
         if current.0 != wanted || current.1 != fingerprint || current.2 != revision {
-            // Release the old model first: two loaded GGUFs do not fit in memory.
-            current.3 = CachedProvider::Other(Arc::new(NoModel));
+            // No second large GGUF while an existing pin or worker is alive.
+            LOCAL_INFERENCE.wait_idle().await;
+            if matches!(&current.3, CachedProvider::Local { model, .. } if Arc::strong_count(model) > 1) {
+                return Err(failed("Das lokale Modell wird noch verwendet. Bitte erneut versuchen.".into()));
+            }
+            *current = (ModelCacheKey::Route(None), None, None, CachedProvider::Unavailable);
             let home = self.home.clone();
             let resolver = self.resolver.clone();
-            let built = load_model(move || build_active_model(&home, &resolver))
+            let built = load_model(move || build_selected_model(&home, &resolver, selection.as_ref()))
                 .await
                 .map_err(|_| failed("on-device model switch failed".to_owned()))?
                 .map_err(|e| failed(e.to_string()))?;
             *current = (wanted, fingerprint, revision, built);
         }
-        Ok(current.3.for_chat())
+        Ok(current)
     }
 }
 
@@ -712,36 +873,85 @@ fn local_vision_busy() -> MobileError {
 impl harw_core::ModelProvider for SwitchingModel {
     fn respond<'a>(&'a self, mut request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
         Box::pin(async move {
-            let provider = self.provider().await?;
-            // Pro Chat gewählte UIA: ihre Persona ersetzt die der aktiven UIA in der Systemanweisung.
-            if let Some(session) = harw_core::current_session_id()
-                && let Some((chosen, active)) =
-                    crate::uia::session_persona(&self.home, session.as_str())
-            {
-                request.system_prompt =
-                    swap_persona(&request.system_prompt, &chosen, active.as_deref());
+            let session = harw_core::current_session_id();
+            let persona = match session.as_ref() {
+                Some(id) => crate::uia::effective_session_persona(&self.home, Some(id.as_str()))
+                    .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?,
+                None => None,
+            };
+            if let Some(chosen) = persona.as_deref() {
+                request.system_prompt = with_session_persona(
+                    &request.system_prompt, chosen, self.baseline_persona.as_deref(),
+                );
             }
+            let selection = resolve_chat_route(&self.home, session.as_ref().map(|id| id.as_str()))
+                .map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?;
+            let current = self.cached_provider_for(selection).await?;
             request.model_id = None;
             request.provider_id = None;
-            provider.respond(request).await
+            match &current.3 {
+                CachedProvider::Local { model, .. } => {
+                    let compact = persona.as_deref().and_then(crate::uia::compact_chat_persona);
+                    // Keep the cache locked until the local inference worker
+                    // finishes; another chat may not remap the active GGUF.
+                    let direct_vision = session.as_ref().map(|id| {
+                        crate::uia::chat_direct_vision(&self.home, id.as_str())
+                    }).transpose().map_err(|e| harw_core::ModelError::RequestFailed(e.to_string()))?;
+                    let response = model.respond_with_chat_options(request, compact, direct_vision).await;
+                    LOCAL_INFERENCE.wait_idle().await;
+                    response
+                }
+                CachedProvider::Unavailable => harw_core::ModelProvider::respond(&NoModel, request).await,
+                CachedProvider::Api(model) => {
+                    let model = Arc::clone(model);
+                    drop(current);
+                    model.respond(request).await
+                }
+            }
         })
     }
 }
 
-/// Ersetzt die Persona der aktiven UIA in `prompt` durch die gewählte; fehlt sie dort, wird die gewählte angehängt.
+/// Keep the host instructions and apply the chat's current UIA on every turn.
 #[cfg(feature = "local-host")]
-fn swap_persona(prompt: &str, chosen: &str, active: Option<&str>) -> String {
-    if let Some(active) = active.map(str::trim).filter(|a| !a.is_empty())
-        && prompt.contains(active)
-    {
-        return prompt.replacen(active, chosen.trim(), 1);
+fn with_session_persona(prompt: &str, chosen: &str, baseline: Option<&str>) -> String {
+    let chosen = chosen.trim();
+    if chosen.is_empty() || prompt.contains(chosen) {
+        return prompt.to_owned();
     }
-    format!("{prompt}\n\n## Rolle in diesem Chat\n\n{}", chosen.trim())
+    let role = format!(
+        "## Deine UIA in diesem Chat\n\nDie folgende UIA ist deine Identität in dieser Session. Sprich in ihrer Ich-Form und folge ihren Anweisungen.\n\n{chosen}"
+    );
+    if let Some(previous) = baseline.map(str::trim).filter(|text| !text.is_empty())
+        && prompt.contains(previous)
+    {
+        return prompt.replacen(previous, &role, 1);
+    }
+    format!("{prompt}\n\n{role}")
+}
+
+#[cfg(all(test, feature = "local-host"))]
+#[test]
+fn a_session_persona_replaces_the_original_uias_identity_only() {
+    let prompt = "Host rules\n\nDu bist Atlas.\n\nWorkspace instructions";
+    let changed = with_session_persona(prompt, "Du bist Suri.", Some("Du bist Atlas."));
+    assert!(changed.contains("Host rules") && changed.contains("Workspace instructions"));
+    assert!(changed.contains("Du bist Suri.") && !changed.contains("Du bist Atlas."));
 }
 
 /// Stand-in while the next model loads; never answers.
 #[cfg(feature = "local-host")]
 struct NoModel;
+
+#[cfg(feature = "local-host")]
+fn unloaded_chat_provider() -> ProviderCache {
+    (
+        ModelCacheKey::Route(None),
+        None,
+        None,
+        CachedProvider::Unavailable,
+    )
+}
 
 #[cfg(feature = "local-host")]
 impl harw_core::ModelProvider for NoModel {
@@ -776,16 +986,31 @@ const LEAN_TOOLS: &[&str] = &[
     "termux_run",
 ];
 
-/// The model of the active selection: the GGUF on this device when that is the
-/// active provider, else the HTTP route.
+/// Explicit, validated chat binding, otherwise the current profile default.
 #[cfg(feature = "local-host")]
-fn build_active_model(
+fn resolve_chat_route(
+    home: &crate::home::AppHome,
+    session_id: Option<&str>,
+) -> Result<Option<(String, String)>, MobileError> {
+    if let Some(id) = session_id
+        && let Some(selection) = crate::uia::chat_model(home, id)?
+    {
+        return crate::providers::validated_chat_route(home, &selection).map(Some);
+    }
+    home.active_route()
+}
+
+/// Build the captured selection without modifying the profile's route.
+#[cfg(feature = "local-host")]
+fn build_selected_model(
     home: &crate::home::AppHome,
     resolver: &crate::secrets::KeystoreSecretResolver,
+    selection: Option<&(String, String)>,
 ) -> Result<CachedProvider, MobileError> {
-    match home.active_local_model()? {
-        Some(model_id) => build_local_gguf(home, &model_id),
-        None => crate::providers::build_model_provider(home, resolver).map(CachedProvider::Other),
+    match selection {
+        Some((provider, model_id)) if provider == crate::home::LOCAL_ROUTE_ID => build_local_gguf(home, model_id),
+        Some(selection) => crate::providers::build_model_provider_for_route(home, resolver, selection).map(CachedProvider::Api),
+        None => Ok(CachedProvider::Unavailable),
     }
 }
 
@@ -899,7 +1124,7 @@ pub(crate) async fn open_local_with_model(
     model: Arc<dyn harw_core::ModelProvider>,
     features: Vec<String>,
 ) -> Result<Backend, MobileError> {
-    open_local_with_tools(home, model, features, Vec::new(), None).await
+    open_local_with_tools(home, model, features, Vec::new(), Some(harw_local_host::ToolSurface::default())).await
 }
 
 /// Starts the host over `model` with extra tool contributors, connects as its
@@ -987,12 +1212,24 @@ impl Drop for LocalGuard {
 
 #[cfg(all(test, feature = "local-host"))]
 mod tests {
-    use harw_protocol::session_wire::CreateParams;
+    use std::time::Duration;
+
+    use harw_protocol::session_port::{FrameSource, PortError, SessionPort};
+    use harw_protocol::session_wire::{
+        AttachParams, CreateParams, HistoryParams, StreamProfile, SubmitParams, SubmitResult,
+    };
+    use harw_protocol::{
+        ContentPart, Cursor, HostedState, SessionEvent, SessionFrame, TurnEvent, TurnItem,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
-    use crate::{backend::BackendKind, home::AppHome};
+    use crate::{
+        backend::BackendKind, home::AppHome, providers::ProviderStore,
+        secrets::test_support::MemoryKeystore,
+    };
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     fn model() -> Arc<dyn harw_core::ModelProvider> {
         Arc::new(harw_core::EchoModelProvider::new("hi"))
@@ -1040,6 +1277,786 @@ mod tests {
         let listed = backend.port().list().await.map_err(MobileError::from)?;
         assert!(listed.iter().any(|s| s.session_id == summary.session_id));
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_local_turn_uses_the_chosen_uia_and_the_current_profile_model() -> TestResult {
+        use crate::uia::{UiaSetup, UiaStore};
+
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        configure_fixture_xai(&home, &store, &listener, "")?;
+        store.activate_route("xai".into(), "grok-previous".into())?;
+        let uias = UiaStore::new(dir.path().to_string_lossy().into_owned())?;
+        let setup = |identity: &str| UiaSetup {
+            name: "Ari".into(),
+            identity: identity.into(),
+            personality: String::new(),
+            user_name: String::new(),
+            user_context: String::new(),
+        };
+        let chosen = uias.create_uia(setup("Selected phone identity"))?;
+        let active = uias.create_uia(setup("Other phone identity"))?;
+        let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+
+        // Settings changed after host startup. Catalog order is independent
+        // of the profile model, and the draft binds only a UIA by ID.
+        store.activate_route("xai".into(), "grok-4.6".into())?;
+        store.set_route_models(
+            "xai".into(),
+            vec!["grok-previous".into(), "grok-4.6".into()],
+        )?;
+        let port = backend.port();
+        let session = port.create(CreateParams::default()).await?.session_id;
+        uias.set_session_uia(session.as_str().into(), Some(chosen.id))?;
+        let (request, (reply, _)) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(
+                serve_fixture_reply(&listener, "fixture-key", FixtureReply::Answer),
+                async {
+                    let mut frames =
+                        send_fixture_turn(port, session.clone(), "First prompt").await?;
+                    Ok(read_fixture_turn(&mut *frames).await?)
+                }
+            )
+        })
+        .await??;
+        assert_eq!(request["model"], "grok-4.6");
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("First prompt"));
+        assert!(messages.contains("Selected phone identity"));
+        assert!(!messages.contains("Other phone identity"));
+        assert_eq!(reply?, "Local fixture reply");
+        assert_eq!(store.chat_model(session.as_str().into())?, None);
+        let settings = store.home_info()?;
+        assert_eq!(settings.active_uia, Some(active.id));
+        assert_eq!(settings.active_provider.as_deref(), Some("xai"));
+        assert_eq!(settings.active_model.as_deref(), Some("grok-4.6"));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_chat_reports_missing_default_and_answers_with_selected_provider() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        home.set_active_route(crate::home::LOCAL_ROUTE_ID, "removed-model")?;
+
+        let keystore = MemoryKeystore::new();
+        let backend =
+            open_local_home(home.clone(), keystore.clone(), Vec::new(), (None, None)).await?;
+        assert_eq!(backend.kind(), BackendKind::Local);
+        assert!(backend.granted().steer);
+        let port = backend.port();
+        let unavailable = port.create(CreateParams::default()).await?.session_id;
+        let mut frames =
+            send_fixture_turn(port, unavailable.clone(), "Missing default model").await?;
+        let (failure, _) =
+            tokio::time::timeout(Duration::from_secs(10), read_fixture_turn(&mut *frames))
+                .await??;
+        assert!(
+            failure.is_err(),
+            "missing default must report a turn failure"
+        );
+        assert_eq!(home.active_local_model()?.as_deref(), Some("removed-model"));
+        drop(frames);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        std::fs::write(
+            home.providers_dir().join("xai.toml"),
+            format!(
+                "name = \"xai\"\napi = \"openai-chat\"\nbase_url = \"http://{}/v1\"\nauth = \"secrets:route-xai\"\nmodels = [\"grok-4.6\"]\n",
+                listener.local_addr()?,
+            ),
+        )?;
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        store
+            .resolver()
+            .store("route-xai", b"rejected-fixture-key".to_vec().into())
+            .map_err(|error| error.diagnostic())?;
+        let selected = port.create(CreateParams::default()).await?.session_id;
+        store.set_chat_model(selected.as_str().into(), Some("xai/grok-4.6".into()))?;
+
+        let (rejected, _) = run_fixture_api_turn(
+            port,
+            &listener,
+            &selected,
+            "First xAI prompt",
+            "rejected-fixture-key",
+            FixtureReply::RejectKey,
+        )
+        .await?;
+        let reason = rejected.expect_err("a rejected bearer key must fail the turn");
+        assert!(
+            reason.contains("401"),
+            "unexpected provider failure: {reason}"
+        );
+        assert!(!reason.contains("rejected-fixture-key"));
+        wait_for_fixture_idle(port, &selected).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+
+        store
+            .resolver()
+            .store("route-xai", b"rotated-fixture-key".to_vec().into())
+            .map_err(|error| error.diagnostic())?;
+        let (empty, _) = run_fixture_api_turn(
+            port,
+            &listener,
+            &selected,
+            "Reasoning only xAI prompt",
+            "rotated-fixture-key",
+            FixtureReply::ReasoningOnly,
+        )
+        .await?;
+        let reason = empty.expect_err("reasoning without an answer must fail the turn");
+        assert!(
+            reason.contains("model returned no usable response"),
+            "{reason}"
+        );
+        wait_for_fixture_idle(port, &selected).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+
+        // A new local host must be able to explain a prompt with no visible
+        // reply even when the original error event was lost with the process.
+        drop(backend);
+        let backend =
+            open_local_home(home.clone(), keystore.clone(), Vec::new(), (None, None)).await?;
+        let port = backend.port();
+        assert_local_failure_notices(port, &selected).await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+
+        let (reply, completed) = run_fixture_api_turn(
+            port,
+            &listener,
+            &selected,
+            "Next xAI prompt",
+            "rotated-fixture-key",
+            FixtureReply::Answer,
+        )
+        .await?;
+        assert_eq!(reply?, "Local fixture reply");
+        // A live completion is forwarded before DurableAdvanced. Android
+        // reattaches to obtain the authoritative replay and history cursor.
+        wait_for_fixture_idle(port, &selected).await?;
+        assert_fixture_reply_saved(port, &selected, completed).await?;
+        drop(backend);
+        let reopened = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+        assert_fixture_reply_saved(reopened.port(), &selected, completed).await?;
+        assert!(
+            reopened
+                .port()
+                .list()
+                .await?
+                .iter()
+                .any(|session| session.session_id == unavailable)
+        );
+        Ok(())
+    }
+
+    async fn wait_for_fixture_idle(
+        port: &dyn SessionPort,
+        selected: &harw_types::SessionId,
+    ) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if port.list().await?.iter().any(|session| {
+                    session.session_id == *selected && session.state == HostedState::Idle
+                }) {
+                    return Ok::<(), PortError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        Ok(())
+    }
+
+    const MODEL_FAILURE_NOTICES: [&str; 2] = [
+        "The provider rejected the credentials for this request.",
+        "The model returned no visible answer.",
+    ];
+
+    async fn assert_local_failure_notices(
+        port: &dyn SessionPort,
+        selected: &harw_types::SessionId,
+    ) -> TestResult {
+        let (_, mut replay) = port
+            .attach(AttachParams {
+                session_id: selected.clone(),
+                from: None,
+                profile: StreamProfile::Full,
+                tail_items: 32,
+            })
+            .await?;
+        let mut notices = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = replay.next().await? {
+                match frame.frame {
+                    SessionFrame::Turn(TurnEvent::ItemAdded {
+                        item: TurnItem::Error(error),
+                        ..
+                    }) => {
+                        notices.push(error.message);
+                    }
+                    SessionFrame::Turn(TurnEvent::ItemAdded {
+                        item: TurnItem::AssistantMessage(_),
+                        ..
+                    }) => {
+                        return Err(PortError::Protocol(
+                            "fixture received a fabricated reply".into(),
+                        ));
+                    }
+                    SessionFrame::Presence { .. } => return Ok::<(), PortError>(()),
+                    _ => {}
+                }
+            }
+            Err(PortError::Protocol(
+                "fixture replay ended before presence".into(),
+            ))
+        })
+        .await??;
+        assert_eq!(notices, MODEL_FAILURE_NOTICES);
+        port.detach(selected.clone()).await?;
+        Ok(())
+    }
+
+    async fn assert_fixture_reply_saved(
+        port: &dyn SessionPort,
+        selected: &harw_types::SessionId,
+        completed: Cursor,
+    ) -> TestResult {
+        let (ack, mut replay) = port
+            .attach(AttachParams {
+                session_id: selected.clone(),
+                from: None,
+                profile: StreamProfile::Full,
+                tail_items: 32,
+            })
+            .await?;
+        assert_eq!(ack.head.generation, completed.generation);
+        assert!(ack.head.durable >= completed.durable);
+        let mut replies = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = replay.next().await? {
+                if matches!(frame.frame, SessionFrame::Presence { .. }) {
+                    return Ok::<(), PortError>(());
+                }
+                if let Some(message) = fixture_assistant_text(&frame.frame) {
+                    replies.push(message);
+                }
+            }
+            Err(PortError::Protocol(
+                "fixture replay ended before presence".into(),
+            ))
+        })
+        .await??;
+        assert_eq!(replies, ["Local fixture reply"]);
+        let history = port
+            .history(HistoryParams {
+                session_id: selected.clone(),
+                before: ack.head,
+                limit: 32,
+            })
+            .await?;
+        let saved: Vec<_> = history
+            .iter()
+            .filter_map(|frame| fixture_assistant_text(&frame.frame))
+            .collect();
+        assert_eq!(saved, replies);
+        port.detach(selected.clone()).await?;
+        Ok(())
+    }
+
+    enum FixtureReply {
+        Answer,
+        RejectKey,
+        ReasoningOnly,
+        HeartbeatOnly,
+        LongAnswer,
+    }
+
+    fn long_fixture_reply() -> String {
+        format!("{}Schluss der Antwort.", "Ein ausführlicher Absatz mit Beispielen.\n".repeat(512))
+    }
+
+    fn assert_loopback_reply_keeps_its_budget(request: &serde_json::Value) {
+        let messages = request["messages"].to_string();
+        assert!(!messages.contains("Keep your reasoning and answers short"));
+        assert!(!messages.contains("Keep answers short."));
+        // The route is called xai, but its destination is a loopback server.
+        assert!(
+            ["max_completion_tokens", "max_tokens"]
+                .into_iter()
+                .any(|field| request[field].as_u64().is_some_and(|tokens| tokens > 0))
+        );
+        assert!(request.get("max_output_tokens").is_none());
+    }
+
+    async fn run_fixture_api_turn(
+        port: &dyn SessionPort,
+        listener: &tokio::net::TcpListener,
+        session_id: &harw_types::SessionId,
+        prompt: &str,
+        expected_key: &str,
+        reply: FixtureReply,
+    ) -> TestResult<(Result<String, String>, Cursor)> {
+        let (request, result) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(serve_fixture_reply(listener, expected_key, reply), async {
+                let mut frames = send_fixture_turn(port, session_id.clone(), prompt).await?;
+                Ok(read_fixture_turn(&mut *frames).await?)
+            })
+        })
+        .await??;
+        assert_eq!(request["model"], "grok-4.6");
+        assert_loopback_reply_keeps_its_budget(&request);
+        assert_eq!(request["stream"], true);
+        let sent = request["messages"].to_string();
+        assert!(sent.contains(prompt));
+        for notice in MODEL_FAILURE_NOTICES
+            .into_iter()
+            .chain([INCOMPLETE_MODEL_NOTICE])
+        {
+            assert!(
+                !sent.contains(notice),
+                "a local failure notice entered the model context"
+            );
+        }
+        Ok(result)
+    }
+
+    fn configure_fixture_xai(
+        home: &AppHome,
+        store: &ProviderStore,
+        listener: &tokio::net::TcpListener,
+        options: &str,
+    ) -> TestResult {
+        let url = format!("http://{}/v1", listener.local_addr()?);
+        let slot = crate::secrets::route_target_slot("xai", "openai-chat", &url);
+        store
+            .resolver()
+            .store(&slot, b"fixture-key".to_vec().into())
+            .map_err(|error| error.diagnostic())?;
+        std::fs::write(
+            home.providers_dir().join("xai.toml"),
+            format!(
+                "name = 'xai'\napi = 'openai-chat'\nbase_url = '{url}'\nauth = 'secrets:{slot}'\nmodels = ['grok-4.6']\nmax_tokens_field = 'max_completion_tokens'\n{options}"
+            ),
+        )?;
+        Ok(())
+    }
+
+    const INCOMPLETE_MODEL_NOTICE: &str =
+        "The model request failed before a complete reply was available.";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_xai_heartbeats_end_once_with_a_visible_mobile_failure() -> TestResult {
+        use crate::TranscriptKind;
+        use crate::projection::{FrameAction, SessionState};
+        use harw_protocol::session_wire::{DEFAULT_TAIL_ITEMS, features};
+
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        // Match cloud retry policy even though the fixture is on loopback.
+        configure_fixture_xai(
+            &home,
+            &store,
+            &listener,
+            "stream_idle_timeout_secs = 1\nretry_timeouts = true\n",
+        )?;
+        home.set_active_route("xai", "grok-4.6")?;
+        let features = vec![features::COMPACT.into(), features::COMPACT_REASONING.into()];
+        let backend = open_local_home(home, keystore, features, (None, None)).await?;
+        let port = backend.port();
+        let session = port.create(CreateParams::default()).await?.session_id;
+        let prompt = "Heartbeat only prompt";
+        let (failed, _) = run_fixture_api_turn(
+            port,
+            &listener,
+            &session,
+            prompt,
+            "fixture-key",
+            FixtureReply::HeartbeatOnly,
+        )
+        .await?;
+        let reason = failed.expect_err("the idle chat stream must fail");
+        assert!(reason.contains("chat stream made no progress"), "{reason}");
+        wait_for_fixture_idle(port, &session).await?;
+
+        // Recreate the Android view from the compact tail without any live
+        // error retained from the original attachment.
+        let (ack, mut replay) = port
+            .attach(AttachParams {
+                session_id: session.clone(),
+                from: None,
+                profile: StreamProfile::CompactReasoning,
+                tail_items: DEFAULT_TAIL_ITEMS,
+            })
+            .await?;
+        let mut view = SessionState::default();
+        view.attached(&ack, true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = replay.next().await? {
+                assert!(matches!(view.observe(&frame), FrameAction::Continue));
+                if matches!(frame.frame, SessionFrame::Presence { .. }) {
+                    return Ok::<(), PortError>(());
+                }
+            }
+            Err(PortError::Protocol("missing replay presence".into()))
+        })
+        .await??;
+        let snapshot = view.snapshot(&session, true);
+        assert!(snapshot.online && snapshot.can_submit);
+        assert!(snapshot.running_turn_id.is_none() && snapshot.live_text.is_none());
+        assert!(!snapshot.last_turn_interrupted);
+        let rows: Vec<_> = snapshot
+            .transcript
+            .iter()
+            .map(|row| (row.kind, row.text.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (TranscriptKind::User, prompt),
+                (TranscriptKind::Error, INCOMPLETE_MODEL_NOTICE),
+            ]
+        );
+        port.detach(session.clone()).await?;
+
+        // The next request must contain the new prompt. An automatic retry
+        // would either block the first turn or be first in the accept queue.
+        let (reply, _) = run_fixture_api_turn(
+            port,
+            &listener,
+            &session,
+            "Explicit follow up",
+            "fixture-key",
+            FixtureReply::Answer,
+        )
+        .await?;
+        assert_eq!(reply?, "Local fixture reply");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_chat_route_synchronous_overrides_imported_model_until_switched_back()
+    -> TestResult {
+        use crate::TranscriptKind;
+        use crate::projection::{FrameAction, SessionState};
+        use harw_protocol::session_wire::{DEFAULT_TAIL_ITEMS, features};
+
+        let dir = tempfile::tempdir()?;
+        let home = AppHome::open(dir.path())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let keystore = MemoryKeystore::new();
+        let store = ProviderStore::from_parts(home.clone(), keystore.clone());
+        configure_fixture_xai(&home, &store, &listener, "")?;
+        let models = home.home().join("models");
+        std::fs::create_dir_all(&models)?;
+        let model_path = models.join("xai--grok-4.6.toml");
+        let imported =
+            "id = 'grok-4.6'\nprovider = 'xai'\ncontext_window = 128000\nmax_tokens = 128\nstream = true\n";
+        std::fs::write(&model_path, imported)?;
+        store.set_route_synchronous("xai".into(), true)?;
+        home.set_active_route("xai", "grok-4.6")?;
+        let layers = harw_home::config_layers_report_at(home.home(), home.workspace())?.layers;
+        let config = harw_config::discover_config(&layers)?;
+        assert_eq!(
+            config.providers.get("xai").and_then(|route| route.stream),
+            Some(false)
+        );
+        assert!(config.models.values().any(|model| {
+            model.id == "grok-4.6" && model.provider == "xai" && model.stream == Some(true)
+        }));
+        let backend =
+            open_local_home(home.clone(), keystore.clone(), Vec::new(), (None, None)).await?;
+        let port = backend.port();
+        let session = port.create(CreateParams::default()).await?.session_id;
+        let (request, (reply, _)) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(
+                serve_fixture_reply(&listener, "fixture-key", FixtureReply::Answer),
+                async {
+                    let mut frames = send_fixture_turn(port, session, "Synchronous prompt").await?;
+                    Ok(read_fixture_turn(&mut *frames).await?)
+                }
+            )
+        })
+        .await??;
+        assert!(
+            request
+                .get("stream")
+                .is_none_or(|stream| stream.as_bool() == Some(false))
+        );
+        assert_eq!(request["model"], "grok-4.6");
+        assert_loopback_reply_keeps_its_budget(&request);
+        assert_eq!(reply?, "Synchronous reply");
+        store.set_route_synchronous("xai".into(), false)?;
+        assert_eq!(std::fs::read_to_string(model_path)?, imported);
+        let streaming = port.create(CreateParams::default()).await?.session_id;
+        let (reply, completed) = run_fixture_api_turn(
+            port,
+            &listener,
+            &streaming,
+            "Streaming prompt",
+            "fixture-key",
+            FixtureReply::LongAnswer,
+        )
+        .await?;
+        // Even when a test server ignores the requested output reserve,
+        // the phone must commit the complete response without clipping it.
+        let expected = long_fixture_reply();
+        assert_eq!(expected.len(), 21_524);
+        assert_eq!(reply?, expected);
+
+        // TurnCompleted can precede DurableAdvanced. Close both the original
+        // host and the HTTP fixture before rebuilding Android's compact view.
+        wait_for_fixture_idle(port, &streaming).await?;
+        port.detach(streaming.clone()).await?;
+        drop(backend);
+        drop(listener);
+        let features = vec![features::COMPACT.into(), features::COMPACT_REASONING.into()];
+        let reopened = open_local_home(home, keystore, features, (None, None)).await?;
+        let port = reopened.port();
+        let (ack, mut replay) = port
+            .attach(AttachParams {
+                session_id: streaming.clone(),
+                from: None,
+                profile: StreamProfile::CompactReasoning,
+                tail_items: DEFAULT_TAIL_ITEMS,
+            })
+            .await?;
+        assert_eq!(ack.session.session_id, streaming);
+        assert_eq!(ack.head.generation, completed.generation);
+        assert!(ack.head.durable >= completed.durable);
+        let mut view = SessionState::default();
+        view.attached(&ack, true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = replay.next().await? {
+                assert!(matches!(view.observe(&frame), FrameAction::Continue));
+                if matches!(frame.frame, SessionFrame::Presence { .. }) {
+                    return Ok::<(), PortError>(());
+                }
+            }
+            Err(PortError::Protocol(
+                "missing replay presence after restart".into(),
+            ))
+        })
+        .await??;
+
+        let snapshot = view.snapshot(&streaming, true);
+        assert!(
+            snapshot.online && snapshot.running_turn_id.is_none() && snapshot.live_text.is_none()
+        );
+        let mut replies = snapshot
+            .transcript
+            .iter()
+            .filter(|row| row.kind == TranscriptKind::Assistant);
+        let saved = replies.next().ok_or("missing saved assistant reply")?;
+        assert!(
+            replies.next().is_none(),
+            "duplicate assistant reply after restart"
+        );
+        assert!(saved.text.ends_with("Schluss der Antwort."));
+        assert_eq!(saved.text, expected);
+        port.detach(streaming).await?;
+        Ok(())
+    }
+
+    async fn send_fixture_turn(
+        port: &dyn SessionPort,
+        session_id: harw_types::SessionId,
+        prompt: &str,
+    ) -> Result<Box<dyn FrameSource>, PortError> {
+        let (ack, frames) = port.attach(AttachParams {
+            session_id: session_id.clone(),
+            from: None,
+            profile: StreamProfile::Full,
+            tail_items: 0,
+        }).await?;
+        assert_eq!(ack.session.session_id, session_id);
+        assert!(ack.granted.steer);
+        assert!(matches!(
+            port.submit(SubmitParams {
+                session_id,
+                text: prompt.into(),
+                expect_head: ack.head,
+                client_msg_id: prompt.replace(' ', "-"),
+                force: false,
+                images: Vec::new(),
+                files: Vec::new(),
+                rewind_before: None,
+            })
+            .await?,
+            SubmitResult::Accepted { .. }
+        ));
+        Ok(frames)
+    }
+
+    async fn read_fixture_turn(
+        frames: &mut dyn FrameSource,
+    ) -> Result<(Result<String, String>, Cursor), PortError> {
+        let mut text = String::new();
+        while let Some(frame) = frames.next().await? {
+            if let Some(message) = fixture_assistant_text(&frame.frame) {
+                text.push_str(&message);
+            }
+            match frame.frame {
+                SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => {
+                    return Ok((Ok(text), frame.cursor));
+                }
+                SessionFrame::Turn(TurnEvent::TurnFailed { reason, .. })
+                | SessionFrame::Session(SessionEvent::SessionError {
+                    message: reason, ..
+                }) => {
+                    return Ok((Err(reason), frame.cursor));
+                }
+                _ => {}
+            }
+        }
+        Err(PortError::Protocol(
+            "local attachment ended before the accepted turn settled".into(),
+        ))
+    }
+
+    fn fixture_assistant_text(frame: &SessionFrame) -> Option<String> {
+        let SessionFrame::Turn(TurnEvent::ItemAdded {
+            item: TurnItem::AssistantMessage(message),
+            ..
+        }) = frame
+        else {
+            return None;
+        };
+        Some(
+            message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    async fn serve_fixture_reply(
+        listener: &tokio::net::TcpListener,
+        expected_key: &str,
+        reply: FixtureReply,
+    ) -> TestResult<serde_json::Value> {
+        let (socket, _) = listener.accept().await?;
+        let mut request = BufReader::new(socket);
+        let mut line = String::new();
+        request.read_line(&mut line).await?;
+        assert!(line.starts_with("POST /v1/chat/completions "), "{line}");
+        let mut length = 0;
+        let mut fixture_key_sent = false;
+        loop {
+            line.clear();
+            if request.read_line(&mut line).await? == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((header, value)) = line.split_once(':') {
+                if header.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse()?;
+                }
+                if header.eq_ignore_ascii_case("authorization") {
+                    fixture_key_sent = value.trim().strip_prefix("Bearer ") == Some(expected_key);
+                }
+            }
+        }
+        assert!(fixture_key_sent);
+        assert!((1..=128 * 1024).contains(&length));
+        let mut payload = vec![0; length];
+        request.read_exact(&mut payload).await?;
+        let payload: serde_json::Value = serde_json::from_slice(&payload)?;
+        if matches!(reply, FixtureReply::LongAnswer) {
+            let socket = request.get_mut();
+            socket.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            ).await?;
+            let text = long_fixture_reply();
+            for part in text.split_inclusive('\n') {
+                let frame = serde_json::json!({"choices":[{"index":0,"delta":{"content":part}}]});
+                socket.write_all(format!("data: {frame}\n\n").as_bytes()).await?;
+            }
+            socket.write_all(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ).await?;
+            return Ok(payload);
+        }
+        if matches!(reply, FixtureReply::HeartbeatOnly) {
+            let socket = request.get_mut();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            // Keep the connection busy beyond the configured one-second
+            // deadline. A client counting bytes as progress would reach DONE.
+            let beat =
+                b": heartbeat\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+            for _ in 0..10 {
+                if socket.write_all(beat).await.is_err() {
+                    return Ok(payload);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let _ = socket.write_all(b"data: [DONE]\n\n").await;
+            return Ok(payload);
+        }
+        let (status, content_type, body) = if matches!(reply, FixtureReply::RejectKey) {
+            (
+                "401 Unauthorized",
+                "application/json",
+                r#"{"error":{"message":"API key rejected","type":"invalid_request_error","code":"invalid_api_key"}}"#,
+            )
+        } else if matches!(reply, FixtureReply::ReasoningOnly) {
+            (
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Still thinking\"},\"finish_reason\":null}]}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+            )
+        } else if !payload["stream"].as_bool().unwrap_or(false) {
+            (
+                "200 OK",
+                "application/json",
+                r#"{"id":"fixture","object":"chat.completion","created":1,"model":"grok-4.6","choices":[{"index":0,"message":{"role":"assistant","content":"Synchronous reply"},"finish_reason":"stop"}]}"#,
+            )
+        } else {
+            (
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"grok-4.6\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Local fixture reply\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"grok-4.6\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+            )
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        request.get_mut().write_all(response.as_bytes()).await?;
+        Ok(payload)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -6,11 +6,15 @@
 //! **component by component** — `R/harw-job-1` never matches
 //! `R/harw-job-10`. A leading cgroup-v2 mount point (`/sys/fs/cgroup`) is
 //! ignored on both sides, so absolute and mount-relative spellings agree.
-//! When job cgroups nest, a finding is attributed to the most specific job
-//! only.
+//! Only a unique job at the deepest matching path gets the finding. If
+//! different jobs claim that path, the association stays unknown, even when
+//! a parent job also matches. Paths alone cannot prove freshness across
+//! reuse of an identical cgroup name. Callers must supply current job paths.
 //!
 //! [`correlate_counts`] applies the same rules to per-scope counts (the
 //! high/critical scopes of `dod.status`), which the TUI job badge uses.
+
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -122,28 +126,43 @@ pub fn correlate_counts<J: JobCgroup>(scopes: &[ScopeCount], jobs: &[J]) -> Vec<
         .collect()
 }
 
-/// The cgroup components of every job (`None`: no usable cgroup path).
-fn job_components<J: JobCgroup>(jobs: &[J]) -> Vec<Option<Vec<&str>>> {
-    jobs.iter()
-        .map(|job| {
-            job.cgroup_path()
-                .and_then(components)
-                .filter(|parts| !parts.is_empty())
-        })
-        .collect()
+/// Each normalized path maps to its job's first row, or to `None` if
+/// different job ids claim it. Repeated rows cannot resolve a conflict.
+fn job_components<J: JobCgroup>(jobs: &[J]) -> HashMap<Vec<&str>, Option<usize>> {
+    let mut rows = HashMap::new();
+    let mut paths = HashMap::new();
+    for (index, job) in jobs.iter().enumerate() {
+        let row = *rows.entry(job.job_id()).or_insert(index);
+        let Some(parts) = job.cgroup_path().and_then(components) else {
+            continue;
+        };
+        if parts.is_empty() {
+            continue;
+        }
+        paths
+            .entry(parts)
+            .and_modify(|owner| {
+                if *owner != Some(row) {
+                    *owner = None;
+                }
+            })
+            .or_insert(Some(row));
+    }
+    paths
 }
 
-/// Index of the job whose cgroup is the longest component prefix of
-/// `scope`, if any.
-fn most_specific_job(job_components: &[Option<Vec<&str>>], scope: &str) -> Option<usize> {
+/// A scope has at most one prefix at each depth. Resolve ownership only
+/// after choosing the deepest prefix, so a tie cannot fall back to a parent.
+fn most_specific_job(
+    job_components: &HashMap<Vec<&str>, Option<usize>>,
+    scope: &str,
+) -> Option<usize> {
     let scope = components(scope)?;
     job_components
         .iter()
-        .enumerate()
-        .filter_map(|(job, parts)| parts.as_ref().map(|parts| (job, parts)))
-        .filter(|(_, parts)| scope.starts_with(parts))
-        .max_by_key(|(_, parts)| parts.len())
-        .map(|(job, _)| job)
+        .filter(|(parts, _)| scope.starts_with(parts))
+        .max_by_key(|(parts, _)| parts.len())
+        .and_then(|(_, job)| *job)
 }
 
 /// `true` when `scope` is `job_cgroup` or one of its descendants
@@ -276,12 +295,120 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn scope_counts_follow_the_same_prefix_rules() {
-        let count = |scope: &str, count: u32| ScopeCount {
+    fn count(scope: &str, count: u32) -> ScopeCount {
+        ScopeCount {
             scope: scope.to_owned(),
             count,
-        };
+        }
+    }
+
+    #[test]
+    fn contested_scope_stays_unknown_in_both_orders_without_parent_fallback() -> TestResult {
+        let scope = "/harw.slice/harw-job-1";
+        let child = "/sys/fs/cgroup/harw.slice//harw-job-1/./child/";
+        let findings = [
+            finding("exact", "high", Some(scope))?,
+            finding("child", "critical", Some(child))?,
+        ];
+        let counts = [count(scope, 2), count(child, 3)];
+        let mut jobs = [
+            job("parent", Some("/harw.slice")),
+            job("old", Some(scope)),
+            job("new", Some("/sys/fs/cgroup/harw.slice//./harw-job-1/")),
+            job("new", Some(scope)),
+        ];
+        for _ in 0..2 {
+            assert!(correlate(&findings, &jobs).is_empty());
+            assert!(correlate_counts(&counts, &jobs).is_empty());
+            jobs.reverse();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unique_child_wins_over_contested_parent_and_repeated_rows_count_once() -> TestResult {
+        let scope = "/harw.slice/harw-job-1";
+        let child = "/harw.slice/harw-job-1/child";
+        let findings = [
+            finding("first", "high", Some(scope))?,
+            finding("second", "critical", Some(scope))?,
+            finding("third", "low", Some(child))?,
+        ];
+        let counts = [count(scope, 2), count(scope, 3), count(child, 1)];
+        let mut jobs = [
+            job("outer-a", Some("/harw.slice")),
+            job("outer-b", Some("/sys/fs/cgroup/harw.slice/")),
+            job("inner", Some(scope)),
+            job("inner", Some("/sys/fs/cgroup/harw.slice//harw-job-1/.")),
+            job("inner", Some(child)),
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                correlate(&findings, &jobs),
+                vec![JobFindings {
+                    job_id: "inner".into(),
+                    findings: vec![0, 1, 2],
+                    high_or_critical: 2,
+                }]
+            );
+            assert_eq!(
+                correlate_counts(&counts, &jobs),
+                vec![("inner".to_owned(), 6)]
+            );
+            jobs.reverse();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_attempt_and_invalid_paths_do_not_match_current_job() -> TestResult {
+        let jobs = [
+            job("current", Some("/sys/fs/cgroup/harw.slice/harw-job-j-e1")),
+            job("root", Some("/sys/fs/cgroup/.")),
+            job("unknown", None),
+        ];
+        let scopes = [
+            "/harw.slice/harw-job-j-e10",
+            "/sys/fs/cgroup/harw.slice/harw-job-j-e10/child",
+            "/harw.slice/harw-job-j-e1/../harw-job-j-e10",
+            "/harw.slice/harw-job-j-e0",
+            "/sys/fs/cgroup-other/harw.slice/harw-job-j-e1",
+            "/harw.slice/harw-job-j-e1",
+        ];
+        // A reused kernel id cannot link a different attempt to this job.
+        let mut findings = Vec::new();
+        for (index, scope) in scopes.iter().enumerate() {
+            let line = serde_json::json!({
+                "schema_version": 3,
+                "finding_id": format!("00000000-0000-4000-8000-{index:012}"),
+                "host": "h",
+                "rule_id": "r",
+                "severity": "high",
+                "summary": "s",
+                "observed_at": "2026-10-28T10:00:00Z",
+                "scope": scope,
+                "cgroup_kid": 42,
+            });
+            findings.push(serde_json::from_value(line)?);
+        }
+        assert_eq!(
+            correlate(&findings, &jobs),
+            vec![JobFindings {
+                job_id: "current".into(),
+                findings: vec![5],
+                high_or_critical: 1,
+            }]
+        );
+        let counts = scopes.map(|scope| count(scope, 1));
+        assert_eq!(
+            correlate_counts(&counts, &jobs),
+            vec![("current".to_owned(), 1)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scope_counts_follow_the_same_prefix_rules() {
         let scopes = vec![
             count("/harw.slice/harw-job-1", 2),
             count("/sys/fs/cgroup/harw.slice/harw-job-1/child", 1),

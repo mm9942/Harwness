@@ -26,6 +26,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -37,6 +38,9 @@ import uniffi.harw_mobile_ffi.UiaStore
 
 private const val UIA_FAILED = "Der Vorgang ist fehlgeschlagen."
 private const val DEFAULT_PERSONALITY_HINT = "Neutral ist die Standardpersönlichkeit."
+
+/** Rust exports an empty name for legacy definitions whose display name cannot be used. */
+internal fun UiaProfile.displayName(unnamed: String): String = name.ifEmpty { unnamed }
 
 private fun uiaFailure(error: Exception): String = when (error) {
     is MobileException.Session -> error.detail
@@ -52,7 +56,11 @@ private fun uiaFailure(error: Exception): String = when (error) {
 @Composable
 internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
     var profiles by remember { mutableStateOf<List<UiaProfile>>(emptyList()) }
+    val ordinals = remember(profiles, unnamed) {
+        personalUiaNameOrdinals(profiles.map { it.displayName(unnamed) }, profiles.map { it.id })
+    }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -90,7 +98,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     LaunchedEffect(Unit) { run { } }
 
     Column(Modifier.fillMaxSize()) {
-        HarwHeader(title = "Agenten-Profile", onBack = onBack) {}
+        HarwHeader(title = stringResource(R.string.personal_uia_local_definitions), onBack = onBack) {}
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -107,14 +115,16 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
             if (profiles.isEmpty()) {
                 Text("Noch keine UI-Agenten.", style = MaterialTheme.typography.bodyMedium)
             }
-            profiles.forEach { profile ->
+            profiles.forEachIndexed { index, profile ->
+                val original = profile.displayName(unnamed)
+                val displayName = personalUiaChoiceLabel(original, ordinals[index])
                 Surface(
                     tonalElevation = 2.dp,
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(profile.name, style = MaterialTheme.typography.titleMedium)
+                        PersonalUiaChoiceText(original, ordinals[index], style = MaterialTheme.typography.titleMedium)
                         Text(
                             if (profile.active) "Aktiv" else "Vorhanden",
                             style = MaterialTheme.typography.labelMedium,
@@ -128,7 +138,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                                     onClick = {
                                         run {
                                             withContext(Dispatchers.IO) { store.activateUia(profile.id) }
-                                            notice = "„${profile.name}“ ist aktiv."
+                                            notice = "„${displayName}“ ist aktiv."
                                         }
                                     },
                                 ) { Text("Aktivieren") }
@@ -144,7 +154,8 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
             Text("Neuen UI-Agenten anlegen", style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it.take(60) },
+                // Keep supplementary Unicode characters intact. Rust validates the name.
+                onValueChange = { if (it.length <= 120) name = it },
                 label = { Text("Name des UI-Agents (erforderlich)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -153,7 +164,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                 value = identity,
                 onValueChange = { identity = it.take(500) },
                 label = { Text("Selbstbeschreibung (optional)") },
-                supportingText = { Text("Leer: „Ich bin <Name>, eine lokale Benutzeroberflächen-Agentin.“") },
+                supportingText = { Text("Ohne Eingabe nennt die UIA ihren Namen und beschreibt ihre lokale Rolle.") },
                 minLines = 2,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -213,7 +224,7 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
                         preview = null
                         run {
                             val created = withContext(Dispatchers.IO) { store.createUia(request) }
-                            notice = "„${created.name}“ wurde erstellt und aktiviert."
+                            notice = "„${created.displayName(unnamed)}“ wurde erstellt und aktiviert."
                             name = ""
                             identity = ""
                             personality = ""
@@ -228,17 +239,19 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     }
 
     pendingDelete?.let { profile ->
+        val ordinal = ordinals.getOrNull(profiles.indexOfFirst { it.id == profile.id })
+        val displayName = personalUiaChoiceLabel(profile.displayName(unnamed), ordinal)
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("UI-Agent löschen?") },
-            text = { Text("„${profile.name}“ wird von diesem Gerät entfernt.") },
+            text = { Text("„${displayName}“ wird von diesem Gerät entfernt.") },
             confirmButton = {
                 TextButton(
                     onClick = {
                         pendingDelete = null
                         run {
                             withContext(Dispatchers.IO) { store.deleteUia(profile.id) }
-                            notice = "„${profile.name}“ wurde gelöscht."
+                            notice = "„${displayName}“ wurde gelöscht."
                         }
                     },
                 ) { Text("Löschen") }

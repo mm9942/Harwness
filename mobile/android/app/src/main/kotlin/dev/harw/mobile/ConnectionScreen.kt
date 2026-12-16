@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -70,6 +71,8 @@ internal fun ConnectionScreen(
     canGoBack: Boolean,
     onBack: () -> Unit,
     onImport: () -> Unit,
+    onRolloverImport: () -> Unit,
+    onRolloverRecovery: () -> Unit,
     onExport: () -> Unit,
     onShowEnrollmentQr: () -> Unit,
     scanning: Boolean,
@@ -79,6 +82,7 @@ internal fun ConnectionScreen(
     onConnect: () -> Unit,
     onConnectLocal: () -> Unit,
     onDisconnect: () -> Unit,
+    onStopFailedCloud: (WorkspaceState) -> Unit,
     onSelectRoute: (ServerProfile, RoutePreference) -> Unit,
     onForgetSetup: () -> Unit,
     onRetryCleanup: () -> Unit,
@@ -88,6 +92,8 @@ internal fun ConnectionScreen(
     onChatgptCancel: () -> Unit,
     onDismissPlanNotice: () -> Unit,
     onManageChatgpt: () -> Unit,
+    onOpenPersonalUia: (() -> Unit)? = null,
+    statusHubActions: @Composable () -> Unit = {},
 ) {
     var routeConsent by remember(state.profile) { mutableStateOf<RoutePreference?>(null) }
     val routeProfile = state.profile
@@ -218,7 +224,12 @@ internal fun ConnectionScreen(
                 }
                 val profile: @Composable () -> Unit = {
                     val saved = state.profile
-                    SetupCard(Icons.Outlined.Dns, saved?.label ?: "Harw-Server") {
+                    SetupCard(Icons.Outlined.Dns, saved?.label?.let(::serverProfileLabel) ?: "Harw-Server") {
+                        Text(
+                            stringResource(R.string.harw_app_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         if (saved == null) {
                             Text(
                                 "Importiere das Serverprofil, um die Adresse festzulegen und die Identität zu prüfen.",
@@ -226,7 +237,7 @@ internal fun ConnectionScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (saved.endpoint.isNotBlank()) {
                                     Text(
                                         stringResource(R.string.harw_route_direct_address, saved.endpoint),
@@ -235,13 +246,31 @@ internal fun ConnectionScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                saved.onion?.let {
-                                    Text(
-                                        stringResource(R.string.harw_route_onion_address, shortOnion(it)),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                                saved.onion?.let { chatOnion ->
+                                    StoredOnionAddress(R.string.harw_route_onion_address, chatOnion)
+                                    val statusHub = saved.ownerStatusHub
+                                    if (statusHub == null) {
+                                        Text(
+                                            stringResource(R.string.harw_route_status_hub_unconfigured),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        if (!state.workerProfile) statusHubActions()
+                                    } else {
+                                        val hubStatus = if (state.ownerStatusHubVerification?.currentFor(state) == true) {
+                                            R.string.harw_route_status_hub_verified
+                                        } else R.string.harw_route_status_hub_unverified
+                                        StoredOnionAddress(
+                                            R.string.harw_route_status_hub_address,
+                                            statusHub.onion,
+                                            detail = stringResource(hubStatus),
+                                        )
+                                        Text(
+                                            stringResource(ownerStatusHubInstruction(state)),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 }
                             }
                             Text(
@@ -251,7 +280,7 @@ internal fun ConnectionScreen(
                             )
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 for ((choice, label) in ROUTE_CHOICES) {
-                                    val enabled = routeChoiceEnabled(choice, saved) &&
+                                    val enabled = !state.workerProfile && routeChoiceEnabled(choice, saved) &&
                                         state.canSetUp && !state.hasConnection && !state.stopping
                                     val select: () -> Unit = {
                                         if (choice != state.routePreference) {
@@ -265,6 +294,9 @@ internal fun ConnectionScreen(
                                         OutlinedButton(enabled = enabled, onClick = select) { Text(stringResource(label)) }
                                     }
                                 }
+                            }
+                            if (state.workerProfile && !state.profileReady) {
+                                Text("Prüfe den gespeicherten Worker in den Fleet-Einstellungen, um ihn zu verbinden.")
                             }
                         }
                         run {
@@ -290,12 +322,25 @@ internal fun ConnectionScreen(
                                 Icon(Icons.Outlined.Description, contentDescription = null, Modifier.size(17.dp))
                                 Text(if (saved == null) "Profil importieren" else "Profil ersetzen", Modifier.padding(start = 7.dp))
                             }
+                            if (saved?.onion != null && state.profileReady && !state.workerProfile && !state.hasConnection && !state.stopping) {
+                                OutlinedButton(enabled = state.canSetUp, onClick = onRolloverImport) {
+                                    Text(stringResource(R.string.harw_onion_role_import))
+                                }
+                                OutlinedButton(enabled = state.canSetUp, onClick = onRolloverRecovery) {
+                                    Text(stringResource(R.string.harw_onion_recovery_action))
+                                }
+                            }
                             if (state.hasConnection || state.stopping) {
                                 Button(onClick = onDisconnect, enabled = !state.stopping) { Text("Trennen") }
                             } else {
+                                if (state.canStopFailedCloud()) {
+                                    OutlinedButton(onClick = { onStopFailedCloud(state) }) {
+                                        Text(stringResource(R.string.harw_route_stop_failed))
+                                    }
+                                }
                                 Button(
                                     onClick = onConnect,
-                                    enabled = state.canSetUp && routeChoiceEnabled(state.routePreference, saved),
+                                    enabled = state.canSetUp && state.profileReady && routeChoiceEnabled(state.routePreference, saved),
                                 ) {
                                     Text(when (state.phase) {
                                         ConnectionPhase.FAILED -> "Erneut versuchen"
@@ -328,6 +373,11 @@ internal fun ConnectionScreen(
                         "Der lokale Host konnte nicht gestartet werden. Du kannst es erneut versuchen.",
                         color = MaterialTheme.colorScheme.error,
                     )
+                }
+                if (onOpenPersonalUia != null) {
+                    OutlinedButton(onClick = onOpenPersonalUia) {
+                        Text(stringResource(R.string.personal_uia_title))
+                    }
                 }
                 if (wide) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -418,10 +468,10 @@ private fun ChatgptAccountCard(
     consent?.let { selected ->
         AlertDialog(
             onDismissRequest = { consent = null },
-            title = { Text("ChatGPT mit ${selected.label} verknüpfen?") },
+            title = { Text("ChatGPT mit ${serverProfileLabel(selected.label)} verknüpfen?") },
             text = {
                 Text(
-                    "Fahre nur fort, wenn du ${selected.label} (${selected.endpoint}) kontrollierst. " +
+                    "Fahre nur fort, wenn du ${serverProfileLabel(selected.label)} (${selected.endpoint}) kontrollierst. " +
                         "Harw sendet die freigegebenen ChatGPT-Zugangsdaten an diesen geprüften Server, damit er deine berechtigten Anfragen ausführen kann.",
                 )
             },
@@ -437,7 +487,7 @@ private fun ChatgptAccountCard(
     unlink?.let { selected ->
         AlertDialog(
             onDismissRequest = { unlink = null },
-            title = { Text("ChatGPT von ${selected.label} trennen?") },
+            title = { Text("ChatGPT von ${serverProfileLabel(selected.label)} trennen?") },
             text = { Text("Das entfernt das verknüpfte Konto vom ausgewählten Harw-Server.") },
             dismissButton = { TextButton(onClick = { unlink = null }) { Text("Abbrechen") } },
             confirmButton = {
@@ -457,7 +507,7 @@ private fun ChatgptAccountCard(
             title = { Text("ChatGPT-Abo verfügbar") },
             text = {
                 Text(
-                    "Berechtigte Harw-Anfragen auf ${profile.label} können dein ChatGPT-Abo nutzen. " +
+                    "Berechtigte Harw-Anfragen auf ${serverProfileLabel(profile.label)} können dein ChatGPT-Abo nutzen. " +
                         "Zugriff und Limits verwaltest du in den ChatGPT-Einstellungen.",
                 )
             },
@@ -468,17 +518,17 @@ private fun ChatgptAccountCard(
     SetupCard(Icons.Outlined.AccountCircle, "ChatGPT-Konto") {
         val unavailable = account.unavailable
         val status = when (account.operation) {
-            ChatgptOperation.Checking -> "Konto auf ${profile.label} wird geprüft …"
+            ChatgptOperation.Checking -> "Konto auf ${serverProfileLabel(profile.label)} wird geprüft …"
             ChatgptOperation.Browser -> "Schließe die Anmeldung ab und prüfe den Zugriff in deinem Browser."
             ChatgptOperation.Validating -> "ChatGPT-Autorisierung wird geprüft …"
-            ChatgptOperation.Linking -> "Konto wird mit ${profile.label} verknüpft …"
-            ChatgptOperation.Unlinking -> "Konto wird von ${profile.label} getrennt …"
+            ChatgptOperation.Linking -> "Konto wird mit ${serverProfileLabel(profile.label)} verknüpft …"
+            ChatgptOperation.Unlinking -> "Konto wird von ${serverProfileLabel(profile.label)} getrennt …"
             null -> when {
-                target == null -> "Verbinde dich mit ${profile.label}, um den ChatGPT-Zugriff zu verwalten."
+                target == null -> "Verbinde dich mit ${serverProfileLabel(profile.label)}, um den ChatGPT-Zugriff zu verwalten."
                 unavailable != null -> unavailable
-                account.linked == true -> "Verknüpft mit ${profile.label}"
-                account.linked == false -> "Nutze dein ChatGPT-Abo für berechtigte Harw-Anfragen auf ${profile.label}."
-                else -> "Prüfe, ob ${profile.label} ein ChatGPT-Konto verknüpfen kann."
+                account.linked == true -> "Verknüpft mit ${serverProfileLabel(profile.label)}"
+                account.linked == false -> "Nutze dein ChatGPT-Abo für berechtigte Harw-Anfragen auf ${serverProfileLabel(profile.label)}."
+                else -> "Prüfe, ob ${serverProfileLabel(profile.label)} ein ChatGPT-Konto verknüpfen kann."
             }
         }
         Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -538,6 +588,27 @@ internal fun HarwHeader(
         actions()
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+}
+
+/** Shared, non-modal header for the Local, Cloud and DoD workspace tabs. */
+@Composable
+internal fun HarwWorkspaceHeader(title: String, actions: @Composable RowScope.() -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Surface(shape = RoundedCornerShape(13.dp), color = colors.surfaceContainerHigh) {
+            Image(painterResource(R.drawable.harw_mark), contentDescription = null, Modifier.padding(7.dp).size(27.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text("harw", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(title, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        actions()
+    }
 }
 
 @Composable
@@ -611,11 +682,36 @@ private fun SetupCard(icon: ImageVector, title: String, content: @Composable () 
     }
 }
 
+@Composable
+private fun StoredOnionAddress(label: Int, address: String, detail: String? = null) {
+    Column {
+        Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
+        DisableSelection {
+            Text(
+                address,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (detail != null) {
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
 private val ROUTE_CHOICES = listOf(
     RoutePreference.ONION to R.string.harw_route_onion,
     RoutePreference.DIRECT to R.string.harw_route_direct,
     RoutePreference.AUTO to R.string.harw_route_auto,
 )
+
+internal fun ownerStatusHubInstruction(state: WorkspaceState): Int =
+    if (!state.local && state.online && state.activeRoute == ConnectionRoute.ONION) {
+        R.string.harw_route_status_hub_check_chat
+    } else {
+        R.string.harw_route_status_hub_needs_onion
+    }
 
 internal fun routeHintResource(profile: ServerProfile, preference: RoutePreference): Int = when {
     profile.endpoint.isBlank() -> R.string.harw_route_hint_onion_only
@@ -659,7 +755,3 @@ internal fun torProgressText(tor: TorBootstrap?, phase: ConnectionPhase, route: 
     val dialing = phase == ConnectionPhase.CONNECTING || phase == ConnectionPhase.RECONNECTING
     return if (route == ConnectionRoute.ONION && dialing) "Tor bereit · erreiche den .onion-Dienst" else null
 }
-
-/** Shortened display form of an onion locator: first 6 characters, then the port. */
-internal fun shortOnion(locator: String): String =
-    locator.take(6) + "….onion:" + locator.substringAfterLast(':')

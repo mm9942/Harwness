@@ -161,7 +161,24 @@ struct PendingDir {
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn walk_beneath(root: &Path, limits: WalkLimits) -> io::Result<WalkBeneath> {
-    let fd = open_dir_nofollow(root)?;
+    walk_beneath_fd(open_dir_nofollow(root)?, limits)
+}
+
+/// Starts a bounded walk at an already opened directory. Names are relative
+/// to that descriptor even if its pathname changes.
+///
+/// # Errors
+/// Returns an error if the directory cannot be opened, inspected or read.
+pub fn walk_beneath_opened(root: BorrowedFd<'_>, limits: WalkLimits) -> io::Result<WalkBeneath> {
+    let fd = retry_on_intr(|| rustix::fs::openat(root, ".", READABLE_DIR_FLAGS, Mode::empty()))?;
+    walk_beneath_fd(fd, limits)
+}
+
+/// Walk relative to an owned directory descriptor without resolving its path again.
+///
+/// # Errors
+/// Returns an error if the directory cannot be inspected or read.
+pub fn walk_beneath_fd(fd: OwnedFd, limits: WalkLimits) -> io::Result<WalkBeneath> {
     let stat = rustix::fs::fstat(&fd)?;
     let mut walk = WalkBeneath {
         limits,

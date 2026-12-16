@@ -1,6 +1,8 @@
 package dev.harw.mobile
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.TranscriptEntry
 import uniffi.harw_mobile_ffi.TranscriptKind
@@ -41,6 +43,37 @@ class ChatVersionsDedupeTest {
         assertEquals(listOf(prefix, first, firstReply, later) to 1, display(0))
         assertEquals(live to Int.MAX_VALUE, display(null))
         assertEquals(listOf("prior", "new-id"), live.map { it.id })
+    }
+
+    @Test
+    fun ordinarySendNeedsTheVisibleCurrentTailEvenWhenANewReplyArrives() {
+        val old = user("old", "old-image")
+        val archived = mapOf("" to listOf(ChatVersion(listOf(old))))
+        val earlier = mapOf("" to 0)
+        fun ui(selection: Map<String, Int>) = VersionsUi(
+            archived, selection, { _, _ -> error("unexpected navigation") }, { _, _, _ -> error("unexpected rewrite") },
+        )
+        val live = listOf(user("current"), user("new-prompt"),
+            TranscriptEntry("reply", TranscriptKind.ASSISTANT, "Answer", null, emptyList(), null))
+        assertFalse(ui(earlier).canSendNewMessage(live, earlier))
+        assertEquals(listOf(old) to 0, applyViewing(live, ui(earlier)))
+        val returned = ui(emptyMap())
+        assertTrue(returned.canSendNewMessage(live, emptyMap()))
+        assertEquals(live to Int.MAX_VALUE, applyViewing(live, returned))
+        assertEquals(listOf(old) to 0, applyViewing(live, ui(earlier)))
+    }
+
+    @Test
+    fun staleSendCallbacksCannotCrossAChangeOfViewedVersion() {
+        val live = listOf(user("first"), user("current"))
+        val versions = mapOf("first" to listOf(ChatVersion(listOf(user("earlier")))))
+        val earlier = mapOf("first" to 0)
+        val currentUi = VersionsUi(versions, emptyMap(), { _, _ -> }, { _, _, _ -> })
+        val olderUi = VersionsUi(versions, earlier, { _, _ -> }, { _, _, _ -> })
+        assertFalse(currentUi.canSendNewMessage(live, earlier))
+        assertFalse(olderUi.canSendNewMessage(live, emptyMap()))
+        assertFalse(olderUi.canSendNewMessage(live, earlier))
+        assertTrue(currentUi.canSendNewMessage(live, emptyMap()))
     }
 
     @Test

@@ -381,6 +381,7 @@ pub static FIELD_TABLE: &[FieldScope] = &[
     FieldScope { path: "session_listener.provider_link_device", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.shared_socket_tenant", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.onion", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
+    FieldScope { path: "session_listener.onion_only", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.onion_dir", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.share_profile_sessions", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
     FieldScope { path: "session_listener.share_tenant", scope: Scope::Global, merge: MergeRule::GlobalOnly, ordering: None, intersection_key: None, security_critical: true },
@@ -642,7 +643,7 @@ mod merge_rule_tests {
         // Sessions teilen (Plan §3.4): +5 für session_listener.share_*.
         // Neue Projekte vom Handy: +1 (`session_listener.share_new_project_root`).
         // Admin-Enrollment: +6 (`admin.*`).
-        assert_eq!(FIELD_TABLE.len(), 235);
+        assert_eq!(FIELD_TABLE.len(), 236);
     }
 
     #[test]
@@ -683,7 +684,7 @@ mod merge_rule_tests {
         // +2 (`session_listener.onion`, `session_listener.onion_dir`).
         // Sessions teilen (Plan §3.4): +5 für session_listener.share_*.
         // Admin-Enrollment: +6 (`admin.*`).
-        assert_eq!(count(MergeRule::GlobalOnly), 37);
+        assert_eq!(count(MergeRule::GlobalOnly), 38);
         // Runde 5, Teil K: +4 (`agents.*`); Teil N: +1 (`shell.max_timeout_secs`).
         // Runde 7: Teil A2 +2 (`guards.orchestrator_read_*`), Teil L4 +1
         // (`permissions.auto_classifier_timeout_secs`).

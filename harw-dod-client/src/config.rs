@@ -93,6 +93,12 @@ pub enum ConfigReport {
 }
 
 impl ConfigReport {
+    /// Whether a validated active Sentinel profile permits triage egress.
+    #[must_use]
+    pub fn allows_triage_egress(&self) -> bool {
+        matches!(self, Self::Valid { active_profile: Some(profile), .. } if profile.egress_allow_cidrs > 0)
+    }
+
     /// `true` for a valid configuration with a selected profile.
     #[must_use]
     pub const fn is_activatable(&self) -> bool {
@@ -266,6 +272,24 @@ egress_allow_cidrs = ["192.0.2.0/24"]
 
     fn path() -> PathBuf {
         PathBuf::from("/etc/harw-dod/config.toml")
+    }
+
+    #[test]
+    fn triage_egress_requires_a_valid_active_nonempty_allowlist() -> TestResult {
+        let configured = classify(path(), Config::from_toml(CGROUP_PROFILE))?;
+        assert!(configured.allows_triage_egress());
+        let empty = CGROUP_PROFILE.replace("[\"192.0.2.0/24\"]", "[]");
+        assert!(!classify(path(), Config::from_toml(&empty))?.allows_triage_egress());
+        let inactive = CGROUP_PROFILE.replace("active_profile = \"harw-jobs\"\n", "");
+        assert!(!classify(path(), Config::from_toml(&inactive))?.allows_triage_egress());
+        assert!(
+            !ConfigReport::Untrusted {
+                path: path(),
+                reason: "fixture".into()
+            }
+            .allows_triage_egress()
+        );
+        Ok(())
     }
 
     #[test]

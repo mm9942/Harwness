@@ -111,7 +111,7 @@
 //! Spawner-Differenz dieser Fabrik.
 
 use std::any::{Any, type_name};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use harw_config::ResolvedConfig;
 use harw_core::{AgentEventHub, JobExecutionRegistry, ManagedAgentSpawner, StateStore};
@@ -125,6 +125,7 @@ use harw_memory::Memory;
 use harw_operations::registry::OperationRegistry;
 use harw_operations::{ServiceMap, SharedSessionController};
 use harw_ops::job_authority::JobMutationScope;
+use harw_ops::work_driver::WorkDriverLaunchScope;
 use harw_plan::{GoalStore, PlanStore, PlanToolConfig};
 use harw_plan_bridge::{FindingStore, register_plan_services};
 use harw_protocol::GatewayPort;
@@ -513,6 +514,9 @@ pub struct RuntimeServices {
     /// Modell-Werkzeug-Fläche der Wurzel-Sitzung selbst (siehe
     /// [`Self::with_work_driver_caller`]).
     work_driver_caller: Option<Arc<harw_ops::work_driver::WorkDriverCaller>>,
+    // The local host supplies its LIVE filter after runtime assembly. No
+    // other host or resumed session can replace it on this instance.
+    work_driver_launch_scope: OnceLock<Option<Arc<WorkDriverLaunchScope>>>,
 }
 
 /// Legt `service` in `map` ab und merkt sich seinen Typnamen in `names`.
@@ -561,6 +565,23 @@ impl RuntimeServices {
             live_config: None,
             job_manager: None,
             work_driver_caller: None,
+            work_driver_launch_scope: OnceLock::new(),
+        }
+    }
+
+    /// Bind the local host's launch scope before serving TUI model calls.
+    /// Repeating the same binding is harmless. A different host must use
+    /// its own runtime, even if it shares the profile's durable job store.
+    #[must_use]
+    pub fn bind_work_driver_launch_scope(
+        &self,
+        scope: Option<&Arc<WorkDriverLaunchScope>>,
+    ) -> bool {
+        let bound = self.work_driver_launch_scope.get_or_init(|| scope.cloned());
+        match (bound.as_ref(), scope) {
+            (Some(current), Some(requested)) => Arc::ptr_eq(current, requested),
+            (None, None) => true,
+            _ => false,
         }
     }
 
@@ -1047,6 +1068,11 @@ impl RuntimeServices {
             .filter(|_| surface == ServiceSurface::ModelTool)
         {
             insert_service(&mut map, &mut names, Arc::clone(caller));
+        }
+        if surface == ServiceSurface::ModelTool
+            && let Some(Some(scope)) = self.work_driver_launch_scope.get()
+        {
+            insert_service(&mut map, &mut names, Arc::clone(scope));
         }
         // Die vier deklarierten Differenzen — und nur sie.
         if let Some(spawner) = self
@@ -2348,6 +2374,34 @@ mod tests {
                 surface == ServiceSurface::Slash,
                 "{}",
                 surface.as_str()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn work_driver_launch_scope_is_host_bound_and_model_tool_only() -> TestResult {
+        use harw_ops::work_driver::WorkDriverLaunchScope;
+        let dir = tempfile::tempdir()?;
+        let sandbox = crate::root_sandbox(crate::EntryKind::Tui, dir.path())?;
+        let scope = || {
+            Arc::new(WorkDriverLaunchScope::new(
+                sandbox.workspace().clone(),
+                Arc::new(|_, _| false),
+            ))
+        };
+        let services = RuntimeServices::new(full_parts());
+        let approved = scope();
+        assert!(services.bind_work_driver_launch_scope(Some(&approved)));
+        assert!(services.bind_work_driver_launch_scope(Some(&approved)));
+        assert!(!services.bind_work_driver_launch_scope(Some(&scope())));
+        assert!(!services.bind_work_driver_launch_scope(None));
+        for surface in ServiceSurface::ALL {
+            let map = services.service_map(surface);
+            assert_eq!(
+                map.get::<Arc<WorkDriverLaunchScope>>()
+                    .is_some_and(|value| Arc::ptr_eq(value, &approved)),
+                surface == ServiceSurface::ModelTool
             );
         }
         Ok(())

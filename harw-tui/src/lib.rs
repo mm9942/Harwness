@@ -16,6 +16,10 @@ pub mod app;
 pub mod approval;
 pub mod approval_dialog;
 pub mod attach;
+#[cfg(feature = "onion-dod")]
+pub mod hosted_dod {
+    pub use crate::hosted::{DodFuture, HostedDodConnector, HostedDodSource};
+}
 // Runde 5, Teil F: Auswahlfenster für `ask_user`.
 pub(crate) mod ask_user_dialog;
 pub(crate) mod chat_scroll;
@@ -49,6 +53,7 @@ pub mod export;
 pub mod fixed_agent;
 pub(crate) mod frame_requester;
 pub mod gateway;
+pub mod hosted;
 // PL-97 C4b: fester Not-Aus (2× Ctrl+C) und seine Prozessbaum-Rückfallebene.
 pub(crate) mod hard_kill;
 pub(crate) mod help_overlay;
@@ -106,6 +111,7 @@ pub(crate) mod tui_event;
 pub(crate) mod workbench_pane;
 
 pub use app::{ChatApp, TuiError};
+pub use app::remote_workspace::{RemoteWorkspaceAction, RemoteWorkspaceRequest, RemoteWorkspaceRunner};
 pub use approval::{
     ApprovalDriver, ApprovalDriverError, ApprovalPrompt, ApprovalScope, ChildTurnDriver,
     ResumeStage, TuiApprovalHandler,
@@ -132,9 +138,12 @@ pub use registry::{
 };
 pub use relative_time::relative_time;
 pub use runtime_root::{
-    FixedAgentUiRestrictions, TuiAssemblyFactory, TuiResume, TuiRunOptions, TuiSessionWiring,
-    run_tui,
+    FixedAgentUiRestrictions, TuiAssemblyFactory, TuiClientSources, TuiResume, TuiRunOptions,
+    TuiSessionWiring, WorkDriverActivityFilter, WorkDriverLaunchPhase, WorkDriverLauncher, run_tui,
+    run_tui_with_sources, run_tui_with_work_driver,
 };
+#[cfg(all(unix, feature = "onion-terminal"))]
+pub use runtime_root::run_tui_with_terminals;
 pub use session_picker::{PickerAction, SessionEntry, SessionPicker};
 pub use setup::{SetupApp, SetupOutcome, SetupStage, run_setup, run_setup_for};
 

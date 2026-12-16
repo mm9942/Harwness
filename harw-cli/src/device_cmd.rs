@@ -97,7 +97,7 @@ pub(crate) struct ListReport {
     path: String,
     records: Vec<DeviceRecord>,
     rejected: Vec<RejectedLine>,
-    /// Kurze Schlüssel-Fingerabdrücke aus `node-peers.conf`, je node_id.
+    /// Vollständige hexadezimale Schlüssel-Fingerabdrücke aus `node-peers.conf`, je node_id.
     fingerprints: std::collections::BTreeMap<String, String>,
 }
 
@@ -113,7 +113,12 @@ pub(crate) fn list(remote_dir: &Path) -> Result<ListReport, String> {
     // Optional: eine fehlende oder unlesbare Peers-Datei ist hier kein Fehler.
     let fingerprints =
         std::fs::read_to_string(remote_dir.join(crate::session_listener::PEERS_FILE))
-            .map(|text| crate::session_listener::peer_fingerprints(&text))
+            .map(|text| {
+                crate::session_listener::peer_key_fingerprints(&text)
+                    .into_iter()
+                    .map(|(node, key)| (node, blake3::Hash::from_bytes(key).to_hex().to_string()))
+                    .collect()
+            })
             .unwrap_or_default();
     Ok(ListReport {
         path: registry.path().display().to_string(),
@@ -124,6 +129,12 @@ pub(crate) fn list(remote_dir: &Path) -> Result<ListReport, String> {
 }
 
 impl ListReport {
+    fn short_fingerprint(&self, node: &str) -> Option<String> {
+        self.fingerprints
+            .get(node)
+            .map(|digest| format!("blake3:{digest:.16}"))
+    }
+
     /// Eine Warnung je vom Parser verworfener Zeile (mit Zeilennummer).
     pub(crate) fn warnings(&self) -> Vec<String> {
         self.rejected
@@ -154,9 +165,7 @@ impl ListReport {
                     tier_name(r.tier).to_owned(),
                     status_name(r).to_owned(),
                     clean(&r.label),
-                    self.fingerprints
-                        .get(r.node_id.as_str())
-                        .cloned()
+                    self.short_fingerprint(r.node_id.as_str())
                         .unwrap_or_else(|| "-".to_owned()),
                 ]
             })
@@ -191,7 +200,8 @@ impl ListReport {
                     "status": status_name(r),
                     "label": r.label,
                     "approve_optin": r.approve_optin,
-                    "fingerprint": self.fingerprints.get(r.node_id.as_str()),
+                    "fingerprint": self.short_fingerprint(r.node_id.as_str()),
+                    "cloud_files_fingerprint": self.fingerprints.get(r.node_id.as_str()),
                 })
             })
             .collect();
@@ -453,6 +463,10 @@ mod tests {
         };
         let json = report.json();
         assert_eq!(json["devices"][0]["fingerprint"], json!(expected));
+        assert_eq!(
+            json["devices"][0]["cloud_files_fingerprint"],
+            json!(blake3::hash(&[0xab; 1952]).to_hex().to_string())
+        );
         // node-b has an invalid key: no fingerprint, no error.
         assert_eq!(json["devices"][1]["fingerprint"], json!(null));
         let text = report.text();

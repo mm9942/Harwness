@@ -1,0 +1,186 @@
+{
+  "pull_request": 168,
+  "pinned_source": "47be19e20b2a9c983126d43605803d67ac8638af",
+  "input": "pr-168-review-threads.json",
+  "evidence": "GitHub thread resolution snapshot joined to the historical audit and pinned source. No tests run or GitHub state changes.",
+  "counts": {
+    "corrected in source or spec": 4,
+    "partially superseded": 1,
+    "still actionable": 5
+  },
+  "threads": [
+    {
+      "thread_id": "PRRT_kwDOUZPFT8609Dfp",
+      "root_comment_id": 4504697409,
+      "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504697409",
+      "github_is_resolved": false,
+      "github_is_outdated": true,
+      "historical_finding": "F9",
+      "status": "corrected in source or spec",
+      "layer": "specification",
+      "rationale": "The reviewed specification now requires independently displayed and authorized proposal details, either in an independent terminal or through an Escalator-owned polkit request bound to the proposal digest.",
+      "pinned_source_refs": [
+        "docs/planning/100-dod-ai-integration/README.md:121",
+        "docs/planning/100-dod-ai-integration/README.md:133",
+        "docs/planning/100-dod-ai-integration/README.md:309"
+      ],
+      "remaining_deployment_or_owner_decision": "Independent deployment remains. Deliver the Escalator and trusted approval surface and exercise the end-to-end authorization path. The specification already chooses the trust boundary."
+    },
+    {
+      "thread_id": "PRRT_kwDOUZPFT8609dwF",
+      "root_comment_id": 4504868446,
+      "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4504868446",
+      "github_is_resolved": false,
+      "github_is_outdated": false,
+      "historical_finding": "F3",
+      "status": "partially superseded",
+      "layer": "production wiring",
+      "rationale": "Gateway/Sentinel install zero series. The gateway dispatch handle still lacks live verdict and override producers; the Warden has no installed metrics path for its own unaudited-action series.",
+      "pinned_source_refs": [
+        "harw-cli/src/observe.rs:77",
+        "harw-cli/src/observe.rs:221",
+        "harw-cli/src/observe.rs:474",
+        "harw-core-bridge/src/security_verdict.rs:775",
+        "harw-observe/src/dod_metrics.rs"
+      ],
+      "remaining_deployment_or_owner_decision": "Wire real event producers and decide how the Warden reports its metric within its trusted dependency boundary. Verify each process actually emits."
+    },
+    {
+      "thread_id": "PRRT_kwDOUZPFT86098i4",
+      "root_comment_id": 4505068974,
+      "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505068974",
+      "github_is_resolved": false,
+      "github_is_outdated": true,
+      "historical_finding": "F10",
+      "status": "corrected in source or spec",
+      "layer": "implementation",
+      "rationale": "The budget-exhausted return path now screens SecurityVerdict output. Tests cover withholding partial content and limiting a valid result to the screened parent view.",
+      "pinned_source_refs": [
+        "harw-core-bridge/src/agent_tool.rs:3427",
+        "harw-core-bridge/src/agent_tool.rs:6272",
+        "harw-core-bridge/src/agent_tool.rs:6506"
+      ],
+      "remaining_deployment_or_owner_decision": "No separate deployment or owner decision identified for this reviewed issue."
+    },
+    {
+      "thread_id": "PRRT_kwDOUZPFT860-UWd",
+      "root_comment_id": 4505223365,
+      "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505223365",
+      "github_is_resolved": false,
+      "github_is_outdated": false,
+      "historical_finding": "F2",
+      "status": "corrected in source or spec",
+      "layer": "implementation",
+      "rationale": "The production Sentinel sensor builder constructs AdvisorySensor when a database and lockfiles are configured. A fixture drives a vulnerable lockfile through the rule cycle.",
+      "pinned_source_refs": [
+        "harw-dod/crates/harw-sentinel/src/sensors.rs:468",
+        "harw-dod/crates/harw-sentinel/src/sensors.rs:719",
+        "harw-dod/crates/harw-sentinel/src/main.rs:2471",
+        "deploy/systemd/harw-sentinel.service"
+      ],
+      "remaining_deployment_or_owner_decision": "Operational ownership remains: provision and update the database, select lockfiles, and decide default enablement."
+    },
+    {
+      "thread_id": "PRRT_kwDOUZPFT860-cZ5",
+      "root_comment_id": 4505276993,
+      "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505276993",
+      "github_is_resolved": false,
+      "github_is_outdated": false,
+      "historical_finding": "F4",
+      "status": "still actionable",
+      "layer": "production wiring",
+      "rationale": "The in-process nftables implementation exists. The Warden factory still selects NftNetworkIsolator with the default command backend, which launches the external nft binary.",
+      "pinned_source_refs": [
+        "harw-dod/crates/harw-warden/src/warden_factory.rs:112",
+        "harw-dod/crates/harw-warden/src/isolation.rs:554",
+        "harw-dod/crates/harw-warden/src/isolation.rs:647",
+        "harw-dod/crates/harw-dod-nft/Cargo.toml"
+      ],
+      "remaining_deployment_or_owner_decision": "Review the dependency and trusted-computing-base change, then integrate and verify the backend on a kernel."
+    },
+    {
+      "thread_id": "PRRT_kwDOUZPFT860_IsR",
+      "root_comment_id": 4505570287,
+      "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505570287",
+      "github_is_resolved": false,
+      "github_is_outdated": true,
+      "historical_finding": "F8",
+      "status": "still actionable",
+      "layer": "build policy",
+      "rationale": "The forbidden-crate hull has target-aware manifest edges; the layer and TCB allowlist loop still uses the resolved node dependency list. A thread marked outdated on GitHub can still describe current logic.",
+      "pinned_source_refs": [
+        "xtask/src/gate_arch.rs:969",
+        "xtask/src/gate_arch.rs:1952"
+      ],
+      "remaining_deployment_or_owner_decision": "Implementation and a target-only fixture remain. No independent deployment or product decision identified."
+    },
+    {
+      "thread_id": "PRRT_kwDOUZPFT860_N8n",
+      "root_comment_id": 4505605375,
+      "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505605375",
+      "github_is_resolved": false,
+      "github_is_outdated": false,
+      "historical_finding": "F1",
+      "status": "still actionable",
+      "layer": "sensor authority",
+      "rationale": "The filesystem probe still configures readable fanotify event descriptors. Monitoring a path can convey more file authority than is needed to emit an event.",
+      "pinned_source_refs": [
+        "harw-dod/crates/harw-probe-fs/src/source.rs:316",
+        "harw-dod/crates/harw-probe-fs/src/source.rs:326",
+        "deploy/systemd/harw-probe-fs.service"
+      ],
+      "remaining_deployment_or_owner_decision": "Select an acceptable kernel API/dependency and interim monitoring scope; verify least privilege on the target kernel."
+    },
+    {
+      "thread_id": "PRRT_kwDOUZPFT860_N8p",
+      "root_comment_id": 4505605377,
+      "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505605377",
+      "github_is_resolved": false,
+      "github_is_outdated": false,
+      "historical_finding": "F6",
+      "status": "still actionable",
+      "layer": "detection policy",
+      "rationale": "Invalid existing history is diagnosed, then supplies a new learning cycle. Rebuilding the baseline under that policy can accept an already changed state.",
+      "pinned_source_refs": [
+        "harw-dod/crates/harw-sentinel/src/listener_state.rs:197",
+        "harw-dod/crates/harw-sentinel/src/listener_state.rs:216",
+        "harw-dod/crates/harw-sentinel/src/listener_state.rs:273"
+      ],
+      "remaining_deployment_or_owner_decision": "Owner must choose how an invalid established baseline is recovered or reauthorized, separately from first-run learning."
+    },
+    {
+      "thread_id": "PRRT_kwDOUZPFT860_N8t",
+      "root_comment_id": 4505605382,
+      "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4505605382",
+      "github_is_resolved": false,
+      "github_is_outdated": false,
+      "historical_finding": "F7",
+      "status": "still actionable",
+      "layer": "operational detection",
+      "rationale": "The Sentinel evaluates unsupported Docker cgroupfs layout when constructing the initial container plan. A runtime first appearing after startup does not trigger a new layout observation.",
+      "pinned_source_refs": [
+        "harw-dod/crates/harw-sentinel/src/main.rs:837",
+        "harw-dod/crates/harw-sentinel/src/main.rs:1131",
+        "harw-dod/crates/harw-sentinel/src/container_plan.rs"
+      ],
+      "remaining_deployment_or_owner_decision": "Implement bounded reevaluation and test the absent-to-present transition. No independent deployment or product decision identified."
+    },
+    {
+      "thread_id": "PRRT_kwDOUZPFT866GbsI",
+      "root_comment_id": 4645681715,
+      "url": "https://github.com/mm9942/Harwness/pull/168#discussion_r4645681715",
+      "github_is_resolved": false,
+      "github_is_outdated": false,
+      "historical_finding": "F5",
+      "status": "corrected in source or spec",
+      "layer": "implementation",
+      "rationale": "DoD degradation messages wrap to terminal width. Portrait and resize fixtures cover preservation of warning text.",
+      "pinned_source_refs": [
+        "harw-tui/src/dod_view.rs:675",
+        "harw-tui/src/dod_view.rs:1131",
+        "harw-tui/src/dod_view.rs:1158"
+      ],
+      "remaining_deployment_or_owner_decision": "No separate deployment or owner decision identified for the reviewed layout issue."
+    }
+  ]
+}

@@ -73,7 +73,7 @@ use harw_plan::PlanStore;
 use harw_plan::error::PlanError;
 use harw_plan::goal::{
     Constraint, ConstraintKind, Goal, GoalAction, GoalId, GoalPatch, GoalReport, GoalStatus,
-    GoalStore, Invariant, evaluate_goal,
+    GoalStore, Invariant, evaluate_goal_with_evidence,
 };
 use harw_plan::ids::RevisionId;
 use harw_plan::tenant_scope::{FOREIGN_GOAL_SET_ACTION, ScopedGoalStore, ScopedPlanStore};
@@ -366,13 +366,10 @@ async fn goal(ctx: &OpContext, call: GoalCall) -> Result<OpOutput, OpError> {
             let usage = "goal set <goal-id> <statement…>";
             let id = require_arg(id, usage)?;
             let statement = require_arg(statement, usage)?;
-            let replaced = guard_replacement(store)?;
-            let note = match &replaced {
-                Some(old) => supersede_empty(store, old, &id, &actor)?,
-                None => String::new(),
-            };
-            let event = apply(
+            let (expected, note) = guard_replacement(store, &id, &actor)?;
+            let event = apply_at(
                 store,
+                expected,
                 GoalAction::Set {
                     goal: new_goal(&id, statement, ctx),
                 },
@@ -421,7 +418,12 @@ async fn goal(ctx: &OpContext, call: GoalCall) -> Result<OpOutput, OpError> {
             let goal = current(store)?;
             let invariant = new_invariant(goal.invariants.len(), &description);
             let id = invariant.id.clone();
-            let event = apply(store, GoalAction::AddInvariant { invariant }, &actor)?;
+            let event = apply_at(
+                store,
+                Some(goal.revision),
+                GoalAction::AddInvariant { invariant },
+                &actor,
+            )?;
             format!(
                 "Invariante '{id}' ergänzt (Revision {event}): {description}\n\
                  Verifikation: manual '{description}'."
@@ -432,14 +434,16 @@ async fn goal(ctx: &OpContext, call: GoalCall) -> Result<OpOutput, OpError> {
             let usage = "goal constraint <budget|scope|policy|time|dependency> <beschreibung…>";
             let kind = parse_constraint_kind(&require_arg(kind, usage)?)?;
             let description = require_arg(description, usage)?;
-            let mut constraints = current(store)?.constraints;
+            let goal = current(store)?;
+            let mut constraints = goal.constraints;
             constraints.push(Constraint {
                 kind,
                 statement: description.clone(),
             });
             let count = constraints.len();
-            let event = apply(
+            let event = apply_at(
                 store,
+                Some(goal.revision),
                 GoalAction::Refine {
                     patch: GoalPatch {
                         constraints: Some(constraints),
@@ -456,11 +460,13 @@ async fn goal(ctx: &OpContext, call: GoalCall) -> Result<OpOutput, OpError> {
 
         GoalArgs::Question { text } => {
             let text = require_arg(text, "goal question <text…>")?;
-            let mut questions = current(store)?.open_questions;
+            let goal = current(store)?;
+            let mut questions = goal.open_questions;
             questions.push(text.clone());
             let count = questions.len();
-            let event = apply(
+            let event = apply_at(
                 store,
+                Some(goal.revision),
                 GoalAction::Refine {
                     patch: GoalPatch {
                         open_questions: Some(questions),
@@ -517,6 +523,18 @@ fn apply(store: &dyn GoalStore, action: GoalAction, actor: &str) -> Result<u64, 
         .map_err(map_goal_error)
 }
 
+fn apply_at(
+    store: &dyn GoalStore,
+    expected: Option<u64>,
+    action: GoalAction,
+    actor: &str,
+) -> Result<u64, OpError> {
+    store
+        .apply_at_revision(expected, action, actor)
+        .map(|event| event.revision)
+        .map_err(map_goal_error)
+}
+
 /// Setzt einen terminalen Zielstatus und nennt Akteur und Begründung im Bericht.
 ///
 /// # Beschreibung
@@ -561,33 +579,37 @@ fn set_status(
 ///
 /// Runde 7, Teil B4: ein nicht-terminales Ziel **ohne** Kriterien und
 /// Invarianten verliert beim Ersetzen nichts außer seiner Formulierung. Es
-/// blockiert `goal set` nicht mehr; der Aufrufer markiert es vorher als
-/// `Superseded` ([`supersede_empty`]).
+/// blockiert `goal set` nicht mehr. Die Ablösung von `Active` und `Blocked`
+/// übernimmt [`supersede_empty`].
 ///
 /// # Returns
-/// - `Ok(None)`: kein Ziel oder ein terminales — `Set` ist der reguläre Weg.
-/// - `Ok(Some(goal))`: ein leeres, nicht-terminales Ziel, das abgelöst wird.
+/// Die beim Ersetzen zu prüfende Revision und der Hinweis zur Ablösung.
 ///
 /// # Errors
 /// - [`OpError::InvalidArguments`], wenn ein nicht-terminales Ziel mit
 ///   Kriterien oder Invarianten existiert.
 /// - [`OpError::Execution`], wenn das laufende Ziel nicht lesbar ist (anderer
 ///   Fehler als `GoalNotFound`): dann wird nichts überschrieben.
-fn guard_replacement(store: &dyn GoalStore) -> Result<Option<Goal>, OpError> {
+fn guard_replacement(
+    store: &dyn GoalStore,
+    new_id: &str,
+    actor: &str,
+) -> Result<(Option<u64>, String), OpError> {
     let existing = match store.current() {
         Ok(goal) => goal,
         // Kein Ziel vorhanden — `Set` ist der reguläre Weg.
-        Err(PlanError::GoalNotFound) => return Ok(None),
+        Err(PlanError::GoalNotFound) => return Ok((None, String::new())),
         Err(error) => return Err(map_goal_error(error)),
     };
     if matches!(
         existing.status,
         GoalStatus::Achieved | GoalStatus::Abandoned | GoalStatus::Superseded
     ) {
-        return Ok(None);
+        return Ok((Some(existing.revision), String::new()));
     }
     if existing.acceptance_criteria.is_empty() && existing.invariants.is_empty() {
-        return Ok(Some(existing));
+        let (revision, note) = supersede_empty(store, &existing, new_id, actor)?;
+        return Ok((Some(revision), note));
     }
     Err(OpError::InvalidArguments(format!(
         "es existiert bereits das Ziel '{}' ({}); `goal set` würde seine {} Kriterien und {} \
@@ -614,7 +636,7 @@ fn guard_replacement(store: &dyn GoalStore) -> Result<Option<Goal>, OpError> {
 /// - `actor` (`&str`): Akteur der Ablösung.
 ///
 /// # Returns
-/// Den Hinweis für die Antwort (beginnt mit einem Zeilenumbruch).
+/// Die aktuelle Revision nach der Ablösung und den Hinweis für die Antwort.
 ///
 /// # Errors
 /// [`OpError`] aus [`map_goal_error`], wenn der Store die Ablösung ablehnt.
@@ -623,10 +645,11 @@ fn supersede_empty(
     old: &Goal,
     new_id: &str,
     actor: &str,
-) -> Result<String, OpError> {
+) -> Result<(u64, String), OpError> {
     if matches!(old.status, GoalStatus::Active | GoalStatus::Blocked) {
-        apply(
+        let revision = apply_at(
             store,
+            Some(old.revision),
             GoalAction::SetStatus {
                 status: GoalStatus::Superseded,
                 reason: Some(format!(
@@ -635,17 +658,19 @@ fn supersede_empty(
             },
             actor,
         )?;
-        Ok(format!(
+        let note = format!(
             "\nHinweis: das bisherige Ziel '{}' hatte weder Kriterien noch Invarianten und ist \
              jetzt als abgelöst (superseded) markiert.",
             old.id
-        ))
+        );
+        Ok((revision, note))
     } else {
-        Ok(format!(
+        let note = format!(
             "\nHinweis: der bisherige Entwurf '{}' hatte weder Kriterien noch Invarianten und \
              wurde ersetzt.",
             old.id
-        ))
+        );
+        Ok((old.revision, note))
     }
 }
 
@@ -660,6 +685,9 @@ fn supersede_empty(
 ///   `NotAvailable` gemeldet — mit derselben Aussage wie die erste Grenze.
 fn map_goal_error(error: PlanError) -> OpError {
     match error {
+        PlanError::StoreContended => OpError::Execution(
+            "Ziel geändert oder belegt. Prüfe den aktuellen Stand mit `/goal show`.".to_owned(),
+        ),
         PlanError::GoalNotFound => OpError::InvalidArguments(
             "es existiert noch kein Ziel; lege es mit `goal set <goal-id> <statement…>` an"
                 .to_owned(),
@@ -943,10 +971,16 @@ fn render_show(store: &dyn GoalStore, ctx: &OpContext) -> Result<String, OpError
         lines.push(format!("  {}. {question}", index.saturating_add(1)));
     }
 
-    lines.push(match current_plan(ctx) {
-        Some(plan) => coverage_line(&evaluate_goal(&goal, &plan), goal.acceptance_criteria.len()),
-        None => "Coverage: nicht bewertbar (kein Plan verfügbar)".to_owned(),
-    });
+    if !goal.evidence.is_empty() {
+        lines.push(format!("Nachweise am Ziel: {}", goal.evidence.len()));
+    }
+    let plan = current_plan(ctx);
+    if plan.is_some() || !goal.evidence.is_empty() {
+        let report = evaluate_goal_with_evidence(&goal, plan.as_ref());
+        lines.push(coverage_line(&report, goal.acceptance_criteria.len()));
+    } else {
+        lines.push("Coverage: nicht bewertbar (kein Plan verfügbar)".to_owned());
+    }
 
     Ok(lines.join("\n"))
 }
@@ -954,45 +988,54 @@ fn render_show(store: &dyn GoalStore, ctx: &OpContext) -> Result<String, OpError
 /// `goal check` — vollständige Bewertung gegen den gebundenen Plan.
 ///
 /// # Beschreibung
-/// Ruft `harw_plan::goal::evaluate_goal` und rendert den [`GoalReport`]:
+/// Ruft `harw_plan::goal::evaluate_goal_with_evidence` auf und rendert den [`GoalReport`]:
 /// erfüllte und offene Kriterien mit **1-basierter** Nummer und Text, verletzte
 /// Invarianten, Coverage in Prozent, blockierende Knoten und die vorgeschlagenen
 /// nächsten Schritte.
 ///
 /// # Errors
-/// - [`OpError::InvalidArguments`]: kein Ziel gesetzt oder kein Plan angelegt.
-/// - [`OpError::NotAvailable`]: kein Plan-Store konfiguriert.
+/// - [`OpError::InvalidArguments`]: kein Ziel oder weder Plan noch Zielnachweise.
+/// - [`OpError::NotAvailable`]: weder Plan-Store noch Zielnachweise.
 fn render_check(store: &dyn GoalStore, ctx: &OpContext) -> Result<String, OpError> {
     let goal = current(store)?;
-    let plan_handle = ctx.plan_store().ok_or_else(|| {
-        OpError::NotAvailable(
-            "kein Plan-Store in diesem Kontext konfiguriert; ohne Plan gibt es keine Evidenz, \
-             gegen die ein Ziel bewertet werden könnte"
-                .to_owned(),
-        )
-    })?;
-    // H12: ein fremder aktiver Plan meldet sich wie „noch kein Plan“.
-    let plan_store = ScopedPlanStore::new(plan_handle.as_ref(), ctx.tenant().cloned());
-    let plan = plan_store.current().map_err(|error| match error {
-        PlanError::PlanNotFound => OpError::InvalidArguments(
-            "es existiert noch kein Plan; lege ihn mit `plan create <plan-id> <ziel…>` an"
-                .to_owned(),
-        ),
-        other => OpError::Execution(format!("Plan-Store lehnt ab: {other}")),
-    })?;
-
-    let report = evaluate_goal(&goal, &plan);
-    let total = goal.acceptance_criteria.len();
-
+    let plan = match ctx.plan_store() {
+        Some(store) => {
+            let scoped = ScopedPlanStore::new(store.as_ref(), ctx.tenant().cloned());
+            match scoped.current() {
+                Ok(plan) => Some(plan),
+                Err(PlanError::PlanNotFound) if !goal.evidence.is_empty() => None,
+                Err(PlanError::PlanNotFound) => {
+                    return Err(OpError::InvalidArguments(
+                        "es existiert noch kein Plan; lege ihn mit `plan create <plan-id> <ziel…>` an"
+                            .to_owned(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(OpError::Execution(format!("Plan-Store lehnt ab: {error}")));
+                }
+            }
+        }
+        None if !goal.evidence.is_empty() => None,
+        None => {
+            return Err(OpError::NotAvailable(
+                "kein Plan-Store in diesem Kontext konfiguriert; ohne Plan gibt es keine Evidenz, \
+                 gegen die ein Ziel bewertet werden könnte"
+                    .to_owned(),
+            ));
+        }
+    };
+    let report = evaluate_goal_with_evidence(&goal, plan.as_ref());
+    let source = match plan {
+        Some(plan) => format!("gegen Plan {} (Revision {})", plan.id, plan.revision),
+        None => format!("mit Zielnachweisen (Revision {})", goal.revision),
+    };
     let mut lines = vec![
         format!(
-            "Zielbewertung {} [{}] gegen Plan {} (Revision {})",
+            "Zielbewertung {} [{}] {source}",
             goal.id,
-            status_label(goal.status),
-            plan.id,
-            plan.revision
+            status_label(goal.status)
         ),
-        coverage_line(&report, total),
+        coverage_line(&report, goal.acceptance_criteria.len()),
     ];
 
     lines.push(format!("Erfüllt ({}):", report.criteria_met.len()));

@@ -40,6 +40,11 @@ Configuration
 
 Agents and knowledge
   agent uia-new | list [QUERY] | skills [ARGS…] | plugins [ARGS…]
+  uia list [--device DEVICE]                    Installed UIAs and optional device setup
+  uia discover --host ALIAS                     Personal UIAs visible to this device (Linux with Onion)
+  uia provision-personal | configure-personal-model | grant-personal
+      | revoke-personal | export-personal-reference | capabilities
+      | work | memory | persona | cycle-personal | team  (Linux with Onion)
   knowledge index [build [--source docs|knowledge] [--force] | status]
             | memory [ARGS…] | proposals [ARGS…]
             | diary today | diary show … | diary search … | diary agents | diary note
@@ -49,6 +54,7 @@ Agents and knowledge
   tool list [FAMILY] | describe NAME            Tool index (same data as `tool.index`)
 
 Services
+  cloud fleet control-identity --service-state DIR --service-cache DIR [--port N] [--provision]
   gateway [install|start|stop|restart|enable|disable|status]
   serve [--config-dir DIR]
   web [--socket PATH] [--system [--socket-group GROUP] | --systemd-socket]
@@ -84,6 +90,40 @@ hyphen. They correspond to the chat commands `/skills`, `/plugins`,
 default paths of `harw-dod/scripts/install.sh`. Without `UNIT` it prints every
 unit, each after a `# ---- deploy/systemd/<name> ----` header. It writes,
 enables and starts nothing.
+
+## Hosted Fleet Worker control identity
+
+For a new Linux Worker paired with a static Client Onion, use a build with
+`onion-fleet`. As the gateway operator, choose two new, separate directories
+outside the Chat, outbound client and journal trees. Keep their parents
+under operator control. Use absolute paths without symlinks.
+
+```sh
+mkdir -m 700 "$HOME/fleet-state" "$HOME/fleet-cache" &&
+harw cloud fleet control-identity --service-state "$HOME/fleet-state" \
+  --service-cache "$HOME/fleet-cache" --provision
+```
+
+Only `--provision` creates a key. Both directories must be empty. Repeat the
+command without that flag to show the existing public locator. The virtual
+port defaults to 443. Supply the same `--port N` each time if it differs.
+Use `--json` for `service_nickname` and `onion`.
+
+Before `harw cloud fleet provision`, set top-level `service_state`,
+`service_cache` and `service_nickname = "harw-fleet-control"` in the private
+Worker configuration. Set `onion` under `[local]` to the verified locator
+and pin that control address separately on the Hub. Keep the existing
+Client address. This offline command leaves enrollment, journals and running
+services unchanged. An enrolled Worker needs a separately coordinated
+migration before changing its control address.
+
+## Sealed ChildInfo receipts on Internal Onion
+
+To recover an uncertain direct delivery, keep the sender's original outbox
+and use the [ChildInfo recipient settings and recovery procedure](planning/onion-dual-plane/09-rotation-integration.md#recover-one-direct-childinfo-receipt).
+The optional `receipt_only` setting limits one enrolled recipient to looking
+up one sealed frame. The first lookup can update protected receipt storage.
+Review the backup and reader requirements before upgrading any recipient.
 
 ## TUI interface settings (`/settings`)
 
@@ -143,6 +183,119 @@ retain their original language. User/model messages, historical transcript text,
 code, paths, command tokens, provider/model IDs and tool payloads are preserved.
 A language change redraws implemented live interface labels and affects future
 notices; it does not translate completed historical content.
+
+## Personal UIA (`harw uia`)
+
+### Discover personal instances from an enrolled client
+
+On Linux with `onion`, run `harw uia discover --host ALIAS` using an existing
+Client Onion alias from `harw attach --host`. Use the same alias store, Harw
+home and active profile as for attach. The profile needs its enrolled AuthHub
+device identity and the pinned gateway key. A managed alias also needs its
+existing rollover enrollment and checkpoint. There is no direct or local fallback.
+
+`harw --json uia discover --host ALIAS` returns `assistants` with `instance_id`,
+`display_name` and `availability` for each visible instance. Use the ID to
+distinguish identical names. Discovery opens no conversation and grants no
+additional access. An empty array means no instance is visible to this device.
+Check its membership and unexpired Discover grants on the gateway. If the
+command fails, check the selected profile, alias, pin and gateway support for
+`assistant.discovery.v1`. A failed page discards the entire list.
+
+### List installed definitions on the gateway
+
+Run `harw --json uia list` on the server under the gateway account with its
+normal Harw home (`~/.harw` by default) and active profile. Match any `--home`
+and `HARW_PROFILE` overrides. The command reads installed `user-interface`
+definitions from the home and profile layers. Use
+`.definitions[].definition_id` to identify a definition with a safe display
+name. `selected_for_profile` marks the local default. It grants no phone
+access.
+
+### Check setup for a phone on the gateway
+
+On Linux with `onion`, run `harw uia list --device A` in the same gateway
+profile. Use the exact enrolled device ID for `A`. This read-only check needs
+an active membership and the local AuthHub public key for the configured
+Client Onion listener. It opens no conversation and changes no grant.
+
+`harw --json uia list --device A` lists definitions eligible for
+`provision-personal` and every stored instance for that membership's owner.
+Match `definition_id` and use the exact `instance_id` if several instances share
+a definition. The name belongs to the installed definition. The phone may
+show an edited Persona name. Check `definition_current` before changing grants.
+If false, verify the installed definition against the approved snapshot.
+
+If a configured instance has no catalog entry, `missing_catalog_instances`
+lists its ID separately. The slot stays reserved. Its grant and model are
+unknown. For definitions without a confirmed match, `provisioned` is then
+`null`. Check the catalog before provisioning another instance. Corrupt
+entries and owner mismatches still stop the entire check.
+
+`device_grant` reports `selection`, `history` or `messages` for the stored access.
+For `missing`, `expired`, `revoked` or `stale`, review the membership and decide
+whether to grant access again. Sending also needs `model_configured` and
+gateway steering permission. `runtime_verified` is always false. After mounting
+the configuration, verify the picker on the enrolled phone. No file is needed.
+
+### Manage personal instances on the gateway
+
+The following operations require a Linux build with `onion` and the account
+that owns the gateway state. First verify the [device membership](setup/cloud-device-membership.md).
+Use its device ID for `A` and the provisioned instance ID for `I`.
+Preview each change without `--confirm`, review the exact target and repeat
+the same arguments with `--confirm TOKEN` from that preview. For a grant, keep the
+same absolute expiry when confirming.
+
+| Command after `harw uia` | Effect |
+|---|---|
+| `provision-personal --device A --definition ID` | Create a fresh instance and canonical conversation for that membership. Keep the returned `instance_id` for subsequent commands. Skip this step for an existing instance. |
+| `configure-personal-model --device A --instance I --provider-id P --model-id M` | Record the approved route. Start or restart the gateway to mount the instance and route. |
+| `configure-personal-model --device A --instance I --from-profile` | Review a one-time copy of the gateway profile's UIA model. Confirm with the same flag, then start or restart the gateway. |
+| `configure-personal-model --device A --instance I --follow-profile [--allow-profile-provider P]` | Let this instance follow the saved UIA role within the approved provider destinations. Review and confirm on the gateway with the same arguments. |
+| `grant-personal --device A --instance I --expires-at TIME` | Grant discovery to this device until an absolute RFC 3339 timestamp within 24 hours. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
+| `revoke-personal --device A --instance I` | Revoke this device's grant on the selected instance. |
+| `capabilities --device A --instance I --purpose converse` | Read the configured conversation surface. `configured_conversation` reports stored model metadata only. |
+| `export-personal-reference --device A --instance I` | Optionally obtain an exact selector for diagnostics or an SDK client with a current grant. The selector conveys no authority. |
+
+`--from-profile` and `--follow-profile` use the saved UIA role selection from the gateway profile
+(`uia_provider` and `uia_model`). Only when both fields are absent does it
+use `default_provider` and `default_model`. An incomplete or unusable selection
+stops the preview. Check the provider, model and history disclosure before
+confirming. Repeat for each intended instance. Phone access stays unchanged.
+
+Use `--from-profile` for a fixed copy. With `--follow-profile`, an authorized
+change to the gateway's UIA role in the app or CLI can select another installed
+model at an approved destination. The current provider is included automatically.
+Repeat `--allow-profile-provider P` for each additional enabled provider, up to
+eight distinct IDs in total. Check each provider's settings against the preview.
+The preview shows IDs and fingerprints without printing endpoints or credentials.
+Changing an endpoint, authentication reference or routing headers requires
+fresh approval. Discovering, reading or messaging a UIA grants no model controls.
+
+Saving the selection sends no history. Later messages can share earlier parts
+of this conversation with **any approved destination**, including replies that
+quote personal facts or results from a withdrawn grant. Persona, recall and
+work budgets still need their own route-specific approvals. Following also
+requires the original device membership to remain current.
+
+To replace the approved set, preview and confirm `--follow-profile` with the
+complete desired list of extra providers. To stop following, confirm
+`--from-profile` or an explicit provider and model. Either change advances
+the instance revision even when the selected model stays the same. Reopen
+the instance before sending again and check the conversation before repeating
+any message with an uncertain delivery status.
+
+Android discovers authorized instances over the pinned Client Onion connection
+without importing a file. See the [two-device walkthrough](planning/pr180-persistent-uia/v0-walkthrough.md#provision-and-grant-access)
+for the commands, picker checks and [diagnostics](planning/pr180-persistent-uia/v0-walkthrough.md#diagnose-a-missing-server-choice).
+
+On builds with [long-message support](planning/pr180-persistent-uia/android-walkthrough.md#long-message-checks-on-a-candidate-build),
+**Read more** requests the next section of a stored reply on the same visit.
+Each section contains up to 16 KiB of UTF-8. This display limit is independent of
+the model's output budget. Reading never submits another prompt. An older gateway
+may offer only an excerpt. After a lost connection, open a fresh history page
+and check the latest messages before sending.
 
 ## Provider (`harw provider`)
 

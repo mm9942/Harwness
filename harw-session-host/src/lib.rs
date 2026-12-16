@@ -37,6 +37,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+pub mod remote_agents;
 pub mod approvals;
 pub mod arbiter;
 #[allow(dead_code, reason = "archive admission and transport are not exposed in this isolated foundation")]
@@ -47,12 +48,14 @@ pub mod durable_approvals;
 pub mod cloud_assistant;
 pub mod membership;
 pub mod durable_replay;
+pub mod dod_read;
 pub mod error;
 pub mod fanout;
 pub mod host;
 pub mod identity;
 pub mod index;
 pub mod live_ring;
+pub mod listeners;
 pub mod ops;
 pub mod overview;
 pub mod owner_creation;
@@ -60,6 +63,9 @@ pub mod owner_readiness_contract;
 pub mod record;
 pub mod replay;
 pub mod stepup;
+#[cfg(unix)]
+pub mod uia_catalog;
+pub mod uia_grants;
 pub mod tool_host;
 
 pub use agents::{AgentCredential, AgentRegistry, Delegation, ResolvedAgent};
@@ -67,8 +73,18 @@ pub use durable_approvals::DurableApprovals;
 pub use durable_replay::DurableTranscripts;
 pub use error::HostError;
 pub use host::{
+    CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
+    AssistantDeliveryGuard, AssistantDeliveryScope,
+    AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
+    AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
+    AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
+    AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
+    AssistantHistoryRole, AssistantSubmitHorizon, AssistantSubmitStatus,
+    MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, HostConfig, HostConnection,
-    OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin, SessionHost,
+    ManagedOwnerStatusPublication, OwnerObservationScope, OwnerObservationStatus, OwnerProcessPin, SessionHost,
+    FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner,
 };
 pub use identity::{
     AgentPrincipal, ClientIdentity, ConnectionId, ToolGrant, ToolGrantError, caps_for_tier,
@@ -81,3 +97,5 @@ pub use tool_host::{
     GatewaySandbox, NoGatewaySandbox, SessionScope, ToolApprovalIssuer, ToolHost, ToolHostBuilder,
     ToolRegistration, WorkspaceGatewaySandbox, WorkspaceSandboxConfig,
 };
+#[cfg(feature = "read-only-workspace-tools")]
+pub use tool_host::ReadOnlyWorkspaceToolScope;

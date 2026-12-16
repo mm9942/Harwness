@@ -26,9 +26,9 @@
 //! `crate::app::plan_mode` — hier gibt es nur reine Zustände und Widgets.
 //!
 //! # Sicherheitsregeln
-//! - **Moduswechsel nur nach Bestätigung:** ausschließlich die Optionen 1/2
-//!   bzw. „Ja“ liefern eine wechselnde [`PlanDialogAction`]. Esc, Ctrl+C,
-//!   Turn-Ende und Drop antworten nie zustimmend.
+//! - **Moduswechsel nur nach Bestätigung:** Die Vordergrundoptionen und die
+//!   getrennte WorkDriver-Auswahl liefern eine [`PlanDialogAction`]. Esc,
+//!   Ctrl+C, Turn-Ende und Drop antworten nie zustimmend.
 //! - **Scharf-Verzögerung** [`PLAN_ARMING_DELAY`]: vorher zählen nur
 //!   Esc/Ctrl+C (und Scrollen).
 //! - Planinhalt ist Modelltext: Rendering über [`crate::markdown`] (bereinigt
@@ -48,8 +48,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use harw_tool_plan::plan_file::display_path;
 use harw_tool_plan::{
     PlanConfirmDecision, PlanConfirmKind, PlanConfirmPrompt, PlanEnterPrompt, PlanExitDecision,
-    PlanExitPrompt, PlanSession, PlanUiReceiver, PlanUiRequest,
+    PlanExitPrompt, PlanExitWorkDriverTarget, PlanSession, PlanUiReceiver, PlanUiRequest,
 };
+use harw_types::{ContentDigest, WorkId};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -344,6 +345,14 @@ pub(crate) enum PlanDialogAction {
         /// Anzeigepfad des Plans.
         display_path: String,
     },
+    /// Ask for approval to start the exact background job after planning ends.
+    StartWorkDriver {
+        display_path: String,
+        target: PlanExitWorkDriverTarget,
+        work_id: WorkId,
+        graph_digest: ContentDigest,
+        markdown_digest: ContentDigest,
+    },
     /// Plan abgelehnt; Rückmeldung ging an den Agenten.
     KeepPlanning,
     /// Vorschlag angenommen: in die Stufe `plan` wechseln.
@@ -380,6 +389,13 @@ enum DialogPrompt {
     Confirm(PlanConfirmPrompt),
 }
 
+/// A trusted application projection of the exact available WorkDriver job.
+pub(crate) struct PlanWorkDriverChoice {
+    pub(crate) work_id: WorkId,
+    pub(crate) graph_digest: ContentDigest,
+    pub(crate) graph_review: String,
+}
+
 /// Freigabefenster eines Plans (`plan.exit` oder — Teil P — „Plan bestätigen“).
 pub(crate) struct PlanExitDialog {
     prompt: Option<DialogPrompt>,
@@ -390,6 +406,7 @@ pub(crate) struct PlanExitDialog {
     display_path: String,
     empty: bool,
     markdown: String,
+    work_driver_choice: Option<PlanWorkDriverChoice>,
     scroll: u16,
     cursor: usize,
     feedback: String,
@@ -424,6 +441,7 @@ impl PlanExitDialog {
             display_path: prompt.display_path().to_owned(),
             empty: prompt.is_empty_plan(),
             markdown: prompt.content().to_owned(),
+            work_driver_choice: None,
             prompt: Some(DialogPrompt::Exit(prompt)),
             confirm: None,
             summary: String::new(),
@@ -436,12 +454,33 @@ impl PlanExitDialog {
         }
     }
 
+    fn with_work_driver_choice(mut self, choice: Option<PlanWorkDriverChoice>) -> Self {
+        if let (Some(choice), Some(DialogPrompt::Exit(prompt))) = (choice, &self.prompt)
+            && prompt.work_driver_target().is_some()
+            && !self.empty
+            && !choice.graph_review.trim().is_empty()
+        {
+            let scope = tr(
+                "dialogs.plan_work_driver_scope",
+                "WorkDriver execution scope",
+            );
+            let plan = tr("dialogs.plan_work_driver_markdown", "Written plan");
+            self.markdown = format!(
+                "## {scope}\n\n{}\n\n## {plan}\n\n{}",
+                choice.graph_review, self.markdown
+            );
+            self.work_driver_choice = Some(choice);
+        }
+        self
+    }
+
     /// Runde 5, Teil P: öffnet das Fenster in der Variante „Plan bestätigen“.
     pub(crate) fn new_confirm(prompt: PlanConfirmPrompt, now: Instant) -> Self {
         Self {
             display_path: prompt.plan_id().to_owned(),
             empty: prompt.content().trim().is_empty(),
             markdown: prompt.content().to_owned(),
+            work_driver_choice: None,
             confirm: Some(prompt.kind()),
             summary: prompt.summary().to_owned(),
             prompt: Some(DialogPrompt::Confirm(prompt)),
@@ -467,6 +506,24 @@ impl PlanExitDialog {
                 display_path: self.display_path.clone(),
             },
             PlanExitDecision::KeepPlanning { .. } => PlanDialogAction::KeepPlanning,
+            PlanExitDecision::StartWorkDriver => {
+                let Some(choice) = &self.work_driver_choice else {
+                    return PlanStep::Stay(false);
+                };
+                let Some(DialogPrompt::Exit(prompt)) = &self.prompt else {
+                    return PlanStep::Stay(false);
+                };
+                let Some(target) = prompt.work_driver_target() else {
+                    return PlanStep::Stay(false);
+                };
+                PlanDialogAction::StartWorkDriver {
+                    display_path: self.display_path.clone(),
+                    target: target.clone(),
+                    work_id: choice.work_id.clone(),
+                    graph_digest: choice.graph_digest,
+                    markdown_digest: ContentDigest::of(prompt.content().as_bytes()),
+                }
+            }
         };
         // Runde 5, Teil P: ohne Move im Match-Guard (die Frage wird beim
         // Beantworten konsumiert).
@@ -501,8 +558,6 @@ impl PlanExitDialog {
         }
     }
 
-    /// Die Optionen der gezeigten Variante; die letzte ist immer die
-    /// Rückmeldung.
     fn display_path_text(&self) -> String {
         if self.confirm.is_some() {
             tr_args(
@@ -528,7 +583,7 @@ impl PlanExitDialog {
                 ),
             ]
         } else {
-            vec![
+            let mut options = vec![
                 tr(
                     "dialogs.plan_auto_option",
                     "Yes, implement in auto mode (work · approval auto)",
@@ -541,20 +596,31 @@ impl PlanExitDialog {
                     "dialogs.plan_keep_option",
                     "No, continue planning — feedback: ",
                 ),
-            ]
+            ];
+            if self.work_driver_choice.is_some() {
+                options.push(tr(
+                    "dialogs.plan_work_driver_option",
+                    "Start in WorkDriver (separate approval)",
+                ));
+            }
+            options
         }
     }
 
+    fn feedback_index(&self) -> usize {
+        if self.confirm.is_some() { 1 } else { 2 }
+    }
+
     fn choose(&mut self, index: usize) -> PlanStep {
-        let last = self.options().len().saturating_sub(1);
-        self.cursor = index.min(last);
-        if self.cursor == last {
+        self.cursor = index.min(self.options().len().saturating_sub(1));
+        if self.cursor == self.feedback_index() {
             self.editing = true;
             return PlanStep::Stay(true);
         }
         match (self.confirm.is_some(), self.cursor) {
             (true, _) => self.decide_confirm(PlanConfirmDecision::Confirm),
             (false, 0) => self.decide(PlanExitDecision::ImplementAuto),
+            (false, 3) => self.decide(PlanExitDecision::StartWorkDriver),
             (false, _) => self.decide(PlanExitDecision::ImplementAsk),
         }
     }
@@ -653,6 +719,7 @@ impl PlanExitDialog {
             KeyCode::Char('1') => self.choose(0),
             KeyCode::Char('2') => self.choose(1),
             KeyCode::Char('3') if count > 2 => self.choose(2),
+            KeyCode::Char('4') if count > 3 => self.choose(3),
             KeyCode::Enter => self.choose(self.cursor),
             _ => PlanStep::Stay(false),
         }
@@ -738,7 +805,6 @@ impl PlanExitDialog {
         }
         let mut pinned = Vec::new();
         let options = self.options();
-        let last = options.len().saturating_sub(1);
         for (index, label) in options.iter().enumerate() {
             let selected = index == self.cursor;
             let pointer = if selected { "›" } else { " " };
@@ -746,7 +812,7 @@ impl PlanExitDialog {
                 format!("{pointer} {}. {label}", index + 1),
                 if selected { accent } else { Style::default() },
             )];
-            if index == last {
+            if index == self.feedback_index() {
                 let text = if self.editing {
                     format!("{}▏", sanitize_inline(&self.feedback))
                 } else if self.feedback.is_empty() {
@@ -798,10 +864,17 @@ impl PlanExitDialog {
             ]
         } else {
             &[
-                tr(
-                    "dialogs.plan_exit_footer",
-                    "↑↓ select · 1–3 direct · Enter confirm · PgUp/Down scroll plan · Esc closes",
-                ),
+                if self.work_driver_choice.is_some() {
+                    tr(
+                        "dialogs.plan_work_driver_footer",
+                        "↑↓ select · 1–4 direct · Enter confirm · PgUp/Down scroll plan · Esc closes",
+                    )
+                } else {
+                    tr(
+                        "dialogs.plan_exit_footer",
+                        "↑↓ select · 1–3 direct · Enter confirm · PgUp/Down scroll plan · Esc closes",
+                    )
+                },
                 tr(
                     "dialogs.plan_footer_short",
                     "↑↓ select · Enter ok · PgUp/Down plan · Esc closes",
@@ -1072,7 +1145,7 @@ pub(crate) struct PlanUi {
     receiver: Option<PlanUiReceiver>,
     session: Option<PlanSession>,
     open: Option<OpenDialog>,
-    queue: VecDeque<PlanUiRequest>,
+    queue: VecDeque<(PlanUiRequest, Option<PlanWorkDriverChoice>)>,
     pending_editor: Option<(String, PathBuf)>,
 }
 
@@ -1130,20 +1203,35 @@ impl PlanUi {
     }
 
     /// Nimmt eine Frage an: öffnet sie oder reiht sie ein.
+    #[cfg(test)]
     pub(crate) fn accept(&mut self, request: PlanUiRequest, now: Instant) {
+        self.accept_with_work_driver(request, now, None);
+    }
+
+    /// Supplies the exact background choice after the app has validated it.
+    pub(crate) fn accept_with_work_driver(
+        &mut self,
+        request: PlanUiRequest,
+        now: Instant,
+        choice: Option<PlanWorkDriverChoice>,
+    ) {
         if self.open.is_some() {
-            self.queue.push_back(request);
+            self.queue.push_back((request, choice));
         } else {
-            self.open = Some(Self::dialog_for(request, now));
+            self.open = Some(Self::dialog_for(request, now, choice));
         }
     }
 
-    fn dialog_for(request: PlanUiRequest, now: Instant) -> OpenDialog {
+    fn dialog_for(
+        request: PlanUiRequest,
+        now: Instant,
+        choice: Option<PlanWorkDriverChoice>,
+    ) -> OpenDialog {
         match request {
             PlanUiRequest::AskUser(prompt) => OpenDialog::Ask(AskUserDialog::new(prompt, now)),
-            PlanUiRequest::ExitPlan(prompt) => {
-                OpenDialog::Exit(Box::new(PlanExitDialog::new(prompt, now)))
-            }
+            PlanUiRequest::ExitPlan(prompt) => OpenDialog::Exit(Box::new(
+                PlanExitDialog::new(prompt, now).with_work_driver_choice(choice),
+            )),
             PlanUiRequest::EnterPlan(prompt) => {
                 OpenDialog::Enter(PlanEnterDialog::new(prompt, now))
             }
@@ -1158,7 +1246,7 @@ impl PlanUi {
         self.open = self
             .queue
             .pop_front()
-            .map(|request| Self::dialog_for(request, now));
+            .map(|(request, choice)| Self::dialog_for(request, now, choice));
     }
 
     /// Leitet ein Eingabeereignis an das offene Fenster.
@@ -1358,6 +1446,48 @@ mod tests {
             .await
             .map_err(|_| TestError::Missing("Entscheidung"))?;
         assert_eq!(received, PlanExitDecision::ImplementAuto);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn work_driver_choice_requires_the_app_to_enable_it() -> TestResult {
+        let shown = Instant::now();
+        let now = armed(shown);
+        let target = PlanExitWorkDriverTarget {
+            plan_id: "auth-graph".to_owned(),
+            plan_revision: std::num::NonZeroU64::MIN,
+        };
+        let (prompt, decision) = exit_prompt("# Plan");
+        let prompt = prompt.with_work_driver_target(target.clone());
+        let mut dialog = PlanExitDialog::new(prompt, shown);
+        assert_eq!(
+            dialog.handle_event(key(KeyCode::Char('4')), now),
+            PlanStep::Stay(false)
+        );
+
+        let work_id = WorkId::new();
+        let graph_digest = ContentDigest::of(b"exact graph");
+        let mut dialog = dialog.with_work_driver_choice(Some(PlanWorkDriverChoice {
+            work_id: work_id.clone(),
+            graph_digest,
+            graph_review: "Exact graph".to_owned(),
+        }));
+        assert_eq!(
+            dialog.handle_event(key(KeyCode::Char('4')), shown),
+            PlanStep::Stay(false)
+        );
+        assert_eq!(
+            dialog.handle_event(key(KeyCode::Char('4')), now),
+            PlanStep::Done(PlanDialogAction::StartWorkDriver {
+                display_path: ".harw/plans/auth.md".to_owned(),
+                target,
+                work_id,
+                graph_digest,
+                markdown_digest: ContentDigest::of(b"# Plan"),
+            })
+        );
+        let received = decision.await.map_err(|_| TestError::Missing("decision"))?;
+        assert_eq!(received, PlanExitDecision::StartWorkDriver);
         Ok(())
     }
 

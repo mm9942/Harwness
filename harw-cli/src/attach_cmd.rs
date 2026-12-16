@@ -3,9 +3,10 @@
 //!
 //! Endpoint-Auflösung: `--socket PATH`, sonst `--host ALIAS` (lokaler
 //! Alias-Speicher, S07), sonst der Standard-Socket
-//! `$XDG_RUNTIME_DIR/harw/session.sock`. Unix- und Node-Verbindungen nutzen
-//! `RemotePort` und `harw_tui::attach::run_attach`.
+//! `$XDG_RUNTIME_DIR/harw/session.sock`. Interactive pinned node attachments
+//! use the fullscreen ChatApp. Unix sockets and pipelines retain line attach.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,11 +16,26 @@ use harw_node_transport::{
 };
 use harw_protocol::SessionPort;
 use harw_session_remote::alias::{AliasStore, HostAlias, validate_record};
-use harw_session_remote::{ConnectOptions, NodeEndpoint, RemotePort, connect_node, connect_unix};
+use harw_session_remote::{
+    ConnectCancellation, ConnectOptions, NodeEndpoint, RemotePort, connect_pinned_direct,
+    connect_unix,
+};
 use harw_tui::attach::{resolve_session, run_attach};
 use harw_types::{IngressSurface, NodeId};
 
 use crate::cli::AttachArgs;
+
+pub(crate) mod hosted;
+
+const MANAGED_ROLE_DIRECTORY: &str = "onion-rollover-clients";
+
+#[cfg(all(unix, not(all(target_os = "linux", feature = "onion"))))]
+fn managed_role_file_name(alias: &str) -> String {
+    let digest = harw_protocol::onion_rollover::digest(alias.as_bytes());
+    format!("{}.json", blake3::Hash::from_bytes(digest))
+}
+
+
 
 /// Relativer Pfad des Standard-Sockets unterhalb von `$XDG_RUNTIME_DIR`.
 ///
@@ -84,7 +100,7 @@ pub(crate) fn state_dir(
 }
 
 /// Resolve an alias without losing the authenticated node identity.
-fn target_from_record(record: &HostAlias) -> Result<Target, String> {
+pub(crate) fn target_from_record(record: &HostAlias) -> Result<Target, String> {
     validate_record(record).map_err(|e| format!("Host-Alias `{}`: {e}", record.alias))?;
     if let Some(path) = record.endpoint.strip_prefix("unix:") {
         return Ok(Target::Unix(PathBuf::from(path)));
@@ -134,6 +150,23 @@ impl Target {
         home_override: Option<PathBuf>,
         options: ConnectOptions,
     ) -> Result<RemotePort, String> {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let Self::Node { alias, route, .. } = &self {
+            let home = crate::home::resolve_home(home_override.clone())?;
+            let profile = harw_home::active_profile_name(&home);
+            let profile_dir = crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile)?;
+            if hosted::rollover_present(&profile_dir, alias)? {
+                if *route != NodeRoute::OnionOnly {
+                    return Err("managed Onion rollover cannot select a direct route".into());
+                }
+                return hosted::PinnedSource::load(home, self).await?
+                    .connect_port(options).await.map_err(|error| error.to_string());
+            }
+        }
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
+        if let Self::Node { alias, .. } = &self {
+            require_unmanaged_alias(&crate::home::resolve_home(home_override.clone())?, alias)?;
+        }
         let connection = match self {
             Self::Unix(path) => connect_unix(path.clone(), options)
                 .await
@@ -156,23 +189,105 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+pub(crate) fn alias_store() -> Result<AliasStore, String> {
+    let dir = state_dir(
+        env("HARW_STATE_DIR").as_deref(),
+        env("XDG_STATE_HOME").as_deref(),
+        env("HOME").as_deref(),
+    )?;
+    Ok(AliasStore::new(&dir))
+}
+
+pub(crate) fn resolve_alias(alias: &str) -> Result<Target, String> {
+    let record = alias_store()?
+        .get(alias)
+        .map_err(|error| format!("Host-Alias `{alias}`: {error}"))?
+        .ok_or_else(|| format!("Host-Alias `{alias}` ist unbekannt"))?;
+    target_from_record(&record)
+}
+
+pub(crate) async fn load_node_identity_for_profile(home: &Path, profile: &str) -> Result<LocalNode, String> {
+    load_node_identity(home, profile).await
+}
+
 pub(crate) fn resolve_target(args: &AttachArgs) -> Result<Target, String> {
     if let Some(socket) = &args.socket {
         return Ok(Target::Unix(socket.clone()));
     }
     if let Some(alias) = &args.host {
-        let dir = state_dir(
-            env("HARW_STATE_DIR").as_deref(),
-            env("XDG_STATE_HOME").as_deref(),
-            env("HOME").as_deref(),
-        )?;
-        let record = AliasStore::new(&dir)
-            .get(alias)
-            .map_err(|e| format!("Host-Alias `{alias}`: {e}"))?
-            .ok_or_else(|| format!("Host-Alias `{alias}` ist unbekannt"))?;
-        return target_from_record(&record);
+        return resolve_alias(alias);
     }
     default_socket(env("XDG_RUNTIME_DIR").as_deref()).map(Target::Unix)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "onion",
+    any(
+        feature = "onion-terminal-client",
+        feature = "onion-operator-command-client"
+    )
+))]
+pub(crate) fn target_rollover_present(home: &Path, alias: &str) -> Result<bool, String> {
+    let active = harw_home::active_profile_name(home);
+    let state = crate::session_serve_remote::remote_state_dir_for_profile(home, &active)?;
+    hosted::rollover_present(&state, alias)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "onion",
+    any(
+        feature = "onion-terminal-client",
+        feature = "onion-operator-command-client"
+    )
+))]
+pub(crate) async fn target_rollover(
+    home: &Path,
+    target: Target,
+    origin: Option<&hosted::PinnedSource>,
+) -> Result<Option<Arc<hosted::PinnedSource>>, String> {
+    let Target::Node { alias, .. } = &target else {
+        return Ok(None);
+    };
+    if !target_rollover_present(home, alias)? {
+        return Ok(None);
+    }
+    let source = match origin {
+        Some(origin) => origin.for_target(target)?,
+        None => hosted::PinnedSource::load(home.to_path_buf(), target).await?,
+    };
+    source.require_managed()?;
+    Ok(Some(Arc::new(source)))
+}
+
+/// Keep dedicated tools without a managed route from silently dialing genesis.
+pub(crate) fn require_unmanaged_alias(home: &Path, alias: &str) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    {
+        let directory = crate::session_serve_remote::remote_state_dir(home)?;
+        if hosted::rollover_present(&directory, alias)? {
+            return Err("This action is unavailable on the enrolled managed Onion route".into());
+        }
+    }
+    #[cfg(all(unix, not(all(target_os = "linux", feature = "onion"))))]
+    {
+        let directory = crate::session_serve_remote::remote_state_dir(home)?
+            .join(MANAGED_ROLE_DIRECTORY);
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {
+                match std::fs::symlink_metadata(directory.join(managed_role_file_name(alias))) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err("This build cannot mount the enrolled managed Onion route".into()),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("The managed Onion role directory is unavailable".into()),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (home, alias);
+    Ok(())
 }
 
 /// Führt `harw attach` aus.
@@ -180,14 +295,108 @@ pub(crate) fn resolve_target(args: &AttachArgs) -> Result<Target, String> {
 /// # Errors
 /// Deutscher Fehlertext: Auflösung, Verbindung oder Attach-Fehler.
 pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), String> {
+    run_target(args, home_override, resolve_target(args)?)
+}
+
+/// Runs the existing client entry for the embedded Client process profile.
+pub(crate) fn run_embedded_client(
+    args: &AttachArgs,
+    home_override: Option<PathBuf>,
+) -> Result<(), String> {
+    if args.host.is_none() {
+        return Err("embedded client requires an explicitly configured Onion host alias".to_owned());
+    }
     let target = resolve_target(args)?;
+    require_onion_client_target(&target)?;
+    run_target(args, home_override, target)
+}
+
+fn require_onion_client_target(target: &Target) -> Result<(), String> {
+    if !matches!(
+        target, Target::Node { route: NodeRoute::OnionOnly, .. }
+    ) {
+        return Err("embedded client requires a pinned Onion target".to_owned());
+    }
+    Ok(())
+}
+
+fn run_target(
+    args: &AttachArgs, home_override: Option<PathBuf>, target: Target,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|e| format!("Runtime konnte nicht gestartet werden: {e}"))?;
     runtime.block_on(async move {
-        let options = ConnectOptions::new("harw attach");
+        if args.rollover_preflight || args.rollover_recover.is_some() {
+            require_onion_client_target(&target)?;
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            {
+                let home = crate::home::resolve_home(home_override)?;
+                let source = hosted::PinnedSource::load(home, target).await?;
+                let status = match args.rollover_recover.as_deref() {
+                    Some(path) => source.rollover_recover(path).await,
+                    None => source.rollover_preflight().await,
+                }.map_err(|error| error.to_string())?;
+                println!(
+                    "Onion rollover {:?}, local active generation {}, local reserved high-water {}",
+                    status.phase, status.active_generation.get(), status.reserved_high_water.get(),
+                );
+                if let Some(progress) = status.progress {
+                    println!(
+                        "Required peers {}, durably staged {}, committed and confirmed {}",
+                        progress.required, progress.staged, progress.committed,
+                    );
+                }
+                if let Some(deadline) = status.drain_until_ms {
+                    println!("Signed drain deadline {deadline} ms since Unix epoch");
+                }
+                return Ok(());
+            }
+            #[cfg(not(all(target_os = "linux", feature = "onion")))]
+            return Err("this build has no managed Onion rollover client".to_owned());
+        }
+        if matches!(&target, Target::Node { .. })
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+        {
+            let home = crate::home::resolve_home(home_override)?;
+            let source = Arc::new(hosted::PinnedSource::load(home.clone(), target).await?);
+            let sources = harw_tui::TuiClientSources::default();
+            #[cfg(all(unix, feature = "onion-terminal-client"))]
+            let sources = {
+                let terminals = crate::terminal_cmd::WorkspaceSources::new(home.clone());
+                #[cfg(all(target_os = "linux", feature = "onion"))]
+                let terminals = terminals.with_hosted(source.clone());
+                sources.with_terminals(Arc::new(terminals))
+            };
+            #[cfg(all(unix, feature = "onion-operator-command-client"))]
+            let sources = {
+                let commands = crate::operator_command_cmd::WorkspaceSources::new(home);
+                #[cfg(all(target_os = "linux", feature = "onion"))]
+                let commands = commands.with_hosted(source.clone());
+                sources.with_operator_commands(Arc::new(commands))
+            };
+            return harw_tui::hosted::run_hosted_attach(source, args.session.clone(), sources)
+                .await
+                .map_err(|error| error.to_string());
+        }
+        let options = ConnectOptions::new("harw attach").with_background_results();
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if let Target::Node { alias, .. } = &target {
+            let home = crate::home::resolve_home(home_override.clone())?;
+            let profile = harw_home::active_profile_name(&home);
+            let state = crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile)?;
+            if hosted::rollover_present(&state, alias)? {
+                require_onion_client_target(&target)?;
+                let source = Arc::new(hosted::PinnedSource::load(home.clone(), target).await?);
+                return run_managed_line_attach(source, home, args.session.as_deref(), options)
+                    .await;
+            }
+        }
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        let command_home = crate::home::resolve_home(home_override.clone()).ok();
         let port: Arc<dyn SessionPort> = Arc::new(target.connect(home_override, options).await?);
         let session = match &args.session {
             Some(query) => Some(
@@ -197,18 +406,83 @@ pub fn run(args: &AttachArgs, home_override: Option<PathBuf>) -> Result<(), Stri
             ),
             None => None,
         };
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        if let Some(home) = command_home {
+            let sources = Arc::new(crate::operator_command_cmd::WorkspaceSources::new(home));
+            return harw_tui::attach::run_attach_with_commands(port, session, sources)
+                .await
+                .map_err(|error| error.to_string());
+        }
         run_attach(port, session).await.map_err(|e| e.to_string())
     })
 }
 
-fn load_node_config(home: &Path, cwd: &Path) -> Result<harw_config::ResolvedConfig, String> {
+#[cfg(all(target_os = "linux", feature = "onion"))]
+async fn run_managed_line_attach(
+    source: Arc<hosted::PinnedSource>,
+    home: PathBuf,
+    query: Option<&str>,
+    options: ConnectOptions,
+) -> Result<(), String> {
+    use harw_tui::attach::{AttachReconnect, run_attach_with_sources};
+
+    let (port, generation) = source
+        .connect_managed_line_visit(options.clone(), None)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("The enrolled Onion connection was unavailable")?;
+    let port: Arc<dyn SessionPort> = Arc::new(port);
+    let session = match query {
+        Some(query) => Some(
+            resolve_session(port.as_ref(), query)
+                .await
+                .map_err(|error| error.to_string())?,
+        ),
+        None => None,
+    };
+    #[cfg(feature = "onion-operator-command-client")]
+    let commands = Arc::new(
+        crate::operator_command_cmd::WorkspaceSources::new(home).with_hosted(source.clone()),
+    );
+    #[cfg(not(feature = "onion-operator-command-client"))]
+    let _ = home;
+    let reconnect = AttachReconnect::new(generation, move |previous| {
+        let source = source.clone();
+        let options = options.clone();
+        Box::pin(async move {
+            use harw_tui::attach::AttachError;
+            let successor = source
+                .connect_managed_line_visit(options, Some(previous))
+                .await
+                .map_err(AttachError::from)?;
+            Ok(successor
+                .map(|(port, generation)| (Arc::new(port) as Arc<dyn SessionPort>, generation)))
+        })
+    });
+    run_attach_with_sources(
+        port,
+        session,
+        Some(reconnect),
+        None, // The interactive hosted view owns DoD terminal input.
+        #[cfg(feature = "onion-operator-command-client")]
+        Some(commands),
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn load_node_config(
+    home: &Path,
+    profile: &str,
+    cwd: &Path,
+) -> Result<harw_config::ResolvedConfig, String> {
     let spec = crate::runtime_entry::runtime_spec(
         harw_runtime::EntryKind::SessionHost,
         home,
         cwd,
         crate::runtime_entry::local_principal(IngressSurface::Tui),
     );
-    harw_runtime::load_config(&spec)
+    harw_runtime::load_config_for_profile(&spec, profile)
         .map(|(config, _)| config)
         .map_err(|e| format!("Konfiguration: {e}"))
 }
@@ -222,38 +496,149 @@ async fn connect_node_target(
     home_override: Option<PathBuf>,
     options: ConnectOptions,
 ) -> Result<harw_session_remote::RemoteConnection, String> {
-    if route == NodeRoute::OnionOnly && !cfg!(feature = "onion") {
+    if route == NodeRoute::OnionOnly && !cfg!(any(feature = "onion", feature = "eop-client", all(unix, feature = "onion-operator-command-client"))) {
         return Err(format!("Host-Alias `{alias}`: dieses harw enthält keinen Tor-Client; kein Direktrückfall"));
     }
     let home = crate::home::resolve_home(home_override)?;
-    let local = load_node_identity(&home).await?;
-    let profile = crate::session_serve_remote::remote_state_dir(&home)?;
-    let text = crate::session_serve_remote::read_peer_pins(&profile.join(crate::session_listener::PEERS_FILE))?;
+    let profile_name = harw_home::active_profile_name(&home);
+    let profile = crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile_name)?;
+    let text = crate::session_serve_remote::read_peer_pins(
+        &profile.join(crate::session_listener::PEERS_FILE),
+    )?;
     let (peers, _) = crate::session_listener::parse_peers(&text);
+    let node = NodeId::try_from_str(expected_node)
+        .map_err(|e| format!("Host-Alias `{alias}` node id: {e}"))?;
+    if !peers.is_known(&node) {
+        return Err(format!("Host-Alias `{alias}`: Knotenschlüssel im aktiven Profil fehlt"));
+    }
+    let local = load_node_identity(&home, &profile_name).await?;
     let verifier = TranscriptWrappedVerifier::new(peers);
     match route {
-        NodeRoute::DirectOptIn =>
-            connect_authenticated_node(alias, endpoint, expected_node, &local, &verifier, options).await,
-        NodeRoute::OnionOnly =>
-            connect_onion_node(alias, endpoint, expected_node, &local, &verifier, options, &profile).await,
+        NodeRoute::DirectOptIn => {
+            connect_authenticated_node(alias, endpoint, expected_node, &local, &verifier, options).await
+        }
+        #[cfg(any(feature = "onion", feature = "eop-client", all(unix, feature = "onion-operator-command-client")))]
+        NodeRoute::OnionOnly => {
+            use harw_session_remote::{OnionClientConfig, OnionConnector, OnionLocator};
+
+            let locator = endpoint.parse::<OnionLocator>().map_err(|_| {
+                format!("Host-Alias `{alias}`: ungültiger v3-.onion-Locator")
+            })?;
+            let tor_root = profile.join("attach-tor-client");
+            let state = tor_root.join("state");
+            let cache = tor_root.join("cache");
+            for path in [&tor_root, &state, &cache] {
+                crate::session_serve::private_dir(path)?;
+            }
+            let connector = OnionConnector::launch(
+                local, Arc::new(verifier), &OnionClientConfig::new(state, cache),
+            ).map_err(|error| format!("Host-Alias `{alias}`: {error}"))?;
+            connector.connect_pinned(&locator, &node, options, &ConnectCancellation::new())
+                .await
+                .map_err(|error| format!("Host-Alias `{alias}`: {error}"))
+        }
+        #[cfg(not(any(feature = "onion", feature = "eop-client", all(unix, feature = "onion-operator-command-client"))))]
+        NodeRoute::OnionOnly => Err(format!("Host-Alias `{alias}`: dieses harw enthält keinen Tor-Client")),
     }
 }
 
-/// Use the existing active-profile AuthHub credential, never a new key.
-async fn load_node_identity(home: &Path) -> Result<LocalNode, String> {
-    let cwd = std::env::current_dir().map_err(|e| format!("Arbeitsverzeichnis: {e}"))?;
-    let config = load_node_config(home, &cwd)?;
-    let node = config
-        .harness
-        .session_listener
-        .node_id
-        .as_deref()
-        .ok_or_else(|| "[session_listener] node_id fehlt für den lokalen Client".to_owned())
-        .and_then(|id| NodeId::try_from_str(id).map_err(|e| format!("lokale node_id: {e}")))?;
-    let infrastructure = config
-        .infrastructure
-        .as_ref()
+/// The trusted profile's current node identity and local AuthHub selection.
+#[derive(Clone)]
+pub(crate) struct NodeCustodyConfig {
+    pub(crate) node: NodeId,
+    infrastructure: harw_config::InfrastructureSection,
+}
+
+impl NodeCustodyConfig {
+    pub(crate) fn load(home: &Path, profile: &str) -> Result<Self, String> {
+        let cwd = std::env::current_dir().map_err(|e| format!("Arbeitsverzeichnis: {e}"))?;
+        let config = load_node_config(home, profile, &cwd)?;
+        let node = config
+            .harness
+            .session_listener
+            .node_id
+            .as_deref()
+            .ok_or_else(|| "[session_listener] node_id fehlt für den lokalen Client".to_owned())
+            .and_then(|id| NodeId::try_from_str(id).map_err(|e| format!("lokale node_id: {e}")))?;
+        let infrastructure = config
+            .infrastructure
+            .ok_or_else(|| "[infrastructure] AuthHub fehlt".to_owned())?;
+        Ok(Self { node, infrastructure })
+    }
+
+    pub(crate) fn same_custody(&self, other: &Self) -> bool {
+        self.node == other.node
+            && self.infrastructure.auth_socket == other.infrastructure.auth_socket
+            && self.infrastructure.token_file == other.infrastructure.token_file
+    }
+
+    pub(crate) fn authhub(&self) -> Result<harw_infra_client::AuthHubClient, String> {
+        crate::secret_store::authhub_client(&self.infrastructure)
+    }
+
+    pub(crate) async fn public_key(
+        &self,
+        client: &harw_infra_client::AuthHubClient,
+    ) -> Result<Vec<u8>, String> {
+        let key = KeyRef::latest(crate::session_listener::NODE_IDENTITY_NAMESPACE, self.node.as_str())
+            .map_err(|e| format!("node identity key: {e}"))?;
+        client
+            .public_key(&key)
+            .await
+            .map(harw_infra_client::PublicKeyBytes::into_vec)
+            .map_err(|_| "AuthHub node identity public key nicht lesbar".to_owned())
+    }
+}
+
+/// Use the AuthHub credential of the profile selected for this connection.
+pub(crate) async fn load_enrolled_node_custody(
+    home: &Path,
+    profile: &str,
+) -> Result<(NodeId, Vec<u8>, Arc<crate::session_listener::HubSign>), String> {
+    let custody = NodeCustodyConfig::load(home, profile)?;
+    let client = custody.authhub()?;
+    let public_key = custody.public_key(&client).await?;
+    Ok((custody.node, public_key, Arc::new(crate::session_listener::HubSign(client))))
+}
+
+pub(crate) async fn load_node_identity(home: &Path, profile: &str) -> Result<LocalNode, String> {
+    let (node, public_key, custody) = load_enrolled_node_custody(home, profile).await?;
+    let signer = AuthHubNodeSigner::new(custody, &node)
+        .and_then(|signer| signer.with_self_check(public_key.clone()))
+        .map_err(|e| format!("node signer: {e}"))?;
+    Ok(LocalNode::new(
+        NodeIdentity {
+            node_id: node.clone(),
+            public_key,
+            key_ref: format!("harw.node-identity/{}", node.as_str()),
+        },
+        Arc::new(signer),
+    ))
+}
+
+/// Load a separately provisioned AuthHub agent key from trusted profile
+/// configuration and verify the exact public key expected by the target.
+#[cfg(all(unix, feature = "onion-agent-tools-client"))]
+pub(crate) async fn load_agent_identity_for_profile(
+    home: &Path,
+    profile: &str,
+    node: NodeId,
+    fingerprint: [u8; 32],
+) -> Result<LocalNode, String> {
+    let config = load_node_config(home, profile, home)?;
+    if config.harness.session_listener.node_id.as_deref() == Some(node.as_str()) {
+        return Err("Der Agentenzugang benötigt einen eigenen AuthHub-Knoten".into());
+    }
+    let infrastructure = config.infrastructure.as_ref()
         .ok_or_else(|| "[infrastructure] AuthHub fehlt".to_owned())?;
+    authhub_node_identity(infrastructure, node, Some(fingerprint)).await
+}
+
+async fn authhub_node_identity(
+    infrastructure: &harw_config::infrastructure_toml::InfrastructureSection,
+    node: NodeId,
+    fingerprint: Option<[u8; 32]>,
+) -> Result<LocalNode, String> {
     let client = crate::secret_store::authhub_client(infrastructure)?;
     let key = KeyRef::latest("harw.node-identity", node.as_str())
         .map_err(|e| format!("node identity key: {e}"))?;
@@ -262,6 +647,11 @@ async fn load_node_identity(home: &Path) -> Result<LocalNode, String> {
         .await
         .map_err(|_| "AuthHub node identity public key nicht lesbar".to_owned())?
         .into_vec();
+    if fingerprint.is_some_and(|expected|
+        harw_node_transport::node_key_fingerprint(&public_key) != Some(expected))
+    {
+        return Err("Der AuthHub-Agentenschlüssel stimmt nicht mit dem Profil überein".into());
+    }
     let signer = AuthHubNodeSigner::new(Arc::new(crate::session_listener::HubSign(client)), &node)
         .and_then(|signer| signer.with_self_check(public_key.clone()))
         .map_err(|e| format!("node signer: {e}"))?;
@@ -287,10 +677,11 @@ pub(crate) async fn fenced_owner_status(
     use harw_onion::{OnionClient, OnionClientConfig, OnionLocator};
     use harw_session_remote::OwnerStatusDevice;
 
-    fn target(target: Target) -> Result<(OnionLocator, NodeId), String> {
-        let Target::Node { endpoint, expected_node, route: NodeRoute::OnionOnly, .. } = target else {
+    fn target(target: Target, home: &Path) -> Result<(OnionLocator, NodeId), String> {
+        let Target::Node { alias, endpoint, expected_node, route: NodeRoute::OnionOnly } = target else {
             return Err("Fenced owner status requires two pinned Onion aliases; no direct fallback".into());
         };
+        require_unmanaged_alias(home, &alias)?;
         let locator = endpoint.parse::<OnionLocator>().map_err(|_| "Invalid pinned v3 Onion locator")?;
         let node = NodeId::try_from_str(expected_node).map_err(|_| "Invalid pinned node identity")?;
         Ok((locator, node))
@@ -306,17 +697,18 @@ pub(crate) async fn fenced_owner_status(
         crate::session_listener::decode_hex(hex.trim())
     }
 
-    let (owner_locator, owner_node) = target(owner)?;
-    let (hub_locator, hub_node) = target(hub)?;
+    let home = crate::home::resolve_home(home_override)?;
+    let (owner_locator, owner_node) = target(owner, &home)?;
+    let (hub_locator, hub_node) = target(hub, &home)?;
     if owner_node == hub_node || owner_locator.host() == hub_locator.host() {
         return Err("Fenced owner status requires distinct owner and Hub identities and Onion services".into());
     }
 
-    let home = crate::home::resolve_home(home_override)?;
-    let profile = crate::session_serve_remote::remote_state_dir(&home)?;
+    let profile_name = harw_home::active_profile_name(&home);
+    let profile = crate::session_serve_remote::remote_state_dir_for_profile(&home, &profile_name)?;
     let pins = crate::session_serve_remote::read_private_peer_pins(&profile)
         .map_err(|_| "Fenced owner status: profile peer pins unavailable or ambiguous")?;
-    let local = load_node_identity(&home).await
+    let local = load_node_identity(&home, &profile_name).await
         .map_err(|_| "Fenced owner status: active enrolled profile identity unavailable")?;
     let owner_key = exact_pin(&pins, &owner_node).ok_or("Fenced owner status: owner key is not pinned in this profile")?;
     let hub_key = exact_pin(&pins, &hub_node).ok_or("Fenced owner status: Hub key is not pinned in this profile")?;
@@ -356,10 +748,10 @@ pub(crate) async fn fenced_owner_status(
     let client = OnionClient::launch(&OnionClientConfig::new(state, cache))
         .map_err(|_| "Fenced owner status: Onion client unavailable")?;
     let timeout = Duration::from_secs(120);
-    let (owner_io, hub_io) = tokio::try_join!(
-        client.dial(&owner_locator, timeout),
-        client.dial(&hub_locator, timeout),
-    ).map_err(|_| "Fenced owner status: a pinned Onion link could not be reached; no fallback")?;
+    let dial_error =
+        |_| "Fenced owner status: a pinned Onion link could not be reached. No fallback.";
+    let auth_error =
+        |_| "Fenced owner status: a pinned peer could not be authenticated or refused Observe";
     let transport = ClientOptions {
         handshake_timeout: Duration::from_secs(30),
         ..ClientOptions::default()
@@ -367,10 +759,29 @@ pub(crate) async fn fenced_owner_status(
     let mut options = ConnectOptions::new("harw gateway control fenced-owner-status");
     options.limits.hello_timeout = options.limits.hello_timeout.max(Duration::from_secs(60));
     let (mut owner_link, mut hub_link) = tokio::try_join!(
-        device.connect_owner_over(owner_io, &owner_node, &owner_verifier, options, &transport),
-        device.connect_hub_over(hub_io, &hub_node, &hub_verifier, &transport),
-    ).map_err(|_| "Fenced owner status: a pinned peer could not be authenticated or refused Observe")?;
+        async {
+            let io = client
+                .dial_owner_status(&owner_locator, timeout)
+                .await
+                .map_err(dial_error)?;
+            device
+                .connect_owner_over(io, &owner_node, &owner_verifier, options, &transport)
+                .await
+                .map_err(auth_error)
+        },
+        async {
+            let io = client
+                .dial_owner_status(&hub_locator, timeout)
+                .await
+                .map_err(dial_error)?;
+            device
+                .connect_hub_over(io, &hub_node, &hub_verifier, &transport)
+                .await
+                .map_err(auth_error)
+        },
+    )?;
     ensure_same_profile()?;
+    hub_link.require_live().map_err(auth_error)?;
 
     // Arm both authenticated Onion links before starting the short owner
     // reservation. Never auto-repeat an ambiguous reservation or fall back to V1.
@@ -381,87 +792,6 @@ pub(crate) async fn fenced_owner_status(
     ensure_same_profile()?;
     drop((owner_link, hub_link, client));
     Ok(status)
-}
-
-#[cfg(feature = "onion")]
-async fn connect_onion_node(
-    alias: &str, endpoint: &str, expected_node: &str,
-    local: &LocalNode, verifier: &dyn NodeVerifier, mut options: ConnectOptions,
-    profile: &Path,
-) -> Result<harw_session_remote::RemoteConnection, String> {
-    use std::time::Duration;
-    use harw_onion::{OnionClient, OnionClientConfig, OnionLocator};
-
-    let locator = endpoint.parse::<OnionLocator>()
-        .map_err(|_| format!("Host-Alias `{alias}`: ungültiger v3-.onion-Locator; kein Direktrückfall"))?;
-    let node = NodeId::try_from_str(expected_node)
-        .map_err(|e| format!("Host-Alias `{alias}` node id: {e}"))?;
-    let tor_root = profile.join("attach-tor-client");
-    let state = tor_root.join("state");
-    let cache = tor_root.join("cache");
-    for path in [&tor_root, &state, &cache] {
-        crate::session_serve::private_dir(path)?;
-    }
-    let client = OnionClient::launch(&OnionClientConfig::new(state, cache))
-        .map_err(|_| format!("Host-Alias `{alias}`: Tor-Client nicht verfügbar; kein Direktrückfall"))?;
-    let stream = client.dial(&locator, Duration::from_secs(120)).await
-        .map_err(|_| format!("Host-Alias `{alias}`: Onion-Verbindung fehlgeschlagen; kein Direktrückfall"))?;
-    options.limits.hello_timeout = options.limits.hello_timeout.max(Duration::from_secs(60));
-    let transport = harw_node_transport::ClientOptions {
-        handshake_timeout: Duration::from_secs(30),
-        ..harw_node_transport::ClientOptions::default()
-    };
-    harw_session_remote::conn::connect_node_over(
-        CliOnionStream { stream, _client: client }, &node, local, verifier, options, &transport,
-    ).await.map_err(|error| format!("Host-Alias `{alias}`: authentifizierte Onion-Verbindung fehlgeschlagen: {error}"))
-}
-
-#[cfg(not(feature = "onion"))]
-async fn connect_onion_node(
-    alias: &str, _endpoint: &str, _expected_node: &str,
-    _local: &LocalNode, _verifier: &dyn NodeVerifier, _options: ConnectOptions,
-    _profile: &Path,
-) -> Result<harw_session_remote::RemoteConnection, String> {
-    Err(format!("Host-Alias `{alias}`: dieses harw enthält keinen Tor-Client; kein Direktrückfall"))
-}
-
-/// Retain the embedded client's storage/runtime for the live HTTP/WS tunnel.
-#[cfg(feature = "onion")]
-struct CliOnionStream {
-    stream: harw_onion::OnionStream,
-    _client: harw_onion::OnionClient,
-}
-
-#[cfg(feature = "onion")]
-impl tokio::io::AsyncRead for CliOnionStream {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        tokio::io::AsyncRead::poll_read(self.get_mut().stream.as_mut(), cx, buf)
-    }
-}
-
-#[cfg(feature = "onion")]
-impl tokio::io::AsyncWrite for CliOnionStream {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        tokio::io::AsyncWrite::poll_write(self.get_mut().stream.as_mut(), cx, buf)
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_flush(self.get_mut().stream.as_mut(), cx)
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        tokio::io::AsyncWrite::poll_shutdown(self.get_mut().stream.as_mut(), cx)
-    }
 }
 
 pub(crate) async fn connect_authenticated_node(
@@ -477,12 +807,17 @@ pub(crate) async fn connect_authenticated_node(
     }
     let expected_node = NodeId::try_from_str(expected_node)
         .map_err(|e| format!("Host-Alias `{alias}` node id: {e}"))?;
+    if !verifier.is_known(&expected_node) {
+        return Err(format!("Host-Alias `{alias}`: Knotenschlüssel im aktiven Profil fehlt"));
+    }
+    // Existing node-direct aliases still allow hostnames. Public v1 profiles
+    // are IP-only, and Onion aliases never reach this resolver.
     let addr = tokio::net::lookup_host(endpoint)
         .await
         .map_err(|e| format!("Host-Alias `{alias}`: {e}"))?
         .next()
         .ok_or_else(|| format!("Host-Alias `{alias}`: keine Adresse"))?;
-    connect_node(
+    connect_pinned_direct(
         NodeEndpoint {
             addr,
             expected_node,
@@ -490,6 +825,7 @@ pub(crate) async fn connect_authenticated_node(
         local,
         verifier,
         options,
+        &ConnectCancellation::new(),
     )
     .await
     .map_err(|e| format!("Verbindung zu Host-Alias `{alias}` fehlgeschlagen: {e}"))
@@ -499,8 +835,25 @@ pub(crate) async fn connect_authenticated_node(
 mod tests {
     use super::*;
 
+    #[test]
+    fn embedded_client_refuses_unix_and_explicit_direct_aliases() {
+        let unix = Target::Unix(PathBuf::from("/run/unused.sock"));
+        assert!(require_onion_client_target(&unix).is_err());
+        let target = |route| Target::Node {
+            alias: "test".to_owned(),
+            endpoint: "not-dialed".to_owned(),
+            expected_node: "fixture".to_owned(),
+            route,
+        };
+        assert!(require_onion_client_target(&target(NodeRoute::DirectOptIn)).is_err());
+        assert!(require_onion_client_target(&target(NodeRoute::OnionOnly)).is_ok());
+    }
+
+
     fn args(socket: Option<&str>, host: Option<&str>) -> AttachArgs {
         AttachArgs {
+            rollover_preflight: false,
+            rollover_recover: None,
             session: None,
             socket: socket.map(PathBuf::from),
             host: host.map(str::to_owned),
@@ -557,7 +910,7 @@ mod tests {
             project_config.join("config.toml"),
             "[session_listener]\nnode_id = \"attacker\"\n[infrastructure]\nauth_socket = \"/attacker/auth.sock\"\n",
         )?;
-        let config = load_node_config(home.path(), project.path())?;
+        let config = load_node_config(home.path(), "default", project.path())?;
         assert_eq!(
             config.harness.session_listener.node_id.as_deref(),
             Some("trusted-client")
@@ -566,6 +919,96 @@ mod tests {
             config.infrastructure.and_then(|i| i.auth_socket),
             Some(PathBuf::from("/trusted/auth.sock"))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn node_identity_keeps_the_selected_profile_across_an_active_profile_switch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[session_listener]\nnode_id = \"test-device\"\n",
+        )?;
+        let active = harw_home::active_profile_path(home.path());
+        let make_profile = |name| -> Result<UnixListener, Box<dyn std::error::Error>> {
+            let dir = harw_home::profile_dir(home.path(), name)?;
+            std::fs::create_dir_all(&dir)?;
+            let socket = dir.join("auth.sock");
+            let config = format!(
+                "[infrastructure]\nauth_socket = \"{}\"\n",
+                socket.display(),
+            );
+            std::fs::write(dir.join("config.toml"), config)?;
+            Ok(UnixListener::bind(socket)?)
+        };
+        let a = make_profile("profile-a")?;
+        let b = make_profile("profile-b")?;
+        std::fs::write(&active, "profile-a")?;
+        let selected = harw_home::active_profile_name(home.path());
+        assert_eq!(selected, "profile-a");
+        let loading = load_node_identity(home.path(), &selected);
+        // Switch after selecting the profile and before polling the identity load.
+        std::fs::write(&active, "profile-b")?;
+
+        let reply = async {
+            let (socket, profile) = tokio::select! {
+                result = a.accept() => (result?.0, "profile-a"),
+                result = b.accept() => (result?.0, "profile-b"),
+            };
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).await?;
+            assert!(request.starts_with("GET /v1/keys/harw.node-identity/test-device/public "));
+            while !request.is_empty() && request != "\r\n" {
+                request.clear();
+                socket.read_line(&mut request).await?;
+            }
+            // Restore A while its selected AuthHub lookup is still in flight.
+            std::fs::write(&active, "profile-a")?;
+            let key_byte = if profile == "profile-a" { 1 } else { 2 };
+            let key = [key_byte; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\n\r\n",
+                key.len(),
+            );
+            socket.write_all(response.as_bytes()).await?;
+            socket.write_all(&key).await?;
+            Ok::<_, std::io::Error>(profile)
+        };
+        let (local, socket) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::try_join!(async { loading.await.map_err(std::io::Error::other) }, reply)
+        }).await??;
+        assert_eq!(socket, "profile-a");
+        assert_eq!(local.node_id().as_str(), "test-device");
+        assert_eq!(local.identity.public_key, [1; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN]);
+        Ok(())
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "onion-operator-command-client",
+        not(any(feature = "onion", feature = "eop-client"))
+    ))]
+    #[tokio::test]
+    async fn operator_command_client_reaches_the_onion_attach_pin_gate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let error = connect_node_target(
+            "lab",
+            "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443",
+            "lab-node",
+            NodeRoute::OnionOnly,
+            Some(home.path().to_path_buf()),
+            ConnectOptions::new("test"),
+        )
+        .await
+        .err()
+        .ok_or("Onion attach must require enrolled pins")?;
+        assert!(error.contains("remote peer pins unavailable"), "{error}");
         Ok(())
     }
 

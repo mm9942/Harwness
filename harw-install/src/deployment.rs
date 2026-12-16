@@ -44,6 +44,8 @@ pub enum AssetKind {
     Sysusers,
     /// A `tmpfiles.d` snippet (runtime/state/log directories).
     Tmpfiles,
+    /// A Polkit action declaration.
+    Polkit,
 }
 
 impl AssetKind {
@@ -94,6 +96,7 @@ macro_rules! deployment_asset {
 /// Adding a file under `deploy/` without listing it here fails the parity
 /// test (`test_every_deploy_file_is_embedded_byte_identically`).
 pub const DEPLOYMENT_ASSETS: &[EmbeddedDeploymentAsset] = &[
+    deployment_asset!("deploy/polkit/org.harw.dod.policy", AssetKind::Polkit),
     deployment_asset!(
         "deploy/systemd/harw-auth-hub.service",
         AssetKind::SystemdService
@@ -111,6 +114,14 @@ pub const DEPLOYMENT_ASSETS: &[EmbeddedDeploymentAsset] = &[
         AssetKind::SystemdSocket
     ),
     deployment_asset!("deploy/systemd/harw-dod.target", AssetKind::SystemdTarget),
+    deployment_asset!(
+        "deploy/systemd/harw-escalator.service",
+        AssetKind::SystemdService
+    ),
+    deployment_asset!(
+        "deploy/systemd/harw-escalator.socket",
+        AssetKind::SystemdSocket
+    ),
     deployment_asset!("deploy/systemd/harw-infra.target", AssetKind::SystemdTarget),
     deployment_asset!(
         "deploy/systemd/harw-netsec.service",
@@ -174,6 +185,9 @@ pub const DOD_PACKAGE_ASSETS: &[&str] = &[
     "deploy/systemd/harw-probe-netlink.service",
     "deploy/systemd/harw-warden.service",
     "deploy/systemd/harw-warden.socket",
+    "deploy/systemd/harw-escalator.service",
+    "deploy/systemd/harw-escalator.socket",
+    "deploy/polkit/org.harw.dod.policy",
     "deploy/sysusers.d/harw.conf",
     "deploy/tmpfiles.d/harw.conf",
 ];
@@ -194,6 +208,8 @@ pub const DOD_PACKAGE_BINARIES: &[&str] = &[
     "harw-probe-fs",
     "harw-probe-netlink",
     "harw-warden",
+    "harw-escalator",
+    "harw-dod-approve",
 ];
 
 /// Every placeholder an asset may contain; `install.sh` substitutes exactly

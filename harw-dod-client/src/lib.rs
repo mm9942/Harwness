@@ -79,8 +79,8 @@ pub use findings::{
     is_uuid_v4, parse_finding_line, read_findings_tail, summarize,
 };
 pub use health::{
-    HealthReport, IpcCounters, LandlockHealth, LandlockOutcome, SensorHealthEntry,
-    SensorHealthState, read_health,
+    CoverageState, HealthReport, IpcCounters, LandlockHealth, LandlockOutcome, SensorHealthEntry,
+    SensorHealthState, SourceCoverage, read_health,
 };
 pub use paths::{
     ExportPaths, ExportSource, FINDINGS_FILE, HEALTH_FILE, SYSTEM_EXPORT_DIR, resolve_export_paths,

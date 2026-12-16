@@ -27,8 +27,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use harw_ops::work_driver::{WorkDriverActivity, latest_owned_activity_matching};
 use harw_tool_job::{Caller, JobEvent, JobId, JobManager, JobState, JobStatus};
 use harw_types::SessionId;
+use tokio::sync::oneshot;
 
 use super::background_agents::enqueue_background_notice;
 use super::{AgentDetailState, ChatApp, Overlay, Role};
@@ -38,6 +40,7 @@ use crate::jobs_panel::{JobDetail, JobRow};
 
 /// Takt, in dem die Jobs-Gruppe (Laufzeit, Fortschritt) nachgeführt wird.
 pub(crate) const JOBS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const WORK_DRIVER_IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
 
 /// Wahl im Beenden-Dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +76,9 @@ pub(crate) struct PendingStop {
 pub(crate) struct JobsUi {
     /// Zeitpunkt des letzten Nachführens der Jobs-Gruppe.
     last_refresh: Option<Instant>,
+    pub(super) work_driver: Option<WorkDriverActivity>,
+    work_driver_last_refresh: Option<Instant>,
+    work_driver_read: Option<oneshot::Receiver<Option<WorkDriverActivity>>>,
     /// PL-97 C4: zum Stoppen bestätigter Job (siehe [`note_stop_requested`]).
     pending_stop: Option<PendingStop>,
     /// Im Beenden-Dialog getroffene Wahl (wird beim nächsten Beenden
@@ -119,6 +125,112 @@ pub(crate) fn has_running(app: &ChatApp) -> bool {
     app.agent_monitor.jobs().iter().any(|row| row.active)
 }
 
+fn work_driver_source(
+    app: &ChatApp,
+) -> Option<(
+    &Arc<harw_runtime::RuntimeAssembly>,
+    &crate::WorkDriverActivityFilter,
+)> {
+    let filter = app.work_driver_activity_filter.as_ref()?;
+    let runtime = app.runtime().filter(|runtime| {
+        runtime.principal().kind() == harw_types::PrincipalKind::Human
+            && runtime.job_store().is_some()
+            && runtime.operations().find_by_name("work_driver.status").is_some()
+    })?;
+    Some((runtime, filter))
+}
+
+fn process_jobs_need_refresh(app: &ChatApp) -> bool {
+    has_running(app)
+        || app.jobs_ui.pending_stop.is_some()
+        || app
+            .agent_detail
+            .as_ref()
+            .is_some_and(|detail| detail.job.is_some())
+}
+
+/// Keep the idle loop able to discover WorkDriver jobs admitted outside this TUI.
+pub(crate) fn needs_refresh(app: &ChatApp) -> bool {
+    process_jobs_need_refresh(app) || work_driver_source(app).is_some()
+}
+
+pub(super) fn work_driver_line(activity: &WorkDriverActivity) -> String {
+    let mut line = format!("WorkDriver · {}", activity.state_label());
+    if let Some(round) = activity.round {
+        line.push_str(&format!(" · round {round}"));
+    }
+    for detail in [
+        activity.reason.as_deref().or(activity.work_scope.as_deref()),
+        activity.verification,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        line.push_str(" · ");
+        line.push_str(&crate::sanitize::sanitize_inline(detail));
+    }
+    line
+}
+
+fn refresh_work_driver(app: &mut ChatApp) -> bool {
+    let Some((runtime, filter)) =
+        work_driver_source(app).map(|(runtime, filter)| (Arc::clone(runtime), Arc::clone(filter)))
+    else {
+        app.jobs_ui.work_driver_read = None;
+        app.jobs_ui.work_driver_last_refresh = None;
+        return app.jobs_ui.work_driver.take().is_some();
+    };
+    let ui = &mut app.jobs_ui;
+    let mut changed = false;
+    if let Some(read) = ui.work_driver_read.as_mut() {
+        match read.try_recv() {
+            Ok(activity) => {
+                changed = ui.work_driver != activity;
+                ui.work_driver = activity;
+            }
+            Err(oneshot::error::TryRecvError::Empty) => return false,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                changed = ui.work_driver.take().is_some();
+            }
+        }
+        ui.work_driver_read = None;
+    }
+    let interval = if ui
+        .work_driver
+        .as_ref()
+        .is_some_and(WorkDriverActivity::is_active)
+    {
+        JOBS_REFRESH_INTERVAL
+    } else {
+        WORK_DRIVER_IDLE_REFRESH_INTERVAL
+    };
+    if ui
+        .work_driver_last_refresh
+        .is_some_and(|at| at.elapsed() < interval)
+    {
+        return changed;
+    }
+    let (send, receive) = oneshot::channel();
+    ui.work_driver_read = Some(receive);
+    ui.work_driver_last_refresh = Some(Instant::now());
+    tokio::task::spawn_blocking(move || {
+        let activity = runtime.job_store().and_then(|store| {
+            latest_owned_activity_matching(
+                store,
+                runtime.principal(),
+                runtime.sandbox().workspace(),
+                |work_id| filter(store, work_id),
+            )
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error, "could not refresh WorkDriver activity");
+                    None
+                })
+        });
+        let _ = send.send(activity);
+    });
+    changed
+}
+
 /// Führt die Jobs-Gruppe (und eine offene Job-Detailansicht) nach.
 ///
 /// # Arguments
@@ -130,9 +242,22 @@ pub(crate) fn refresh(app: &mut ChatApp, force: bool) -> bool {
     crate::i18n::with_language(app.language, || refresh_scoped(app, force))
 }
 
+/// Refresh idle status without re-listing process jobs on a WorkDriver-only wake.
+pub(crate) fn refresh_idle(app: &mut ChatApp) -> bool {
+    crate::i18n::with_language(app.language, || refresh_idle_scoped(app))
+}
+
+fn refresh_idle_scoped(app: &mut ChatApp) -> bool {
+    if app.jobs_ui.last_refresh.is_none() || process_jobs_need_refresh(app) {
+        return refresh_scoped(app, false);
+    }
+    refresh_work_driver(app)
+}
+
 fn refresh_scoped(app: &mut ChatApp, force: bool) -> bool {
+    let work_driver_changed = refresh_work_driver(app);
     let Some(manager) = manager(app) else {
-        return false;
+        return work_driver_changed;
     };
     if !force
         && app
@@ -140,11 +265,11 @@ fn refresh_scoped(app: &mut ChatApp, force: bool) -> bool {
             .last_refresh
             .is_some_and(|at| at.elapsed() < JOBS_REFRESH_INTERVAL)
     {
-        return false;
+        return work_driver_changed;
     }
     app.jobs_ui.last_refresh = Some(Instant::now());
     let rows = rows_of(&manager.list(Caller::Operator));
-    let mut changed = app.agent_monitor.set_jobs(rows);
+    let mut changed = app.agent_monitor.set_jobs(rows) || work_driver_changed;
     changed |= report_stop_state(app, Instant::now());
     if let Some(detail) = app.agent_detail.as_mut()
         && let Some(job) = detail.job.clone()
@@ -262,7 +387,7 @@ pub(crate) fn poll(app: &mut ChatApp) -> bool {
 
 fn poll_scoped(app: &mut ChatApp) -> bool {
     let Some(router) = waker(app) else {
-        return false;
+        return refresh_work_driver(app);
     };
     let ui_events = router.take_ui_events();
     let root_notes = router.take_root_notes();
@@ -279,9 +404,15 @@ fn poll_scoped(app: &mut ChatApp) -> bool {
             auto_turn,
             "tui.jobs.root_note"
         );
-        enqueue_background_notice(app, notification.event.render_note(), auto_turn);
+        if let Some(record) = harw_runtime::job_wiring::job_background_result(&notification, app.session_id()) {
+            enqueue_background_notice(app, record, auto_turn);
+        }
     }
-    let refreshed = refresh(app, any);
+    let refreshed = if any {
+        refresh_scoped(app, true)
+    } else {
+        refresh_idle_scoped(app)
+    };
     any || refreshed
 }
 
@@ -671,6 +802,30 @@ mod tests {
         Ok((app, manager, status.meta.job_id))
     }
 
+    #[test]
+    fn work_driver_idle_tick_skips_the_process_listing_but_job_events_refresh_it() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let mut app = ChatApp::new(Vec::new(), sandbox(dir.path())?, SessionId::new());
+        app.jobs_ui.test_manager = Some(
+            JobManager::new(
+                JobManagerConfig::new(dir.path().join("state")),
+                Arc::new(NoopNotifier),
+            )
+            .map_err(ctx("manager"))?,
+        );
+
+        refresh_idle(&mut app);
+        assert!(app.jobs_ui.last_refresh.is_some());
+        let past = Instant::now() - JOBS_REFRESH_INTERVAL * 2;
+        app.jobs_ui.last_refresh = Some(past);
+        refresh_idle(&mut app);
+        assert_eq!(app.jobs_ui.last_refresh, Some(past));
+
+        refresh(&mut app, true);
+        assert!(app.jobs_ui.last_refresh.is_some_and(|at| at > past));
+        Ok(())
+    }
+
     /// Plan R9, Teil F: mit laufenden Jobs öffnet das Beenden den Dialog;
     /// „Weiterlaufen lassen“ löst die Jobs ab und warnt für Sandbox-Jobs.
     #[tokio::test]
@@ -911,7 +1066,7 @@ mod tests {
         let recorder = crate::mission::stop_job::tests::RecordingJobs::new();
         let output = crate::command_exec::execute_command_as(
             &recorder.adapters(),
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             harw_operations::PermissionTier::Operator,
             &line,
@@ -933,7 +1088,7 @@ mod tests {
             .collect();
         let output = crate::command_exec::execute_command_as(
             &adapters,
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             harw_operations::PermissionTier::Owner,
             &line,
@@ -1009,7 +1164,7 @@ mod tests {
             .collect();
         let output = crate::command_exec::execute_command_as(
             &adapters,
-            app.sandbox(),
+            app.sandbox().map_err(ctx("fixture workspace authority"))?,
             app.session_id(),
             harw_operations::PermissionTier::Observer,
             &line,

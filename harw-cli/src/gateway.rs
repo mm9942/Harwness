@@ -463,6 +463,21 @@ pub fn run(
         sessions: sessions_root,
     };
 
+    #[cfg(target_os = "linux")]
+    let dod_watch = match crate::runtime_gateway::mount_dod_watch(&home, &roots.profile, Arc::clone(&telemetry_sinks.dod_metrics)) {
+        Ok(watch) => watch,
+        Err(error) if std::env::var_os("HARW_DOD_OWNER_CONFIG").is_some()
+            || std::env::var_os("HARW_DOD_ADVISORY_MODEL").is_some() => return Err(error),
+        Err(error) => {
+            tracing::warn!(reason = %harw_ops::dod::bounded(&error), "DoD dispatcher owner unavailable");
+            None
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    if std::env::var_os("HARW_DOD_OWNER_CONFIG").is_some() {
+        return Err("HARW_DOD_OWNER_CONFIG requires Linux".into());
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -472,16 +487,16 @@ pub fn run(
     // explicit, so a start failure ends the gateway with an error before any
     // other subsystem runs.
     let session_serve = session_socket.map(|socket| {
-        (
-            crate::session_serve::SessionServeConfig::for_profile(
-                &home,
-                &cwd,
-                &roots.profile,
-                socket,
-                std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
-            ),
-            Arc::clone(&session_model),
-        )
+        let local = crate::session_serve::SessionServeConfig::for_profile(
+            &home,
+            &cwd,
+            &roots.profile,
+            socket,
+            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        );
+        #[cfg(target_os = "linux")]
+        let local = local.with_local_dod(dod_watch.clone(), &config.dod.dispatch);
+        (local, Arc::clone(&session_model))
     });
 
     // Remote (own-cloud) session ingress: `[session_listener]` is global-only
@@ -514,13 +529,36 @@ pub fn run(
                     &home,
                     &cwd,
                     model,
+                    #[cfg(target_os = "linux")]
+                    dod_watch.clone(),
                 )
                 .await?;
-                eprintln!("  session listener: {}", ingress.addr());
+                if let Some(addr) = ingress.addr() {
+                    eprintln!("  session listener: {addr}");
+                } else {
+                    eprintln!("  session listener: Onion ingress");
+                }
                 Some(ingress)
             }
             None => None,
         };
+        #[cfg(all(unix, feature = "onion"))]
+        let internal_only = if remote.is_none() {
+            if let Some(settings) = crate::onion_internal::Settings::load()? {
+                let service = crate::onion_internal::PreparedService::prepare(settings, config.infrastructure.as_ref(), None).await?;
+                let manager = harw_onion::OnionServiceManager::new(crate::onion_internal::DUAL_LIMITS, [service.spec.clone()])
+                    .map_err(|error| error.to_string())?;
+                Some(service.start(&manager)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(all(unix, feature = "onion")))]
+        if std::env::var_os("HARW_AGENT_INTERNAL_CONFIG").is_some() {
+            return Err("The internal Onion service requires a Unix Onion build.".into());
+        }
         let ingress = match session_serve {
             Some((config, model)) => {
                 let ingress = match (&remote, shared_socket_tenant) {
@@ -535,6 +573,13 @@ pub fn run(
             }
             None => None,
         };
+        #[cfg(target_os = "linux")]
+        let dod_task = dod_watch.as_ref().and_then(|owner| owner.as_local()).map(|watch| {
+            tracing::info!(status = watch.route_status(), "DoD dispatcher owner mounted");
+            let cancel = harw_types::cancel::CancelToken::new();
+            let task = tokio::spawn(Arc::clone(watch).run(cancel.clone()));
+            (cancel, task)
+        });
         let result = supervise(
             &home,
             Arc::clone(&config),
@@ -545,13 +590,22 @@ pub fn run(
             audit_chain_check_interval_secs,
         )
         .await;
+        #[cfg(target_os = "linux")]
+        if let Some((cancel, task)) = dod_task {
+            cancel.cancel(harw_types::cancel::CancelReason::Shutdown);
+            if task.await.is_err() { tracing::warn!("DoD dispatcher worker stopped unexpectedly"); }
+        }
         // `supervise` returns on the gateway's shutdown signal; drain the
         // session host (and remove its socket) before the runtime ends.
         if let Some(ingress) = ingress {
             ingress.shutdown().await;
         }
         if let Some(remote) = remote {
-            remote.shutdown().await;
+            remote.shutdown_gateway().await;
+        }
+        #[cfg(all(unix, feature = "onion"))]
+        if let Some(internal) = internal_only {
+            internal.stop_and_join().await;
         }
         result
     });
@@ -1028,7 +1082,7 @@ async fn supervise(
     }
     // Der `channels`-Zweig (und damit jeder Webhook-Listener) ist hier
     // bereits verworfen; erst jetzt den Webhook bei Telegram abmelden.
-    teardown_telegram_webhooks(&webhook_teardowns).await;
+    teardown_telegram_webhooks(webhook_teardowns, delete_telegram_webhook).await;
     Ok(())
 }
 
@@ -1391,9 +1445,8 @@ const TELEGRAM_ALLOWED_UPDATES: [&str; 3] = ["message", "edited_message", "callb
 /// Von Telegram für Webhooks akzeptierte Ports (Bot-API `setWebhook`).
 const TELEGRAM_WEBHOOK_PORTS: [u16; 4] = [443, 80, 88, 8443];
 
-/// Obergrenze für einen einzelnen `deleteWebhook`-Aufruf beim Shutdown: der
-/// Client wiederholt Serverfehler mit Backoff, der Shutdown darf daran aber
-/// nicht beliebig lange hängen.
+/// Gemeinsame Frist für alle `deleteWebhook`-Aufrufe beim Shutdown,
+/// einschließlich der Wartezeit nach Serverfehlern.
 const TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Mindestlaufzeit eines gestarteten Transports, ab der er als „stabil"
@@ -1732,10 +1785,35 @@ fn telegram_http_client(request_timeout: Duration) -> Result<reqwest::Client, St
 /// [`start_telegram_binding`] übergibt.
 enum RunningTelegramIngress {
     /// Eigener Long-Poll-Thread; endet mit einem `TransportResult`.
-    LongPoll(std::thread::JoinHandle<TransportResult<()>>),
+    LongPoll(RunningLongPoll),
     /// Fertig konfigurierter Webhook-Listener; läuft, bis
     /// [`run_webhook_server_with_shutdown`] zurückkehrt oder der Future verworfen wird.
     Webhook(WebhookConfig),
+}
+
+/// Keep the stop signal on the supervisor side. Dropping the Tokio handle
+/// alone leaves runtime shutdown waiting for the blocking thread join.
+struct RunningLongPoll {
+    shutdown: LongPollShutdown,
+    joined: tokio::task::JoinHandle<std::thread::Result<TransportResult<()>>>,
+}
+
+impl RunningLongPoll {
+    fn new(
+        handle: std::thread::JoinHandle<TransportResult<()>>,
+        shutdown: LongPollShutdown,
+    ) -> Self {
+        Self {
+            shutdown,
+            joined: tokio::task::spawn_blocking(move || handle.join()),
+        }
+    }
+}
+
+impl Drop for RunningLongPoll {
+    fn drop(&mut self) {
+        self.shutdown.request_shutdown();
+    }
 }
 
 /// Zugangsdaten, um den Webhook einer Bindung beim Shutdown abzumelden.
@@ -2123,17 +2201,20 @@ async fn start_telegram_binding(
                 &plan.binding.id,
             ));
             let poll_http = telegram_http_client(TELEGRAM_LONG_POLL_REQUEST_TIMEOUT)?;
+            let shutdown = LongPollShutdown::default();
             let long_poll = LongPollConfig::new(
                 TelegramClient::with_http_client(poll_http, plan.bot_token.expose_secret()),
                 channel_id.as_str(),
                 bot,
                 offset_store,
                 ingress_tx,
-                LongPollShutdown::default(),
+                shutdown.clone(),
             )
             .with_callback_consumer(callback_consumer);
             spawn_long_poll_thread(long_poll)
-                .map(RunningTelegramIngress::LongPoll)
+                .map(|handle| {
+                    RunningTelegramIngress::LongPoll(RunningLongPoll::new(handle, shutdown))
+                })
                 .map_err(|_| "Telegram long-poll thread could not start".to_owned())
         }
         TelegramTransportPlan::Webhook(webhook) => Ok(RunningTelegramIngress::Webhook(
@@ -2193,10 +2274,8 @@ async fn supervise_telegram_binding(
         )
         .await
         {
-            Ok(RunningTelegramIngress::LongPoll(handle)) => {
-                // Das blockierende `JoinHandle::join()` gehört nicht auf die
-                // Tokio-Event-Loop dieser Task.
-                match tokio::task::spawn_blocking(move || handle.join()).await {
+            Ok(RunningTelegramIngress::LongPoll(mut runner)) => {
+                match (&mut runner.joined).await {
                     Ok(Ok(Ok(()))) => {
                         tracing::warn!(binding = %binding_id, "Telegram long-poll runner stopped cleanly; restarting with backoff");
                     }
@@ -2246,36 +2325,48 @@ fn telegram_attempt_after_run(attempt: u32, ran_for: Duration) -> u32 {
     }
 }
 
-/// Meldet beim Shutdown den Webhook jeder Webhook-Bindung ab.
-///
-/// `drop_pending_updates = false`: Telegram puffert ausstehende Updates und
-/// liefert sie nach dem nächsten `setWebhook` (oder an einen Long-Poll)
-/// aus. Jeder Aufruf ist durch [`TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT`]
-/// begrenzt; Fehler werden nur geloggt — der Shutdown läuft weiter.
-async fn teardown_telegram_webhooks(teardowns: &[TelegramWebhookTeardown]) {
-    for teardown in teardowns {
-        let http = match telegram_http_client(TELEGRAM_CLIENT_REQUEST_TIMEOUT) {
-            Ok(http) => http,
-            Err(error) => {
-                tracing::warn!(binding = %teardown.binding_id, error = %error, "Telegram webhook could not be removed on shutdown");
-                continue;
-            }
-        };
-        let client = TelegramClient::with_http_client(http, teardown.bot_token.expose_secret());
-        match tokio::time::timeout(
-            TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT,
-            client.delete_webhook(false),
-        )
+/// Bei `drop_pending_updates = false` puffert Telegram ausstehende Updates
+/// bis zum nächsten `setWebhook` oder Long-Poll.
+async fn delete_telegram_webhook(bot_token: SecretString) -> Result<(), String> {
+    let http = telegram_http_client(TELEGRAM_CLIENT_REQUEST_TIMEOUT)?;
+    TelegramClient::with_http_client(http, bot_token)
+        .delete_webhook(false)
         .await
-        {
+        .map_err(|error| error.to_string())
+}
+
+/// Meldet alle Webhooks gleichzeitig ab. Ein langsamer Bot darf weder die
+/// übrigen Abmeldungen aufhalten noch die Wartezeit bis zum geordneten
+/// Herunterfahren des Session-Hosts je Bindung verlängern.
+async fn teardown_telegram_webhooks<F>(
+    teardowns: Vec<TelegramWebhookTeardown>,
+    delete: impl Fn(SecretString) -> F,
+) where
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT;
+    let mut pending = tokio::task::JoinSet::new();
+    for teardown in teardowns {
+        let request = delete(teardown.bot_token);
+        pending.spawn(async move {
+            let result = tokio::time::timeout_at(deadline, request).await;
+            (teardown.binding_id, result)
+        });
+    }
+    while let Some(joined) = pending.join_next().await {
+        let Ok((binding_id, result)) = joined else {
+            tracing::warn!("Telegram webhook removal task failed on shutdown");
+            continue;
+        };
+        match result {
             Ok(Ok(())) => {
-                tracing::info!(binding = %teardown.binding_id, "Telegram webhook removed on shutdown");
+                tracing::info!(binding = %binding_id, "Telegram webhook removed on shutdown");
             }
             Ok(Err(error)) => {
-                tracing::warn!(binding = %teardown.binding_id, error = %error, "Telegram webhook could not be removed on shutdown");
+                tracing::warn!(binding = %binding_id, error = %error, "Telegram webhook could not be removed on shutdown");
             }
             Err(_) => {
-                tracing::warn!(binding = %teardown.binding_id, "Telegram webhook removal timed out on shutdown");
+                tracing::warn!(binding = %binding_id, "Telegram webhook removal timed out on shutdown");
             }
         }
     }
@@ -2577,6 +2668,82 @@ pinned_identities = [123456789]
         assert!(is_telegram_pairing_command(" /PAIR@LinLinBot Y2GQ-DEYE "));
         assert!(!is_telegram_pairing_command("/pairing Y2GQ-DEYE"));
         assert!(!is_telegram_pairing_command("hey /pair Y2GQ-DEYE"));
+    }
+
+    #[tokio::test]
+    async fn dropping_telegram_supervision_stops_the_runner_waiting_in_join() -> TestResult {
+        let shutdown = LongPollShutdown::default();
+        let worker_stop = shutdown.clone();
+        let (polling, started) = tokio::sync::oneshot::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let worker = std::thread::spawn(move || -> TransportResult<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            // Bound the worker itself so a missing stop cannot hang runtime drop.
+            let stopped = runtime.block_on(async {
+                let _ = polling.send(());
+                tokio::time::timeout(Duration::from_secs(3), worker_stop.cancelled())
+                    .await
+                    .is_ok()
+            });
+            let _ = done.send(stopped);
+            Ok(())
+        });
+        let mut runner = RunningLongPoll::new(worker, shutdown);
+        let binding: TelegramBindingTask = Box::pin(async move {
+            let _ = (&mut runner.joined).await;
+            std::future::pending::<Infallible>().await
+        });
+        // Poll the binding, then discard the whole supervisor just as
+        // the gateway does when its shutdown branch wins.
+        tokio::select! {
+            biased;
+            never = drive_telegram_bindings(vec![binding]) => match never {},
+            result = started => result.map_err(ctx("long-poll runner startup"))?,
+        }
+        assert!(finished.await.map_err(ctx("long-poll runner completion"))?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn webhook_shutdown_shares_one_deadline_and_joins_every_request() -> TestResult {
+        let bindings = (0..12)
+            .map(|index| TelegramWebhookTeardown {
+                binding_id: format!("bot-{index}"),
+                bot_token: SecretString::from(format!("fixture-{index}")),
+            })
+            .collect();
+        let start = tokio::time::Instant::now();
+        let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let shutdown = teardown_telegram_webhooks(bindings, move |token| {
+            let events = events.clone();
+            async move {
+                let _ = events.send("started");
+                match token.expose_secret() {
+                    "fixture-10" => Err("fixture error".into()),
+                    "fixture-11" => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let _ = events.send("finished");
+                        Ok(())
+                    }
+                    _ => std::future::pending().await,
+                }
+            }
+        });
+        tokio::time::timeout(
+            TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT + Duration::from_secs(1),
+            shutdown,
+        )
+        .await
+        .map_err(ctx("webhook removal exceeded shared deadline"))?;
+        assert!(start.elapsed() >= TELEGRAM_WEBHOOK_TEARDOWN_TIMEOUT);
+        for _ in 0..12 {
+            assert_eq!(observed.try_recv(), Ok("started"));
+        }
+        assert_eq!(observed.try_recv(), Ok("finished"));
+        assert!(observed.is_closed());
+        Ok(())
     }
 
     #[test]

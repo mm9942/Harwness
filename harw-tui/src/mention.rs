@@ -3,8 +3,8 @@
 //! # Verantwortung
 //! - [`classify_mention`] unterscheidet `@rolle` (bekannte Agentenrolle) von
 //!   `@pfad` (Datei im Projekt).
-//! - [`expand_file_mentions`] hängt erwähnte Dateien als
-//!   `<datei pfad="rel/pfad">…</datei>`-Blöcke an den Chattext an.
+//! - [`expand_file_mentions`] snapshots mentioned files separately from
+//!   the original user text as bounded JSON data.
 //! - [`role_mention_text`] formuliert `@rolle text` als *Bitte* an die UIA, an
 //!   diese Rolle zu delegieren (kein direktes Routing).
 //! - [`scan_mention_candidates`] liefert Dateikandidaten für das
@@ -14,10 +14,15 @@
 //! - Jeder Pfad wird kanonisiert und muss unter der *kanonischen*
 //!   Projektwurzel liegen — `..`-Traversal und Symlinks nach außen werden
 //!   abgelehnt.
+//! - Gelesen wird relativ zum einmal geöffneten Wurzel-Deskriptor, ohne
+//!   Symlinks erneut zu verfolgen. Die geprüfte Dateiversion muss vor und
+//!   nach dem begrenzten Lesen identisch sein.
 //! - Sperrliste: `.env*`, `*.pem`, `*.key`, `id_*` sowie alles unter `.git/`
 //!   (geprüft auf dem getippten *und* dem aufgelösten Pfad, damit ein
 //!   harmlos benannter Symlink auf `.env` nicht durchrutscht).
-//! - Binärdateien (NUL-Byte) und ungültiges UTF-8 werden abgelehnt.
+//! - Schnappschüsse lesen relativ zum geöffneten Projektverzeichnis, ohne
+//!   beim Öffnen Symlinks zu folgen. Reguläre Dateien mit mehreren Hardlinks
+//!   werden abgelehnt, ebenso Binärdateien und ungültiges UTF-8.
 //! - Größen- und Anzahlgrenzen aus [`MentionLimits`].
 //!
 //! Alle Ablehnungen tragen einen deutschen Grund und landen in
@@ -75,9 +80,11 @@ impl Default for MentionLimits {
 /// Ergebnis von [`expand_file_mentions`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct ExpandedChat {
-    /// Originaltext, gefolgt von je einem `<datei pfad="…">…</datei>`-Block
-    /// pro angehängter Datei.
+    /// Original user text, never modified by file retrieval.
     pub text: String,
+    /// Host-built snapshot for TurnInput::file_context. No upload IDs are
+    /// fabricated for local workspace files.
+    pub file_context: String,
     /// Kanonische Pfade der angehängten Dateien (Reihenfolge des Auftretens,
     /// ohne Duplikate).
     pub attached: Vec<PathBuf>,
@@ -155,10 +162,11 @@ pub(crate) fn role_mention_text(role: &str, body: &str) -> String {
 /// nicht als Dateiversuch und werden stillschweigend ignoriert; alle anderen
 /// nicht anhängbaren Tokens landen mit Grund in [`ExpandedChat::rejected`].
 ///
-/// Der Originaltext bleibt unverändert; jede Datei folgt als
-/// `<datei pfad="rel/pfad">\n…\n</datei>`. Ein im Dateiinhalt vorkommendes
-/// `</datei>` wird zu `<\/datei>` entschärft, damit der Block nicht vorzeitig
-/// endet. Dieselbe Datei wird nur einmal angehängt.
+/// The original user text is retained verbatim. Each successfully read file
+/// is represented by its workspace-relative path, byte count, content
+/// digest and full UTF-8 snapshot. Replay uses that snapshot, not a reread.
+/// The core applies the common untrusted-data framing when projecting history.
+///
 pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimits) -> ExpandedChat {
     let mut out = ExpandedChat {
         text: text.to_owned(),
@@ -168,15 +176,12 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
     if tokens.is_empty() {
         return out;
     }
-    let canonical_root = match fs::canonicalize(root) {
-        Ok(path) => path,
-        Err(error) => {
+    let workspace = match MentionWorkspace::open(root) {
+        Ok(workspace) => workspace,
+        Err(reason) => {
             for token in tokens {
                 if looks_like_path(token) {
-                    out.rejected.push((
-                        token.to_owned(),
-                        format!("Projektwurzel nicht auflösbar: {error}"),
-                    ));
+                    out.rejected.push((token.to_owned(), reason.clone()));
                 }
             }
             return out;
@@ -184,9 +189,9 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
     };
 
     let mut total_bytes = 0usize;
-    let mut blocks = String::new();
+    let mut snapshots = Vec::new();
     for token in tokens {
-        let resolved = match resolve_with_trim(token, &canonical_root) {
+        let resolved = match resolve_with_trim(token, &workspace.canonical_root) {
             Ok(resolved) => resolved,
             Err(ResolveError::NotFound) if !looks_like_path(token) => continue,
             Err(error) => {
@@ -207,7 +212,7 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
             ));
             continue;
         }
-        let content = match read_text_capped(&resolved.canonical, limits.max_file_bytes) {
+        let content = match workspace.read_text_capped(&resolved, limits.max_file_bytes) {
             Ok(content) => content,
             Err(reason) => {
                 out.rejected.push((token.to_owned(), reason));
@@ -225,17 +230,17 @@ pub(crate) fn expand_file_mentions(text: &str, root: &Path, limits: MentionLimit
             continue;
         }
         total_bytes += content.len();
-        blocks.push_str("\n\n<datei pfad=\"");
-        blocks.push_str(&escape_attr(&resolved.relative));
-        blocks.push_str("\">\n");
-        blocks.push_str(&content.replace("</datei>", "<\\/datei>"));
-        if !content.ends_with('\n') {
-            blocks.push('\n');
-        }
-        blocks.push_str("</datei>");
+        snapshots.push(serde_json::json!({
+            "path": resolved.relative,
+            "size_bytes": content.len(),
+            "content_digest": harw_types::ContentDigest::of(content.as_bytes()).to_string(),
+            "utf8_text": content,
+        }));
         out.attached.push(resolved.canonical);
     }
-    out.text.push_str(&blocks);
+    if !snapshots.is_empty() {
+        out.file_context = serde_json::Value::Array(snapshots).to_string();
+    }
     out
 }
 
@@ -312,8 +317,155 @@ pub(crate) fn scan_mention_candidates(root: &Path, cap: usize) -> Vec<String> {
 /// Erfolgreich aufgelöste Datei.
 struct ResolvedFile {
     canonical: PathBuf,
+    /// Native path components are authority; the String is display metadata.
+    relative_path: PathBuf,
     /// Pfad relativ zur kanonischen Wurzel, `/`-getrennt.
     relative: String,
+    version: FileVersion,
+}
+
+/// Identity and modification witness of the file actually selected by resolution.
+/// The immutable replay digest is computed from the bytes read from this version.
+#[derive(Debug, PartialEq, Eq)]
+struct FileVersion {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64, u64),
+}
+
+impl FileVersion {
+    fn of(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            unix: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+                metadata.nlink(),
+            ),
+        }
+    }
+}
+
+/// The authority for this expansion is a directory handle, never a later
+/// pathname lookup. Canonicalization supplies display/denylist information;
+/// it does not authorize an ordinary File::open of the canonical pathname.
+struct MentionWorkspace {
+    canonical_root: PathBuf,
+    root: fs::File,
+}
+
+impl MentionWorkspace {
+    fn open(selected_root: &Path) -> Result<Self, String> {
+        let before = fs::metadata(selected_root)
+            .map_err(|error| format!("Projektwurzel nicht lesbar: {error}"))?;
+        let canonical_root = fs::canonicalize(selected_root)
+            .map_err(|error| format!("Projektwurzel nicht auflösbar: {error}"))?;
+        Self::open_selected(&canonical_root, &before)
+    }
+
+    fn open_selected(canonical_root: &Path, before: &fs::Metadata) -> Result<Self, String> {
+        #[cfg(unix)]
+        let root = {
+            use std::os::fd::AsFd;
+            // Pin a trusted filesystem-root descriptor, then resolve every
+            // canonical component without following a substituted ancestor.
+            let filesystem_root = harw_fsutil::open_dir_nofollow(Path::new("/"))
+                .map_err(|error| format!("Dateisystemwurzel nicht lesbar: {error}"))?;
+            let relative = canonical_root
+                .strip_prefix("/")
+                .map_err(|_| "Projektwurzel ist nicht absolut".to_owned())?;
+            let relative = if relative.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                relative
+            };
+            harw_fsutil::open_beneath(
+                filesystem_root.as_fd(),
+                relative,
+                harw_fsutil::OpenMode::read_only(),
+            )
+            .map_err(|error| format!("Projektwurzel nicht sicher zu öffnen: {error}"))?
+        };
+        #[cfg(not(unix))]
+        let root: fs::File = return Err(
+            "Sicheres descriptor-relatives Lesen ist auf dieser Plattform nicht verfügbar"
+                .to_owned(),
+        );
+        let opened = root
+            .metadata()
+            .map_err(|error| format!("Projektwurzel nicht lesbar: {error}"))?;
+        if !before.is_dir()
+            || !opened.is_dir()
+            || FileVersion::of(before) != FileVersion::of(&opened)
+        {
+            return Err("Projektwurzel wurde während des Öffnens verändert".to_owned());
+        }
+        Ok(Self {
+            canonical_root: canonical_root.to_owned(),
+            root,
+        })
+    }
+
+    fn read_text_capped(
+        &self,
+        resolved: &ResolvedFile,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::fd::AsFd;
+            use std::os::unix::fs::MetadataExt;
+            let current = fs::symlink_metadata(&self.canonical_root)
+                .map_err(|error| format!("Projektwurzel nicht lesbar: {error}"))?;
+            let pinned = self
+                .root
+                .metadata()
+                .map_err(|error| format!("Projektwurzel nicht lesbar: {error}"))?;
+            if !current.is_dir() || (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
+                return Err("Projektwurzel wurde ersetzt".to_owned());
+            }
+            harw_fsutil::open_beneath(
+                self.root.as_fd(),
+                &resolved.relative_path,
+                harw_fsutil::OpenMode::read_only(),
+            )
+            .map_err(|error| format!("Dateipfad wurde verändert oder ist nicht lesbar: {error}"))?
+        };
+        #[cfg(not(unix))]
+        let mut file: fs::File = return Err(
+            "Sicheres descriptor-relatives Lesen ist auf dieser Plattform nicht verfügbar"
+                .to_owned(),
+        );
+
+        let before = file
+            .metadata()
+            .map_err(|error| format!("nicht lesbar: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if before.nlink() != 1 {
+                return Err("keine reguläre Datei mit genau einem Hardlink".to_owned());
+            }
+        }
+        if !before.is_file() || FileVersion::of(&before) != resolved.version {
+            return Err("Datei wurde nach der Auswahl verändert".to_owned());
+        }
+        let content = read_text_capped(&mut file, max_bytes)?;
+        let after = file
+            .metadata()
+            .map_err(|error| format!("nicht lesbar: {error}"))?;
+        if FileVersion::of(&after) != resolved.version {
+            return Err("Datei wurde während des Lesens verändert".to_owned());
+        }
+        Ok(content)
+    }
 }
 
 /// Gründe, warum ein Token nicht als Datei auflösbar ist.
@@ -391,6 +543,7 @@ fn resolve_file(token: &str, canonical_root: &Path) -> Result<ResolvedFile, Reso
     if !metadata.is_file() {
         return Err(ResolveError::NotRegularFile);
     }
+    let relative_path = relative.to_owned();
     let relative = relative
         .components()
         .filter_map(|component| match component {
@@ -401,7 +554,9 @@ fn resolve_file(token: &str, canonical_root: &Path) -> Result<ResolvedFile, Reso
         .join("/");
     Ok(ResolvedFile {
         canonical,
+        relative_path,
         relative,
+        version: FileVersion::of(&metadata),
     })
 }
 
@@ -431,8 +586,7 @@ fn is_denied_name(name: &str) -> bool {
 }
 
 /// Liest höchstens `max_bytes + 1` Bytes und prüft Größe, NUL-Bytes und UTF-8.
-fn read_text_capped(path: &Path, max_bytes: usize) -> Result<String, String> {
-    let file = fs::File::open(path).map_err(|error| format!("nicht lesbar: {error}"))?;
+fn read_text_capped(file: &mut fs::File, max_bytes: usize) -> Result<String, String> {
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
@@ -448,19 +602,6 @@ fn read_text_capped(path: &Path, max_bytes: usize) -> Result<String, String> {
     }
     String::from_utf8(bytes).map_err(|_| "kein gültiges UTF-8".to_owned())
 }
-
-/// Entschärft `"`, `&`, `<`, `>` für den Attributwert `pfad`.
-fn escape_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -487,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn attaches_file_after_text() -> TestResult {
+    fn attaches_file_separately_from_user_text() -> TestResult {
         let dir = project()?;
         let out = expand_file_mentions(
             "Schau dir @src/lib.rs an, bitte.",
@@ -496,10 +637,17 @@ mod tests {
         );
         assert_eq!(out.attached.len(), 1);
         assert!(out.rejected.is_empty(), "{:?}", out.rejected);
-        assert!(out.text.starts_with("Schau dir @src/lib.rs an, bitte."));
-        assert!(
-            out.text
-                .ends_with("<datei pfad=\"src/lib.rs\">\nfn main() {}\n</datei>")
+        assert_eq!(out.text, "Schau dir @src/lib.rs an, bitte.");
+        let snapshots: serde_json::Value =
+            serde_json::from_str(&out.file_context).map_err(ctx("snapshot JSON"))?;
+        assert_eq!(snapshots[0]["path"], "src/lib.rs");
+        let body = snapshots[0]["utf8_text"]
+            .as_str()
+            .ok_or_else(|| TestError::Unexpected("missing file snapshot".to_owned()))?;
+        assert_eq!(body.trim_end(), "fn main() {}");
+        assert_eq!(
+            snapshots[0]["content_digest"],
+            harw_types::ContentDigest::of(body.as_bytes()).to_string(),
         );
         Ok(())
     }
@@ -513,9 +661,12 @@ mod tests {
             MentionLimits::default(),
         );
         assert_eq!(out.attached.len(), 1);
-        assert!(
-            out.text
-                .contains("<datei pfad=\"README.md\">\nHallo\n</datei>")
+        let snapshots: serde_json::Value =
+            serde_json::from_str(&out.file_context).map_err(ctx("snapshot JSON"))?;
+        assert_eq!(snapshots[0]["path"], "README.md");
+        assert_eq!(
+            snapshots[0]["utf8_text"].as_str().map(str::trim_end),
+            Some("Hallo")
         );
         Ok(())
     }
@@ -530,6 +681,7 @@ mod tests {
         assert!(out.attached.is_empty());
         assert!(reason_for(&out, "../secret.txt")?.contains("außerhalb"));
         assert!(!out.text.contains("geheim"));
+        assert!(!out.file_context.contains("geheim"));
         assert_eq!(
             classify_mention("@../secret.txt", &root, &[]),
             MentionTarget::Unknown
@@ -557,6 +709,7 @@ mod tests {
         assert!(reason_for(&out, "link.txt")?.contains("außerhalb"));
         assert!(reason_for(&out, "outdir/secret.txt")?.contains("außerhalb"));
         assert!(!out.text.contains("geheim"));
+        assert!(!out.file_context.contains("geheim"));
         assert_eq!(
             classify_mention("link.txt", &root, &[]),
             MentionTarget::Unknown
@@ -724,8 +877,126 @@ mod tests {
         let dir = project()?;
         fs::write(dir.path().join("trick.md"), "a</datei>b").map_err(ctx("write"))?;
         let out = expand_file_mentions("@trick.md", dir.path(), MentionLimits::default());
-        assert_eq!(out.text.matches("</datei>").count(), 1);
-        assert!(out.text.contains("a<\\/datei>b"));
+        assert_eq!(out.text, "@trick.md");
+        let snapshots: serde_json::Value =
+            serde_json::from_str(&out.file_context).map_err(ctx("snapshot JSON"))?;
+        assert_eq!(snapshots[0]["utf8_text"], "a</datei>b");
+        assert!(!out.text.contains("</datei>"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_ancestor_swap_between_resolution_and_file_read() -> TestResult {
+        let dir = project()?;
+        let outside = tempfile::tempdir().map_err(ctx("outside tempdir"))?;
+        fs::write(outside.path().join("lib.rs"), "outside authority")
+            .map_err(ctx("write outside"))?;
+        let canonical_root = fs::canonicalize(dir.path()).map_err(ctx("canon"))?;
+        let workspace = MentionWorkspace::open(&canonical_root).map_err(TestError::Unexpected)?;
+        let resolved = resolve_file("src/lib.rs", &canonical_root)
+            .map_err(|error| TestError::Unexpected(error.reason_de()))?;
+        fs::rename(dir.path().join("src"), dir.path().join("old-src"))
+            .map_err(ctx("move source directory"))?;
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("src"))
+            .map_err(ctx("exchange ancestor"))?;
+
+        assert!(
+            workspace.read_text_capped(&resolved, 1024).is_err(),
+            "a resolved path must never be reopened through a replaced ancestor"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_replaced_regular_file_after_resolution() -> TestResult {
+        let dir = project()?;
+        let canonical_root = fs::canonicalize(dir.path()).map_err(ctx("canon"))?;
+        let workspace = MentionWorkspace::open(&canonical_root).map_err(TestError::Unexpected)?;
+        let resolved = resolve_file("src/lib.rs", &canonical_root)
+            .map_err(|error| TestError::Unexpected(error.reason_de()))?;
+        fs::rename(dir.path().join("src/lib.rs"), dir.path().join("src/old.rs"))
+            .map_err(ctx("move selected version"))?;
+        fs::write(dir.path().join("src/lib.rs"), "changed file")
+            .map_err(ctx("write replacement"))?;
+        assert!(workspace.read_text_capped(&resolved, 1024).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_replaced_workspace_root() -> TestResult {
+        let outer = tempfile::tempdir().map_err(ctx("outer tempdir"))?;
+        let root = outer.path().join("workspace");
+        fs::create_dir(&root).map_err(ctx("workspace"))?;
+        fs::write(root.join("file.txt"), "original").map_err(ctx("original"))?;
+        let workspace = MentionWorkspace::open(&root).map_err(TestError::Unexpected)?;
+        let resolved = resolve_file("file.txt", &root)
+            .map_err(|error| TestError::Unexpected(error.reason_de()))?;
+        fs::rename(&root, outer.path().join("moved-workspace")).map_err(ctx("move root"))?;
+        fs::create_dir(&root).map_err(ctx("replacement root"))?;
+        fs::write(root.join("file.txt"), "replacement").map_err(ctx("replacement"))?;
+        assert!(workspace.read_text_capped(&resolved, 1024).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_symlink_uses_the_checked_target_and_immutable_snapshot() -> TestResult {
+        let dir = project()?;
+        std::os::unix::fs::symlink("src/lib.rs", dir.path().join("alias.rs"))
+            .map_err(ctx("internal symlink"))?;
+        let out = expand_file_mentions(
+            "@alias.rs @src/lib.rs",
+            dir.path(),
+            MentionLimits::default(),
+        );
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+        assert_eq!(out.attached.len(), 1);
+        fs::write(dir.path().join("src/lib.rs"), "later revision").map_err(ctx("change file"))?;
+        let snapshots: serde_json::Value =
+            serde_json::from_str(&out.file_context).map_err(ctx("snapshot JSON"))?;
+        assert_eq!(snapshots[0]["path"], "src/lib.rs");
+        assert_eq!(snapshots[0]["utf8_text"], "fn main() {}\n");
+        assert_eq!(
+            snapshots[0]["content_digest"],
+            harw_types::ContentDigest::of(b"fn main() {}\n").to_string()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_acquisition_refuses_a_substituted_ancestor() -> TestResult {
+        let outer = tempfile::tempdir().map_err(ctx("outer tempdir"))?;
+        let outside = tempfile::tempdir().map_err(ctx("outside tempdir"))?;
+        let ancestor = outer.path().join("parent");
+        let root = ancestor.join("workspace");
+        fs::create_dir_all(&root).map_err(ctx("workspace"))?;
+        fs::create_dir(outside.path().join("workspace")).map_err(ctx("outside workspace"))?;
+        let before = fs::metadata(&root).map_err(ctx("selected root"))?;
+        let canonical = fs::canonicalize(&root).map_err(ctx("canon"))?;
+        fs::rename(&ancestor, outer.path().join("moved-parent")).map_err(ctx("move parent"))?;
+        std::os::unix::fs::symlink(outside.path(), &ancestor).map_err(ctx("replace parent"))?;
+        assert!(MentionWorkspace::open_selected(&canonical, &before).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn utf8_alias_reads_native_non_utf8_target_without_lossy_reopen() -> TestResult {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = project()?;
+        let name = std::ffi::OsString::from_vec(b"native-\xff.txt".to_vec());
+        fs::write(dir.path().join(&name), "native target").map_err(ctx("native filename"))?;
+        std::os::unix::fs::symlink(&name, dir.path().join("alias.txt"))
+            .map_err(ctx("UTF-8 alias"))?;
+        let out = expand_file_mentions("@alias.txt", dir.path(), MentionLimits::default());
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+        assert_eq!(out.attached.len(), 1);
+        let snapshots: serde_json::Value =
+            serde_json::from_str(&out.file_context).map_err(ctx("snapshot JSON"))?;
+        assert_eq!(snapshots[0]["utf8_text"], "native target");
         Ok(())
     }
 

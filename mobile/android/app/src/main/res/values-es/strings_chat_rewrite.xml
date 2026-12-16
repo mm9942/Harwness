@@ -8,9 +8,18 @@
     <string name="chat_rewrite_forget_confirm">Dejar de seguir</string>
     <string name="chat_rewrite_journal_unavailable">El teléfono no pudo guardar o borrar la edición anterior. No se envió ninguna edición nueva.</string>
     <string name="chat_rewrite_archive_only">La versión anterior era demasiado grande para la caché del teléfono. Consulta el historial conservado en el servidor.</string>
+    <string name="chat_model_empty">El modelo no devolvió texto visible. Puedes enviar otro mensaje o cambiar de modelo.</string>
+    <string name="chat_model_credentials">El proveedor rechazó el acceso. Comprueba la clave de API o vuelve a iniciar sesión.</string>
+    <string name="chat_model_quota">Has agotado tu cuota con este proveedor. Revisa tu cuenta o cambia de modelo.</string>
+    <string name="chat_model_limited">El proveedor está limitando las solicitudes. Espera un poco antes de enviar otro mensaje.</string>
+    <string name="chat_model_timeout">Se agotó el tiempo de espera. No se recibió una respuesta completa.</string>
+    <string name="chat_model_failure">Falló la solicitud al modelo. Comprueba tu conexión y el modelo seleccionado.</string>
     <string name="chat_reply_interrupted">La respuesta se interrumpió.</string>
     <string name="chat_reply_reload">Volver a cargar la respuesta</string>
     <string name="chat_reply_retry">Reintentar</string>
+    <string name="chat_reply_choose_model">Elegir modelo</string>
     <string name="chat_reply_stop">Detener la respuesta</string>
     <string name="chat_reply_waiting_stop">No se puede detener la respuesta ahora</string>
+    <string name="chat_reply_incomplete">Respuesta incompleta</string>
+    <string name="chat_reply_live_window">La vista previa en directo muestra hasta el último MiB de la respuesta.</string>
 </resources>

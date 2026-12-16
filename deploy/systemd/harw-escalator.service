@@ -1,0 +1,33 @@
+[Unit]
+Description=Harw-DoD independent reversible action approval
+ConditionPathExists=/etc/harw-dod/escalator.enable
+Requires=harw-escalator.socket harw-warden.socket
+After=harw-escalator.socket harw-warden.socket
+
+[Service]
+Type=simple
+User=harw-escalator
+Group=harw-escalator
+SupplementaryGroups=harw-warden-clients harw-dod-config harw-dod-readers harw-findings
+ExecStart=@LIBEXECDIR@/harw-escalator
+Sockets=harw-escalator.socket
+StateDirectory=harw-escalator
+StateDirectoryMode=0700
+LoadCredential=warden-proof:/etc/harw-dod/warden-keys/escalator.key
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/harw-escalator
+ReadWritePaths=-/run/harw-escalator/audit

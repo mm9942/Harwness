@@ -23,6 +23,8 @@ case "$action" in
     disable)
         require_root
         "$systemctl_bin" disable --now harw-dod.target harw-sentinel.service harw-probe-bpf.service harw-probe-fs.service
+        # Stop the optional approval endpoint before its Warden dependency.
+        "$systemctl_bin" stop harw-escalator.socket harw-escalator.service 2>/dev/null || true
         # Explicitly remove any accidental Warden activation without starting it.
         "$systemctl_bin" disable --now harw-warden.socket harw-warden.service 2>/dev/null || true
         ;;

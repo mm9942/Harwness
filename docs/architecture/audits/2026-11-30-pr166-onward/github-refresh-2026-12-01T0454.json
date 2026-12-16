@@ -1,0 +1,78 @@
+{
+  "observed_at_utc": "2026-12-01 04:55:28 UTC",
+  "pull_requests": [
+    {
+      "number": 178,
+      "url": "https://github.com/mm9942/Harwness/pull/178",
+      "head_sha": "530c0bda9a365e1bcaef6aa211656a522ecd0c0f",
+      "updated_at": "2026-12-01T01:17:34Z",
+      "commits": 6,
+      "draft": true,
+      "state": "open"
+    },
+    {
+      "number": 177,
+      "url": "https://github.com/mm9942/Harwness/pull/177",
+      "head_sha": "f19d155cb9f2991b67585ec860c14f9bc983bb5d",
+      "updated_at": "2026-11-30T23:07:09Z",
+      "commits": 30,
+      "draft": true,
+      "state": "open"
+    },
+    {
+      "number": 176,
+      "url": "https://github.com/mm9942/Harwness/pull/176",
+      "head_sha": "168e4703a5f21e6116115f729a3a362416fa892f",
+      "updated_at": "2026-11-30T11:15:52Z",
+      "commits": 1,
+      "draft": true,
+      "state": "open"
+    },
+    {
+      "number": 175,
+      "url": "https://github.com/mm9942/Harwness/pull/175",
+      "head_sha": "bd3e41106fc9b1e9f2218fc5f4512f4f12127760",
+      "updated_at": "2026-11-27T23:15:52Z",
+      "commits": 4,
+      "draft": false,
+      "state": "open"
+    },
+    {
+      "number": 174,
+      "url": "https://github.com/mm9942/Harwness/pull/174",
+      "head_sha": "55b53b5079ff65cfbd4f570380fd31ab072f8273",
+      "updated_at": "2026-11-25T23:45:06Z",
+      "commits": 2,
+      "draft": true,
+      "state": "open"
+    }
+  ],
+  "discussions": [
+    {
+      "pr": 177,
+      "inline_review_threads": [],
+      "comments": [
+        {
+          "id": 7294731312,
+          "url": "https://github.com/mm9942/Harwness/pull/177#issuecomment-7294731312",
+          "author": "sonarqubecloud[bot]",
+          "updated_at": "2026-11-30T23:07:08Z",
+          "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=mm9942_Harwness&pullRequest=177) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [20 New issues](https://sonarcloud.io/project/issues?id=mm9942_Harwness&pullRequest=177&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=mm9942_Harwness&pullRequest=177&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=mm9942_Harwness&pullRequest=177&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Coverage on New Code](https://sonarcloud.io/component_measures?id=mm9942_Harwness&pullRequest=177&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=mm9942_Harwness&pullRequest=177&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=mm9942_Harwness&pullRequest=177)\n\n"
+        }
+      ]
+    },
+    {
+      "pr": 178,
+      "inline_review_threads": [],
+      "comments": [
+        {
+          "id": 7297331912,
+          "url": "https://github.com/mm9942/Harwness/pull/178#issuecomment-7297331912",
+          "author": "sonarqubecloud[bot]",
+          "updated_at": "2026-12-01T01:17:34Z",
+          "body": "## [![Quality Gate Passed](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png 'Quality Gate Passed')](https://sonarcloud.io/dashboard?id=mm9942_Harwness&pullRequest=178) **Quality Gate passed**  \nIssues  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 New issues](https://sonarcloud.io/project/issues?id=mm9942_Harwness&pullRequest=178&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/accepted-16px.png '') [0 Accepted issues](https://sonarcloud.io/project/issues?id=mm9942_Harwness&pullRequest=178&issueStatuses=ACCEPTED)\n\nMeasures  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0 Security Hotspots](https://sonarcloud.io/project/security_hotspots?id=mm9942_Harwness&pullRequest=178&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Coverage on New Code](https://sonarcloud.io/component_measures?id=mm9942_Harwness&pullRequest=178&metric=new_coverage&view=list)  \n![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') [0.0% Duplication on New Code](https://sonarcloud.io/component_measures?id=mm9942_Harwness&pullRequest=178&metric=new_duplicated_lines_density&view=list)  \n  \n<!-- sqra-placement-anchor -->\n[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=mm9942_Harwness&pullRequest=178)\n\n"
+        }
+      ]
+    }
+  ]
+}

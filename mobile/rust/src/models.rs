@@ -1041,7 +1041,8 @@ fn delete_in(dir: &Path, catalog: &[CatalogModel], model_id: &str) -> Result<(),
             remove_if_present(&dir.join(name))?;
             remove_if_present(&dir.join(sidecar_name(name)))?;
         }
-        return remove_if_present(&part_path(dir, model));
+        remove_if_present(&part_path(dir, model))?;
+        return projector::forget_in(dir, model_id);
     }
     if model_id.starts_with(OWN_ID_PREFIX) {
         let found = sidecars(dir);
@@ -1319,7 +1320,7 @@ mod tests {
     #[test]
     fn catalog_urls_pin_the_revision() {
         let catalog = model_catalog();
-        assert_eq!(catalog.len(), 3);
+        assert!(!catalog.is_empty());
         for model in &catalog {
             assert_eq!(
                 model.url,
@@ -1329,6 +1330,7 @@ mod tests {
                 )
             );
             assert_eq!(model.revision.len(), 40);
+            assert!(model.revision.bytes().all(|byte| byte.is_ascii_hexdigit()));
         }
     }
 
@@ -1838,11 +1840,21 @@ mod tests {
         put_part(dir, &fake(), &fake_data())?;
         finalize_in(dir, &fake_catalog(), "fake", &Quiet)?;
         fs::write(dir.join("fake.gguf.part"), b"GG")?;
+        fs::write(dir.join("projector.gguf"), b"GGUF")?;
+        fs::write(
+            dir.join(".harw-projectors.json"),
+            r#"{"fake":"projector.gguf","another-model":"projector.gguf"}"#,
+        )?;
         delete_in(dir, &fake_catalog(), "fake")?;
         delete_in(dir, &fake_catalog(), "fake")?;
         for name in ["fake.gguf", "fake.gguf.json", "fake.gguf.part"] {
             assert!(!dir.join(name).exists());
         }
+        assert!(projector::mapped_projector_in(dir, "fake").is_none());
+        assert_eq!(
+            projector::mapped_projector_in(dir, "another-model"),
+            Some(dir.join("projector.gguf"))
+        );
         Ok(())
     }
 

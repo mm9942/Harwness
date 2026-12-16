@@ -1,0 +1,284 @@
+//! Closed transport channel families. Each application endpoint grants its
+//! own operations after authenticated admission to the selected family.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ChannelFamily {
+    Client(ClientChannel),
+    Internal(InternalChannel),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ClientChannel {
+    Control,
+    Session,
+    SessionQuery,
+    Files,
+    Attachments,
+    Terminal,
+    OperatorCommand,
+    JobControl,
+    JobEvents,
+    Dod,
+    DodAction,
+    Assistant,
+    Library,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum InternalChannel {
+    PeerControl,
+    AgentControl,
+    AgentMessages,
+    AgentEvents,
+    AgentHandoff,
+    RemoteTools,
+    WorkControl,
+    Artifacts,
+    OwnerCoordination,
+}
+
+pub const CLIENT_ONION_SERVICE: &str = "harw-session";
+pub const ONION_SERVICE_HEADER: &str = "x-harw-onion-service";
+pub const ONION_LOCATOR_GENERATION_HEADER: &str = "x-harw-locator-generation";
+pub const ONION_PUBLICATION_GENERATION_HEADER: &str = "x-harw-publication-generation";
+
+pub const CLIENT_FILES_PATH: &str = "/harw/files/v1";
+pub const CLIENT_DOD_PATH: &str = "/harw/dod/v1";
+pub const CLIENT_FILES_SUBPROTOCOL: &str = "harw.files.v1";
+pub const CLIENT_DOD_SUBPROTOCOL: &str = "harw.dod.v1";
+pub const CLIENT_ASSISTANT_PATH: &str = "/harw/assistant/v1";
+pub const CLIENT_ASSISTANT_SUBPROTOCOL: &str = "harw.assistant.v1";
+pub const ASSISTANT_PRESENTATION_FEATURE: &str = "assistant.presentation.v1";
+/// Optional picker on a presentation-only Assistant connection.
+pub const ASSISTANT_DISCOVERY_FEATURE: &str = "assistant.discovery.v1";
+pub const ASSISTANT_HISTORY_FEATURE: &str = "assistant.history.v1";
+/// Optional read-only continuation on the same personal history carrier.
+pub const ASSISTANT_HISTORY_PART_FEATURE: &str = "assistant.history.part.v1";
+pub const ASSISTANT_SUBMIT_FEATURE: &str = "assistant.submit.v1";
+pub const ASSISTANT_SUBMIT_STATUS_FEATURE: &str = "assistant.submit-status.v1";
+/// Optional exact digest corroboration of a historical, lookup-only receipt.
+pub const ASSISTANT_HISTORICAL_RECEIPT_FEATURE: &str = "assistant.historical-receipt.v1";
+/// A dedicated visit for a separately prepared, owner-reviewed read-only occurrence.
+pub const ASSISTANT_CYCLE_START_FEATURE: &str = "assistant.cycle-start.v1";
+pub const ASSISTANT_ACTIVITY_FEATURE: &str = "assistant.activity-status.v1";
+pub const ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE: &str = "assistant.work-driver-activity.v1";
+/// A dedicated read of one independently authorized persona revision.
+pub const ASSISTANT_PERSONA_REVISION_FEATURE: &str = "assistant.persona-revision.v1";
+pub const MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES: usize = 8 * 1024;
+
+/// Presentation lookup selects one instance. Owner and tenant come from the
+/// authenticated connection and its current grant.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantPresentationRequest {
+    pub instance_id: crate::uia::AssistantInstanceId,
+}
+
+impl ClientChannel {
+    /// Existing session-wire framing on newly isolated, versioned channels.
+    #[must_use]
+    pub const fn session_wire_route(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Session => Some((
+                crate::session_wire::SESSION_WS_PATH,
+                crate::session_wire::SESSION_WS_SUBPROTOCOL,
+            )),
+            Self::Files => Some((CLIENT_FILES_PATH, CLIENT_FILES_SUBPROTOCOL)),
+            Self::Dod => Some((CLIENT_DOD_PATH, CLIENT_DOD_SUBPROTOCOL)),
+            Self::Assistant => Some((CLIENT_ASSISTANT_PATH, CLIENT_ASSISTANT_SUBPROTOCOL)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn session_method_allowed(self, method: &str) -> bool {
+        match self {
+            Self::Session => !matches!(
+                method,
+                crate::methods::METHOD_ASSISTANT_PRESENTATION
+                    | crate::methods::METHOD_ASSISTANT_DISCOVERY
+                    | crate::methods::METHOD_ASSISTANT_HISTORY
+                    | crate::methods::METHOD_ASSISTANT_HISTORY_PART
+                    | crate::methods::METHOD_ASSISTANT_SUBMIT
+                    | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
+                    | crate::methods::METHOD_ASSISTANT_JOB_STATUS
+                    | crate::methods::METHOD_ASSISTANT_WORK_DRIVER_STATUS
+                    | crate::methods::METHOD_ASSISTANT_PERSONA_REVISION
+                    | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
+                    | crate::methods::METHOD_ASSISTANT_CYCLE_START
+            ),
+            Self::Files => method == crate::methods::METHOD_SESSION_HELLO || is_files_method(method),
+            Self::Dod => method == crate::methods::METHOD_SESSION_HELLO || is_dod_method(method),
+            Self::Assistant => matches!(
+                method,
+                crate::methods::METHOD_SESSION_HELLO
+                    | crate::methods::METHOD_ASSISTANT_PRESENTATION
+                    | crate::methods::METHOD_ASSISTANT_DISCOVERY
+                    | crate::methods::METHOD_ASSISTANT_HISTORY
+                    | crate::methods::METHOD_ASSISTANT_HISTORY_PART
+                    | crate::methods::METHOD_ASSISTANT_SUBMIT
+                    | crate::methods::METHOD_ASSISTANT_SUBMIT_STATUS
+                    | crate::methods::METHOD_ASSISTANT_JOB_STATUS
+                    | crate::methods::METHOD_ASSISTANT_WORK_DRIVER_STATUS
+                    | crate::methods::METHOD_ASSISTANT_PERSONA_REVISION
+                    | crate::methods::METHOD_ASSISTANT_CYCLE_PREVIEW
+                    | crate::methods::METHOD_ASSISTANT_CYCLE_START
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// The application methods exclusive to the dedicated managed Files channel.
+#[must_use]
+pub fn is_files_method(method: &str) -> bool {
+    matches!(
+        method,
+        crate::methods::METHOD_CLOUD_FILES | crate::methods::METHOD_CLOUD_FILE_CHUNK
+    )
+}
+
+/// The application methods exclusive to the dedicated managed DoD channel.
+#[must_use]
+pub fn is_dod_method(method: &str) -> bool {
+    matches!(
+        method,
+        crate::methods::METHOD_DOD_SNAPSHOT
+            | crate::methods::METHOD_DOD_ASK_ANSWER
+            | crate::methods::METHOD_DOD_ASK_RECEIPT
+    )
+}
+
+pub const INTERNAL_SEALED_CHILD_INFO_PATH: &str = "/harw/agent-internal/v1/child-info";
+pub const INTERNAL_SEALED_CHILD_INFO_CONTENT_TYPE: &str = "application/vnd.harw.sealed-child-info";
+pub const INTERNAL_CHILD_INFO_RECEIPT_PATH: &str = "/harw/agent-internal/v1/child-info/receipt";
+pub const INTERNAL_CHILD_INFO_RECEIPT_CONTENT_TYPE: &str = "application/vnd.harw.child-info-receipt";
+pub const INTERNAL_CHILD_INFO_BROKER_DEPOSIT: &str =
+    "/harw/agent-internal/v1/child-info/broker/deposit";
+pub const INTERNAL_CHILD_INFO_BROKER_FETCH: &str =
+    "/harw/agent-internal/v1/child-info/broker/fetch";
+pub const INTERNAL_CHILD_INFO_BROKER_SETTLE: &str =
+    "/harw/agent-internal/v1/child-info/broker/settle";
+pub const INTERNAL_CHILD_INFO_BROKER_RECEIPT: &str =
+    "/harw/agent-internal/v1/child-info/broker/receipt";
+pub const INTERNAL_CHILD_INFO_BROKER_CONTENT_TYPE: &str = "application/vnd.harw.child-info-broker";
+pub const INTERNAL_CHILD_INFO_BROKER_PROOF_SOURCE_CONTENT_TYPE: &str =
+    "application/vnd.harw.child-info-proof-source";
+pub const INTERNAL_CHILD_INFO_BROKER_ROUTE_BYTES: usize = 32;
+pub const INTERNAL_PROBE_PATH: &str = "/harw/agent-internal/v1/probe";
+pub const INTERNAL_REMOTE_TOOLS_PATH: &str = "/harw/agent-internal/v1/tools";
+pub const INTERNAL_REMOTE_TOOLS_SUBPROTOCOL: &str = "harw.agent-tools.v1";
+pub const MAX_INTERNAL_PROBE_RESPONSE: usize = 256;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalProbeReply {
+    pub service: String,
+    pub locator_generation: u64,
+    pub publication_generation: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::methods::*;
+
+    #[test]
+    fn assistant_presentation_has_its_own_path_and_closed_method_table() {
+        assert_eq!(
+            ClientChannel::Assistant.session_wire_route(),
+            Some((CLIENT_ASSISTANT_PATH, CLIENT_ASSISTANT_SUBPROTOCOL))
+        );
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_SESSION_HELLO));
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_PRESENTATION));
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_DISCOVERY));
+        for other in [
+            ClientChannel::Session,
+            ClientChannel::Files,
+            ClientChannel::Dod,
+        ] {
+            assert!(!other.session_method_allowed(METHOD_ASSISTANT_DISCOVERY));
+        }
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_HISTORY));
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_HISTORY_PART));
+        for other in [
+            ClientChannel::Session,
+            ClientChannel::Files,
+            ClientChannel::Dod,
+        ] {
+            assert!(!other.session_method_allowed(METHOD_ASSISTANT_HISTORY_PART));
+        }
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT));
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_SUBMIT_STATUS));
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
+        for method in [
+            METHOD_SESSION_LIST,
+            METHOD_TURN_SUBMIT,
+            METHOD_DIRECT_OWNER_STATUS,
+            METHOD_CLOUD_ASSISTANT_STATUS,
+            METHOD_CLOUD_ASSISTANT_SUBMIT,
+            METHOD_DOD_SNAPSHOT,
+            METHOD_CLOUD_FILES,
+        ] {
+            assert!(!ClientChannel::Assistant.session_method_allowed(method));
+        }
+        assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_PRESENTATION));
+        assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_HISTORY));
+        assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_SUBMIT));
+        assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_SUBMIT_STATUS));
+        assert!(!ClientChannel::Session.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
+        assert!(!ClientChannel::Dod.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
+        assert!(!ClientChannel::Files.session_method_allowed(METHOD_ASSISTANT_JOB_STATUS));
+        let instance = serde_json::json!({"instance_id": "assistant-1"});
+        assert!(serde_json::from_value::<AssistantPresentationRequest>(instance).is_ok());
+        let forged_owner = serde_json::json!({"instance_id": "assistant-1", "owner": "other"});
+        assert!(serde_json::from_value::<AssistantPresentationRequest>(forged_owner).is_err());
+    }
+
+    #[test]
+    fn persona_revision_is_exclusive_to_the_assistant_channel() {
+        assert_eq!(
+            ASSISTANT_PERSONA_REVISION_FEATURE,
+            "assistant.persona-revision.v1"
+        );
+        assert_eq!(
+            METHOD_ASSISTANT_PERSONA_REVISION,
+            "assistant.persona-revision.get"
+        );
+        assert!(ClientChannel::Assistant.session_method_allowed(METHOD_ASSISTANT_PERSONA_REVISION));
+        for other in [
+            ClientChannel::Session,
+            ClientChannel::Files,
+            ClientChannel::Dod,
+        ] {
+            assert!(!other.session_method_allowed(METHOD_ASSISTANT_PERSONA_REVISION));
+        }
+    }
+
+    #[test]
+    fn files_and_dod_cannot_cross_channels_or_own_session_actions() {
+        for (channel, permitted) in [
+            (ClientChannel::Files, METHOD_CLOUD_FILES),
+            (ClientChannel::Dod, METHOD_DOD_SNAPSHOT),
+        ] {
+            assert!(channel.session_method_allowed(METHOD_SESSION_HELLO));
+            assert!(channel.session_method_allowed(permitted));
+            assert!(!channel.session_method_allowed(METHOD_SESSION_CREATE));
+            assert!(!channel.session_method_allowed(METHOD_TURN_SUBMIT));
+            assert!(!channel.session_method_allowed(METHOD_TOOL_CALL));
+            assert!(!channel.session_method_allowed(METHOD_APPROVAL_RESP));
+        }
+        assert!(!ClientChannel::Files.session_method_allowed(METHOD_DOD_ASK_ANSWER));
+        assert!(!ClientChannel::Files.session_method_allowed(METHOD_DOD_ASK_RECEIPT));
+        assert!(ClientChannel::Dod.session_method_allowed(METHOD_DOD_ASK_RECEIPT));
+        assert!(!ClientChannel::Dod.session_method_allowed(METHOD_CLOUD_FILE_CHUNK));
+        assert!(ClientChannel::Terminal.session_wire_route().is_none());
+        assert!(
+            ClientChannel::OperatorCommand
+                .session_wire_route()
+                .is_none()
+        );
+    }
+}

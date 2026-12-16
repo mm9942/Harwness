@@ -92,10 +92,11 @@ use super::attempt::{AttemptRecord, attempt_id_for};
 use super::capture::{Output, OutputCapture};
 use super::error::RuntimeError;
 use super::executor::{
-    AttemptContext, AttemptEvent, AttemptRun, Executor, OutputFiles, Probe, StdioHandoff,
+    AttemptContext, AttemptEvent, AttemptPreparation, AttemptRun, Executor, OutputFiles, Probe,
+    StdioHandoff,
 };
 use super::frames::{DEFAULT_FRAME_BUFFER, FrameTap, JobFrame, JobFrames};
-use super::store::CoordinatorStore;
+use super::store::{CoordinatorStore, ExistingJobReview};
 
 /// Default lease validity.
 pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -598,6 +599,46 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
         &self.inner.executor
     }
 
+    /// Reads a terminal result when the original attempt sidecar and the
+    /// fenced job completion agree. Capture bytes are only live; this read
+    /// returns the durable lifecycle, exit and sandbox report.
+    pub fn finalized_attempt(
+        &self,
+        job: &WorkId,
+        attempt: &AttemptId,
+    ) -> Result<Option<JobResult>, RuntimeError> {
+        let stored = self
+            .inner
+            .store
+            .load_job(job)
+            .map_err(RuntimeError::from_store)?;
+        let Some(completion) = stored.completion else {
+            return Ok(None);
+        };
+        if stored.scope != self.inner.config.scope || stored.lease.is_some() {
+            return Ok(None);
+        }
+        let Some(bytes) = self
+            .inner
+            .store
+            .read_attempt(attempt.as_str())
+            .map_err(RuntimeError::from_store)?
+        else {
+            return Ok(None);
+        };
+        let record = AttemptRecord::<E::Identity>::from_bytes(attempt.as_str(), &bytes)?;
+        if &record.job_id != job
+            || &record.attempt_id != attempt
+            || record.runner_id != self.inner.config.runner_id
+            || record.epoch != stored.lease_epoch
+            || !record.is_terminal()
+            || job_outcome(&record) != completion.outcome
+        {
+            return Ok(None);
+        }
+        Ok(Some(result_of(&record, Output::default())))
+    }
+
     /// Requests cancellation of an active job of this coordinator. Returns
     /// whether the job was active here.
     pub fn cancel(&self, job: &WorkId) -> bool {
@@ -672,6 +713,34 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
     pub async fn start_existing(&self, job_id: &WorkId) -> Result<JobHandle, RuntimeError> {
         let lookup = job_id.clone();
         let stored = blocking(&self.inner.store, move |store| store.load_job(&lookup)).await?;
+        self.start_stored_record(stored, None).await
+    }
+
+    /// Starts the exact durable process record already checked by the local
+    /// job owner. The store compares the complete snapshot under the same lock
+    /// that allocates its lease. The required authority check runs immediately
+    /// before the locked commit, with the original snapshot still current.
+    ///
+    /// This is a trusted local composition boundary. Callers must validate the
+    /// current authority that selected the snapshot and configure the executor
+    /// that owns all input materialization and launch effects.
+    ///
+    /// # Errors
+    /// Incorrect scope/kind, invalid record input, or atomic claim refusal.
+    pub async fn start_reviewed_existing(
+        &self,
+        stored: StoredJob,
+        review: ExistingJobReview,
+    ) -> Result<JobHandle, RuntimeError> {
+        self.start_stored_record(stored, Some(review)).await
+    }
+
+    async fn start_stored_record(
+        &self,
+        stored: StoredJob,
+        review: Option<ExistingJobReview>,
+    ) -> Result<JobHandle, RuntimeError> {
+        let job_id = stored.job.id.clone();
         if stored.scope != self.inner.config.scope
             || stored.job.kind != JobKind::Custom("process".to_owned())
         {
@@ -688,9 +757,14 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
                 }
             })?;
         let spec = envelope.into_spec()?;
-        self.start_record(job_id.clone(), spec, SubmitOptions::default(), Some(stored))
-            .await
-            .map(|(handle, _)| handle)
+        self.start_record(
+            job_id,
+            spec,
+            SubmitOptions::default(),
+            Some((stored, review)),
+        )
+        .await
+        .map(|(handle, _)| handle)
     }
 
     // Both fresh submission and durable dispatch pass through the same atomic
@@ -700,7 +774,7 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
         job_id: WorkId,
         spec: JobSpec,
         options: SubmitOptions,
-        expected: Option<StoredJob>,
+        expected: Option<(StoredJob, Option<ExistingJobReview>)>,
     ) -> Result<(JobHandle, Option<JobFrames>), RuntimeError> {
         let runner = self.inner.config.runner_id.clone();
         let terms_ttl = self.inner.lease_ttl;
@@ -711,7 +785,10 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
                 now: Timestamp::now(),
             };
             match expected {
-                Some(record) => store.claim_existing_job(record, &runner, terms),
+                Some((record, Some(review))) => {
+                    store.claim_reviewed_existing_job(record, &runner, terms, review)
+                }
+                Some((record, None)) => store.claim_existing_job(record, &runner, terms),
                 None => store.claim_job(&claim_job, &runner, terms),
             }
         })
@@ -783,6 +860,43 @@ impl<S: CoordinatorStore, E: Executor> Coordinator<S, E> {
             }
         }
         Ok(recovered)
+    }
+
+    /// Reconcile one locally reviewed process record, without probing any of
+    /// the other jobs that happen to name the same runner. The complete
+    /// snapshot and configured process scope must still agree before probe.
+    pub async fn recover_reviewed_existing(
+        &self,
+        expected: StoredJob,
+    ) -> Result<Option<RecoveredJob>, RuntimeError> {
+        let config = &self.inner.config;
+        if expected.scope != config.scope
+            || expected.job.kind != JobKind::Custom("process".to_owned())
+        {
+            return Err(RuntimeError::InvalidConfig {
+                detail: "recovery is outside the configured process scope".to_owned(),
+            });
+        }
+        let id = expected.job.id.clone();
+        if expected.job.state != JobState::Running
+            || !expected
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.holder == config.runner_id.as_str())
+            || self
+                .inner
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(id.as_str())
+        {
+            return Ok(None);
+        }
+        let current = blocking(&self.inner.store, move |store| store.load_job(&id)).await?;
+        if current != expected {
+            return Ok(None);
+        }
+        self.recover_one(&config.runner_id, current).await.map(Some)
     }
 
     #[cfg(test)]
@@ -1951,6 +2065,24 @@ where
     record.apply(LifecycleEvent::Start, Timestamp::now())?;
     persist(inner, &record).await?;
 
+    let preparation = if let Some(prepare) = inner.executor.prepare(spec, &ctx) {
+        let (result, lease_lost) = prepare_claimed_attempt(inner, claim, prepare).await;
+        if let Some(detail) = lease_lost {
+            record.cancellation = Some(CancellationCause::LeaseLost);
+            return Ok(AttemptEnd {
+                ctx,
+                record,
+                output: Output::default(),
+                event: LifecycleEvent::LoseLease,
+                reason: Some(format!("lease lost: {detail}")),
+                write_record: false,
+            });
+        }
+        result
+    } else {
+        Ok(())
+    };
+
     let deadline = match spec.resources.wall_timeout {
         Some(timeout) => Some(Deadline::after(Timestamp::now(), timeout).map_err(|error| {
             RuntimeError::InvalidSpec(SpecError::InvalidResource {
@@ -2015,7 +2147,7 @@ where
         });
     }
 
-    let started = match inner.executor.start(spec, &ctx) {
+    let started = match preparation.and_then(|()| inner.executor.start(spec, &ctx)) {
         Ok(started) => started,
         Err(error) => {
             let reason = match &error {
@@ -2082,6 +2214,35 @@ where
         });
     }
     Ok(supervise(inner, claim, ctx, record, run, spec.sandbox, cancel).await)
+}
+
+/// Keeps the existing lease while staging and joins the blocking task even
+/// after cancellation or lease loss. Staging has no process effects, so a
+/// late result can be discarded at the final fence.
+async fn prepare_claimed_attempt<S: CoordinatorStore, E: Executor>(
+    inner: &Arc<Inner<S, E>>,
+    claim: &JobClaim,
+    prepare: AttemptPreparation,
+) -> (Result<(), RuntimeError>, Option<String>) {
+    let mut task = tokio::task::spawn_blocking(prepare);
+    let period = heartbeat_period(&inner.config);
+    let mut heartbeat = tokio::time::interval_at(Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut lease_lost = None;
+    let result = loop {
+        tokio::select! {
+            joined = &mut task => break match joined {
+                Ok(result) => result,
+                Err(error) => Err(RuntimeError::TaskFailed { detail: error.to_string() }),
+            },
+            _ = heartbeat.tick(), if lease_lost.is_none() => match renew(inner, claim).await {
+                Ok(()) => {},
+                Err(error) if error.is_lease_lost() => lease_lost = Some(error.to_string()),
+                Err(error) => tracing::warn!(job = %claim.job.id, %error, "lease renewal failed during preparation; retrying"),
+            },
+        }
+    };
+    (result, lease_lost)
 }
 
 /// Waits until the attempt reports its exit (or the executor vanished).

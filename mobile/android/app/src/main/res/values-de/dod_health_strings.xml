@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_health_schema">Sentinel-Zustandsschema %1$s</string>
+    <string name="dod_health_schema_unknown">Sentinel-Zustandsschema unbekannt</string>
+    <string name="dod_health_schema_unsupported">Nicht unterstütztes Sentinel-Zustandsschema %1$s</string>
+    <string name="dod_health_attention">Neuer Versuch, eingeschränkt oder unbekannt · %1$d</string>
+    <string name="dod_health_attention_partial">Neuer Versuch, eingeschränkt oder unbekannt · ≥ %1$d (unvollständige Liste)</string>
+    <string name="dod_health_bound">Gebundene Sensoren im Bericht · %1$d von %2$d</string>
+    <string name="dod_health_bound_partial">Gebundene Sensoren in der Teilliste · %1$d von %2$d</string>
+    <string name="dod_health_no_rows">Dieser Bericht enthält keine Sensoren.</string>
+    <string name="dod_health_expected_unknown">Liste der erwarteten Sensoren nicht verfügbar.</string>
+    <string name="dod_health_stale">Der Sensorstatus ist veraltet.</string>
+    <string name="dod_health_age_unknown">Alter der Sensordaten unbekannt.</string>
+    <string name="dod_health_dispatch_stale">Die Quelle des Dispatchers ist veraltet oder nicht verfügbar.</string>
+    <string name="dod_health_dispatch_gap">Der Verlauf der Dispatcher-Quelle hat eine Lücke.</string>
+    <string name="dod_health_findings_unavailable">Aktuelle Befunde nicht verfügbar.</string>
+    <string name="dod_health_findings_empty">Der geprüfte Export enthält keine Befunde.</string>
+    <string name="dod_health_findings_page">Aktuelle Befunde auf dieser Seite · %1$d</string>
+    <string name="dod_health_findings_partial">Befunde auf dieser Seite · %1$d (Verlauf unvollständig)</string>
+    <string name="dod_health_severity_high">Kritisch %1$d · Hoch %2$d</string>
+    <string name="dod_health_severity_rest">Mittel %1$d · Niedrig %2$d · Info %3$d</string>
+    <string name="dod_health_severity_other">Anderer Schweregrad · %1$d</string>
+    <string name="dod_health_open_incidents_unknown">Anzahl offener Vorfälle nicht verfügbar.</string>
+    <string name="dod_health_journal_unavailable">Vorfallsverlauf nicht verfügbar.</string>
+    <string name="dod_health_journal_incidents">Verschiedene Vorfalls-IDs auf dieser Protokollseite · %1$d</string>
+    <string name="dod_health_journal_gap">Das Protokoll hat sich geändert. Diese Seite wurde zurückgesetzt.</string>
+</resources>

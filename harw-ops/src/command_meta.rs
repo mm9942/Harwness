@@ -1697,6 +1697,63 @@ pub fn resolve_remote<'a>(
     })
 }
 
+/// Provider und Modell sind exakte Katalog-IDs. Keine Aliase, Pfadsegmente
+/// wie "..", Steuerzeichen oder uneindeutige Trennzeichen im Bestätigungstext.
+pub(crate) fn is_profile_uia_pair(provider: &str, model: &str) -> bool {
+    let segment = |part: &str| !matches!(part, "" | "." | "..");
+    let id_byte = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
+    provider.len() <= 256
+        && model.len() <= 256
+        && segment(provider)
+        && provider.bytes().all(id_byte)
+        && model.split('/').all(segment)
+        && model
+            .bytes()
+            .all(|byte| id_byte(byte) || matches!(byte, b'/' | b':'))
+}
+
+pub(crate) fn is_profile_uia_args(args: &[String]) -> bool {
+    matches!(args, [action, role, target]
+    if action == "set" && role == "uia"
+        && target.len() <= REMOTE_LINE_MAX_BYTES - "/models set uia ".len()
+        && target.split_once('/').is_some_and(|(provider, model)| {
+            is_profile_uia_pair(provider, model)
+        }))
+}
+
+/// Nur für das gesonderte Owner-Step-up. Liefert ausschließlich Argumente
+/// zum Planen, keinen Adapter für einen allgemeinen Schreibzugriff.
+///
+/// # Fehler
+/// Verweigert jede andere Form sowie alle regulären Policy-Verstöße.
+pub fn resolve_profile_uia(
+    adapters: &[CommandAdapter],
+    line: &str,
+    grant: &RemoteGrant,
+) -> Result<Vec<String>, RemoteRefusal> {
+    let RemoteLine { name, args } = parse_remote_line(line)?;
+    if name != "models"
+        || !is_profile_uia_args(&args)
+        || line.strip_prefix("/models set uia ") != args.last().map(String::as_str)
+    {
+        return Err(RemoteRefusal::VerbNotRemote);
+    }
+    let adapter = adapters
+        .iter()
+        .find(|adapter| adapter.path() == "/models")
+        .ok_or(RemoteRefusal::NotRemote)?;
+    let verb = adapter.allows_remote_invocation(
+        remote_policy("/models"),
+        grant,
+        RemoteSlice::Global,
+        &args,
+    )?;
+    if *verb != RemoteVerb::global(&["set", "*"], RemoteEffect::NextSession) {
+        return Err(RemoteRefusal::VerbNotRemote);
+    }
+    Ok(args)
+}
+
 // ---------------------------------------------------------------------------
 // Listen-Projektion
 // ---------------------------------------------------------------------------
@@ -1891,8 +1948,13 @@ mod tests {
     };
 
     fn adapters() -> Vec<CommandAdapter> {
+        adapters_with_plan(&harw_plan::config::PlanToolConfig::default())
+    }
+
+    fn adapters_with_plan(plan: &harw_plan::config::PlanToolConfig) -> Vec<CommandAdapter> {
         let mut registry = OperationRegistry::new();
         crate::register_all(&mut registry);
+        crate::register_plan_tools(&mut registry, plan);
         registry
             .iter()
             .flat_map(|op| CommandAdapter::from_operation(Arc::clone(op)))
@@ -1925,7 +1987,12 @@ mod tests {
         }
         assert_eq!(HINT_TABLE.len(), 24);
         assert_eq!(SUMMARY_OVERRIDES.len(), 4);
-        assert_eq!(PLANNED_COMMANDS.len(), 16);
+        let mut planned = HashSet::new();
+        for &(name, key, description) in PLANNED_COMMANDS {
+            assert!(!name.is_empty() && planned.insert(name));
+            assert!(key.starts_with("commands.planned.") && !description.is_empty());
+        }
+        assert_eq!(planned.len(), 15);
         assert_eq!(
             help_for("matrix").and_then(|h| h.usage_key),
             Some("commands.usage.matrix")
@@ -2016,17 +2083,49 @@ mod tests {
 
     #[test]
     fn every_remote_policy_names_a_registered_command() {
-        let all = adapters();
+        let all = adapters_with_plan(&harw_plan::config::PlanToolConfig::enabled_defaults());
         for policy in REMOTE_POLICIES {
-            if policy.path == "/plan" {
-                continue; // nur mit Plan-Tools registriert
-            }
             assert!(
                 all.iter().any(|a| a.path() == policy.path),
                 "kein Adapter fuer {}",
                 policy.path
             );
         }
+    }
+
+    #[test]
+    fn read_only_plan_and_goal_forms_need_the_mounted_planning_tools() -> TestResult {
+        use harw_operations::FromRawArgs as _;
+
+        let closed = adapters();
+        let enabled = adapters_with_plan(&harw_plan::config::PlanToolConfig::enabled_defaults());
+        for line in ["/goal", "/goal show", "/plan show"] {
+            assert!(resolve_remote(&closed, line, &FULL).is_err());
+            let command = resolve_remote(&enabled, line, &OBSERVER)
+                .map_err(|e| TestError::Unexpected(format!("{line} denied: {}", e.reason_de())))?;
+            assert_eq!(command.verb.cap, RemoteCap::Observe);
+            if line == "/plan show" {
+                assert!(matches!(
+                    crate::plan::PlanCall::from_raw_args(&command.args).map(|call| call.args),
+                    Ok(crate::plan::PlanArgs::Inspect { id: None })
+                ));
+            } else {
+                assert!(matches!(
+                    crate::goal::GoalCall::from_raw_args(&command.args).map(|call| call.args),
+                    Ok(crate::goal::GoalArgs::Show)
+                ));
+            }
+        }
+        for line in [
+            "/goal set x marker",
+            "/goal show other",
+            "/goal achieve done",
+            "/plan show other",
+            "/plan create x",
+        ] {
+            assert!(resolve_remote(&enabled, line, &FULL).is_err(), "{line}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -2115,6 +2214,41 @@ mod tests {
             })
         );
         Ok(())
+    }
+
+    #[test]
+    fn profile_uia_is_an_exact_exception_to_the_session_slice() {
+        let all = adapters();
+        let line = "/models set uia p1/family/model-1:latest";
+        assert_eq!(REMOTE_ENABLED_SLICE, RemoteSlice::Session);
+        assert!(resolve_remote(&all, line, &FULL).is_err());
+        assert_eq!(
+            resolve_profile_uia(&all, line, &FULL),
+            Ok(["set", "uia", "p1/family/model-1:latest"]
+                .map(str::to_owned)
+                .to_vec())
+        );
+        assert!(resolve_profile_uia(&all, line, &OPERATOR).is_err());
+        for bad in [
+            "/models reset uia",
+            "/models set uia p1/m1 high",
+            "/models set uia-worker p1/m1",
+            "/models set uia alias",
+            "/models set uia p1/",
+            "/models set uia /m1",
+            "/models set uia p1/../m1",
+            "/models set uia p1//m1",
+            "/models set uia p1/m1?key=x",
+            "/models set uia p1/m1\n",
+            "/models set uia p1/m\u{202e}1",
+            "/settings set tui.theme dark",
+            "/provider add p1",
+            "/model switch p1/m1",
+        ] {
+            assert!(resolve_profile_uia(&all, bad, &FULL).is_err(), "{bad:?}");
+        }
+        assert!(!is_profile_uia_pair(&"p".repeat(257), "m"));
+        assert!(!is_profile_uia_pair("p", &"m".repeat(257)));
     }
 
     #[test]

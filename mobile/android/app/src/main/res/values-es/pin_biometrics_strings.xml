@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pin_biometrics_title">PIN y biometría</string>
+    <string name="pin_biometric_login">Inicio de sesión biométrico</string>
+    <string name="pin_biometric_setup">Configurar la biometría</string>
+    <string name="pin_biometric_remove">Eliminar el acceso biométrico</string>
+    <string name="pin_biometric_reset">Restablecer la configuración biométrica</string>
+    <string name="pin_biometric_repair_detail">Tras el restablecimiento, vuelve a configurar la biometría con tu PIN de Harw actual.</string>
+    <string name="pin_settings_requires_vault">Primero configura un PIN para la bóveda local.</string>
+    <string name="pin_settings_local_required">Inicia el espacio de trabajo en este dispositivo para gestionar su PIN y su bóveda.</string>
+    <string name="pin_setup_vault">Configurar el PIN de la bóveda</string>
+    <string name="pin_scope_vault">Protección solo para la bóveda local</string>
+    <string name="pin_scope_app">Protección para la aplicación y la bóveda local</string>
+    <string name="pin_protect_app">Proteger toda la aplicación</string>
+    <string name="pin_protect_vault_only">Proteger solo la bóveda</string>
+    <string name="pin_app_locked">Desbloquear Harw</string>
+    <string name="pin_checking">Abriendo el almacenamiento seguro…</string>
+    <string name="pin_settings_save_failed">No se pudo confirmar el cambio.</string>
+    <string name="pin_vault_reset">Restablecer la bóveda local</string>
+    <string name="pin_vault_reset_scope">Selecciona «Proteger solo la bóveda» antes de restablecer esta bóveda.</string>
+    <string name="pin_vault_reset_detail">Esta acción elimina de forma permanente esta bóveda local, sus chats privados, su biblioteca, su PIN y sus credenciales biométricas.</string>
+    <string name="pin_vault_reset_done">Se ha restablecido la bóveda local.</string>
+    <string name="pin_settings_summary">Bóveda, biometría y protección de la aplicación</string>
+    <string name="pin_try_again">Volver a intentarlo</string>
+</resources>

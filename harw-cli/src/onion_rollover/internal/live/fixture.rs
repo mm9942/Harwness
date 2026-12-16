@@ -1,0 +1,381 @@
+use std::fs::DirBuilder;
+use std::num::NonZeroU64;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::PathBuf;
+
+use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair};
+use harw_fsutil::{AtomicWriteOptions, write_atomic};
+use harw_node_listener::internal_probe::InternalProbeIntake;
+use harw_node_transport::{
+    AuthHubNodeSigner, AuthHubSign, ML_DSA_65_SIGNATURE_LEN, NodeSigner, SignFuture, SignerError,
+    node_key_fingerprint,
+};
+use harw_onion::{
+    AcceptLimits, OnionLocator, OnionServer, OnionServerConfig, OnionServiceId,
+    rotation::{LocatorGeneration, LocatorVersion},
+};
+use harw_protocol::onion_rollover::{
+    Digest, HandoverState, RolloverPlane, RouteScope, RouteVersion, SignedOffer, VERSION, digest,
+};
+use harw_session_remote::{
+    ConnectionProfile,
+    rollover::{LocatorAuthority, RolloverEnrollment, RoutePinStore},
+};
+use harw_types::{ContentDigest, NodeId, TenantId};
+use serde_json::json;
+
+use super::*;
+use crate::onion_rollover::{
+    KEY_FILE,
+    internal::{OFFER_FILE, ProbePolicy},
+    store::checkpoint,
+};
+
+pub(super) struct Signer(NodeId, PqdsaKeyPair);
+
+impl NodeSigner for Signer {
+    fn sign<'a>(&'a self, message: &'a [u8]) -> SignFuture<'a> {
+        let mut signature = vec![0; ML_DSA_65_SIGNATURE_LEN];
+        let result = self
+            .1
+            .sign(message, &mut signature)
+            .map(|size| {
+                signature.truncate(size);
+                signature
+            })
+            .map_err(|_| SignerError::new("fixture signature failed"));
+        Box::pin(std::future::ready(result))
+    }
+}
+
+impl AuthHubSign for Signer {
+    fn sign_with_key<'a>(
+        &'a self,
+        namespace: &'a str,
+        id: &'a str,
+        message: Vec<u8>,
+    ) -> SignFuture<'a> {
+        Box::pin(async move {
+            if namespace != AuthHubNodeSigner::service_key_namespace() || id != self.0.as_str() {
+                return Err(SignerError::new("wrong fixture service pin"));
+            }
+            self.sign(&message).await
+        })
+    }
+}
+
+pub(super) fn identity(name: &str) -> TestResult<(NodeIdentity, Arc<Signer>)> {
+    let node_id = NodeId::try_from_str(name)?;
+    let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)?;
+    let identity = NodeIdentity {
+        node_id: node_id.clone(),
+        public_key: key.public_key().as_ref().to_vec(),
+        key_ref: "fixture".into(),
+    };
+    Ok((identity, Arc::new(Signer(node_id, key))))
+}
+
+pub(super) fn spec(
+    root: &Path,
+    name: &str,
+    service: &str,
+    plane: OnionPlane,
+    generation: u64,
+    capacity: usize,
+) -> TestResult<OnionServiceSpec> {
+    let mut config =
+        OnionServerConfig::new(root.join(name).join("state"), root.join(name).join("cache"));
+    config.nickname = name.into();
+    config.limits = AcceptLimits {
+        max_circuits: capacity,
+        max_streams: capacity,
+        max_streams_per_circuit: 4,
+        ..AcceptLimits::default()
+    };
+    for dir in [&config.state_dir, &config.cache_dir] {
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    config.expected_locator = Some(OnionServer::provision_identity(&config)?);
+    Ok(OnionServiceSpec {
+        id: OnionServiceId::new(service)?,
+        plane,
+        locator_generation: LocatorGeneration::new(generation)?,
+        config,
+    })
+}
+
+pub(super) struct Deployment {
+    pub(super) genesis: OnionServiceSpec,
+    pub(super) next: OnionLocator,
+    pub(super) intake: InternalProbeIntake,
+    pub(super) server: NodeIdentity,
+    pub(super) peer: LocalNode,
+    pub(super) anchor: Digest,
+    pub(super) authority: Vec<u8>,
+    pub(super) receipt: PathBuf,
+    policy: ProbePolicy,
+    config: PathBuf,
+    directory: PathBuf,
+    exchange: PathBuf,
+    pins: RoutePinStore,
+}
+
+impl Deployment {
+    pub(super) fn provision(root: &Path, gateway: &NodeIdentity) -> TestResult<Self> {
+        let (server, hub) = identity("internal-owner")?;
+        let (agent, agent_key) = identity("internal-peer")?;
+        let signer = AuthHubNodeSigner::for_service(agent_key, &agent.node_id)?
+            .with_self_check(agent.public_key.clone())?;
+        let peer = LocalNode::new(agent, Arc::new(signer));
+        let registry = serde_json::to_vec(&json!([{
+            "node": peer.node_id(),
+            "public_key_hex": data_encoding::HEXLOWER.encode(&peer.identity.public_key),
+        }]))?;
+        let policy = ProbePolicy {
+            deployment: "signed-internal".into(),
+            tenant: TenantId::try_from_str("acme")?,
+            recipient: peer.node_id().clone(),
+            enrollment_revision: NonZeroU64::MIN,
+            policy_revision: NonZeroU64::MIN,
+            peer_registry_digest: ContentDigest::of(&registry),
+        };
+        let service = "fixture-agent-internal";
+        let genesis = spec(root, "agent-first", service, OnionPlane::Internal, 1, 12)?;
+        let prior = genesis
+            .config
+            .expected_locator
+            .clone()
+            .ok_or("missing genesis")?;
+        let storage = spec(root, "agent-next", service, OnionPlane::Internal, 2, 12)?.config;
+        let next = storage
+            .expected_locator
+            .clone()
+            .ok_or("missing successor")?;
+        let node = peer.node_id().clone();
+        let fingerprint = node_key_fingerprint(&peer.identity.public_key).ok_or("peer pin")?;
+        let intake = InternalProbeIntake::new(
+            genesis.id.clone(),
+            LocatorVersion::new(LocatorGeneration::FIRST, prior.clone()),
+            server.clone(),
+            hub,
+            gateway,
+            [(node.clone(), peer.identity.public_key.clone())],
+            move |id, key| *id == node && key == fingerprint,
+        )?;
+        let scope = RouteScope {
+            deployment: policy.deployment.clone(),
+            plane: RolloverPlane::Internal,
+            service: service.into(),
+            node: server.node_id.to_string(),
+            transport_fingerprint: node_key_fingerprint(&server.public_key)
+                .ok_or("Internal pin")?,
+            tenant: policy.tenant.to_string(),
+            recipient_node: peer.node_id().to_string(),
+            recipient_fingerprint: fingerprint,
+            enrollment_revision: 1,
+            policy_revision: 1,
+            authority_id: "agent-authority".into(),
+            authority_version: 1,
+        };
+        let directory = root.join("agent-first");
+        let custody = root.join("authority");
+        let journal = root.join("controller");
+        let exchange = root.join("exchange");
+        let settings = root.join("settings");
+        for dir in [&custody, &journal, &exchange, &settings] {
+            DirBuilder::new().mode(0o700).create(dir)?;
+        }
+        let key = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING)?;
+        let authority = key.public_key().as_ref().to_vec();
+        write_atomic(
+            &custody.join(KEY_FILE),
+            key.to_pkcs8v1()?.as_ref(),
+            AtomicWriteOptions::private(),
+        )?;
+        drop(key);
+        let config = settings.join("rollover.json");
+        let document = json!({
+            "version": VERSION, "scope": scope, "provision": true,
+            "authority_public_key_hex": data_encoding::HEXLOWER.encode(&authority),
+            "authority_directory": custody, "journal_directory": journal,
+            "exchange_directory": exchange, "offer_lifetime_ms": 1_800_000,
+            "candidate": {
+                "locator": next.to_string(), "state": storage.state_dir, "cache": storage.cache_dir,
+                "nickname": storage.nickname,
+            },
+            "commit": {"candidate_generation": 2, "drain_ms": DRAIN_MS},
+        });
+        write_atomic(
+            &config,
+            &serde_json::to_vec(&document)?,
+            AtomicWriteOptions::private(),
+        )?;
+        let anchor = RouteVersion {
+            generation: 1,
+            locator: prior.to_string(),
+        }
+        .anchor(&scope, digest(&authority))?;
+        let profile = ConnectionProfile::from_json(
+            &json!({
+                "version": 1, "label": "Agent fixture", "server_node_id": server.node_id,
+                "server_public_key_hex": data_encoding::HEXLOWER.encode(&server.public_key),
+                "onion": prior.to_string(),
+            })
+            .to_string(),
+        )?;
+        let pin = LocatorAuthority::from_trusted_key(
+            scope.authority_id.clone(),
+            scope.authority_version,
+            authority.clone(),
+        )?;
+        let enrollment = RolloverEnrollment::from_trusted_profile(
+            scope,
+            &profile,
+            &peer.identity,
+            pin,
+            LocatorGeneration::FIRST,
+        )?;
+        let pins = RoutePinStore::provision(&root.join("peer-pins"), enrollment)?;
+        Ok(Self {
+            genesis,
+            next,
+            intake,
+            server,
+            peer,
+            anchor,
+            authority,
+            policy,
+            config,
+            directory,
+            exchange: exchange.join(OFFER_FILE),
+            pins,
+            receipt: root.join("peer-confirmed.json"),
+        })
+    }
+
+    fn load(
+        &self,
+        registry: Digest,
+        path: Option<&Path>,
+    ) -> Result<Option<AgentProbeTrial>, &'static str> {
+        AgentProbeTrial::load_from(
+            Some(&self.policy),
+            registry,
+            &self.intake,
+            &self.genesis,
+            &self.directory,
+            path,
+        )
+    }
+
+    pub(super) fn controller(&self) -> TestResult<(AgentProbeTrial, OnionServiceSpec)> {
+        let mut trial = self
+            .load(
+                *self.policy.peer_registry_digest.as_bytes(),
+                Some(&self.config),
+            )?
+            .ok_or("missing installed Agent controller")?;
+        let mut primary = trial.primary_spec(&self.genesis)?;
+        primary.config.limits = self.genesis.config.limits;
+        trial.set_limits(primary.config.limits);
+        Ok((trial, primary))
+    }
+
+    async fn wait_for(&self, ready: impl Fn(&HandoverState) -> bool) -> TestResult<HandoverState> {
+        loop {
+            match tokio::fs::read(&self.exchange).await {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(bytes) => {
+                    let state = HandoverState::from_wire(&bytes)?;
+                    if ready(&state) {
+                        return Ok(state);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub(super) async fn offer(&self) -> TestResult<SignedOffer> {
+        let state = timeout(PUBLICATION_BUDGET, self.wait_for(|_| true)).await??;
+        assert!(state.decision.is_none());
+        assert_eq!((state.progress.required, state.progress.staged), (1, 0));
+        assert_eq!(state.progress.committed, 0);
+        let current = self.pins.current()?;
+        let staged = self.pins.stage(current.revision(), state.offer.clone())?;
+        assert!(staged.active() == current.active());
+        assert!(staged.pending() == Some(&state.offer));
+        let checkpoint = state.offer.offer.staged_checkpoint(self.anchor)?;
+        assert_eq!(&staged.checkpoint().retained_bytes()[32..], &checkpoint);
+        assert_eq!(state.offer.offer.candidate.generation, 2);
+        assert!(state.offer.offer.candidate.locator == self.next.to_string());
+        assert!(
+            self.pins
+                .stage(current.revision(), state.offer.clone())
+                .is_err()
+        );
+        Ok(state.offer)
+    }
+
+    pub(super) async fn decision(&self, offer: &SignedOffer) -> TestResult<HandoverState> {
+        let state = timeout(RPC, self.wait_for(|state| state.decision.is_some())).await??;
+        assert!(state.offer == *offer);
+        assert_eq!((state.progress.staged, state.progress.committed), (1, 0));
+        Ok(state)
+    }
+
+    pub(super) async fn confirmed(&self, ack: &CommittedAck) -> TestResult {
+        let state = timeout(RPC, self.wait_for(|state| state.progress.committed == 1)).await??;
+        let decision = state.decision.ok_or("missing committed Agent decision")?;
+        assert!(
+            CommittedAck::from_transition(&state.offer.offer, &decision.decision, self.anchor)?
+                == *ack
+        );
+        assert!(
+            AgentProbeTrial::retained_active(&self.directory)?
+                == Some((self.anchor, ack.decision_digest))
+        );
+        Ok(())
+    }
+
+    pub(super) fn verify_reopen(&self) -> TestResult {
+        let ack = CommittedAck::from_wire(&std::fs::read(&self.receipt)?)?;
+        let id = ack.decision_digest;
+        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&self.config)?)?;
+        config["provision"] = false.into();
+        config["retained_checkpoint"] = json!(checkpoint(self.anchor, id, id, 2, None));
+        write_atomic(
+            &self.config,
+            &serde_json::to_vec(&config)?,
+            AtomicWriteOptions::private(),
+        )?;
+        let (trial, spec) = self.controller()?;
+        assert!(!trial.has_candidate());
+        assert_eq!(spec.locator_generation.get(), 2);
+        assert!(spec.config.expected_locator.as_ref() == Some(&self.next));
+        assert!(trial.journal.read_confirmation(ack.commitment()?)?.as_ref() == Some(&ack));
+        Ok(())
+    }
+}
+
+#[test]
+fn installed_internal_controller_requires_exact_registry_and_retained_anchor() -> TestResult {
+    let dir = private_root()?;
+    let (gateway, _) = identity("fixture-gateway")?;
+    let setup = Deployment::provision(&dir.path().canonicalize()?, &gateway)?;
+    let registry = *setup.policy.peer_registry_digest.as_bytes();
+    let mut stale = registry;
+    stale[0] ^= 1;
+    assert!(setup.load(stale, Some(&setup.config)).is_err());
+    assert!(AgentProbeTrial::retained_active(&setup.directory)?.is_none());
+    let (controller, spec) = setup.controller()?;
+    assert_eq!(spec.locator_generation.get(), 1);
+    assert!(controller.has_candidate());
+    assert!(
+        AgentProbeTrial::retained_active(&setup.directory)? == Some((setup.anchor, setup.anchor))
+    );
+    drop(controller);
+    assert!(setup.load(registry, None).is_err());
+    Ok(())
+}

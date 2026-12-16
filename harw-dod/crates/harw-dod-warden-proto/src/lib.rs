@@ -186,13 +186,16 @@
 pub mod canonical;
 pub mod error;
 pub mod proof;
+mod receipt;
 pub mod response;
 pub mod signed;
+pub mod thaw_binding;
 
 // Signierfreie Module aus `harw-dod-warden-types` (PL-100 WP 3.0), unter den
 // bisherigen Modulpfaden re-exportiert; `crate::action::…` usw. lösen
 // innerhalb dieser Crate weiterhin auf.
 pub use harw_dod_warden_types::{action, denial, outcome, stage, target};
+pub use receipt::{FreezeReceipt, FreezeReceiptQuery, MAX_RECEIPT_MESSAGE_BYTES, ReceiptResponse, TimedFreezeStatus};
 
 pub use error::{ProofError, ProofResult, WardenProtoError, WardenProtoResult};
 pub use harw_dod_warden_types::{

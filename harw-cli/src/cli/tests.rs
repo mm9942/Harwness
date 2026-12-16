@@ -905,7 +905,7 @@ fn test_command_parses_the_same_as_the_derived_parser() -> TestResult {
 fn test_legacy_commands_are_hidden_but_still_known() -> TestResult {
     let cmd = command();
     for name in [
-        "connect", "lens", "uia", "catalog", "run", "classify", "install",
+        "connect", "lens", "catalog", "run", "classify", "install",
     ] {
         let sub = cmd
             .find_subcommand(name)
@@ -920,6 +920,7 @@ fn test_legacy_commands_are_hidden_but_still_known() -> TestResult {
         "provider",
         "model",
         "agent",
+        "uia",
         "knowledge",
         "jobs",
         "cycle",
@@ -1436,6 +1437,8 @@ fn test_diary_search_keeps_literal_after_option_terminator() -> TestResult {
         "harw", "knowledge", "diary", "search", "--agent", "root", "--", "--from=example",
     ])
     .map_err(ctx("typed diary search parses"))?;
+    crate::reject_misplaced_session_flags(cli.command.as_ref(), &cli.global)
+        .map_err(ctx("--agent is a diary filter"))?;
     assert!(matches!(
         cli.command,
         Some(Command::Knowledge {
@@ -1444,6 +1447,20 @@ fn test_diary_search_keeps_literal_after_option_terminator() -> TestResult {
             }
         }) if text == "--from=example" && agent.as_deref() == Some("root")
     ));
+    Ok(())
+}
+
+#[test]
+fn test_diary_show_rejects_other_session_flags() -> TestResult {
+    let cli = Cli::try_parse_from([
+        "harw", "knowledge", "diary", "show", "--agent", "root", "--mode", "explore",
+    ])
+    .map_err(ctx("typed diary show parses"))?;
+    let message = crate::reject_misplaced_session_flags(cli.command.as_ref(), &cli.global)
+        .err()
+        .ok_or(TestError::Missing("diary show rejects --mode"))?;
+    assert!(message.contains("`--mode`"), "{message}");
+    assert!(!message.contains("`--agent`"), "{message}");
     Ok(())
 }
 
@@ -1892,8 +1909,8 @@ fn test_session_flags_used_lists_every_set_flag_in_order() -> TestResult {
         "/tmp/a",
         "--goal",
         "Ziel",
-        // Ein echter Agentenname: `uia` ist zugleich das versteckte
-        // Alt-Unterkommando und gewinnt wegen `subcommand_precedence_over_arg`.
+        // `uia` ist zugleich ein Unterkommando und gewinnt wegen
+        // `subcommand_precedence_over_arg`.
         "--agent",
         "explorer",
         "--model",
@@ -2080,6 +2097,7 @@ fn test_agent_compiler_subcommands_parse() -> TestResult {
         output,
         target_triple,
         harw_src,
+        transport_profile,
     } = agent_action(&[
         "build",
         "evidence-critic",
@@ -2094,6 +2112,8 @@ fn test_agent_compiler_subcommands_parse() -> TestResult {
         "aarch64-unknown-linux-gnu",
         "--harw-src",
         "/src",
+        "--transport-profile",
+        "agent-outbound",
     ])?
     else {
         return Err(TestError::Unexpected("build".into()));
@@ -2105,6 +2125,10 @@ fn test_agent_compiler_subcommands_parse() -> TestResult {
     assert_eq!(output, Some(PathBuf::from("out")));
     assert_eq!(target_triple.as_deref(), Some("aarch64-unknown-linux-gnu"));
     assert_eq!(harw_src, Some(PathBuf::from("/src")));
+    assert_eq!(
+        transport_profile,
+        Some(harw_agent_artifact::TransportProfile::AgentOutbound)
+    );
     assert!(
         Cli::try_parse_from(["harw", "agent", "build", "x", "--native", "--artifact-only"])
             .is_err(),
@@ -2901,7 +2925,8 @@ fn test_skill_tree_has_help_text_and_accepts_json() -> TestResult {
 /// Befehle, die `--json` an der Dispatch-Schranke
 /// (`crate::reject_unsupported_json`) ablehnen und nur Text ausgeben.
 ///
-/// Jeder Eintrag deckt den Pfad selbst und alle Unterbefehle darunter ab.
+/// Jeder Eintrag deckt den Pfad selbst und alle Unterbefehle darunter ab,
+/// außer dem Wurzelbefehl und dem JSON-fähigen Zweig `harw gateway control`.
 /// Neue Befehle sollen `--json` über den bestehenden `Printer` liefern;
 /// wer bewusst reinen Text ausgibt, trägt sich hier mit Grund ein.
 const TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
@@ -2923,6 +2948,7 @@ const TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
     // Ältere Verwaltungsbefehle ohne JSON-Form (vor PL-97, nicht Teil von B5).
     ("harw model", "älterer Befehl ohne JSON-Form"),
     ("harw auth", "älterer Befehl; liest Geheimnisse interaktiv"),
+    ("harw admin", "Admin- und Enrollment-Verwaltung mit Textausgabe"),
     ("harw project", "älterer Befehl ohne JSON-Form"),
     ("harw pr-review", "Agentenlauf mit gestreamter Ausgabe"),
     ("harw mcp", "älterer Befehl ohne JSON-Form"),
@@ -2943,7 +2969,25 @@ const TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
     // Dienste laufen im Vordergrund oder steuern Dienst-Einheiten.
     ("harw gateway", "Dienst im Vordergrund bzw. Dienst-Einheit"),
     ("harw serve", "Dienst im Vordergrund"),
+    (
+        "harw __local-work-driver",
+        "interner Prozess für einen bereits angenommenen Auftrag",
+    ),
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    (
+        "harw __local-intent-cycle",
+        "interner Prozess für einen angenommenen Intent Cycle",
+    ),
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    (
+        "harw uia work",
+        "interaktive Arbeitssitzung mit lokalen Freigaben",
+    ),
     ("harw web", "Dienst im Vordergrund"),
+    #[cfg(all(unix, feature = "onion-terminal-client"))]
+    ("harw terminal", "Terminalansicht und Statusausgabe als Text"),
+    #[cfg(all(unix, feature = "onion-operator-command-client"))]
+    ("harw command", "Profile und Quittungen als Text"),
     (
         "harw service",
         "steuert systemd/launchd, älterer Befehl ohne JSON-Form",
@@ -2958,7 +3002,10 @@ const TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
         "harw lens",
         "ältere Schreibweise von `harw knowledge index`",
     ),
-    ("harw uia", "ältere Schreibweise von `harw agent uia-new`"),
+    (
+        "harw uia new",
+        "ältere Schreibweise von `harw agent uia-new`",
+    ),
     (
         "harw catalog",
         "ältere Schreibweise von `harw model catalog`",
@@ -3001,9 +3048,15 @@ const RUNTIME_TEXT_ONLY_COMMANDS: &[(&str, &str)] = &[
 /// Versteckte Befehle: dauerhafte ältere Schreibweisen (mit neuem Namen)
 /// und interne Einstiege, die nur Skripte wie `make install` aufrufen.
 const HIDDEN_COMMANDS: &[(&str, &str)] = &[
+    ("harw __local-work-driver", "intern: abgekoppelter WorkDriver"),
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    (
+        "harw __local-intent-cycle",
+        "intern: abgekoppelter Intent Cycle",
+    ),
     ("harw connect", "harw channel connect"),
     ("harw lens", "harw knowledge index"),
-    ("harw uia", "harw agent uia-new"),
+    ("harw uia new", "harw agent uia-new"),
     ("harw catalog", "harw model catalog"),
     ("harw run", "harw debug echo"),
     ("harw classify", "harw debug classify"),
@@ -3019,6 +3072,7 @@ const HIDDEN_COMMANDS: &[(&str, &str)] = &[
 
 /// Dauerhafte Alias-Namen von Befehlen (sichtbar oder versteckt).
 const PERMANENT_ALIASES: &[(&str, &str)] = &[
+    ("harw session", "sessions"),
     ("harw config", "settings"),
     ("harw model", "models"),
     ("harw model remove", "delete"),
@@ -3074,9 +3128,26 @@ fn path_label(path: &[String]) -> String {
         .join(" ")
 }
 
-/// Ein Beispielwert für ein Pflichtargument: der erste mögliche Wert eines
-/// `ValueEnum`, sonst `1` (passt für Text, Pfade und Zahlen).
+/// Ein Beispielwert für ein Pflichtargument: eine gültige Referenz, der erste
+/// mögliche Wert eines `ValueEnum` oder `1` für Text, Pfade und Zahlen.
 fn sample_value(arg: &clap::Arg) -> String {
+    #[cfg(all(unix, feature = "onion-terminal-client"))]
+    if arg.get_id() == "terminal" {
+        return "11111111111111111111111111111111:1".to_owned();
+    }
+    #[cfg(all(unix, feature = "onion-operator-command-client"))]
+    if arg.get_id() == "receipt" {
+        let receipt = harw_protocol::operator_command::Receipt {
+            request_id: "11111111111111111111111111111111".to_owned(),
+            digest: [3; 32],
+        };
+        return format!(
+            "command1:node-a:{}:device-a:{}:{}",
+            "01".repeat(32),
+            "02".repeat(32),
+            receipt.token(),
+        );
+    }
     arg.get_possible_values()
         .first()
         .map_or_else(|| "1".to_owned(), |value| value.get_name().to_owned())
@@ -3088,13 +3159,46 @@ fn sample_value(arg: &clap::Arg) -> String {
 /// über `required_unless_present`).
 fn probe_argv(node: &CommandNode) -> Vec<String> {
     let mut argv = vec!["harw".to_owned(), "--json".to_owned()];
-    argv.extend(node.path.iter().cloned());
+    if let Some((command, subcommands)) = node.path.split_first() {
+        argv.push(command.clone());
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        if command == "terminal" {
+            argv.extend(["--host", "test-host"].map(str::to_owned));
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if command == "uia"
+            && let [group, ..] = subcommands
+            && matches!(
+                group.as_str(),
+                "memory" | "persona" | "cycle-personal" | "team"
+            )
+        {
+            argv.extend([
+                group.to_owned(),
+                "--device".to_owned(),
+                "test-device".to_owned(),
+            ]);
+            argv.extend(subcommands.iter().skip(1).cloned());
+        } else {
+            argv.extend(subcommands.iter().cloned());
+        }
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
+        argv.extend(subcommands.iter().cloned());
+        // Clap does not mark arguments guarded by required_unless_present_any
+        // as mandatory. Choose one valid model source for this JSON probe.
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        if command == "uia" && subcommands == ["configure-personal-model"] {
+            argv.push("--from-profile".to_owned());
+        }
+    }
     for arg in node.command.get_arguments() {
         if !arg.is_required_set() && !arg.is_positional() {
             continue;
         }
         if let Some(long) = arg.get_long() {
             argv.push(format!("--{long}"));
+        } else if arg.is_last_set() {
+            argv.push("--".to_owned());
         }
         argv.push(sample_value(arg));
     }
@@ -3121,7 +3225,14 @@ fn covering_entry(entries: &[(&'static str, &'static str)], label: &str) -> Opti
 
 /// Der Eintrag aus `TEXT_ONLY_COMMANDS`, der `label` abdeckt.
 fn text_only_entry(label: &str) -> Option<&'static str> {
-    covering_entry(TEXT_ONLY_COMMANDS, label)
+    match covering_entry(TEXT_ONLY_COMMANDS, label) {
+        Some("harw gateway")
+            if label == "harw gateway control" || label.starts_with("harw gateway control ") =>
+        {
+            None
+        }
+        entry => entry,
+    }
 }
 
 /// Der Eintrag aus `RUNTIME_TEXT_ONLY_COMMANDS`, der `label` abdeckt.

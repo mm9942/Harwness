@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_pending_question_count">
+        <item quantity="one">%s offene DoD-Anfrage</item>
+        <item quantity="other">%s offene DoD-Anfragen</item>
+    </plurals>
+    <string name="dod_pending_question_overflow">99+</string>
+    <string name="dod_inbox_search_page">Diese Seite durchsuchen</string>
+    <string name="dod_inbox_filter_all">Alle</string>
+    <string name="dod_inbox_filter_open">Offen</string>
+    <string name="dod_inbox_filter_unconfirmed">Unbestätigt</string>
+    <string name="dod_inbox_filter_answered">Beantwortet</string>
+    <string name="dod_inbox_no_matches">Keine passenden Einträge auf dieser Seite.</string>
+    <string name="dod_answer_allow">Diesen Fall erlauben</string>
+    <string name="dod_answer_low">Als niedrig behandeln</string>
+    <string name="dod_answer_normal">Normal prüfen</string>
+    <string name="dod_answer_confirm_skip">DoD-Triage für diesen Fall überspringen?</string>
+    <string name="dod_answer_confirm_normal">Normale DoD-Triage anfordern?</string>
+    <string name="dod_answer_skip_effect">„%1$s“ und „%2$s“ überspringen die Triage für diesen Fall. Solange DoD den gleichen Befund wiedererkennt, kann die Rückfrage bei unveränderten Wiederholungen entfallen. Befund und Schweregrad bleiben unverändert. Keine der beiden Antworten gewährt Netzwerkzugriff oder richtet eine dauerhafte Ausnahme ein.</string>
+</resources>

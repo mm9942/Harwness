@@ -1,17 +1,28 @@
 //! Wire codec of the session WebSocket (W00 §3.2).
 //!
-//! One UTF-8 JSON [`WireMessage`] per text message. Binary messages are
-//! reserved and refused. Malformed input is an error value, never a panic:
+//! One UTF-8 JSON [`WireMessage`] per text message. The control codec refuses
+//! binary input. A negotiated Cloud Files client decodes correlated binary
+//! responses with [`crate::file_chunk`]. Malformed input is an error value:
 //! the connection driver maps every [`CodecError`] to a stable
 //! [`CloseReason`] or a JSON-RPC error response.
 
 use bytes::Bytes;
-use harw_protocol::methods::NOTIF_EVENT_FRAME;
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
+use harw_protocol::channel::{
+    ASSISTANT_PERSONA_REVISION_FEATURE, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
+};
+use harw_protocol::methods::{
+    METHOD_ASSISTANT_CYCLE_PREVIEW, METHOD_ASSISTANT_CYCLE_START, METHOD_ASSISTANT_DISCOVERY,
+    METHOD_ASSISTANT_PERSONA_REVISION, METHOD_SESSION_HELLO, NOTIF_EVENT_FRAME,
+};
 use harw_protocol::{
-    FrameEnvelope, NotificationEnvelope, RequestEnvelope, ResponseEnvelope, WireError, WireMessage,
+    FrameEnvelope, NotificationEnvelope, PortError, RequestEnvelope, ResponseEnvelope, WireError,
+    SessionEvent, SessionFrame, WireMessage,
 };
 use serde::Serialize;
-use tokio_tungstenite::tungstenite::Message;
+use serde_json::Value;
+use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::Utf8Bytes;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -114,6 +125,46 @@ impl CloseReason {
     }
 }
 
+/// Converts a peer close to the terminal session-port error. The close code
+/// is evidence for revocation and protocol failure. A close without a reason
+/// is an interruption with no authority verdict.
+#[must_use]
+pub fn peer_close_error(frame: Option<CloseFrame>) -> PortError {
+    let Some(frame) = frame else {
+        return PortError::Transport("host closed the connection".into());
+    };
+    let code = u16::from(frame.code);
+    let detail = format!("host closed the connection (WebSocket {code})");
+    match CloseReason::ALL.into_iter().find(|reason| reason.code() == code) {
+        Some(CloseReason::Revoked) => PortError::Revoked,
+        Some(
+            CloseReason::ProtocolError | CloseReason::HelloRequired | CloseReason::MessageTooBig
+            | CloseReason::BinaryRefused,
+        ) => PortError::Protocol(detail),
+        // The standard Going Away and temporary service errors also signal
+        // interruption. Unrecognized explicit codes have no retry semantics.
+        None if !matches!(code, 1001 | 1012..=1014) => PortError::Protocol(detail),
+        _ => PortError::Transport(detail),
+    }
+}
+
+/// Preserves framing and codec failures while treating an interrupted
+/// underlying stream as a transport failure, even without a close frame.
+#[must_use]
+pub fn websocket_port_error(error: WebSocketError) -> PortError {
+    let detail = format!("websocket: {error}");
+    match error {
+        WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed
+        | WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
+            PortError::Transport(detail)
+        }
+        WebSocketError::Io(error) if error.kind() != std::io::ErrorKind::InvalidData => {
+            PortError::Transport(detail)
+        }
+        _ => PortError::Protocol(detail),
+    }
+}
+
 /// A decoded inbound WebSocket message.
 #[derive(Debug)]
 pub enum Inbound {
@@ -162,11 +213,31 @@ impl std::fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
+fn bounded_assistant_request(request: &RequestEnvelope) -> bool {
+    match request.method.as_str() {
+        METHOD_ASSISTANT_DISCOVERY
+        | METHOD_ASSISTANT_PERSONA_REVISION
+        | METHOD_ASSISTANT_CYCLE_PREVIEW
+        | METHOD_ASSISTANT_CYCLE_START => true,
+        METHOD_SESSION_HELLO => request
+            .params
+            .get("features")
+            .and_then(Value::as_array)
+            .is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name.as_str() == Some(ASSISTANT_PERSONA_REVISION_FEATURE))
+            }),
+        _ => false,
+    }
+}
+
 /// Decodes one inbound WebSocket message.
 ///
 /// # Errors
 /// [`CodecError::Binary`] for binary messages, [`CodecError::TooBig`] for
-/// text above [`WsLimits::max_message_bytes`], [`CodecError::Malformed`] for
+/// text above [`WsLimits::max_message_bytes`] or a narrower Assistant method limit,
+/// [`CodecError::Malformed`] for
 /// anything that is not exactly one [`WireMessage`] and for raw frames.
 pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError> {
     match message {
@@ -177,6 +248,14 @@ pub fn decode(message: Message, limits: &WsLimits) -> Result<Inbound, CodecError
             let wire = serde_json::from_str::<WireMessage>(text.as_str())
                 .map_err(|error| CodecError::Malformed(error.to_string()))?;
             Ok(match wire {
+                // A submission-capable listener can have a larger generic limit.
+                // Count the original request, including JSON whitespace.
+                WireMessage::Request(request)
+                    if text.len() > MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES
+                        && bounded_assistant_request(&request) =>
+                {
+                    return Err(CodecError::TooBig);
+                }
                 WireMessage::Request(request) => Inbound::Request(request),
                 WireMessage::Response(response) => Inbound::Response(response),
                 WireMessage::Notification(notification) => Inbound::Notification(notification),
@@ -210,6 +289,34 @@ pub fn encode_response(response: &ResponseEnvelope) -> Result<Message, CodecErro
 /// [`CodecError::Malformed`] if the envelope cannot be serialized.
 pub fn encode_request(request: &RequestEnvelope) -> Result<Message, CodecError> {
     encode_text(request)
+}
+
+/// Project an already admitted frame to the reader's negotiated item schema.
+pub(crate) fn project_background_result(envelope: &mut FrameEnvelope, negotiated: bool) {
+    use harw_protocol::{
+        SessionFrame, TurnEvent,
+        items::{ErrorItem, TurnItem},
+    };
+
+    if negotiated {
+        return;
+    }
+    let event = match &mut envelope.frame {
+        SessionFrame::Turn(event) | SessionFrame::Child { event, .. } => event,
+        _ => return,
+    };
+    let TurnEvent::ItemAdded { item, .. } = event else {
+        return;
+    };
+    let TurnItem::BackgroundResult(original) = item else {
+        return;
+    };
+    *item = TurnItem::Error(ErrorItem {
+        id: original.result.id().clone(),
+        message: "[background_notice_v1] A background result was recorded. Update this client to see it."
+            .into(),
+        retryable: false,
+    });
 }
 
 /// Encodes a session frame as an `event.frame` notification.
@@ -253,7 +360,8 @@ pub fn ok_response(id: String, result: serde_json::Value) -> ResponseEnvelope {
     }
 }
 
-/// Extracts the frame of an `event.frame` notification.
+/// Extracts the frame of an `event.frame` notification. An unreadable approval
+/// request is reported as an incomplete approval roster for that session.
 ///
 /// # Errors
 /// [`CodecError::Malformed`] for any other method or params that are not a
@@ -267,14 +375,34 @@ pub fn decode_frame_notification(
             notification.method
         )));
     }
-    serde_json::from_value(notification.params.clone())
-        .map_err(|error| CodecError::Malformed(error.to_string()))
+    serde_json::from_value(notification.params.clone()).or_else(|error| {
+        unreadable_approval_notice(&notification.params)
+            .ok_or_else(|| CodecError::Malformed(error.to_string()))
+    })
+}
+
+fn unreadable_approval_notice(params: &Value) -> Option<FrameEnvelope> {
+    let frame = params.get("frame")?;
+    if frame.get("kind").and_then(Value::as_str) != Some("approval_requested") {
+        return None;
+    }
+    // Validate the same outer envelope, including its cursor and session ID.
+    // The unreadable request payload cannot authorize a decision.
+    let mut scoped = params.clone();
+    *scoped.get_mut("frame")? = serde_json::json!({ "kind": "heartbeat" });
+    let mut envelope: FrameEnvelope = serde_json::from_value(scoped).ok()?;
+    envelope.frame = SessionFrame::Session(SessionEvent::SessionError {
+        session_id: envelope.session_id.clone(),
+        message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.into(),
+        retryable: true,
+    });
+    Some(envelope)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harw_protocol::{Cursor, SessionFrame};
+    use harw_protocol::Cursor;
     use harw_types::SessionId;
     use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 
@@ -436,6 +564,37 @@ mod tests {
             decode_frame_notification(&notification),
             Err(CodecError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn unreadable_approval_uses_the_original_session_and_cursor() -> TestResult {
+        let session_id = ctx(SessionId::try_from_str("s-1"), "session id")?;
+        let cursor = Cursor::start(2);
+        let mut notification = NotificationEnvelope {
+            jsonrpc: JSONRPC.to_owned(),
+            method: NOTIF_EVENT_FRAME.to_owned(),
+            params: serde_json::json!({
+                "session_id": &session_id,
+                "cursor": cursor,
+                "frame": { "kind": "approval_requested", "data": { "future_request": true } },
+            }),
+            correlation_id: None,
+        };
+        let envelope = ctx(decode_frame_notification(&notification), "approval notice")?;
+        assert_eq!(envelope.session_id, session_id);
+        assert_eq!(envelope.cursor, cursor);
+        assert!(matches!(
+            envelope.frame,
+            SessionFrame::Session(SessionEvent::SessionError { session_id: target, message, retryable: true })
+                if target == session_id && message == APPROVAL_REPLAY_INCOMPLETE_NOTICE
+        ));
+
+        notification.params["extra"] = serde_json::json!(true);
+        assert!(decode_frame_notification(&notification).is_err());
+        notification.params.as_object_mut().ok_or("missing params")?.remove("extra");
+        notification.params["frame"]["kind"] = serde_json::json!("approval_resolved");
+        assert!(decode_frame_notification(&notification).is_err());
+        Ok(())
     }
 
     #[test]

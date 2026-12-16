@@ -257,15 +257,21 @@ mod tests {
     #[test]
     fn cache_does_not_fill_missing_fence_or_override_current_owner() {
         let (grant, fence, mut observed) = fixture();
-        let route = |durable, live| admit_route(
-            "session-a", AttachKind::Observe, Some(&grant), durable, live
+        assert_eq!(
+            admit_route("session-a", AttachKind::Observe, Some(&grant), None, Some(&observed)),
+            Err(RouteRefusal::OwnerUnavailable)
         );
-        assert_eq!(route(None, Some(&observed)), Err(RouteRefusal::OwnerUnavailable));
         observed.reported_fence.host_instance = "new-instance".into();
-        assert_eq!(route(Some(&fence), Some(&observed)), Err(RouteRefusal::FenceMismatch));
+        assert_eq!(
+            admit_route("session-a", AttachKind::Observe, Some(&grant), Some(&fence), Some(&observed)),
+            Err(RouteRefusal::FenceMismatch)
+        );
         observed.reported_fence = fence.clone();
         observed.eligible = false;
-        assert_eq!(route(Some(&fence), Some(&observed)), Err(RouteRefusal::OwnerUnavailable));
+        assert_eq!(
+            admit_route("session-a", AttachKind::Observe, Some(&grant), Some(&fence), Some(&observed)),
+            Err(RouteRefusal::OwnerUnavailable)
+        );
     }
 
     #[test]

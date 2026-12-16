@@ -1403,6 +1403,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "critical-section"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
+
+[[package]]
 name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1471,6 +1477,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more 2.1.1",
  "document-features",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix 1.1.5",
@@ -2274,6 +2281,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
+name = "enum-as-inner"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1e6a265c649f3f5979b601d26f1d05ada116434c87741c9493cb56218f76cbc"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "enum-ordinalize"
 version = "3.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2908,6 +2927,7 @@ dependencies = [
  "harw-sandbox",
  "harw-test-support",
  "harw-types",
+ "harwness-sdk",
  "time",
  "tokio",
  "toml 1.2.2+spec-1.1.0",
@@ -2965,6 +2985,8 @@ dependencies = [
 name = "harw-agent-runner"
 version = "0.10.0"
 dependencies = [
+ "aws-lc-rs",
+ "blake3",
  "bytes",
  "futures-core",
  "harw-agent-artifact",
@@ -2974,15 +2996,21 @@ dependencies = [
  "harw-core",
  "harw-home",
  "harw-job-runtime",
+ "harw-node-transport",
  "harw-registry-defaults",
  "harw-runtime",
+ "harw-tool-container",
+ "harw-tool-container-run",
  "harw-tool-job",
  "harw-tui",
  "harw-types",
  "harwness-sdk",
+ "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jiff 0.2.37",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "tempfile",
@@ -3161,6 +3189,7 @@ dependencies = [
  "harw-agent-artifact",
  "harw-agent-compiler",
  "harw-agent-dsl",
+ "harw-auth-hub",
  "harw-authority",
  "harw-channel",
  "harw-channel-telegram",
@@ -3178,6 +3207,7 @@ dependencies = [
  "harw-home",
  "harw-infra-client",
  "harw-install",
+ "harw-job-executor-bwrap",
  "harw-job-runtime",
  "harw-job-store",
  "harw-killer",
@@ -3200,6 +3230,7 @@ dependencies = [
  "harw-onion",
  "harw-operations",
  "harw-ops",
+ "harw-placement-model",
  "harw-plan",
  "harw-plan-bridge",
  "harw-protocol",
@@ -3216,12 +3247,15 @@ dependencies = [
  "harw-session-store",
  "harw-session-ws",
  "harw-tailscale",
+ "harw-terminal",
  "harw-tool-doc",
  "harw-tool-lens",
+ "harw-tool-remote",
  "harw-tools",
  "harw-tui",
  "harw-types",
  "harw-web",
+ "harwness-sdk",
  "hmac 0.12.1",
  "http",
  "http-body-util",
@@ -3271,11 +3305,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-cloud-files"
+version = "0.10.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "harw-protocol",
+ "harw-untrusted-text",
+ "hex",
+ "nix 0.31.3",
+ "rusqlite",
+ "rustix 1.1.5",
+ "rustix-linux-procfs",
+ "sha2 0.11.1",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "harw-cloud-gateway"
 version = "0.10.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
+ "harw-dod-encrypt",
  "harw-fsutil",
  "harw-infra-client",
  "harw-node-transport",
@@ -3515,6 +3568,7 @@ dependencies = [
  "harw-types",
  "harw-untrusted-text",
  "jiff 0.2.37",
+ "rustix 1.1.5",
  "semver",
  "serde",
  "serde_json",
@@ -4046,10 +4100,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-escalator"
+version = "0.10.0"
+dependencies = [
+ "harw-dod-ladder",
+ "harw-dod-rules",
+ "harw-dod-sentinel",
+ "harw-dod-signals",
+ "harw-dod-warden",
+ "harw-dod-warden-proto",
+ "harw-escalator-audit",
+ "harw-fsutil",
+ "harw-types",
+ "jiff 0.2.37",
+ "nix 0.31.3",
+ "rustix 1.1.5",
+ "sd-listen-fds",
+ "serde",
+ "serde_json",
+ "toml 1.2.2+spec-1.1.0",
+]
+
+[[package]]
+name = "harw-escalator-audit"
+version = "0.10.0"
+dependencies = [
+ "harw-dod-sentinel",
+ "harw-dod-warden-proto",
+ "harw-fsutil",
+ "harw-types",
+ "jiff 0.2.37",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harw-explorer"
 version = "0.10.0"
 dependencies = [
  "globset",
+ "harw-fsutil",
  "ignore",
  "infer",
  "serde",
@@ -4193,7 +4284,11 @@ dependencies = [
  "harw-job-core",
  "harw-job-linux",
  "harw-test-support",
+ "landlock",
+ "libc",
+ "nix 0.31.3",
  "rustix 1.1.5",
+ "seccompiler",
  "serde",
  "serde_json",
  "tempfile",
@@ -4515,6 +4610,7 @@ dependencies = [
 name = "harw-local-host"
 version = "0.10.0"
 dependencies = [
+ "harw-agent-dsl",
  "harw-authority",
  "harw-config",
  "harw-core",
@@ -4717,17 +4813,24 @@ version = "0.10.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "chacha20poly1305 0.11.0",
  "futures-util",
+ "getrandom 0.4.3",
  "harw-fsutil",
  "harw-node-transport",
+ "harw-onion",
  "harw-protocol",
  "harw-session-host",
+ "harw-session-remote",
+ "harw-session-store",
  "harw-session-ws",
+ "harw-terminal",
  "harw-types",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -4750,6 +4853,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rustix 1.1.5",
  "rustls",
  "serde",
  "serde_json",
@@ -4836,6 +4940,7 @@ name = "harw-onion"
 version = "0.10.0"
 dependencies = [
  "arti-client",
+ "async-trait",
  "aws-lc-rs",
  "futures",
  "rustls",
@@ -4843,6 +4948,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tor-cell",
  "tor-hsservice",
  "tor-proto",
@@ -4883,6 +4989,7 @@ dependencies = [
  "harw-dod-client",
  "harw-explorer",
  "harw-extension-api",
+ "harw-fsutil",
  "harw-home",
  "harw-infra-client",
  "harw-job-runtime",
@@ -4966,6 +5073,7 @@ dependencies = [
  "harw-observe",
  "harw-operations",
  "harw-plan",
+ "harw-protocol",
  "harw-research",
  "harw-sandbox",
  "harw-session-store",
@@ -5024,7 +5132,6 @@ dependencies = [
  "harw-types",
  "jiff 0.2.37",
  "landlock",
- "nix 0.31.3",
  "rustix 1.1.5",
  "serde_json",
  "tempfile",
@@ -5069,6 +5176,7 @@ dependencies = [
 name = "harw-protocol"
 version = "0.10.0"
 dependencies = [
+ "blake3",
  "harw-test-support",
  "harw-types",
  "jiff 0.2.37",
@@ -5199,6 +5307,7 @@ dependencies = [
 name = "harw-runtime"
 version = "0.10.0"
 dependencies = [
+ "blake3",
  "harw-agent-artifact",
  "harw-agent-dsl",
  "harw-authority",
@@ -5211,6 +5320,7 @@ dependencies = [
  "harw-core",
  "harw-core-bridge",
  "harw-dod-client",
+ "harw-dod-dispatch",
  "harw-explorer",
  "harw-extension-api",
  "harw-fsutil",
@@ -5218,6 +5328,7 @@ dependencies = [
  "harw-infra-client",
  "harw-job-core",
  "harw-job-runtime",
+ "harw-job-store",
  "harw-knowledge",
  "harw-lens-types",
  "harw-macros",
@@ -5225,7 +5336,10 @@ dependencies = [
  "harw-media",
  "harw-memory",
  "harw-model-catalog",
+ "harw-node-transport",
  "harw-observe",
+ "harw-observe-file",
+ "harw-onion",
  "harw-operations",
  "harw-ops",
  "harw-placement-model",
@@ -5237,6 +5351,7 @@ dependencies = [
  "harw-registry-defaults",
  "harw-sandbox",
  "harw-secrets",
+ "harw-session-remote",
  "harw-session-store",
  "harw-tool-container",
  "harw-tool-container-run",
@@ -5248,9 +5363,11 @@ dependencies = [
  "harw-tools",
  "harw-types",
  "jiff 0.2.37",
+ "rustix 1.1.5",
  "secrecy 0.10.3",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "time",
  "tokio",
@@ -5431,6 +5548,7 @@ dependencies = [
  "harw-session-host",
  "harw-session-store",
  "harw-types",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5449,15 +5567,21 @@ dependencies = [
  "fs4",
  "getrandom 0.4.3",
  "harw-authority",
+ "harw-cloud-files",
+ "harw-extension-api",
  "harw-fsutil",
  "harw-job-core",
  "harw-media",
+ "harw-onion",
  "harw-protocol",
  "harw-sandbox",
  "harw-session-store",
+ "harw-tool-fs",
+ "harw-tool-plan",
  "harw-tools",
  "harw-types",
  "jiff 0.2.37",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -5471,14 +5595,19 @@ dependencies = [
 name = "harw-session-remote"
 version = "0.10.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
+ "crypt_guard",
  "futures-util",
+ "getrandom 0.4.3",
  "harw-fsutil",
  "harw-node-transport",
+ "harw-onion",
  "harw-protocol",
  "harw-session-host",
  "harw-session-ws",
  "harw-types",
+ "hex",
  "http",
  "http-body-util",
  "hyper",
@@ -5488,7 +5617,10 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
+ "tower-service",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -5528,12 +5660,14 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff 0.2.37",
+ "log",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -5553,6 +5687,26 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "harw-terminal"
+version = "0.10.0"
+dependencies = [
+ "blake3",
+ "cap-std",
+ "harw-job-core",
+ "harw-job-exec",
+ "harw-job-linux",
+ "harw-protocol",
+ "harw-types",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -5606,10 +5760,13 @@ dependencies = [
  "harw-authority",
  "harw-command",
  "harw-extension-api",
+ "harw-fsutil",
  "harw-job",
+ "harw-job-linux",
  "harw-tool-container",
  "harw-tools",
  "harw-types",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "tempfile",
@@ -5944,6 +6101,7 @@ name = "harw-tui"
 version = "0.10.0"
 dependencies = [
  "crossterm 0.29.0",
+ "futures-util",
  "harw-activity",
  "harw-agent-artifact",
  "harw-agent-dsl",
@@ -5970,6 +6128,8 @@ dependencies = [
  "harw-registry-defaults",
  "harw-runtime",
  "harw-sandbox",
+ "harw-session-client",
+ "harw-session-remote",
  "harw-session-store",
  "harw-step-list",
  "harw-test-support",
@@ -5979,6 +6139,7 @@ dependencies = [
  "harw-tools",
  "harw-tui-layout",
  "harw-types",
+ "harwness-sdk",
  "jiff 0.2.37",
  "ratatui",
  "rustix 1.1.5",
@@ -5991,6 +6152,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "unicode-width 0.2.0",
+ "vt100",
  "zeroize",
 ]
 
@@ -6019,11 +6181,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "harw-vpn"
+version = "0.10.0"
+dependencies = [
+ "bytes",
+ "harw-onion",
+ "hickory-proto",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "smoltcp",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.11",
+]
+
+[[package]]
 name = "harw-warden"
 version = "0.10.0"
 dependencies = [
  "clap",
  "harw-completions",
+ "harw-dod-nft",
  "harw-dod-warden",
  "harw-dod-warden-proto",
  "harw-macros",
@@ -6035,6 +6215,7 @@ dependencies = [
  "rustix 1.1.5",
  "sd-listen-fds",
  "seccompiler",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",
@@ -6072,14 +6253,19 @@ dependencies = [
 name = "harwness-sdk"
 version = "0.10.0"
 dependencies = [
+ "aws-lc-rs",
  "futures-core",
+ "futures-util",
  "harw-agent-artifact",
  "harw-agent-dsl",
+ "harw-cloud-gateway",
  "harw-config",
  "harw-core",
  "harw-extension-api",
  "harw-home",
  "harw-media",
+ "harw-node-transport",
+ "harw-onion",
  "harw-protocol",
  "harw-provider-http",
  "harw-runtime",
@@ -6088,15 +6274,32 @@ dependencies = [
  "harw-session-host",
  "harw-session-remote",
  "harw-session-store",
+ "harw-session-ws",
+ "harw-tool-remote",
  "harw-tools",
  "harw-types",
+ "hex",
+ "http-body-util",
+ "hyper",
  "jiff 0.2.37",
+ "serde",
  "serde_json",
  "tempfile",
  "time",
  "tokio",
  "tokio-stream",
+ "tower-service",
  "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "hash32"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
+dependencies = [
+ "byteorder",
 ]
 
 [[package]]
@@ -6189,6 +6392,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "heapless"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6205,6 +6418,30 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hickory-proto"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8a6fe56c0038198998a6f217ca4e7ef3a5e51f46163bd6dd60b5c71ca6c6502"
+dependencies = [
+ "async-trait",
+ "cfg-if",
+ "data-encoding",
+ "enum-as-inner",
+ "futures-channel",
+ "futures-io",
+ "futures-util",
+ "idna",
+ "ipnet",
+ "once_cell",
+ "rand 0.9.5",
+ "ring",
+ "thiserror 2.0.21",
+ "tinyvec",
+ "tracing",
+ "url",
+]
 
 [[package]]
 name = "hkdf"
@@ -6395,6 +6632,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -7335,6 +7573,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
+name = "managed"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
+
+[[package]]
 name = "markup5ever"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7788,6 +8032,10 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+dependencies = [
+ "critical-section",
+ "portable-atomic",
+]
 
 [[package]]
 name = "once_cell_polyfill"
@@ -8709,6 +8957,16 @@ dependencies = [
 
 [[package]]
 name = "rand"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
+dependencies = [
+ "rand_chacha 0.9.0",
+ "rand_core 0.9.5",
+]
+
+[[package]]
+name = "rand"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
@@ -8726,6 +8984,16 @@ checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
 dependencies = [
  "ppv-lite86",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand_chacha"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.9.5",
 ]
 
 [[package]]
@@ -9946,6 +10214,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9395f0f0eee849a9b707b2f06bb92a6a422090e2123bb2ef8e87a0e61892a8e"
 
 [[package]]
+name = "smoltcp"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
+dependencies = [
+ "bitflags 1.3.2",
+ "byteorder",
+ "cfg-if",
+ "defmt",
+ "heapless",
+ "managed",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10567,6 +10849,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -12178,6 +12461,39 @@ name = "void"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
+
+[[package]]
+name = "vt100"
+version = "0.15.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84cd863bf0db7e392ba3bd04994be3473491b31e66340672af5d11943c6274de"
+dependencies = [
+ "itoa",
+ "log",
+ "unicode-width 0.1.14",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5022b5fbf9407086c180e9557be968742d839e68346af7792b8592489732197"
+dependencies = [
+ "arrayvec",
+ "utf8parse",
+ "vte_generate_state_changes",
+]
+
+[[package]]
+name = "vte_generate_state_changes"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e369bee1b05d510a7b4ed645f5faa90619e05437111783ea5848f28d97d3c2e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
 
 [[package]]
 name = "walkdir"

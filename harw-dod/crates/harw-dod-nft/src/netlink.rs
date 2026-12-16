@@ -8,6 +8,8 @@
 //! [`NftNetlink::release_chains`] (ohne Kernel-ID) und
 //! [`NftNetlink::release_all`]. Jede Operation ist **ein** Batch, also eine
 //! nftables-Transaktion: ganz oder gar nicht, idempotent (Modul `batch`).
+//! Die optionalen Methoden zur Bestandsprüfung können bei einer unklaren
+//! Antwort zusätzlich die eigene Tabelle gezielt abfragen.
 //! Erfolg heißt: der Kernel hat jede Objektnachricht des Batches einzeln
 //! fehlerfrei bestätigt und — auf Kerneln, die Batch-Nachrichten bestätigen
 //! — auch die Übernahme (`BATCH_END`, Modul `reply`).
@@ -57,12 +59,10 @@ use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::error::NftResult;
+use crate::error::{NftError, NftResult};
 use crate::rule::CgroupRule;
 use crate::transport::{Operation, Session};
 
-#[cfg(not(target_os = "linux"))]
-use crate::error::NftError;
 #[cfg(not(target_os = "linux"))]
 use crate::transport::{Received, RecvMode, Transport};
 
@@ -149,7 +149,7 @@ impl Transport for NoSocket {
 /// Isolationsregeln des Wardens.
 ///
 /// # Description
-/// Siehe Moduldoku. Jede Methode sendet genau einen Batch und wartet auf
+/// Siehe Moduldoku. Jede Änderung sendet einen Batch und wartet auf
 /// die Antworten, die der Erfolg verlangt (Modul `reply`).
 ///
 /// # Rechte
@@ -188,6 +188,17 @@ impl fmt::Debug for NftNetlink {
 }
 
 impl NftNetlink {
+    /// Validates that the old Warden's table is absent or contains no objects.
+    /// The caller must quiesce the old owner for an upgrade handoff.
+    pub fn legacy_table_empty(&self) -> NftResult<bool> {
+        self.session
+            .lock()
+            .map_err(|_| NftError::MalformedReply {
+                reason: "netfilter session state poisoned",
+            })?
+            .legacy_table_empty()
+    }
+
     /// Öffnet und bindet den `NETLINK_NETFILTER`-Socket.
     ///
     /// # Description
@@ -282,6 +293,54 @@ impl NftNetlink {
         self.apply(Operation::Release(chain_suffix))
     }
 
+    /// Atomically isolate exactly this kernel target and confirm both rules.
+    /// Rollback requires the exact submitted per-attempt marker and an atomic generation guard.
+    pub fn isolate_verified(&self, target: &CgroupRule) -> NftResult<()> {
+        self.isolate_checked(target, || true)
+    }
+
+    /// Checks the live target after the nftables readback and retains exact rollback ownership.
+    #[cfg(target_os = "linux")]
+    pub fn isolate_checked(
+        &self,
+        target: &CgroupRule,
+        verify_target: impl FnOnce() -> bool,
+    ) -> NftResult<()> {
+        let mut marker = crate::batch::IsolationMarker::default();
+        let filled =
+            rustix::rand::getrandom(&mut marker[..], rustix::rand::GetRandomFlags::empty())
+                .map_err(|_| NftError::EntropyUnavailable)?;
+        if filled != marker.len() {
+            return Err(NftError::EntropyUnavailable);
+        }
+        self.session
+            .lock()
+            .map_err(|_| crate::NftError::MalformedReply {
+                reason: "netfilter session state poisoned",
+            })?
+            .isolate_checked(target, &marker, verify_target)
+    }
+
+    /// Native verified isolation requires Linux.
+    #[cfg(not(target_os = "linux"))]
+    pub fn isolate_checked(
+        &self,
+        _target: &CgroupRule,
+        _verify_target: impl FnOnce() -> bool,
+    ) -> NftResult<()> {
+        Err(NftError::Unsupported)
+    }
+
+    /// Remove only a verified exact target and prove both named chains absent.
+    pub fn release_verified(&self, target: &CgroupRule) -> NftResult<()> {
+        self.session
+            .lock()
+            .map_err(|_| crate::NftError::MalformedReply {
+                reason: "netfilter session state poisoned",
+            })?
+            .release_verified(target)
+    }
+
     /// Entfernt die ganze eigene Tabelle und damit jede Isolation.
     ///
     /// # Returns
@@ -291,6 +350,34 @@ impl NftNetlink {
     /// Wie [`Self::isolate`].
     pub fn release_all(&self) -> NftResult<()> {
         self.apply(Operation::ReleaseAll)
+    }
+
+    /// Releases the owned table with a targeted readback if the batch reply
+    /// is missing or malformed. A matching kernel ENOENT establishes that
+    /// the table and all its isolation chains are absent.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::release_all`] when readback cannot establish
+    /// absence. A definite rejection is returned immediately.
+    pub fn release_all_reconciled(&self) -> NftResult<()> {
+        self.release_reconciled(None)
+    }
+
+    /// Releases the two owned chains for one target. After an ambiguous batch
+    /// reply, absence of the entire owned table also proves both chains gone.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::release_chains`] when readback cannot
+    /// establish absence. A definite rejection is returned immediately.
+    pub fn release_chains_reconciled(&self, chain_suffix: &str) -> NftResult<()> {
+        self.release_reconciled(Some(chain_suffix))
+    }
+
+    fn release_reconciled(&self, chain_suffix: Option<&str>) -> NftResult<()> {
+        let mut session = self.session.lock().map_err(|_| NftError::MalformedReply {
+            reason: "netfilter session state poisoned",
+        })?;
+        session.release_reconciled(chain_suffix).map(|_outcome| ())
     }
 
     // Eine Operation unter dem Lock; das Ergebnis im Detail (z. B. ob

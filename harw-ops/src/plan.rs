@@ -719,6 +719,11 @@ impl harw_operations::FromRawArgs for PlanCall {
     /// Command-Pfad: das Makro ruft `from_raw_args` **nur** für
     /// `OpInvocation::Command` auf — auch bei leerem Token-Slice.
     fn from_raw_args(tokens: &[String]) -> Result<Self, OpError> {
+        // The exact read-only spelling already advertised to remote clients.
+        // Leave the typed model schema and named graph selection unchanged.
+        if matches!(tokens, [verb] if verb == "show") {
+            return Ok(Self::from_command(PlanArgs::Inspect { id: None }));
+        }
         Ok(Self::from_command(
             <PlanArgs as harw_operations::FromRawArgs>::from_raw_args(tokens)?,
         ))

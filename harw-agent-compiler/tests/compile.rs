@@ -40,6 +40,8 @@ impl RunnerProbe for FullRunner {
                 .map(|feature| (*feature).to_owned())
                 .collect(),
             child_protocol: None,
+            transport_manifest_versions: Vec::new(),
+            transport_profiles: Vec::new(),
         })
     }
 }
@@ -90,6 +92,48 @@ const WORKER: &str = "schema = \"harwness.agent/v1\"\nversion = \"1.0.0\"\nexten
 
 fn worker(name: &str, body: &str) -> String {
     format!("id = \"acme.agent.{name}@1\"\nspecialization = \"{name}\"\n{WORKER}\n{body}\n")
+}
+
+#[test]
+fn operator_transport_profile_reaches_artifact_and_requires_new_runner() -> TestResult {
+    use harw_agent_artifact::{TransportManifest, TransportProfile};
+    use harw_agent_compiler::backend::{BuildOptions, build};
+
+    let (_root, env) = home_with(&[])?;
+    let legacy = compile(&env, "evidence-critic")?;
+    let mut compiler = Compiler::new(
+        env.clone(),
+        CompilerOptions {
+            transport_profile: Some(TransportProfile::AgentOutbound),
+            ..CompilerOptions::default()
+        },
+    )?;
+    let profiled = compiler.compile_input(&AgentInput::Name("evidence-critic".to_owned()))?;
+    let bundle = Bundle::from_artifact(&profiled.artifact)?;
+    assert_eq!(
+        bundle.header.transport,
+        Some(TransportManifest::new(TransportProfile::AgentOutbound))
+    );
+    assert_ne!(profiled.artifact.digest(), legacy.artifact.digest());
+    assert_eq!(profiled.unit.ir.requirements, legacy.unit.ir.requirements);
+    assert!(profiled.unit.features.contains("eop-agent-outbound"));
+    let runner = env.cwd.join("runner");
+    std::fs::write(&runner, b"legacy runner")?;
+    let result = build(
+        &env,
+        &profiled,
+        &BuildOptions {
+            runner: Some(runner),
+            ..BuildOptions::default()
+        },
+        &FullRunner,
+        &mut |_| {},
+    );
+    assert!(
+        matches!(result, Err(CompileError::RunnerIncompatible { reason, .. })
+        if reason.contains("embedded transport manifest"))
+    );
+    Ok(())
 }
 
 #[test]
@@ -709,5 +753,181 @@ fn test_children_sharing_a_skill_store_it_once() -> TestResult {
         "{text}"
     );
     assert_eq!(report.agents.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn owner_persona_round_trips_in_a_compiled_uia_bundle() -> TestResult {
+    use harw_agent_compiler::{
+        artifact_out::{entry_ir, header_value, ir_from_artifact},
+        backend::{BuildOptions, build},
+    };
+    use harw_agent_dsl::{ExecutableAgentIr, ir_v2::PERSONA_IR_CAPABILITY, roles::AgentRoleId};
+
+    struct PersonaAwareRunner;
+    impl RunnerProbe for PersonaAwareRunner {
+        fn capabilities(&self, runner: &Path) -> Result<RunnerCapabilities, CompileError> {
+            let mut capabilities = FullRunner.capabilities(runner)?;
+            capabilities.features.push(PERSONA_IR_CAPABILITY.to_owned());
+            Ok(capabilities)
+        }
+    }
+
+    let source = r#"
+schema = "harwness.agent/v1"
+id = "user.agent.persona-example@1"
+version = "1.0.0"
+role = "user-interface"
+specialization = "terminal-ui"
+name = "Persona fixture"
+"#;
+    let persona = r#"
+[persona.identity]
+self_description = "synthetic private presentation canary"
+pronouns = ["they", "them"]
+"#;
+    let authored = format!("{source}{persona}");
+    let (_root, env) = home_with(&[("persona-example", &authored)])?;
+    let compiled = compile(&env, "persona-example")?;
+    let artifact = Artifact::from_bytes(&compiled.artifact.to_bytes())?;
+    let bundle = Bundle::from_artifact(&artifact)?;
+    let root = ir_from_artifact(&artifact)?;
+    assert!(root.verify_snapshot());
+    assert!(root.persona.is_some());
+    assert_eq!(root.persona, compiled.unit.ir.persona);
+    assert_eq!(
+        entry_ir(&bundle, &bundle.header.root)?.persona,
+        root.persona
+    );
+    let view = ExecutableAgentIr::from(&root);
+    assert_eq!(view.persona(), root.persona.as_ref());
+    assert!(
+        !root
+            .instructions
+            .text
+            .contains("synthetic private presentation canary")
+    );
+    let digest = root.snapshot.clone();
+    let mut invalid = root.clone();
+    invalid.schema = "harwness.agent-ir/v99".to_owned();
+    let invalid = invalid.with_snapshot();
+    assert_ne!(invalid.snapshot, digest);
+    assert!(!invalid.verify_snapshot());
+    assert!(header_value(&invalid).is_err());
+    let invalid_bundle = harw_agent_artifact::BundleBuilder::new(harw_agent_artifact::AgentInput {
+        id: invalid.id.to_string(),
+        name: "future-schema".to_owned(),
+        ir: serde_json::to_value(&invalid)?,
+        files: Vec::new(),
+        children: Vec::new(),
+    })
+    .build()?;
+    assert!(ir_from_artifact(&invalid_bundle).is_err());
+    let mut invalid = root.clone();
+    invalid.role = AgentRoleId::Worker;
+    assert!(header_value(&invalid.with_snapshot()).is_err());
+
+    std::fs::write(
+        env.home.join("agents/persona-example/definition.toml"),
+        source,
+    )?;
+    let plain = compile(&env, "persona-example")?;
+    assert!(plain.unit.ir.persona.is_none());
+    assert_eq!(root.instructions, plain.unit.ir.instructions);
+    assert_eq!(root.permissions, plain.unit.ir.permissions);
+    let mut stripped = root;
+    stripped.persona = None;
+    assert!(!stripped.verify_snapshot());
+    assert_eq!(stripped.canonical_json(), plain.unit.ir.canonical_json());
+    assert_ne!(artifact.digest(), plain.artifact.digest());
+
+    let runner = env.cwd.join("runner");
+    std::fs::write(&runner, b"test runner")?;
+    let options = BuildOptions {
+        runner: Some(runner),
+        ..BuildOptions::default()
+    };
+    assert!(
+        matches!(build(&env, &compiled, &options, &FullRunner, &mut |_| {}),
+        Err(CompileError::RunnerIncompatible { reason, .. }) if reason.contains("typed UIA persona"))
+    );
+    build(&env, &plain, &options, &FullRunner, &mut |_| {})?;
+    build(&env, &compiled, &options, &PersonaAwareRunner, &mut |_| {})?;
+
+    use harw_agent_compiler::backend::native::{NativeFlavor, NativeSpec, native_crate};
+    assert!(bundle.header.transport.is_none());
+    let mut native = NativeSpec {
+        flavor: NativeFlavor::Harw,
+        binary: "harw-persona-fixture".to_owned(),
+        definition_id: compiled.unit.ir.id.to_string(),
+        home_name: Some("persona-fixture".to_owned()),
+        version: compiled.unit.ir.version.0.to_string(),
+        harw_src: env.cwd.clone(),
+        features: Default::default(),
+        transport: None,
+        artifact: artifact.to_bytes(),
+    };
+    for flavor in [NativeFlavor::Harw, NativeFlavor::Runner] {
+        native.flavor = flavor;
+        let output = native_crate(&native);
+        assert!(
+            output
+                .text("Cargo.toml")
+                .ok_or("generated manifest")?
+                .contains("harw-agent-dsl")
+        );
+        assert!(
+            output
+                .text("src/main.rs")
+                .ok_or("generated main")?
+                .contains("harw_agent_dsl::ir_v2::PERSONA_IR_CAPABILITY")
+        );
+    }
+    native.artifact = plain.artifact.to_bytes();
+    let legacy = native_crate(&native);
+    assert!(
+        !legacy
+            .text("Cargo.toml")
+            .ok_or("legacy manifest")?
+            .contains("harw-agent-dsl")
+    );
+    assert!(
+        !legacy
+            .text("src/main.rs")
+            .ok_or("legacy main")?
+            .contains("PERSONA_IR_CAPABILITY")
+    );
+
+    #[cfg(unix)]
+    {
+        let runner = env
+            .home_runner_dir(&env.host_target)
+            .join("harw-agent-runner");
+        std::fs::create_dir_all(runner.parent().ok_or("test runner parent")?)?;
+        harw_agent_artifact::write_executable(&runner, b"#!/bin/sh\nexit 3\n")?;
+        let saved = env.cwd.join("persona.harwa");
+        std::fs::write(&saved, artifact.to_bytes())?;
+        let run = |probe: &dyn RunnerProbe, saved: &Path| {
+            run_command(
+                &mut CommandContext {
+                    env: env.clone(),
+                    probe,
+                    case_runner: &EchoStub,
+                    progress: &mut |_| {},
+                },
+                AgentCommand::Run {
+                    target: saved.display().to_string(),
+                    prompt: None,
+                },
+            )
+        };
+        let rejected = run(&FullRunner, &saved);
+        assert_eq!(rejected.json["error"], "runner-incompatible");
+        assert!(rejected.text.contains("typed UIA persona"));
+        assert_eq!(run(&PersonaAwareRunner, &saved).exit_code, 3);
+        let legacy = env.cwd.join("legacy.harwa");
+        std::fs::write(&legacy, plain.artifact.to_bytes())?;
+        assert_eq!(run(&FullRunner, &legacy).exit_code, 3);
+    }
     Ok(())
 }

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_notifications_app_muted">Android-Benachrichtigungen für Harw sind ausgeschaltet. Sicherheitshinweise und Anfragen findest du in DoD.</string>
+    <plurals name="dod_notifications_channels_muted">
+        <item quantity="one">%d DoD-Benachrichtigungskanal ist stummgeschaltet. Die zugehörigen Hinweise findest du in DoD.</item>
+        <item quantity="other">%d DoD-Benachrichtigungskanäle sind stummgeschaltet. Die zugehörigen Hinweise findest du in DoD.</item>
+    </plurals>
+</resources>

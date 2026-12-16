@@ -19,20 +19,106 @@
 #![forbid(unsafe_code)]
 
 pub mod alias;
+#[cfg(feature = "onion-files")]
+mod assistant_activity;
+#[cfg(feature = "onion-files")]
+mod assistant_conversation;
+#[cfg(feature = "onion-files")]
+mod assistant_cycle_start;
+#[cfg(feature = "onion-files")]
+mod assistant_history;
+#[cfg(feature = "onion-files")]
+mod assistant_persona_revision;
+#[cfg(feature = "onion-files")]
+mod assistant_presentation;
+#[cfg(feature = "onion-files")]
+mod assistant_submit_receipt;
+pub mod channel_manager;
+#[cfg(feature = "onion")]
+pub mod rollover;
 pub mod conn;
+mod connector;
+#[cfg(feature = "endpoint-credentials")]
+pub mod endpoint_credentials;
 mod owner_status;
 pub mod port;
+mod profile;
 pub mod reconnect;
+#[cfg(feature = "operator-command")]
+pub mod operator_command;
+#[cfg(feature = "terminal")]
+pub mod terminal;
+#[cfg(feature = "onion")]
+pub mod agent_tools;
 
+#[cfg(feature = "onion")]
+mod workspace_agent_tools;
+#[cfg(feature = "onion")]
+pub use workspace_agent_tools::{AgentToolConnection, AgentToolTarget};
 pub use alias::{AliasStore, HostAlias};
+pub use conn::ChannelLiveness;
 pub use conn::{
     ConnectOptions, Endpoint, NodeEndpoint, RemoteConnection, RemoteFrames, connect_io,
     connect_node, connect_unix,
 };
+#[cfg(feature = "onion-files")]
+pub use conn::{connect_node_files_channel_over, connect_node_onion_over};
+pub use connector::{
+    ConnectCancellation, ConnectFailure, ConnectFailureKind, ConnectStage, DirectConnector,
+    RoutePolicy, connect_pinned_direct,
+};
+#[cfg(feature = "onion")]
+pub use connector::{OnionConnectBudgets, OnionConnector, connect_agent_tools};
+#[cfg(feature = "onion-files")]
+pub use assistant_activity::{AssistantActivityConnection, AssistantWorkDriverConnection};
+#[cfg(feature = "onion-files")]
+pub use assistant_conversation::{
+    AssistantConversationConnection, AssistantConversationPage, AssistantConversationPageWithParts,
+    AssistantSubmissionError, AssistantSubmitIntent, AssistantSubmitOutcome,
+    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+};
+#[cfg(feature = "onion-files")]
+pub use assistant_cycle_start::AssistantCycleStartConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_history::{
+    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryMessage,
+    AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
+    AssistantHistoryPartCursor, AssistantHistoryRole,
+};
+#[cfg(feature = "onion-files")]
+pub use assistant_persona_revision::AssistantPersonaRevisionConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_presentation::AssistantPresentationConnection;
+#[cfg(feature = "onion-files")]
+pub use assistant_submit_receipt::{
+    AssistantReceiptRecoveryScope, AssistantSubmitReceiptHandle, AssistantSubmitStatus,
+    AssistantSubmitStatusConnection,
+};
+#[cfg(feature = "onion-files")]
+pub use connector::{
+    IsolatedOnionChannel, PinnedOnionPublication, connect_assistant_activity_over, connect_assistant_work_driver_over,
+    connect_assistant_conversation_over, connect_assistant_cycle_start_over,
+    connect_assistant_history_over,
+    connect_assistant_persona_revision_over, connect_assistant_presentation_over,
+    connect_assistant_submit_status_over,
+    connect_onion_channel_over,
+};
+#[cfg(feature = "operator-command")]
+pub use connector::connect_operator_command_over;
+#[cfg(feature = "terminal")]
+pub use connector::connect_terminal_over;
+#[cfg(feature = "onion")]
+pub use connector::rollover::{HandoverSource, ManagedOnionRollover};
+#[cfg(all(feature = "onion-vpn", unix))]
+pub use connector::rollover::{PlatformOnionNetwork, PlatformRolloverCarrier};
+#[cfg(feature = "onion")]
+pub use harw_onion::OnionClientConfig;
+pub use harw_onion::OnionLocator;
 pub use owner_status::{
     FencedOwnerStatusLink, OwnerStatusDevice, OwnerStatusHubLink, ReservedOwnerStatus,
 };
 pub use port::RemotePort;
+pub use profile::{ConnectionProfile, OwnerStatusHubProfile, ProfileError};
 pub use reconnect::{BackoffPolicy, ResumeCursors};
 
 use harw_protocol::PortError;
@@ -47,6 +133,9 @@ pub enum RemoteError {
     /// Connecting or upgrading failed.
     #[error("connect: {0}")]
     Connect(String),
+    /// The peer on the selected Onion connection did not prove its pinned identity.
+    #[error("source identity could not be verified")]
+    SourceIdentity,
     /// The host violated the protocol.
     #[error("protocol: {0}")]
     Protocol(String),
@@ -63,3 +152,8 @@ impl From<RemoteError> for PortError {
         }
     }
 }
+
+#[cfg(feature = "onion")]
+pub mod internal_probe;
+#[cfg(feature = "onion")]
+pub mod internal;

@@ -68,10 +68,12 @@ fn sweep_forever(warden: &Warden) {
 // war.
 fn log_sweep(sweep: HoldSweep, previously_blocked: bool) -> bool {
     if sweep.blocked && !previously_blocked {
-        tracing::error!("hold timer could not run (enforcement lock or hold store unavailable)");
+        tracing::error!(
+            "hold timer sweep incomplete (enforcement lock or hold recovery unavailable)"
+        );
     }
     if !sweep.blocked && previously_blocked {
-        tracing::info!("hold timer runs again");
+        tracing::info!("hold timer sweep is no longer blocked");
     }
     if sweep.abandoned > 0 {
         tracing::error!(

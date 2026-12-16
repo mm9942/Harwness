@@ -271,6 +271,16 @@ fn main() -> ExitCode {
 /// erreichbar, wenn diese Funktion zweimal aufgerufen wird — ein
 /// Programmierfehler).
 fn init_tracing(level: cli::LogLevel) {
+    journal_formatter(level).with_writer(std::io::stderr).init();
+}
+
+fn journal_formatter(
+    level: cli::LogLevel,
+) -> tracing_subscriber::fmt::SubscriberBuilder<
+    tracing_subscriber::fmt::format::DefaultFields,
+    tracing_subscriber::fmt::format::Format,
+    tracing_subscriber::EnvFilter,
+> {
     use tracing_subscriber::EnvFilter;
 
     let filter =
@@ -278,8 +288,6 @@ fn init_tracing(level: cli::LogLevel) {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
-        .with_writer(std::io::stderr)
-        .init();
 }
 
 /// Führt den eigentlichen Durchsetzerbetrieb aus.
@@ -374,6 +382,20 @@ fn run(cli: Cli) -> Result<(), WardenBinError> {
         Some(cli::Command::Keygen(args)) => {
             return keygen::run(args, &mut std::io::stdout().lock());
         }
+        Some(cli::Command::NativeNetworkFormat) => {
+            println!("harw-nft-native-v1");
+            return Ok(());
+        }
+        Some(cli::Command::CheckLegacyNetworkUpgrade) => {
+            let empty = harw_dod_nft::NftNetlink::open()
+                .and_then(|nft| nft.legacy_table_empty())
+                .map_err(WardenBinError::NetworkUpgradeCheck)?;
+            return if empty {
+                Ok(())
+            } else {
+                Err(WardenBinError::LegacyIsolationActive)
+            };
+        }
         None => {}
     }
 
@@ -417,7 +439,7 @@ fn run(cli: Cli) -> Result<(), WardenBinError> {
         keys,
         config.policy,
         state,
-    );
+    )?;
 
     landlock::enforce_runtime_scope(
         &cli.cgroup_root,

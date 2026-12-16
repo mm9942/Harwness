@@ -47,9 +47,12 @@ import uniffi.harw_mobile_ffi.CloudModel
 import uniffi.harw_mobile_ffi.CloudProvider
 import uniffi.harw_mobile_ffi.CloudRole
 import uniffi.harw_mobile_ffi.ManageAuthKind
+import uniffi.harw_mobile_ffi.ManageEffect
 import uniffi.harw_mobile_ffi.ManageKnownAuth
 import uniffi.harw_mobile_ffi.ManageKnownProvider
+import uniffi.harw_mobile_ffi.ManageRunResult
 import uniffi.harw_mobile_ffi.ManageSupport
+import uniffi.harw_mobile_ffi.ServerProfile
 
 // ---------------------------------------------------------------------------
 // Reine Funktionen (testbar)
@@ -225,6 +228,60 @@ internal fun manageWriteBlock(support: ManageSupport?): String? = when {
     else -> null
 }
 
+internal data class CloudModelSource(
+    val profile: ServerProfile,
+    val visit: SessionProfileVisit,
+    val generation: Long,
+    val deviceNodeId: String,
+)
+
+internal fun cloudModelSource(state: WorkspaceState): CloudModelSource? {
+    if (state.local || !state.canSetUp || state.forgetting || !state.online) return null
+    return CloudModelSource(
+        state.profile ?: return null, state.profileVisit() ?: return null,
+        state.generation ?: return null, state.deviceNodeId ?: return null,
+    )
+}
+
+internal fun WorkspaceState.currentCloudCatalog(source: CloudModelSource, catalog: CloudCatalog): Boolean =
+    cloudModelSource(this) == source && manage.catalogSource == source &&
+        manage.catalog === catalog && manage.catalogError == null
+
+/** Generic step-up and the dedicated, owner-only UIA grant are independent. */
+internal fun uiaModelWriteBlock(support: ManageSupport?, hasAccess: Boolean): String? = when {
+    support == null || !support.manage || !support.observe -> NO_MANAGE_TEXT
+    !support.control && !support.approve -> "Diesem Gerät fehlen die Rechte für Serversteuerung (Control) und Freigaben (Approve)."
+    !support.control -> "Diesem Gerät fehlt das Recht zur Serversteuerung (Control)."
+    !support.approve -> "Dieses Gerät darf keine Freigaben erteilen (Approve)."
+    !hasAccess -> "Die UIA-Modellwahl ist für dieses Gerät nicht freigegeben. Der Server muss sie für das Owner-Gerät gesondert erlauben."
+    else -> null
+}
+
+private val UiaProvider = Regex("[A-Za-z0-9._-]{1,256}")
+private val UiaModel = Regex("[A-Za-z0-9._:/-]{1,256}")
+
+internal fun uiaModelLine(catalog: CloudCatalog, provider: String?, model: String?): String? {
+    if (provider == null || model == null || !UiaProvider.matches(provider) || !UiaModel.matches(model) ||
+        provider == "." || provider == ".." || model.split('/').any { it.isEmpty() || it == "." || it == ".." } ||
+        catalog.roles.none { it.role == "uia" } || catalog.providers.none { it.enabled && it.name == provider } ||
+        selectableModels(catalog.models, provider).none { it.id == model }
+    ) return null
+    return modelsSetLine("uia", provider, model, null)
+}
+
+private const val UiaModelScope =
+    "Freigegebene UIAs folgen der Wahl ab der nächsten Nachricht. Für andere Sitzungen gilt sie ab dem nächsten Start."
+
+internal val ManageCard.savedUiaModel: Boolean
+    get() = line.startsWith("/models set uia ") && uiaModelSaved(result)
+
+internal fun uiaModelSaved(result: ManageRunResult): Boolean =
+    result.ok && result.stepup == null && result.effect == ManageEffect.NEXT_SESSION
+
+internal fun roleChangeApplied(result: ManageRunResult?): Boolean =
+    result != null && result.ok && result.stepup == null &&
+        result.effect in setOf(ManageEffect.APPLIED, ManageEffect.STAGED, ManageEffect.NEXT_SESSION)
+
 /** Waehlbare Modelle eines Providers: `retired` ausgeblendet. */
 internal fun selectableModels(models: List<CloudModel>, provider: String?): List<CloudModel> =
     if (provider == null) emptyList() else models.filter { it.provider == provider && it.lifecycle != "retired" }
@@ -254,15 +311,30 @@ internal fun CloudModelsScreen(
     tabs: @Composable () -> Unit = {},
 ) {
     val manage = state.manage
-    LaunchedEffect(state.online, state.generation) {
-        connection.refreshManageSupport()
-        connection.refreshCatalog(sessionId)
+    val source = cloudModelSource(state)
+    LaunchedEffect(source, sessionId) {
+        if (source != null) {
+            connection.refreshManageSupport()
+            connection.refreshCatalog(sessionId)
+        }
     }
-    var view by remember { mutableStateOf<CloudView>(CloudView.Overview) }
+    val catalog = manage.catalog?.takeIf { source != null && manage.catalogSource == source }
+    var view by remember(source, sessionId, catalog == null) { mutableStateOf<CloudView>(CloudView.Overview) }
+    LaunchedEffect(manage.card) {
+        if ((view as? CloudView.Role)?.role == "uia" && manage.card?.savedUiaModel == true) {
+            view = CloudView.Overview
+        }
+    }
     val running = manage.running != null
-    val block = manageWriteBlock(manage.support)
-        ?: if (manage.stepUp != null) "Erst die offene Bestätigung abschließen" else null
-    val catalog = manage.catalog
+    val busy = when {
+        manage.catalogError != null -> "Bitte den Katalog erneut laden."
+        manage.stepUp != null -> "Erst die offene Bestätigung abschließen"
+        else -> null
+    }
+    val uiaBlock = busy ?: uiaModelWriteBlock(manage.support, manage.uiaModelAccess != null)
+    val block = busy ?: manageWriteBlock(manage.support)?.let {
+        if (uiaBlock == null) "Nur die UIA-Modellwahl ist freigegeben." else it
+    }
 
     Column(Modifier.fillMaxSize()) {
         HarwHeader(
@@ -270,6 +342,10 @@ internal fun CloudModelsScreen(
             onBack = { if (view == CloudView.Overview) onBack() else view = CloudView.Overview },
         ) {}
         tabs()
+        if (source == null) {
+            StatusMessage("Für Cloud-Modelle eine Verbindung zum Server herstellen.", Modifier.padding(12.dp))
+            return@Column
+        }
         val support = manage.support
         if (support != null && !support.manage) {
             StatusMessage(NO_MANAGE_TEXT, Modifier.padding(12.dp))
@@ -282,7 +358,10 @@ internal fun CloudModelsScreen(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             )
         }
-        manage.catalogError?.let { StatusMessage(it, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), error = true) }
+        (manage.catalogError ?: manage.modelError)?.let {
+            StatusMessage(it, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), error = true)
+            TextButton(onClick = { connection.refreshCatalog(sessionId) }, enabled = !running) { Text("Katalog neu laden") }
+        }
         if (catalog == null) {
             if (manage.catalogError == null) StatusMessage("Modelle werden geladen …", Modifier.padding(12.dp))
             return@Column
@@ -297,14 +376,24 @@ internal fun CloudModelsScreen(
                         role = role,
                         catalog = catalog,
                         running = running,
-                        block = block,
+                        block = if (role.role == "uia") uiaBlock else block,
                         onSave = { provider, model, effort ->
-                            val line = modelsSetLine(role.role, provider, model, effort)
-                            if (line != null) connection.runCommand(null, line) { if (it != null) view = CloudView.Overview }
+                            if (role.role == "uia") {
+                                connection.reviewUiaModel(source, catalog, provider, model)
+                            } else if (connection.state.value.currentCloudCatalog(source, catalog)) {
+                                val line = modelsSetLine(role.role, provider, model, effort)
+                                if (line != null) connection.runCommand(null, line) {
+                                    if (roleChangeApplied(it)) view = CloudView.Overview
+                                }
+                            }
                         },
                         onReset = {
-                            val line = modelsResetLine(role.role)
-                            if (line != null) connection.runCommand(null, line) { if (it != null) view = CloudView.Overview }
+                            if (role.role != "uia" && connection.state.value.currentCloudCatalog(source, catalog)) {
+                                val line = modelsResetLine(role.role)
+                                if (line != null) connection.runCommand(null, line) {
+                                    if (roleChangeApplied(it)) view = CloudView.Overview
+                                }
+                            }
                         },
                         onClose = { view = CloudView.Overview },
                     )
@@ -346,16 +435,16 @@ internal fun CloudModelsScreen(
                 }
                 if (sessionId != null) {
                     SectionTitle("Live-Modell")
-                    val live = if (catalog.liveProvider != null && catalog.liveModel != null) {
+                    val live = if (manage.catalogSessionId == sessionId && catalog.liveProvider != null && catalog.liveModel != null) {
                         "${catalog.liveProvider}/${catalog.liveModel}"
                     } else {
                         "unbekannt"
                     }
                     Text(live, style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
                 }
-                if (catalog.note.isNotBlank()) {
+                if (catalog.note.isNotBlank() || uiaBlock == null) {
                     Text(
-                        catalog.note,
+                        if (uiaBlock == null) UiaModelScope else catalog.note,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -477,13 +566,16 @@ private fun RoleEditor(
     onReset: () -> Unit,
     onClose: () -> Unit,
 ) {
-    var provider by rememberSaveable(role.role) { mutableStateOf(role.provider) }
-    var model by rememberSaveable(role.role) { mutableStateOf(role.model) }
-    var effort by rememberSaveable(role.role) { mutableStateOf(role.effort) }
+    val uia = role.role == "uia"
+    var provider by remember(role, catalog) { mutableStateOf(role.provider) }
+    var model by remember(role, catalog) { mutableStateOf(role.model) }
+    var effort by remember(role, catalog) { mutableStateOf(role.effort) }
     val providers = catalog.providers.filter { it.enabled }
     val models = selectableModels(catalog.models, provider)
     val chosen = models.firstOrNull { it.id == model }
-    val canSave = block == null && !running && provider != null && chosen != null
+    val valid = if (uia) uiaModelLine(catalog, provider, model) != null
+        else providers.any { it.name == provider } && chosen != null
+    val canSave = block == null && !running && valid
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -496,6 +588,7 @@ private fun RoleEditor(
             providers.forEach { entry ->
                 FilterChip(
                     selected = provider == entry.name,
+                    enabled = !uia || !running,
                     onClick = {
                         if (provider != entry.name) {
                             provider = entry.name
@@ -513,12 +606,13 @@ private fun RoleEditor(
                 models.forEach { entry ->
                     FilterChip(
                         selected = model == entry.id,
+                        enabled = !uia || !running,
                         onClick = { model = entry.id },
                         label = { Text(entry.name ?: entry.id) },
                     )
                 }
             }
-            if (models.isEmpty()) Text("Keine Modelle. Zuerst \"Modelle laden\".", style = MaterialTheme.typography.bodySmall)
+            if (models.isEmpty()) Text("Kein verfügbares Modell im Katalog.", style = MaterialTheme.typography.bodySmall)
             if (chosen != null && chosen.lifecycle != "active") {
                 Text(
                     if (chosen.lifecycle == "unknown") "Lebenszyklus unbekannt" else "Hinweis: ${chosen.lifecycle.replace('_', ' ')}",
@@ -527,7 +621,14 @@ private fun RoleEditor(
                 )
             }
         }
-        if (role.role in ROLES_WITH_EFFORT) {
+        if (uia) {
+            Text("Die Wahl ändert das Serverprofil. Der Aufwand bleibt unverändert.")
+            Text(UiaModelScope)
+            if (chosen != null) {
+                Text("${chosen.provider}/${chosen.id}", fontFamily = FontFamily.Monospace)
+                if (!valid) StatusMessage("Diese Auswahl ist nicht verfügbar.", error = true)
+            }
+        } else if (role.role in ROLES_WITH_EFFORT) {
             Text("Aufwand", style = MaterialTheme.typography.labelMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilterChip(selected = effort == null, onClick = { effort = null }, label = { Text("—") })
@@ -542,13 +643,13 @@ private fun RoleEditor(
                 onClick = {
                     val p = provider
                     val m = model
-                    if (p != null && m != null) onSave(p, m, effort?.takeIf { role.role in ROLES_WITH_EFFORT })
+                    if (p != null && m != null) onSave(p, m, effort?.takeIf { !uia && role.role in ROLES_WITH_EFFORT })
                 },
-            ) { Text("Speichern") }
-            OutlinedButton(enabled = block == null && !running, onClick = onReset) { Text("Zurücksetzen") }
+            ) { Text(if (uia) "Änderung prüfen" else "Speichern") }
+            if (!uia) OutlinedButton(enabled = block == null && !running, onClick = onReset) { Text("Zurücksetzen") }
             TextButton(onClick = onClose) { Text("Zurück") }
         }
-        Text(
+        if (!uia) Text(
             catalog.note.ifBlank { "Gilt ab nächster Session" },
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

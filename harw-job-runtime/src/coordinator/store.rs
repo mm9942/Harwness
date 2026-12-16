@@ -14,6 +14,10 @@ use harw_types::WorkId;
 
 use super::attempt::ATTEMPTS_SIDECAR;
 
+/// Trusted local admission recheck for the exact locked durable job record.
+/// Use the supplied record instead of reacquiring its mutation lock.
+pub type ExistingJobReview = Box<dyn FnOnce(&StoredJob) -> StoreResult<()> + Send>;
+
 /// A [`JobRecordStore`] the coordinator can run on.
 ///
 /// Implementations are shared between coordinator tasks and called from
@@ -44,6 +48,22 @@ pub trait CoordinatorStore: JobRecordStore + Send + Sync + 'static {
         })
     }
 
+    /// Validates current local authority and claims the exact reviewed record
+    /// under one mutation lock. Backends must not run the review before taking
+    /// that lock or delegate to an unchecked claim after releasing it.
+    fn claim_reviewed_existing_job(
+        &self,
+        _expected: StoredJob,
+        _runner: &RunnerId,
+        _terms: ClaimTerms,
+        _review: ExistingJobReview,
+    ) -> StoreResult<JobClaim> {
+        Err(StoreError::Unsupported {
+            operation: "claim_reviewed_existing_job",
+            detail: "store does not implement locked admission review".to_owned(),
+        })
+    }
+
     /// Atomically writes (or replaces) the attempt sidecar `attempt`.
     ///
     /// # Errors
@@ -68,8 +88,19 @@ impl CoordinatorStore for FsJobRecordStore {
         runner: &RunnerId,
         terms: ClaimTerms,
     ) -> StoreResult<JobClaim> {
-        self.records()
-            .update_locked(expected.job.id.as_str(), |record| {
+        self.claim_reviewed_existing_job(expected, runner, terms, Box::new(|_| Ok(())))
+    }
+
+    fn claim_reviewed_existing_job(
+        &self,
+        expected: StoredJob,
+        runner: &RunnerId,
+        terms: ClaimTerms,
+        review: ExistingJobReview,
+    ) -> StoreResult<JobClaim> {
+        self.records().update_locked_checked(
+            expected.job.id.as_str(),
+            |record| {
                 if *record != expected {
                     return Err(StoreError::Conflict {
                         id: expected.job.id.as_str().to_owned(),
@@ -86,7 +117,9 @@ impl CoordinatorStore for FsJobRecordStore {
                     terms.now,
                     nonce,
                 )
-            })
+            },
+            || review(&expected),
+        )
     }
 
     fn write_attempt(&self, attempt: &str, bytes: &[u8]) -> StoreResult<()> {

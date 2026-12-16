@@ -46,6 +46,10 @@ mod sessions_backfill;
 mod settings;
 mod skill;
 mod tool;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+mod terminal;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+mod operator_command;
 mod uia;
 pub mod values;
 
@@ -80,6 +84,10 @@ pub use sessions_backfill::*;
 pub use settings::*;
 pub use skill::*;
 pub use tool::*;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+pub use terminal::*;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+pub use operator_command::*;
 pub use uia::*;
 pub use values::*;
 
@@ -169,6 +177,13 @@ pub enum Command {
     },
     /// Hängt sich an eine laufende Host-Sitzung an (lokaler Socket oder Own-Cloud-Host).
     Attach(AttachArgs),
+    /// Verwaltet Terminals auf einem gepinnten Onion-Knoten.
+    #[cfg(all(unix, feature = "onion-terminal-client"))]
+    Terminal(TerminalArgs),
+    /// Führt exakt freigegebene Operatorbefehle auf einem gepinnten Onion-Knoten aus.
+    #[cfg(all(unix, feature = "onion-operator-command-client"))]
+    #[command(name = "command")]
+    OperatorCommand(OperatorCommandArgs),
 
     // ── Konfiguration ───────────────────────────────────────────────────
     /// Zeigt und ändert Konfigurationswerte und Freigaben; ohne Unterbefehl startet ein Menü.
@@ -313,6 +328,13 @@ pub enum Command {
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         config_dir: Option<PathBuf>,
     },
+    /// Executes one previously admitted local WorkDriver job.
+    #[command(name = "__local-work-driver", hide = true)]
+    LocalWorkDriver { work_id: String },
+    /// Execute a single owner-authorized and ticketed Personal UIA cycle.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[command(name = "__local-intent-cycle", hide = true)]
+    LocalPersonalCycle { work_id: String },
     /// Startet die lokale Web-Oberfläche (Kontrollebene) auf einem Unix-Socket.
     ///
     /// Ohne Flag bindet sie `<home>/web.sock` (Entwicklungs-Rückfall). Mit
@@ -388,6 +410,13 @@ pub enum Command {
     Init,
     /// Richtet Anbieter, Modell und optional einen Kanal Schritt für Schritt ein.
     Onboard,
+    /// Liest den lokalen Einrichtungsstand ohne Modell oder Anmeldung.
+    Setup {
+        #[command(subcommand)]
+        action: SetupAction,
+    },
+    /// Listet die einkompilierten optionalen Onion-Funktionen, unabhängig von der Host-Konfiguration.
+    Features,
     /// Prüft Konfiguration und Verweise auf Fehler.
     Doctor {
         /// Statt der Home-Konfiguration genau dieses Verzeichnis prüfen.
@@ -518,8 +547,7 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<LensAction>,
     },
-    /// Ältere Schreibweise von `harw agent uia-new`.
-    #[command(hide = true)]
+    /// Verwaltet installierte UIAs, persönliche Instanzen und Freigaben.
     Uia {
         /// Auszuführende Aktion.
         #[command(subcommand)]
@@ -557,6 +585,13 @@ pub enum Command {
         #[arg(long, value_name = "UNIT", num_args = 0..=1, value_hint = ValueHint::Other)]
         print_systemd: Option<Option<String>>,
     },
+}
+
+/// Deterministische Systemeinrichtung.
+#[derive(Debug, Subcommand)]
+pub enum SetupAction {
+    /// Gibt den redigierten Einrichtungsstand als JSON aus.
+    Status,
 }
 
 /// Aktionen des `harw tailscale`-Subcommands.

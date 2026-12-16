@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cloud_files_shortcut">Archivos</string>
+    <string name="app_name">Harw</string>
+    <string name="connection_channel">Conexión de Harw</string>
+
+    <string name="projects_title">Proyectos</string>
+    <string name="projects_search_hint">Buscar proyectos</string>
+    <string name="projects_without_project">Sin proyecto</string>
+    <string name="projects_new_session">+ Sesión</string>
+    <string name="projects_empty">Aún no hay proyectos</string>
+    <string name="projects_empty_search">Ningún proyecto coincide con tu búsqueda</string>
+    <string name="projects_last_activity">Última actividad · %1$s</string>
+    <plurals name="projects_session_count">
+        <item quantity="one">%1$d sesión</item>
+        <item quantity="other">%1$d sesiones</item>
+    </plurals>
+
+    <string name="workspace_empty_sessions">Aún no hay sesiones en este proyecto</string>
+    <string name="workspace_pages">Páginas</string>
+    <string name="workspace_owner_this_device">Este teléfono</string>
+    <string name="workspace_owner_other">Otro dispositivo</string>
+    <string name="workspace_rename_title">Cambiar el nombre de la sesión</string>
+    <string name="workspace_archived">Sesión archivada</string>
+
+    <string name="local_backup_title">Copia de seguridad local</string>
+    <string name="local_backup_scope">Haz una copia de seguridad de los ajustes de los proveedores, los chats locales con sus archivos adjuntos originales y las definiciones de UIA. Los datos de inicio de sesión, los chats de la bóveda privada y la biblioteca privada permanecen en este dispositivo.</string>
+    <string name="local_backup_disconnect">Desconecta el espacio de trabajo local antes de crear o restaurar una copia de seguridad.</string>
+    <string name="local_backup_export">Crear copia de seguridad local</string>
+    <string name="local_backup_restore">Restaurar copia de seguridad local</string>
+    <string name="local_backup_restore_detail">Se sustituirán los ajustes de los proveedores que coincidan. Se conservarán los chats existentes.</string>
+    <string name="local_backup_password">Contraseña de la copia de seguridad (mínimo 12 caracteres)</string>
+    <string name="local_backup_confirm_password">Repite la contraseña de la copia de seguridad</string>
+    <string name="local_backup_exported">Se ha guardado la copia de seguridad cifrada.</string>
+    <string name="local_backup_restored">Archivos restaurados · %1$d</string>
+    <string name="local_backup_failed">No se pudo completar la copia de seguridad. Comprueba el archivo, la contraseña y el espacio disponible.</string>
+    <string name="local_backup_limit">Se supera el límite de 32 MiB para la copia de seguridad o uno de los límites de los archivos. Guarda los adjuntos grandes por separado y conserva los chats correspondientes en el dispositivo de origen.</string>
+    <string name="local_backup_missing_original">Falta un archivo adjunto al que se hace referencia o está dañado. Crea una nueva copia de seguridad en el dispositivo que aún conserva los archivos originales.</string>
+    <string name="local_backup_original_conflict">Un archivo original entra en conflicto con el almacenamiento local. Restaura esta copia de seguridad en un dispositivo sin datos previos para conservar ambas copias.</string>
+    <string name="local_backup_disconnect_action">Desconectar el espacio de trabajo local</string>
+    <string name="harw_app_version">Versión de la aplicación %1$s (%2$d)</string>
+</resources>

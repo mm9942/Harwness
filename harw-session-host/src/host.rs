@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use harw_protocol::approvals::APPROVAL_REPLAY_INCOMPLETE_NOTICE;
 use harw_protocol::methods::{
     METHOD_AGENTS_LIST, METHOD_AGENTS_STOP, METHOD_JOBS_CANCEL, METHOD_JOBS_GET, METHOD_JOBS_LIST,
     METHOD_JOBS_RETRY, METHOD_CATALOG_GET, METHOD_COMMAND_RUN, METHOD_COMMANDS_LIST, METHOD_CONFIG_GET,
@@ -62,20 +63,20 @@ use harw_protocol::{
 use harw_session_store::{
     HolderKind, LastOrigin, SessionLease, SessionStoreError, TitleSource, TranscriptStore, meta, peek_holder,
 };
-use harw_types::{DeviceId, SessionId, TenantId};
+use harw_types::{APPROVAL_TIMEOUT_REASON, ApprovalId, DeviceId, ReviewDecision, SessionId, TenantId};
 use harw_protocol::session_wire::{
     ARCHIVE_CHECKPOINT_WIRE_MINOR, ArchiveCheckpointDescribeV1, ArchiveCheckpointInfoV1,
     ArchiveCheckpointIssueV1, ArchiveCheckpointPageV1, ArchiveCheckpointPreviousV1,
     ArchiveCheckpointRowsV1, ArchiveRetainedRevisionV1, ForkInclusiveV1,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use harw_protocol::cloud_library::{
     CLOUD_LIBRARY_WIRE_MINOR, CloudLibraryCommandV1, CloudLibraryReplyV1,
 };
 use crate::cloud_library::{self, CloudLibrary};
 use crate::agents::{AgentRegistry, rights_of};
-use crate::approvals::{ApprovalBackend, ResolveOutcome};
+use crate::approvals::{ApprovalBackend, ResolveOutcome, same_approval};
 use crate::arbiter::{Arbiter, ArbiterLimits};
 use crate::driver::{
     DriverEvent, EventSink, MAX_NOTICE_CHARS, Setting, TurnDriver, TurnInput, TurnOutcome,
@@ -114,6 +115,8 @@ pub struct HostConfig {
     /// Interval of the head watch of attached profile sessions (plan §3.2
     /// step 10).
     pub profile_head_poll: Duration,
+    /// Defer the empty local chat's inference runtime until it is needed.
+    pub defer_empty_local_chat_runtime: bool,
 }
 
 impl HostConfig {
@@ -127,14 +130,18 @@ impl HostConfig {
             max_history_page: 500,
             heartbeat: Duration::from_secs(15),
             profile_head_poll: Duration::from_secs(2),
+            defer_empty_local_chat_runtime: false,
         }
     }
 }
 
 /// Features this host implements.
 const HOST_FEATURES: &[&str] = &[
+    harw_protocol::fleet_turn::FEATURE,
+    harw_protocol::onion_rollover::hub_observer::managed_status::MANAGED_OWNER_STATUS_FEATURE,
     features::CLOUD_ASSISTANT_V1,
     features::CLOUD_ASSISTANT_RECALL_V1,
+    features::CLOUD_ASSISTANT_MODELS_V1,
     features::CLOUD_ASSISTANT_SHARED_V1,
     features::AUTO_TITLE_CAS_V1,
     features::AUTO_TITLE_SEED_V1,
@@ -143,6 +150,7 @@ const HOST_FEATURES: &[&str] = &[
     features::EXISTING_PROJECT_ASSIGNMENT_V1,
     features::COMPACT,
     features::HISTORY,
+    features::BACKGROUND_RESULTS_V1,
     features::CHILD_FRAMES,
     features::TOOLS,
     features::GATEWAY,
@@ -151,15 +159,25 @@ const HOST_FEATURES: &[&str] = &[
     features::PROJECTS,
     features::MANAGE,
     features::STEPUP,
+    features::UIA_MODELS_STEPUP_V1,
     features::IMAGES,
     features::MEDIA,
     features::SESSION_MEDIA_PREVIEW_V1,
+    features::SESSION_FILES_V1,
     features::OVERVIEW,
     features::ARCHIVE_CHECKPOINT_V1,
     features::ARCHIVE_RETAINED_REWRITE_V1,
     features::EXACT_REWIND_V1,
     features::EXACT_REWIND_RECEIPT_V1,
     features::EXACT_TURN_INTERRUPT_V1,
+    features::CLOUD_FILES_V1,
+    features::DOD_READ_V1,
+    features::DOD_VERDICTS_V1,
+    features::DOD_FEED_V1,
+    features::DOD_INBOX_V1,
+    features::DOD_ANSWER_V1,
+    features::DOD_ANSWER_RECEIPT_V1,
+    features::DOD_INBOX_PAGES_V1,
     features::CLOUD_LIBRARY_V1,
     features::MANUAL_CLOUD_WORK_V1,
     features::DIRECT_OWNER_STATUS_V1,
@@ -174,9 +192,13 @@ const R18_FEATURES: &[&str] = &[features::TOOLS, features::GATEWAY];
 const PROJECT_FEATURES: &[&str] = &[features::PROJECTS];
 
 /// Features that exist only from [`MANAGE_WIRE_MINOR`] on (contract K-W3c
-/// §8.2 no. 9). `manage` needs installed ops, `stepup` additionally
-/// `manage` and [`OpsPort::stepup_enabled`].
-const MANAGE_FEATURES: &[&str] = &[features::MANAGE, features::STEPUP, features::OVERVIEW];
+/// §8.2 no. 9). Each step-up scope needs `manage` and its own backend grant.
+const MANAGE_FEATURES: &[&str] = &[
+    features::MANAGE,
+    features::STEPUP,
+    features::UIA_MODELS_STEPUP_V1,
+    features::OVERVIEW,
+];
 
 /// Answer of a session action on a profile session without a host record.
 const TEXT_SESSION_NOT_HOSTED: &str = "Session läuft nicht auf dem Gateway; erst übernehmen";
@@ -222,6 +244,10 @@ struct SlotState {
     pending_settings: Vec<Setting>,
     /// A turn is parked on an approval.
     parked: bool,
+    /// The exact request emitted by the current driver leg.
+    driver_approval: Option<ApprovalRequest>,
+    /// Dropped when the exact request resolves or the slot closes.
+    approval_deadline: Option<oneshot::Sender<()>>,
     /// Profile session read without a hosted record: `record` is a
     /// synthetic in-memory view and is never saved.
     ephemeral: bool,
@@ -246,6 +272,8 @@ impl SlotState {
             cancel: None,
             pending_settings: Vec::new(),
             parked: false,
+            driver_approval: None,
+            approval_deadline: None,
             ephemeral,
             lease: None,
             driver_head: None,
@@ -276,19 +304,26 @@ struct HostInner {
     driver: Arc<dyn TurnDriver>,
     execution_creators: Mutex<HashMap<SessionId, ClientIdentity>>,
     archive_checkpoint_storage: Mutex<()>,
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    cloud_files: std::sync::OnceLock<Arc<harw_cloud_files::Publisher>>,
     cloud_library: std::sync::OnceLock<Arc<CloudLibrary>>,
+    dod_read: std::sync::OnceLock<crate::dod_read::DodReadService>,
+    human_decision: Mutex<()>,
     slots: Mutex<HashMap<SessionId, Arc<Slot>>>,
     revoked_devices: Mutex<HashSet<DeviceId>>,
     revoked_connections: Mutex<HashSet<ConnectionId>>,
+    owner_epoch_effect: Mutex<()>,
     draining: std::sync::atomic::AtomicBool,
     /// R18 gateway tool host (tools, agent registry, in-flight calls).
     tools: ToolHost,
     /// R18 live connections (`gateway.connections.list`).
     connections: Mutex<BTreeMap<ConnectionId, ConnEntry>>,
     /// R18 configured listeners (`gateway.listeners.*`).
-    listeners: Mutex<Vec<GatewayListenerInfo>>,
+    listeners: crate::listeners::ListenerRegistry,
     /// Sharing of profile (TUI) sessions; `None` without sharing.
     profile: Option<ProfileShare>,
+    /// Present only when this host constructed both profile stores itself.
+    profile_journals: Option<Arc<profile_journals::ProfileJournals>>,
     /// Minor-4 operations backend (`manage`/`stepup`); empty until
     /// [`SessionHost::install_ops`].
     ops: std::sync::OnceLock<Arc<dyn OpsPort>>,
@@ -301,6 +336,8 @@ struct HostInner {
     #[cfg(feature = "owner-creation-receipts")]
     owner_creation: std::sync::OnceLock<crate::owner_creation::InstalledOwnerCreation>,
     direct_owner_placement: std::sync::OnceLock<Arc<dyn owner_relay::DirectOwnerPlacementAuthority>>,
+    fleet_turns: std::sync::OnceLock<fleet_turn::HostedFleetTurns>,
+    persistent_uia: std::sync::OnceLock<persistent_uia::MountedAssistantAuthority>,
     owner_observation_reservations: owner_relay::reservation::OwnerObservationReservations,
 }
 
@@ -321,7 +358,7 @@ impl std::fmt::Debug for SessionHost {
 
 impl SessionHost {
     /// Open the host: bump the host epoch and mark sessions that were
-    /// running or queued when the previous host stopped as `Interrupted`
+    /// running, queued or waiting on an approval as `Interrupted`
     /// (PL-65 §2.2 restart recovery, RP-03).
     pub fn open(
         config: HostConfig,
@@ -342,7 +379,7 @@ impl SessionHost {
         approvals: Arc<dyn ApprovalBackend>,
         tools: ToolHost,
     ) -> Result<Self, HostError> {
-        Self::open_inner(config, driver, transcripts, approvals, tools, None)
+        Self::open_inner(config, driver, transcripts, approvals, tools, None, None)
     }
 
     /// Like [`SessionHost::open_with_tools`], sharing the profile sessions of
@@ -357,7 +394,15 @@ impl SessionHost {
         tools: ToolHost,
         share: ProfileShare,
     ) -> Result<Self, HostError> {
-        Self::open_inner(config, driver, transcripts, approvals, tools, Some(share))
+        Self::open_inner(
+            config,
+            driver,
+            transcripts,
+            approvals,
+            tools,
+            Some(share),
+            None,
+        )
     }
 
     fn open_inner(
@@ -367,6 +412,7 @@ impl SessionHost {
         approvals: Arc<dyn ApprovalBackend>,
         tools: ToolHost,
         profile: Option<ProfileShare>,
+        profile_journals: Option<Arc<profile_journals::ProfileJournals>>,
     ) -> Result<Self, HostError> {
         let records = RecordStore::new(&config.state_dir);
         let epoch = records.next_epoch()?;
@@ -388,15 +434,21 @@ impl SessionHost {
                 driver,
                 execution_creators: Mutex::new(HashMap::new()),
                 archive_checkpoint_storage: Mutex::new(()),
+                #[cfg(all(target_os = "linux", feature = "onion-files"))]
+                cloud_files: std::sync::OnceLock::new(),
                 cloud_library: std::sync::OnceLock::new(),
+                dod_read: std::sync::OnceLock::new(),
+                human_decision: Mutex::new(()),
                 slots: Mutex::new(HashMap::new()),
                 revoked_devices: Mutex::new(HashSet::new()),
                 revoked_connections: Mutex::new(HashSet::new()),
+                owner_epoch_effect: Mutex::new(()),
                 draining: std::sync::atomic::AtomicBool::new(false),
                 tools,
                 connections: Mutex::new(BTreeMap::new()),
-                listeners: Mutex::new(Vec::new()),
+                listeners: crate::listeners::ListenerRegistry::default(),
                 profile,
+                profile_journals,
                 ops: std::sync::OnceLock::new(),
                 overview: std::sync::OnceLock::new(),
                 cloud_assistant: std::sync::OnceLock::new(),
@@ -405,6 +457,8 @@ impl SessionHost {
                 #[cfg(feature = "owner-creation-receipts")]
                 owner_creation: std::sync::OnceLock::new(),
                 direct_owner_placement: std::sync::OnceLock::new(),
+                fleet_turns: std::sync::OnceLock::new(),
+                persistent_uia: std::sync::OnceLock::new(),
                 owner_observation_reservations: Default::default(),
             }),
         })
@@ -479,10 +533,91 @@ impl SessionHost {
             .map_err(|_| HostError::Protocol("User membership authority already configured".into()))
     }
 
+    /// Validate the listener's authenticated candidate-probe recipient
+    /// without opening a session or issuing a domain grant.
+    #[doc(hidden)]
+    pub async fn verify_rollover_recipient(
+        &self,
+        identity: &ClientIdentity,
+        revision: u64,
+        policy_revision: u64,
+    ) -> Result<bool, HostError> {
+        let current = || {
+            !self.inner.is_draining()
+                && !self.inner.is_revoked(identity)
+                && identity.zone == harw_types::TrustZone::Remote
+                && identity.strength == harw_types::AuthStrength::MutualTls
+                && identity.device.is_some()
+                && identity.agent.is_none()
+        };
+        if revision == 0 || policy_revision == 0 || !current() {
+            return Ok(false);
+        }
+        let Some(resolver) = self.inner.user_memberships.get().cloned() else {
+            return Ok(false);
+        };
+        let member = identity.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            resolver.resolve_rollover(&member, policy_revision).map(|result| {
+                result.is_some_and(|row| row.issued_revision == revision && row.matches(&member))
+            })
+        })
+        .await
+        .map_err(|_| HostError::Storage("Current user membership lookup stopped".into()))??;
+        Ok(verified && current())
+    }
+
     /// Host epoch (increments on every open).
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.inner.epoch
+    }
+
+    /// Point-in-time liveness of a locally composed owner grant.
+    #[must_use]
+    pub fn admits_owner_epoch(&self, expected: std::num::NonZeroU64) -> bool {
+        self.epoch() == expected.get()
+            && !self.is_draining()
+            && self.inner.records.is_current_epoch(expected.get())
+    }
+
+    /// Commit one immediate owner effect under the durable epoch and drain
+    /// fences. The caller must enforce the grant, endpoint and job lease.
+    /// The effect must not call drain or reacquire this fence.
+    pub fn with_live_owner_epoch<T>(
+        &self,
+        expected: std::num::NonZeroU64,
+        effect: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _decision = self.inner.owner_epoch_effect.lock().ok()?;
+        if self.epoch() != expected.get() || self.is_draining() {
+            return None;
+        }
+        self.inner
+            .records
+            .with_current_epoch(expected.get(), effect)
+    }
+
+    /// Commit an authorized model choice or reconcile its catalog route. The
+    /// caller holds the separate membership and policy guards and must use
+    /// a nonblocking profile or catalog lock. This fence grants no authority.
+    /// No network I/O, host re-entry or other owner effects are permitted.
+    ///
+    /// Each store serializes its own edits. Keep the durable epoch stable
+    /// alongside ordinary approval replay, excluding restart and drain.
+    /// Returns None if the host or epoch is unavailable.
+    pub fn with_live_catalog_epoch(
+        &self,
+        expected: std::num::NonZeroU64,
+        transaction: impl FnOnce() -> Result<(), HostError>,
+    ) -> Option<Result<(), HostError>> {
+        let _decision = self.inner.owner_epoch_effect.try_lock().ok()?;
+        if self.epoch() != expected.get() || self.is_draining() {
+            return None;
+        }
+        self.inner
+            .records
+            .with_stable_epoch(expected.get(), transaction)
     }
 
     /// Install the operations backend of the minor-4 `manage`/`stepup`
@@ -505,6 +640,22 @@ impl SessionHost {
             .map_err(|_| HostError::Protocol("overview already installed".into()))
     }
 
+    /// Mount a locally initialized, source-bound Cloud Files policy.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    pub fn install_cloud_files(&self, state_dir: &std::path::Path, source: &str) -> std::io::Result<()> {
+        let publisher = harw_cloud_files::Publisher::open(state_dir, source)?;
+        self.inner.cloud_files.set(Arc::new(publisher))
+            .map_err(|_| std::io::Error::other("Cloud Files already configured"))
+    }
+
+    /// Explicitly mount /root for currently enrolled Owner devices with individual export grants.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    pub fn install_owner_root_files(&self, state_dir: &std::path::Path, source: &str) -> std::io::Result<()> {
+        let publisher = harw_cloud_files::Publisher::open_owner_root(state_dir, source)?;
+        self.inner.cloud_files.set(Arc::new(publisher))
+            .map_err(|_| std::io::Error::other("Cloud Files already configured"))
+    }
+
     /// Install Cloud Library only from trusted gateway composition, before listeners start.
     /// The server retains ciphertext under its dedicated host profile and device scopes.
     pub fn install_cloud_library(
@@ -518,6 +669,18 @@ impl SessionHost {
     /// A port bound to one authenticated client. The identity is fixed for
     /// the lifetime of the connection.
     pub fn connect(&self, identity: ClientIdentity) -> Result<HostConnection, HostError> {
+        self.connect_with_presence(identity, true)
+    }
+
+    pub(crate) fn connect_tool_agent(&self, identity: ClientIdentity) -> Result<HostConnection, HostError> {
+        self.connect_with_presence(identity, false)
+    }
+
+    fn connect_with_presence(
+        &self,
+        identity: ClientIdentity,
+        ordinary_presence: bool,
+    ) -> Result<HostConnection, HostError> {
         identity.validate()?;
         if self.inner.is_revoked(&identity) {
             return Err(HostError::Revoked);
@@ -526,35 +689,45 @@ impl SessionHost {
             return Err(HostError::Denied("host is draining".into()));
         }
         if let Some(agent) = &identity.agent {
+            #[cfg(feature = "read-only-workspace-tools")]
+            self.inner.tools.check_read_only_agent(&identity)?;
             self.inner
                 .check_agent_registration(agent, identity.tenant.as_ref())?;
         }
-        let entry = ConnEntry {
-            identity: identity.clone(),
-            label: identity.label.clone(),
-            principal: identity.principal_summary(),
-            tenant: identity.tenant.clone(),
-            device: identity.device.clone(),
-            agent: identity.agent.as_ref().map(|agent| agent.id.clone()),
-            granted: None,
-            since: jiff::Timestamp::now(),
-        };
-        self.inner
-            .connections
-            .lock()
-            .map_err(|_| HostError::Storage("connection table poisoned".into()))?
-            .insert(identity.connection, entry);
+        if ordinary_presence {
+            let entry = ConnEntry {
+                identity: identity.clone(),
+                label: identity.label.clone(),
+                principal: identity.principal_summary(),
+                tenant: identity.tenant.clone(),
+                device: identity.device.clone(),
+                agent: identity.agent.as_ref().map(|agent| agent.id.clone()),
+                granted: None,
+                since: jiff::Timestamp::now(),
+            };
+            self.inner
+                .connections
+                .lock()
+                .map_err(|_| HostError::Storage("connection table poisoned".into()))?
+                .insert(identity.connection, entry);
+        }
         Ok(HostConnection {
             host: Arc::clone(&self.inner),
             identity,
+            ordinary_presence,
+            transport_admission: None,
             granted: Mutex::new(None),
+            #[cfg(feature = "read-only-workspace-tools")]
+            workspace_tool_transport_retired: AtomicBool::new(false),
             wire_minor: AtomicU32::new(0),
             projects: AtomicBool::new(false),
             manage: AtomicBool::new(false),
             stepup: AtomicBool::new(false),
+            uia_stepup: AtomicBool::new(false),
             overview: AtomicBool::new(false),
             cloud_assistant: AtomicBool::new(false),
             cloud_assistant_recall: AtomicBool::new(false),
+            cloud_assistant_models: AtomicBool::new(false),
             cloud_assistant_shared: AtomicBool::new(false),
             auto_title: AtomicBool::new(false),
             auto_title_seed: AtomicBool::new(false),
@@ -563,12 +736,33 @@ impl SessionHost {
             existing_project_assignment: AtomicBool::new(false),
             archive_checkpoints: AtomicBool::new(false),
             media_preview: media_preview::PreviewState::new(),
+            session_files: AtomicBool::new(false),
+            file_read_cache: Mutex::new(None),
             archive_retained_rewrites: AtomicBool::new(false),
             exact_rewind: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", feature = "onion-files"))]
+            files_session: None,
+            cloud_files: AtomicBool::new(false),
+            dod_read_negotiated: AtomicBool::new(false),
+            dod_verdicts_negotiated: AtomicBool::new(false),
+            dod_feed_negotiated: AtomicBool::new(false),
+            dod_inbox_negotiated: AtomicBool::new(false),
+            dod_answer_negotiated: AtomicBool::new(false),
+            dod_receipt_negotiated: AtomicBool::new(false),
+            dod_pages_negotiated: AtomicBool::new(false),
+            dod_read_current: None,
+            dod_policy_gate: None,
+            dod_carrier_gate: std::sync::OnceLock::new(),
+            local_dod: None,
             cloud_library: AtomicBool::new(false),
             manual_cloud_work: AtomicBool::new(false),
             direct_owner_status: None,
             direct_owner_status_negotiated: AtomicBool::new(false),
+            fleet_turn_onion: None,
+            persistent_uia_client: None,
+            persistent_uia_send: None,
+            persistent_uia_delivery: None,
+            fleet_turn_negotiated: AtomicBool::new(false),
             fenced_direct_owner_status_negotiated: AtomicBool::new(false),
         })
     }
@@ -577,8 +771,11 @@ impl SessionHost {
     /// drop its queued inputs and cancel its in-flight tool calls (W00 §7,
     /// REV-01, R18 §7).
     pub fn revoke_device(&self, device: &DeviceId) {
-        if let Ok(mut revoked) = self.inner.revoked_devices.lock() {
-            revoked.insert(device.clone());
+        {
+            let _decision = self.inner.human_decision.lock();
+            if let Ok(mut revoked) = self.inner.revoked_devices.lock() {
+                revoked.insert(device.clone());
+            }
         }
         for connection in self
             .inner
@@ -702,6 +899,14 @@ impl SessionHost {
         self.inner.is_draining()
     }
 
+    /// Order one immediate human effect with host drain and revocation. Route
+    /// policy, carrier and any operation grant are checked by the effect's
+    /// caller. Finish preparation before entry and release the gate before
+    /// waiting for confirmation of the effect.
+    pub fn with_current_human<T>(&self, identity: &ClientIdentity, effect: impl FnOnce() -> T) -> Option<T> {
+        self.inner.with_current_human(identity, effect)
+    }
+
     /// The R18 gateway tool host.
     #[must_use]
     pub fn tool_host(&self) -> &ToolHost {
@@ -753,25 +958,44 @@ impl SessionHost {
         Ok(())
     }
 
+    pub(crate) fn require_agent_tool_workspace(
+        &self,
+        session: &SessionId,
+        tenant: &TenantId,
+        workspace: &harw_types::WorkspaceId,
+    ) -> Result<(), HostError> {
+        let slot = self.inner.slot(session)?;
+        let state = slot.lock()?;
+        if state.record.tenant.as_ref() != Some(tenant)
+            || state.record.workspace.as_deref() != Some(workspace.as_str())
+            || state.record.state.is_terminal()
+        {
+            return Err(HostError::NotFound);
+        }
+        Ok(())
+    }
+
     /// Announce a configured listener (`gateway.listeners.*`). A listener
     /// with the same name is replaced.
     pub fn register_listener(&self, listener: GatewayListenerInfo) {
-        if let Ok(mut listeners) = self.inner.listeners.lock() {
-            listeners.retain(|known| known.name != listener.name);
-            listeners.push(listener);
-        }
+        self.inner.listeners.announce(listener);
+    }
+
+    /// Register serving custody for a logical or socket listener. The returned
+    /// lease must live for the serving future; every derived inlet retires on
+    /// Drop and cannot gain authority from a replacement with the same name.
+    pub fn register_listener_scoped(
+        &self,
+        listener: GatewayListenerInfo,
+    ) -> Result<crate::listeners::ListenerLease, HostError> {
+        self.inner.listeners.acquire(listener)
     }
 
     /// Whether the listener `name` is enabled (`None`: unknown listener).
     /// Listener tasks poll this after `gateway.listeners.set`.
     #[must_use]
     pub fn listener_enabled(&self, name: &str) -> Option<bool> {
-        self.inner.listeners.lock().ok().and_then(|listeners| {
-            listeners
-                .iter()
-                .find(|listener| listener.name == name)
-                .map(|listener| listener.enabled)
-        })
+        self.inner.listeners.enabled(name)
     }
 
     /// Push a heartbeat frame to every attachment. Call from a timer task
@@ -860,6 +1084,32 @@ fn revoked_frame(_: &SessionId) -> SessionFrame {
 }
 
 impl HostInner {
+    // A competing epoch writer makes this request retryable. Only a
+    // different published epoch retires the host's approval authority.
+    fn with_approval_epoch<T>(
+        &self,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.records
+            .try_with_current_durable_epoch(|current| {
+                if current.get() != self.epoch {
+                    return Err(HostError::Revoked);
+                }
+                effect()
+            })?
+            .ok_or_else(|| HostError::Busy("approval epoch is being updated".into()))?
+    }
+
+    fn with_current_human<T>(&self, identity: &ClientIdentity, effect: impl FnOnce() -> T) -> Option<T> {
+        let _decision = self.human_decision.lock().ok()?;
+        if identity.principal.kind() != harw_types::PrincipalKind::Human
+            || identity.agent.is_some() || self.is_revoked(identity) || self.is_draining()
+        {
+            return None;
+        }
+        Some(effect())
+    }
+
     fn is_revoked(&self, identity: &ClientIdentity) -> bool {
         let device = identity.device.as_ref().is_some_and(|device| {
             self.revoked_devices
@@ -1006,8 +1256,11 @@ impl HostInner {
     }
 
     fn revoke_connection(&self, connection: ConnectionId) {
-        if let Ok(mut revoked) = self.revoked_connections.lock() {
-            revoked.insert(connection);
+        {
+            let _decision = self.human_decision.lock();
+            if let Ok(mut revoked) = self.revoked_connections.lock() {
+                revoked.insert(connection);
+            }
         }
         self.tools
             .cancel_connection(connection, "connection revoked");
@@ -1018,8 +1271,11 @@ impl HostInner {
     }
 
     fn drain(&self, retry_after_ms: u64) {
-        self.draining
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let _decision = self.human_decision.lock();
+            let _effect = self.owner_epoch_effect.lock();
+            self.draining.store(true, Ordering::SeqCst);
+        }
         if let Some(assistant) = self.cloud_assistant.get() {
             assistant.cancel_all();
         }
@@ -1511,6 +1767,19 @@ struct SlotSink {
 
 impl EventSink for SlotSink {
     fn emit(&self, event: DriverEvent) {
+        // A shared session's live job channel is for child agents only.
+        // Durable jobs need the overview's origin check. This non-blocking
+        // sink cannot read the store, even for an apparently ordinary job.
+        if let DriverEvent::Job { work_id, kind, .. } = &event
+            && (kind != "agent"
+                || work_id.starts_with("trigger-")
+                || work_id.starts_with("work-driver-"))
+            && self.host.upgrade().is_none_or(|host| {
+                host.share().is_some() || host.overview.get().is_some()
+            })
+        {
+            return;
+        }
         let Ok(mut state) = self.slot.lock() else {
             return;
         };
@@ -1586,8 +1855,7 @@ impl EventSink for SlotSink {
                 },
             ),
             DriverEvent::ApprovalRequested(request) => {
-                state.set_state(HostedState::WaitingForApproval);
-                state.publish(id, SessionFrame::ApprovalRequested(request));
+                state.driver_approval = Some(request);
             }
         }
     }
@@ -1671,9 +1939,12 @@ const INTERRUPTED_NOTICE: &str = "session was interrupted by a host restart; the
 /// Reason of a submit refused because the session is `Interrupted`.
 const INTERRUPTED_DENIED: &str = "session interrupted by a host restart; session.resume first";
 
+/// Informational only. No request or decision can be recovered from IDs alone.
+const UNBOUND_APPROVAL_NOTICE: &str = "An earlier approval record has no request details. It remains unchanged and cannot be answered here.";
+
 /// Apply a turn outcome. Returns `true` when the pump should continue with
 /// the next queued input.
-fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
+fn settle(host: &Arc<HostInner>, slot: &Arc<Slot>, outcome: &TurnOutcome) -> bool {
     let Ok(mut state) = slot.lock() else {
         return false;
     };
@@ -1681,18 +1952,29 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
         state.durable_head = head;
     }
     state.cancel = None;
+    state.approval_deadline = None;
     // The driver's state now reflects the transcript up to here (head check
     // before the next leased turn).
     state.driver_head = Some(state.durable_head);
+    let outcome = if state.record.state.is_terminal() && matches!(outcome, TurnOutcome::AwaitingApproval) {
+        &TurnOutcome::Interrupted
+    } else {
+        outcome
+    };
     match outcome {
-        TurnOutcome::AwaitingApproval => {
+        TurnOutcome::AwaitingApproval if !state.record.state.is_terminal() => {
             // The lease stays through the approval pause (plan §3.5).
             state.parked = true;
             state.set_state(HostedState::WaitingForApproval);
             host.save(&mut state);
+            if let Some(request) = state.driver_approval.clone() {
+                state.publish(&slot.id, SessionFrame::ApprovalRequested(request.clone()));
+                state.approval_deadline = Some(schedule_approval_deadline(host, slot, request));
+            }
             false
         }
-        TurnOutcome::Completed
+        TurnOutcome::AwaitingApproval
+        | TurnOutcome::Completed
         | TurnOutcome::Interrupted
         | TurnOutcome::Failed(_)
         | TurnOutcome::FailedWith { .. } => {
@@ -1717,6 +1999,7 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
                 );
             }
             state.parked = false;
+            state.driver_approval = None;
             state.arbiter.finish();
             state.ring.end_turn();
             let closed = state.record.state.is_terminal();
@@ -1738,15 +2021,128 @@ fn settle(host: &HostInner, slot: &Slot, outcome: &TurnOutcome) -> bool {
     }
 }
 
-/// Resume a parked turn after its approval was resolved.
-fn resume_parked(host: Arc<HostInner>, slot: Arc<Slot>) {
+/// Schedule only the request advertised by a completed parking transition.
+/// The task does not retain the host or session while waiting.
+fn schedule_approval_deadline(
+    host: &Arc<HostInner>,
+    slot: &Arc<Slot>,
+    request: ApprovalRequest,
+) -> oneshot::Sender<()> {
+    let (cancel, mut retired) = oneshot::channel();
+    let host = Arc::downgrade(host);
+    let slot = Arc::downgrade(slot);
     tokio::spawn(async move {
-        let cancel_rx = {
-            let Ok(mut state) = slot.lock() else { return };
-            if !state.parked {
-                return;
+        let remaining = || Duration::try_from(
+            request.timeout_at.duration_since(jiff::Timestamp::now()),
+        ).unwrap_or_default();
+        let mut delay = remaining();
+        let mut retry = Duration::from_secs(1);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut retired => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+            let now = jiff::Timestamp::now();
+            if !request.is_expired(now) {
+                delay = remaining();
+                continue;
+            }
+            let (Some(host), Some(slot)) = (host.upgrade(), slot.upgrade()) else { return };
+            match expire_parked_approval(&host, &slot, &request, now) {
+                Ok(true) => {
+                    drop(resume_parked(host, slot, request.id));
+                    return;
+                }
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!(%error, session = %slot.id.as_str(), "could not record hosted approval timeout");
+                    delay = retry;
+                    retry = (retry * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
+    });
+    cancel
+}
+
+fn expire_parked_approval(
+    host: &HostInner,
+    slot: &Slot,
+    request: &ApprovalRequest,
+    now: jiff::Timestamp,
+) -> Result<bool, HostError> {
+    let mut state = slot.lock()?;
+    if !state.parked || state.approval_deadline.is_none()
+        || state.record.state.is_terminal() || host.is_draining()
+        || !state.driver_approval.as_ref().is_some_and(|pending| same_approval(pending, request))
+    {
+        return Ok(false);
+    }
+    match host.with_approval_epoch(|| host.approvals.expire(&slot.id, request, now)) {
+        Ok(true) => {}
+        Ok(false) | Err(HostError::Revoked) => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    state.approval_deadline = None;
+    state.publish(&slot.id, SessionFrame::ApprovalResolved {
+        request_id: request.id.clone(),
+        decision: ReviewDecision::Rejected,
+        by: "approval timeout".into(),
+    });
+    Ok(true)
+}
+
+/// A committed decision can outlive the host that parked the turn. Retry
+/// contention only before the synchronous step runs. Never hold the epoch
+/// while waiting for the driver.
+async fn in_resume_epoch<T>(
+    host: &HostInner,
+    slot: &Slot,
+    step: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let mut pending = Some(step);
+    let mut delay = Duration::from_millis(10);
+    while !host.is_draining() {
+        match host.with_approval_epoch(|| Ok(pending.take().and_then(|run| run()))) {
+            Ok(result) => return result,
+            Err(HostError::Busy(_)) => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+            Err(HostError::Revoked) => break,
+            Err(error) => {
+                tracing::warn!(%error, session = %slot.id, "could not verify approval continuation epoch");
+                break;
+            }
+        }
+    }
+    // Leave the durable record to recovery. Release only this process's
+    // lease without publishing an origin, settling the turn or pumping input.
+    if let Ok(mut state) = slot.lock() {
+        host.release_lease(&slot.id, &mut state, false);
+    }
+    None
+}
+
+/// Resume a parked turn after its approval was resolved.
+fn resume_parked(
+    host: Arc<HostInner>,
+    slot: Arc<Slot>,
+    request_id: ApprovalId,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(cancel_rx) = in_resume_epoch(&host, &slot, || {
+            let mut state = slot.lock().ok()?;
+            if !state.parked
+                || state.record.state.is_terminal()
+                || !state.driver_approval.as_ref().is_some_and(|request| request.id == request_id)
+            {
+                return None;
             }
             state.parked = false;
+            state.driver_approval = None;
+            state.approval_deadline = None;
             let (cancel_tx, cancel_rx) = watch::channel(false);
             state.cancel = Some(cancel_tx);
             state.set_state(HostedState::Running);
@@ -1755,28 +2151,30 @@ fn resume_parked(host: Arc<HostInner>, slot: Arc<Slot>) {
             if let Err(error) = host.ensure_lease(&slot.id, &mut state) {
                 drop(state);
                 settle(&host, &slot, &TurnOutcome::Failed(error.to_string()));
-                return;
+                return None;
             }
-            cancel_rx
-        };
+            Some(cancel_rx)
+        }).await else { return };
         let sink: Arc<dyn EventSink> = Arc::new(SlotSink {
             host: Arc::downgrade(&host),
             slot: Arc::clone(&slot),
             rewrite_receipt: None,
         });
         if let Err(error) = host.prepare_execution(&slot).await {
-            settle(&host, &slot, &TurnOutcome::Failed(error.to_string()));
+            let _ = in_resume_epoch(&host, &slot, || {
+                settle(&host, &slot, &TurnOutcome::Failed(error.to_string()));
+                Some(())
+            }).await;
             return;
         }
-        let outcome = host
-            .driver
-            .resume_after_approval(&slot.id, cancel_rx, sink)
-            .await
-            .unwrap_or_else(|error| TurnOutcome::Failed(error.to_string()));
-        if settle(&host, &slot, &outcome) {
+        let Some(resume) = in_resume_epoch(&host, &slot, || {
+            Some(host.driver.resume_after_approval(&slot.id, cancel_rx, sink))
+        }).await else { return };
+        let outcome = resume.await.unwrap_or_else(|error| TurnOutcome::Failed(error.to_string()));
+        if in_resume_epoch(&host, &slot, || Some(settle(&host, &slot, &outcome))).await == Some(true) {
             pump(host, slot);
         }
-    });
+    })
 }
 
 /// Synchronous rollback also runs when a caller drops the create future.
@@ -1819,8 +2217,12 @@ impl Drop for UnpublishedCreation<'_> {
 /// [`ToolPort`] and [`GatewayPort`]) bound to an identity.
 pub struct HostConnection {
     host: Arc<HostInner>,
+    ordinary_presence: bool,
     identity: ClientIdentity,
+    transport_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     granted: Mutex<Option<ClientCaps>>,
+    #[cfg(feature = "read-only-workspace-tools")]
+    workspace_tool_transport_retired: AtomicBool,
     /// Negotiated wire minor (0 before hello).
     wire_minor: AtomicU32,
     /// Feature `projects` was granted at hello.
@@ -1829,10 +2231,13 @@ pub struct HostConnection {
     manage: AtomicBool,
     /// Feature `stepup` was granted at hello (minor 4).
     stepup: AtomicBool,
+    /// Only the dedicated UIA model change was negotiated by this flag.
+    uia_stepup: AtomicBool,
     /// Feature `overview` was granted at hello.
     overview: AtomicBool,
     cloud_assistant: AtomicBool,
     cloud_assistant_recall: AtomicBool,
+    cloud_assistant_models: AtomicBool,
     cloud_assistant_shared: AtomicBool,
     auto_title: AtomicBool,
     auto_title_seed: AtomicBool,
@@ -1842,17 +2247,48 @@ pub struct HostConnection {
     /// Optional V5 durable checkpoint issue/describe was negotiated.
     archive_checkpoints: AtomicBool,
     media_preview: media_preview::PreviewState,
+    session_files: AtomicBool,
+    file_read_cache: Mutex<Option<session_files::CachedRead>>,
     archive_retained_rewrites: AtomicBool,
     exact_rewind: AtomicBool,
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    files_session: Option<FilesSession>,
+    cloud_files: AtomicBool,
+    dod_read_negotiated: AtomicBool,
+    dod_verdicts_negotiated: AtomicBool,
+    dod_feed_negotiated: AtomicBool,
+    dod_inbox_negotiated: AtomicBool,
+    dod_answer_negotiated: AtomicBool,
+    dod_receipt_negotiated: AtomicBool,
+    dod_pages_negotiated: AtomicBool,
+    dod_read_current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    dod_policy_gate: Option<crate::dod_read::DodDecisionGate>,
+    dod_carrier_gate: std::sync::OnceLock<crate::dod_read::DodDecisionGate>,
+    local_dod: Option<Arc<crate::dod_read::LocalDodService>>,
     cloud_library: AtomicBool,
     manual_cloud_work: AtomicBool,
     direct_owner_status: Option<owner_relay::DirectOwnerStatus>,
     direct_owner_status_negotiated: AtomicBool,
     fenced_direct_owner_status_negotiated: AtomicBool,
+    fleet_turn_onion: Option<String>,
+    persistent_uia_client: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    persistent_uia_send: Option<persistent_uia::AssistantSendGate>,
+    persistent_uia_delivery: Option<persistent_uia::AssistantSendGate>,
+    fleet_turn_negotiated: AtomicBool,
+}
+
+#[cfg(all(target_os = "linux", feature = "onion-files"))]
+#[derive(Clone)]
+struct FilesSession {
+    session: Arc<tokio::sync::Mutex<harw_cloud_files::BrowseSession>>,
+    enrolled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Drop for HostConnection {
     fn drop(&mut self) {
+        if !self.ordinary_presence {
+            return;
+        }
         if let Ok(mut connections) = self.host.connections.lock() {
             connections.remove(&self.identity.connection);
         }
@@ -1889,11 +2325,46 @@ impl HostConnection {
         &self.identity
     }
 
+    /// Recheck this admitted identity against connection and device revocation.
+    /// Separate application routes must also apply their own grants.
+    #[must_use]
+    pub fn identity_is_current(&self) -> bool {
+        #[cfg(feature = "read-only-workspace-tools")]
+        if self.workspace_tool_transport_retired.load(Ordering::Acquire) {
+            return false;
+        }
+        !self.host.is_revoked(&self.identity)
+    }
+
+    /// Retire the exact read-only agent socket and cancel its admitted calls.
+    #[cfg(feature = "read-only-workspace-tools")]
+    pub fn retire_workspace_tool_transport(&self) {
+        if self.identity.agent.is_some() && self.host.tools.read_only_workspace_scope().is_some() {
+            self.workspace_tool_transport_retired.store(true, Ordering::Release);
+            self.host.tools.cancel_connection(self.identity.connection, "workspace tool transport retired");
+        }
+    }
+
+    /// Tie new request effects to the exact trusted listener connection.
+    /// Existing accepted work continues under its domain owner's authority.
+    #[doc(hidden)]
+    pub fn bind_transport_admission(&mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.transport_admission = Some(current);
+    }
+
+    fn require_transport_admission(&self) -> Result<(), HostError> {
+        if self.transport_admission.as_ref().is_some_and(|current| !current()) {
+            return Err(HostError::Busy("listener is draining".into()));
+        }
+        Ok(())
+    }
+
     /// Caps granted at hello; hello is required before anything else.
     fn granted(&self) -> Result<ClientCaps, HostError> {
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
+        self.require_transport_admission()?;
         self.granted
             .lock()
             .map_err(|_| HostError::Storage("connection state poisoned".into()))?
@@ -1981,6 +2452,163 @@ impl HostConnection {
         Ok(slot)
     }
 
+    /// Bind an explicit DoD read grant only on a verified accepted Onion stream.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    pub fn bind_dod_read(
+        &mut self,
+        _ingress: &harw_onion::AcceptedOnionIngress,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        policy_gate: crate::dod_read::DodDecisionGate,
+    ) -> bool {
+        if !self.host.dod_read.get().is_some_and(|service| service.grant.admits(&self.identity))
+            || !current()
+        {
+            return false;
+        }
+        self.dod_read_current = Some(current);
+        self.dod_policy_gate = Some(policy_gate);
+        true
+    }
+
+    /// Bind the actual upgraded carrier's ordered retirement gate.
+    pub fn bind_dod_carrier(&self, gate: crate::dod_read::DodDecisionGate) {
+        let _ = self.dod_carrier_gate.set(gate);
+    }
+
+    /// Bind the independently configured protection of this accepted Unix stream.
+    /// The caller must be the Unix listener that supplied the kernel peer identity.
+    pub fn bind_unix_dod(&mut self, service: Arc<crate::dod_read::LocalDodService>) {
+        if service.admits(&self.identity) {
+            self.local_dod = Some(service);
+        }
+    }
+
+    fn dod_read_service(&self) -> Option<crate::dod_read::AdmittedDodService<'_>> {
+        use crate::dod_read::AdmittedDodService;
+        if let Some(service) = &self.local_dod {
+            return service.admits(&self.identity).then_some(AdmittedDodService::Unix(service));
+        }
+        let service = self.host.dod_read.get()?;
+        (service.grant.admits(&self.identity)
+            && self.dod_read_current.as_ref().is_some_and(|current| current()))
+            .then_some(AdmittedDodService::Onion(service))
+    }
+
+    fn dod_feature(&self, feature: &str, requested: &[String], wire_minor: u32, observe: bool) -> bool {
+        if wire_minor < harw_protocol::dod::WIRE_MINOR || !observe {
+            return false;
+        }
+        let Some(service) = self.dod_read_service() else { return false; };
+        if feature == features::DOD_READ_V1 { return true; }
+        if !requested.iter().any(|name| name == features::DOD_READ_V1) { return false; }
+        if matches!(feature, features::DOD_FEED_V1 | features::DOD_VERDICTS_V1) { return true; }
+        // Hello describes the mounted authority. Source freshness changes
+        // during a connection and is evaluated by the owner for each answer.
+        if !service.inbox_mounted() { return false; }
+        if feature == features::DOD_INBOX_V1 { return true; }
+        if !requested.iter().any(|name| name == features::DOD_INBOX_V1) { return false; }
+        match feature {
+            features::DOD_INBOX_PAGES_V1 => true,
+            features::DOD_ANSWER_V1 => service.answer(&self.identity).is_some(),
+            features::DOD_ANSWER_RECEIPT_V1 => {
+                requested.iter().any(|name| name == features::DOD_ANSWER_V1)
+                    && matches!(service, crate::dod_read::AdmittedDodService::Onion(service)
+                        if service.answer.as_ref().is_some_and(|answer| {
+                            answer.receipt.is_some() && answer.grant.admits(&self.identity)
+                        }))
+            }
+            _ => false,
+        }
+    }
+
+    fn dod_answer_authority(&self) -> Result<(&crate::dod_read::DodAnswerService, crate::dod_read::DodAuthority), PortError> {
+        let caps = self.granted()?;
+        if !caps.observe || self.dod_read_service().is_none()
+            || !self.dod_read_negotiated.load(Ordering::Acquire)
+            || !self.dod_inbox_negotiated.load(Ordering::Acquire)
+            || !self.dod_answer_negotiated.load(Ordering::Acquire) || self.host.is_draining() {
+            return Err(PortError::Denied("DoD answer unavailable".into()));
+        }
+        let service = self.host.dod_read.get().and_then(|service| service.answer.as_ref())
+            .ok_or_else(|| PortError::Denied("DoD answer unavailable".into()))?;
+        if !service.grant.admits(&self.identity) { return Err(PortError::Revoked); }
+        let mapper = self.dod_read_current.as_ref().cloned().ok_or(PortError::Revoked)?;
+        let host = Arc::clone(&self.host);
+        let identity = self.identity.clone();
+        let current = Arc::new(move || {
+            !host.is_draining() && !host.is_revoked(&identity) && mapper()
+                && host.dod_read.get().and_then(|service| service.answer.as_ref())
+                    .is_some_and(|service| service.grant.admits(&identity))
+        });
+        Ok((service, current))
+    }
+
+    /// Bind only the session derived from this exact accepted Onion stream.
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    pub fn bind_cloud_files(
+        &mut self, _ingress: &harw_onion::AcceptedOnionIngress,
+        enrolled: Arc<dyn Fn(bool) -> bool + Send + Sync>,
+    ) {
+        let id = &self.identity;
+        let (Some(publisher), Some(tenant), Some(device), Some(key)) =
+            (self.host.cloud_files.get(), &id.tenant, &id.device, id.authenticated_key_fingerprint)
+        else { return };
+        let owner_only = !publisher.allows_role(false);
+        let enrolled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || enrolled(owner_only));
+        if !publisher.allows_role(id.principal.tier() == harw_types::PermissionTier::Owner)
+            || id.zone != harw_types::TrustZone::Remote || id.strength != harw_types::AuthStrength::MutualTls
+            || id.agent.is_some() || id.authenticated_node.is_none()
+            || key == [0; 32] || id.principal.id() != format!("device:{}", device.as_str()) || !enrolled()
+        {
+            return;
+        }
+        let session = publisher.session(tenant.as_str(), device.as_str(), key);
+        self.files_session = Some(FilesSession {
+            session: Arc::new(tokio::sync::Mutex::new(session)), enrolled,
+        });
+    }
+
+    fn cloud_files_admitted(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "onion-files"))]
+        { self.files_session.is_some() }
+        #[cfg(not(all(target_os = "linux", feature = "onion-files")))]
+        { false }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    async fn with_files_session<T: Send + 'static>(
+        &self, run: impl FnOnce(&mut harw_cloud_files::BrowseSession) -> Result<T, PortError> + Send + 'static,
+    ) -> Result<T, PortError> {
+        self.granted()?;
+        if !self.cloud_files.load(Ordering::SeqCst) {
+            return Err(PortError::Denied("Cloud Files unavailable".into()));
+        }
+        // One operation per connection. Cancel waits behind at most the bounded
+        // admitted work. Across all connections only eight blocking workers
+        // may enter the local filesystem or policy store at once.
+        static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let FilesSession { session, enrolled } = self.files_session.clone().ok_or(PortError::NotFound)?;
+        let (mut state, permit) = tokio::time::timeout(Duration::from_secs(5), async {
+            let state = session.lock_owned().await;
+            let permit = WORKERS.acquire().await.map_err(|_| PortError::Revoked)?;
+            Ok::<_, PortError>((state, permit))
+        }).await.map_err(|_| PortError::Busy("cloud_files.busy".into()))??;
+        let host = self.host.clone();
+        let identity = self.identity.clone();
+        tokio::task::spawn_blocking(move || {
+            let live = || {
+                if host.is_revoked(&identity) || !enrolled() { return Err(PortError::Revoked); }
+                if host.is_draining() { return Err(PortError::Denied("host draining".into())); }
+                Ok(())
+            };
+            live()?;
+            let _permit = permit;
+            let result = run(&mut state)?;
+            live()?;
+            Ok(result)
+        }).await.map_err(|_| PortError::Transport("Cloud Files unavailable".into()))?
+    }
+
     async fn run_cloud_library(
         &self, input: CloudLibraryCommandV1,
     ) -> Result<CloudLibraryReplyV1, HostError> {
@@ -2021,7 +2649,7 @@ impl HostConnection {
 
     fn hello_sync(&self, params: HelloParams) -> Result<HelloAck, HostError> {
         self.identity.validate()?;
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
         }
         let mut granted = self
@@ -2033,7 +2661,17 @@ impl HostConnection {
                 "session.hello already completed".into(),
             ));
         }
-        let ceiling = self.identity.caps;
+        use harw_protocol::onion_rollover::hub_observer::managed_status::MANAGED_OWNER_STATUS_FEATURE;
+
+        let managed_status = self
+            .direct_owner_status
+            .as_ref()
+            .is_some_and(|binding| binding.managed_stamp().is_some());
+        let ceiling = if managed_status {
+            self.identity.caps.intersect(ClientCaps::OBSERVE)
+        } else {
+            self.identity.caps
+        };
         let wire_minor = params.wire_minor.min(SESSION_WIRE_MINOR);
         // Below minor 2 the R18 caps are masked: an older client never
         // receives a caps field it cannot decode (R18 §2.3).
@@ -2042,7 +2680,8 @@ impl HostConnection {
             .map_or(ceiling, |requested| requested.intersect(ceiling))
             .for_wire_minor(wire_minor);
         *granted = Some(caps);
-        if let Ok(mut connections) = self.host.connections.lock()
+        if self.ordinary_presence
+            && let Ok(mut connections) = self.host.connections.lock()
             && let Some(entry) = connections.get_mut(&self.identity.connection)
         {
             entry.granted = Some(caps);
@@ -2059,8 +2698,11 @@ impl HostConnection {
             .features
             .iter()
             .filter(|feature| HOST_FEATURES.contains(&feature.as_str()))
+            .filter(|feature| !managed_status || feature.as_str() == MANAGED_OWNER_STATUS_FEATURE)
             .filter(|feature| {
                 match feature.as_str() {
+                    harw_protocol::fleet_turn::FEATURE => caps.observe && caps.steer
+                        && self.supports_fleet_turn(),
                     features::EXISTING_PROJECT_ASSIGNMENT_V1 => wire_minor >= PROJECTS_WIRE_MINOR
                         && caps.observe && caps.steer && self.identity.agent.is_none()
                         && params.features.iter().any(|name| name == features::PROJECTS)
@@ -2090,11 +2732,17 @@ impl HostConnection {
                         && self.host.cloud_assistant.get().is_some()
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
                         && params.features.iter().any(|name| name == features::CLOUD_ASSISTANT_V1),
+                    features::CLOUD_ASSISTANT_MODELS_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
+                        && self.host.cloud_assistant.get().is_some_and(|store| store.has_model_choices())
+                        && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
+                        && params.features.iter().any(|name| name == features::CLOUD_ASSISTANT_V1),
                     features::CLOUD_ASSISTANT_SHARED_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
                         && self.host.cloud_assistant.get().is_some()
                         && self.host.user_memberships.get().is_some()
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
                         && params.features.iter().any(|name| name == features::CLOUD_ASSISTANT_V1),
+                    features::BACKGROUND_RESULTS_V1 => caps.observe,
+                    features::SESSION_FILES_V1 => caps.observe && self.identity.agent.is_none(),
                     features::SESSION_MEDIA_PREVIEW_V1 => wire_minor >= ARCHIVE_CHECKPOINT_WIRE_MINOR
                         && caps.observe && self.identity.agent.is_none()
                         && self.host.driver.archive_media_store().is_some(),
@@ -2112,6 +2760,12 @@ impl HostConnection {
                         && crate::cloud_assistant::CloudAssistant::admits(&self.identity, caps)
                         && self.host.share_for(self.identity.tenant.as_ref())
                             .is_some_and(|share| share.settings.mode == ShareMode::Continue),
+                    MANAGED_OWNER_STATUS_FEATURE => managed_status
+                        && wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
+                        && caps.observe
+                        && self.host.direct_owner_placement.get().is_some_and(|authority| authority.supports_managed_status())
+                        && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::reservable)
+                        && self.host.user_memberships.get().is_some(),
                     features::DIRECT_OWNER_STATUS_FENCED_V1 =>
                         wire_minor >= harw_protocol::session_wire::DIRECT_OWNER_STATUS_WIRE_MINOR
                         && caps.observe && self.host.direct_owner_placement.get().is_some()
@@ -2121,6 +2775,12 @@ impl HostConnection {
                         && caps.observe && self.host.direct_owner_placement.get().is_none()
                         && self.direct_owner_status.as_ref().is_some_and(owner_relay::DirectOwnerStatus::is_live)
                         && self.host.user_memberships.get().is_some(),
+                    features::DOD_READ_V1 | features::DOD_VERDICTS_V1 | features::DOD_FEED_V1
+                    | features::DOD_INBOX_V1 | features::DOD_INBOX_PAGES_V1 | features::DOD_ANSWER_V1
+                    | features::DOD_ANSWER_RECEIPT_V1 =>
+                        self.dod_feature(feature.as_str(), &params.features, wire_minor, caps.observe),
+                    features::CLOUD_FILES_V1 => wire_minor >= harw_protocol::cloud_files::WIRE_MINOR
+                        && self.cloud_files_admitted(),
                     features::CLOUD_LIBRARY_V1 => wire_minor >= CLOUD_LIBRARY_WIRE_MINOR
                         && caps.observe && caps.steer
                         && cloud_library::authorised(&self.identity)
@@ -2154,6 +2814,17 @@ impl HostConnection {
         let stepup = granted_features
             .iter()
             .any(|feature| feature.as_str() == features::STEPUP);
+        let uia_stepup = manage
+            && granted_features
+                .iter()
+                .any(|name| name == features::UIA_MODELS_STEPUP_V1)
+            && ops.is_some_and(|ops| {
+                let caller = self.ops_caller(caps, self.host.share());
+                self.uia_stepup_allowed(ops.as_ref(), &caller)
+            });
+        if !uia_stepup {
+            granted_features.retain(|name| name != features::UIA_MODELS_STEPUP_V1);
+        }
         if self.host.overview.get().is_none() {
             granted_features.retain(|feature| feature.as_str() != features::OVERVIEW);
         }
@@ -2189,16 +2860,37 @@ impl HostConnection {
             granted_features.iter().any(|feature| feature == features::CLOUD_ASSISTANT_RECALL_V1),
             Ordering::SeqCst,
         );
+        self.cloud_assistant_models.store(
+            granted_features.iter().any(|feature| feature == features::CLOUD_ASSISTANT_MODELS_V1),
+            Ordering::SeqCst,
+        );
         self.cloud_assistant_shared.store(
             granted_features.iter().any(|feature| feature == features::CLOUD_ASSISTANT_SHARED_V1),
             Ordering::SeqCst,
         );
+        self.session_files.store(granted_features.iter().any(|f| f == features::SESSION_FILES_V1), Ordering::Release);
         self.media_preview.set_negotiated(granted_features.iter()
             .any(|feature| feature == features::SESSION_MEDIA_PREVIEW_V1));
         self.archive_checkpoints.store(granted_features.iter()
             .any(|feature| feature == features::ARCHIVE_CHECKPOINT_V1), Ordering::SeqCst);
         self.manual_cloud_work.store(granted_features.iter()
             .any(|feature| feature == features::MANUAL_CLOUD_WORK_V1), Ordering::SeqCst);
+        self.dod_read_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_READ_V1), Ordering::Release);
+        self.dod_verdicts_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_VERDICTS_V1), Ordering::Release);
+        self.dod_feed_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_FEED_V1), Ordering::Release);
+        self.dod_inbox_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_INBOX_V1), Ordering::Release);
+        self.dod_pages_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_INBOX_PAGES_V1), Ordering::Release);
+        self.dod_answer_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_ANSWER_V1), Ordering::Release);
+        self.dod_receipt_negotiated.store(granted_features.iter()
+            .any(|feature| feature == features::DOD_ANSWER_RECEIPT_V1), Ordering::Release);
+        self.cloud_files.store(granted_features.iter()
+            .any(|feature| feature == features::CLOUD_FILES_V1), Ordering::SeqCst);
         self.cloud_library.store(granted_features.iter()
             .any(|feature| feature == features::CLOUD_LIBRARY_V1), Ordering::SeqCst);
         self.archive_retained_rewrites.store(granted_features.iter()
@@ -2206,15 +2898,23 @@ impl HostConnection {
         self.exact_rewind.store(granted_features.iter()
             .any(|feature| feature == features::EXACT_REWIND_V1), Ordering::SeqCst);
         self.fenced_direct_owner_status_negotiated.store(
-            granted_features.iter().any(|feature| feature == features::DIRECT_OWNER_STATUS_FENCED_V1),
+            granted_features.iter().any(|feature| {
+                feature == features::DIRECT_OWNER_STATUS_FENCED_V1
+                    || feature == MANAGED_OWNER_STATUS_FEATURE
+            }),
             Ordering::Release,
         );
         self.direct_owner_status_negotiated.store(
             granted_features.iter().any(|feature| feature == features::DIRECT_OWNER_STATUS_V1),
             Ordering::Release,
         );
+        self.fleet_turn_negotiated.store(
+            granted_features.iter().any(|feature| feature == harw_protocol::fleet_turn::FEATURE),
+            Ordering::Release,
+        );
         self.manage.store(manage, Ordering::SeqCst);
         self.stepup.store(stepup, Ordering::SeqCst);
+        self.uia_stepup.store(uia_stepup, Ordering::SeqCst);
         self.wire_minor.store(wire_minor, Ordering::SeqCst);
         self.projects.store(
             granted_features
@@ -2338,8 +3038,8 @@ impl HostConnection {
         state.durable_head = head;
         let (queue, stream) = attachment(slot.id.clone(), params.profile, self.host.config.queue);
 
-        // Durable replay, at most half a queue so the stream starts healthy;
-        // the rest arrives through `Lagged` + re-attach from the cursor.
+        // Bound both the durable replay records and their serialized bytes.
+        // The remainder arrives through `Lagged` and re-attach at the cursor.
         // h19: `params.from` comes from the client's recorded resume cursor
         // (`ResumeCursors`, see harw-session-remote reconnect.rs) — the
         // client never fabricates a cursor. A generation change forces a
@@ -2358,15 +3058,18 @@ impl HostConnection {
             durable: start,
             live: 0,
         };
-        if resync {
-            queue.push(FrameEnvelope {
+        let no_room = || HostError::Busy("session attachment exceeds the configured delivery budget".into());
+        if resync
+            && !queue.try_attach([FrameEnvelope {
                 session_id: slot.id.clone(),
                 cursor: replay_from,
                 frame: SessionFrame::Resync {
                     reason: "transcript generation or history changed".into(),
                     head: state.head_cursor(),
                 },
-            });
+            }])
+        {
+            return Err(no_room());
         }
         let page = replay_page(
             self.host.transcripts.as_ref(),
@@ -2375,148 +3078,228 @@ impl HostConnection {
             start,
             budget,
         )?;
-        let last_visible = page
-            .frames
-            .last()
-            .map_or(start, |frame| frame.cursor.durable);
-        for frame in page.frames {
-            queue.push(frame);
-        }
-        if page.next_sequence < head {
-            let resume_from = Cursor {
-                generation,
-                durable: page.next_sequence,
-                live: 0,
-            };
-            if page.next_sequence > last_visible {
-                // A cursor is acknowledged by applying a frame, not by
-                // reading Lagged. Checkpoint hidden records on the wire so
-                // conservative clients can advance without skipping a visible item.
-                queue.push(FrameEnvelope {
-                    session_id: slot.id.clone(),
-                    cursor: resume_from,
-                    frame: SessionFrame::Heartbeat,
-                });
+        let mut next_sequence = page.next_sequence.min(head);
+        let mut last_visible = start;
+        for frame in page.frames.into_iter().take_while(|frame| frame.cursor.durable <= head) {
+            let after = frame.cursor.durable;
+            if !queue.try_attach([frame]) {
+                next_sequence = after.saturating_sub(1);
+                break;
             }
-            // Finish this replay page. A later Presence push must not evict
-            // the checkpoint (or an item) before the client receives it.
-            queue.close(Some(FrameEnvelope {
-                session_id: slot.id.clone(),
-                cursor: resume_from,
-                frame: SessionFrame::Lagged { resume_from },
-            }));
-        } else {
-            // Pending approvals come from the approval store, never from the
-            // transcript (PL-65 §3.4 step 3).
-            for request in self.host.approvals.pending(&slot.id)? {
-                queue.push(FrameEnvelope {
-                    session_id: slot.id.clone(),
-                    cursor: state.head_cursor(),
-                    frame: SessionFrame::ApprovalRequested(request),
-                });
-            }
-            // Live tail of the running turn.
-            let live_from = params
-                .from
-                .filter(|c| c.generation == generation)
-                .map(|c| c.live);
-            if let Some(turn_id) = state.ring.active_turn().cloned() {
-                match live_from.and_then(|live| state.ring.since(live)) {
-                    Some(frames) => {
-                        for (live, frame) in frames {
-                            queue.push(FrameEnvelope {
-                                session_id: slot.id.clone(),
-                                cursor: Cursor {
-                                    generation,
-                                    durable: head,
-                                    live,
-                                },
-                                frame,
-                            });
-                        }
-                    }
-                    None => {
-                        let mut frame = state.ring.snapshot().unwrap_or(SessionFrame::Snapshot {
-                            turn_id,
-                            assistant_text: String::new(),
-                            reasoning_collapsed: false,
-                            reasoning_text: None,
-                        });
-                        if params.profile == StreamProfile::Compact
-                            && let SessionFrame::Snapshot { reasoning_text, .. } = &mut frame
-                        {
-                            *reasoning_text = None;
-                        }
-                        queue.push(FrameEnvelope {
-                            session_id: slot.id.clone(),
-                            cursor: state.head_cursor(),
-                            frame,
-                        });
-                    }
-                }
-            }
+            last_visible = after;
         }
-
-        if state.record.state == HostedState::Interrupted {
-            // The host restarted while a turn was in flight: tell the
-            // attaching client why submits are refused and how to continue.
-            queue.push(FrameEnvelope {
-                session_id: slot.id.clone(),
-                cursor: state.head_cursor(),
-                frame: SessionFrame::Session(SessionEvent::SessionError {
-                    session_id: slot.id.clone(),
-                    message: INTERRUPTED_NOTICE.to_owned(),
-                    retryable: true,
-                }),
-            });
-        }
-
+        let complete = next_sequence == head;
+        let connection = self.identity.connection;
+        let projects = self.has_projects();
         let presence = PresenceEntry {
             label: self.identity.label.clone(),
             device: self.identity.device.clone(),
             caps: granted,
             since: jiff::Timestamp::now(),
         };
+        let control = |frame| FrameEnvelope {
+            session_id: slot.id.clone(),
+            cursor: state.head_cursor(),
+            frame,
+        };
+        let presence_frame = if !complete {
+            let mut resume_from = Cursor {
+                generation,
+                durable: next_sequence,
+                live: 0,
+            };
+            if next_sequence > last_visible
+                && !queue.try_attach([FrameEnvelope {
+                    session_id: slot.id.clone(),
+                    cursor: resume_from,
+                    frame: SessionFrame::Heartbeat,
+                }])
+            {
+                // Lagged alone does not acknowledge hidden records.
+                resume_from.durable = last_visible;
+            }
+            if resume_from.durable <= start {
+                return Err(no_room());
+            }
+            // Presence signals the end of replay, so only the last page
+            // sends it and the authoritative attachment controls.
+            queue.close(Some(FrameEnvelope {
+                session_id: slot.id.clone(),
+                cursor: resume_from,
+                frame: SessionFrame::Lagged { resume_from },
+            }));
+            None
+        } else {
+            // Pending approvals come from the approval store, never from the
+            // transcript (PL-65 §3.4 step 3).
+            let (pending, incomplete, unbound_notice) = match self.host.with_approval_epoch(|| {
+                let (mut replay, unbound) = self.host.approvals.pending_with_unbound_ids(&slot.id)?;
+                let mut unbound_notice = false;
+                // The driver can issue a pending row before the bridge marks
+                // it and publishes its identity to the slot.
+                let active_turn = state.parked || state.arbiter.is_running();
+                for id in unbound {
+                    if state.driver_approval.as_ref().map_or(active_turn, |active| active.id == id)
+                        || self.host.tools.is_approval_waiting(&id)?
+                    {
+                        replay.incomplete = true;
+                    } else {
+                        unbound_notice = true;
+                    }
+                }
+                let mut pending = Vec::new();
+                for request in replay.requests {
+                    let driver_request = state
+                        .driver_approval
+                        .as_ref()
+                        .is_some_and(|active| active.id == request.id);
+                    if driver_request && state.record.state.is_terminal() {
+                        continue;
+                    }
+                    if (state.parked && driver_request)
+                        || self.host.tools.is_approval_waiting(&request.id)?
+                    {
+                        pending.push(control(SessionFrame::ApprovalRequested(request)));
+                    } else if !state.arbiter.is_running() {
+                        match self.host.approvals.is_pending_hosted_turn(&slot.id, &request.id) {
+                            Ok(false) => pending.push(control(SessionFrame::ApprovalRequested(request))),
+                            Ok(true) => {}
+                            Err(error) => {
+                                tracing::debug!(session = %slot.id, %error, "approval origin could not be replayed");
+                                replay.incomplete = true;
+                            }
+                        }
+                    }
+                }
+                Ok((pending, replay.incomplete, unbound_notice))
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::debug!(session = %slot.id, %error, "approval authority could not be replayed");
+                    (Vec::new(), true, false)
+                }
+            };
+            let replay_frames = queue.len();
+            let live_from = params
+                .from
+                .filter(|c| c.generation == generation)
+                .map(|c| c.live);
+            if !state.record.state.is_terminal() && state.ring.active_turn().is_some() {
+                let resumed = live_from.and_then(|live| state.ring.since(live)).is_some_and(|frames| {
+                    queue.try_attach(frames.into_iter().map(|(live, frame)| FrameEnvelope {
+                        session_id: slot.id.clone(),
+                        cursor: Cursor { generation, durable: head, live },
+                        frame,
+                    }))
+                });
+                if !resumed {
+                    if let Some((live, frame)) = state.ring.terminal_frame() {
+                        let _ = queue.try_attach([FrameEnvelope {
+                            session_id: slot.id.clone(),
+                            cursor: Cursor {
+                                generation,
+                                durable: head,
+                                live,
+                            },
+                            frame: frame.clone(),
+                        }]);
+                    } else if let Some(mut frame) = state.ring.snapshot() {
+                        if params.profile == StreamProfile::Compact
+                            && let SessionFrame::Snapshot { reasoning_text, .. } = &mut frame
+                        {
+                            *reasoning_text = None;
+                        }
+                        if queue.try_attach([control(frame)]) {
+                            // These redacted observations share the authenticated
+                            // snapshot cursor and never advance the live replay head.
+                            for frame in state.ring.snapshot_context() {
+                                let _ = queue.try_attach([control(frame)]);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut trailing = Vec::new();
+            if unbound_notice {
+                trailing.push(control(SessionFrame::Session(SessionEvent::SessionError {
+                    session_id: slot.id.clone(),
+                    message: UNBOUND_APPROVAL_NOTICE.to_owned(),
+                    retryable: false,
+                })));
+            }
+            if state.record.state == HostedState::Interrupted {
+                trailing.push(control(SessionFrame::Session(SessionEvent::SessionError {
+                    session_id: slot.id.clone(),
+                    message: INTERRUPTED_NOTICE.to_owned(),
+                    retryable: true,
+                })));
+            }
+            if projects && let Some(share) = self.host.share() {
+                match peek_holder(share.index.sessions_root(), &slot.id) {
+                    Ok(Some(holder)) => trailing.push(control(SessionFrame::Holder {
+                        session_id: slot.id.clone(),
+                        holder: Some(wire_holder(&holder)),
+                    })),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, session = %slot.id.as_str(), "session host: lease peek failed");
+                    }
+                }
+            }
+            let mut attached = state.attachments.iter()
+                .filter(|entry| entry.connection != connection && !entry.queue.is_closed())
+                .map(|entry| entry.presence.clone())
+                .collect::<Vec<_>>();
+            attached.push(presence.clone());
+            let ready = control(SessionFrame::Presence { attached });
+            let incomplete_notice = control(SessionFrame::Session(SessionEvent::SessionError {
+                session_id: slot.id.clone(),
+                message: APPROVAL_REPLAY_INCOMPLETE_NOTICE.to_owned(),
+                retryable: true,
+            }));
+            if !queue.finish_attach(
+                replay_frames,
+                pending,
+                trailing,
+                ready.clone(),
+                incomplete_notice,
+                incomplete,
+            ) {
+                return Err(HostError::Protocol("session attachment controls exceed the delivery budget".into()));
+            }
+            Some(ready)
+        };
         // Replace an older attachment of the same connection.
-        let connection = self.identity.connection;
         state.attachments.retain(|entry| {
             if entry.connection == connection {
                 entry.queue.close(None);
                 false
             } else {
-                true
+                !entry.queue.is_closed()
             }
         });
-        let projects = self.has_projects();
-        if projects && let Some(share) = self.host.share() {
-            // Current lease holder, so the client starts with the right badge.
-            match peek_holder(share.index.sessions_root(), &slot.id) {
-                Ok(Some(holder)) => {
-                    let _ = queue.push(FrameEnvelope {
-                        session_id: slot.id.clone(),
-                        cursor: state.head_cursor(),
-                        frame: SessionFrame::Holder {
-                            session_id: slot.id.clone(),
-                            holder: Some(wire_holder(&holder)),
-                        },
-                    });
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(%error, session = %slot.id.as_str(), "session host: lease peek failed");
-                }
+        if let Some(ready) = presence_frame {
+            for entry in &state.attachments {
+                entry.queue.push(ready.clone());
             }
+            state.attachments.push(AttachEntry {
+                connection,
+                device: self.identity.device.clone(),
+                queue,
+                presence,
+                projects,
+            });
+        } else {
+            state.broadcast_presence(&slot.id);
         }
-        state.attachments.push(AttachEntry {
-            connection,
-            device: self.identity.device.clone(),
-            queue,
-            presence,
-            projects,
-        });
-        state.broadcast_presence(&slot.id);
+        let mut session = self.host.summary(&state);
+        if session.state == HostedState::Running && state.ring.is_finished() {
+            // The turn is already finished on the wire. Settlement still owns
+            // the actual session state, queue and lease until the driver returns.
+            session.state = HostedState::Idle;
+        }
         let ack = AttachAck {
-            session: self.host.summary(&state),
+            session,
             granted,
             head: state.head_cursor(),
             replay_from,
@@ -2648,12 +3431,15 @@ impl HostConnection {
         if let Some(reason) = refuse_images(&params.images) {
             return Ok((SubmitResult::Denied { reason }, None));
         }
+        let (files, file_context) = self.submitted_files(&params)?;
         let mut state = slot.lock()?;
         let client_msg_id = params.client_msg_id;
         let input = TurnInput {
             session_id: params.session_id.clone(),
             text: params.text,
             images: params.images,
+            files,
+            file_context,
             client_msg_id: client_msg_id.clone(),
             submitted_by: self.identity.label.clone(),
             title_seed_human: self.identity.agent.is_none(),
@@ -2749,6 +3535,9 @@ impl HostConnection {
         let SlotState { arbiter, record, .. } = &mut *state;
         let result = arbiter.submit_reserved(input, params.expect_head, params.force, head, |input, fingerprint| {
             if input.rewind_before.is_none() {
+                if !input.files.is_empty() {
+                    session_files::retain_files(&self.files_root(record.tenant.as_ref()), input)?;
+                }
                 return Ok(());
             }
             const RECEIPT_WINDOW: usize = 64;
@@ -2853,6 +3642,7 @@ impl HostConnection {
             ));
         }
         state.arbiter.clear();
+        state.approval_deadline = None;
         if let Some(cancel) = &state.cancel {
             let _ = cancel.send(true);
         }
@@ -2876,7 +3666,17 @@ impl HostConnection {
         &self,
         params: &ApprovalRespondParams,
     ) -> Result<(RespondResult, Option<Arc<Slot>>), HostError> {
+        // Serialize the last authorization decision and durable response
+        // with host device revocation and connection policy invalidation.
+        let _decision = self
+            .host
+            .human_decision
+            .lock()
+            .map_err(|_| HostError::Storage("human authority gate unavailable".into()))?;
         let granted = self.granted()?;
+        if self.host.is_draining() {
+            return Err(HostError::Busy("host is draining".into()));
+        }
         // R18: approvals ask a human. An agent principal never resolves
         // one, not even with the `approve` cap (it could approve its own
         // gateway tool call).
@@ -2889,15 +3689,37 @@ impl HostConnection {
             return Err(HostError::NotFound);
         };
         let slot = self.host.slot(&session)?;
-        let tenant = slot.lock()?.record.tenant.clone();
-        admit(&self.identity, granted, tenant.as_ref(), Need::Approve)?;
-        let outcome = self.host.approvals.resolve(
-            &params.request_id,
-            params.decision,
-            params.reason.clone(),
-            &self.identity.actor,
-            jiff::Timestamp::now(),
-        )?;
+        let mut state = slot.lock()?;
+        admit(&self.identity, granted, state.record.tenant.as_ref(), Need::Approve)?;
+        let driver_request = state.driver_approval.as_ref().is_some_and(|request| {
+            request.id == params.request_id
+        });
+        if driver_request && state.record.state.is_terminal() {
+            return Ok((RespondResult::Expired, None));
+        }
+        if driver_request && !state.parked {
+            return Err(HostError::Busy("The turn is still preparing the request".into()));
+        }
+        if !driver_request && self.host.approvals.is_pending_hosted_turn(&session, &params.request_id)? {
+            // A durable row can outlive its in-memory continuation. An
+            // answer after restart must never claim to have resumed it.
+            return Ok((RespondResult::Expired, None));
+        }
+        if params.decision == ReviewDecision::Rejected
+            && params.reason.as_deref() == Some(APPROVAL_TIMEOUT_REASON)
+        {
+            return Err(HostError::Protocol("approval timeout is host-managed".into()));
+        }
+        self.require_transport_admission()?;
+        let outcome = self.host.with_approval_epoch(|| {
+            self.host.approvals.resolve(
+                &params.request_id,
+                params.decision,
+                params.reason.clone(),
+                &self.identity.actor,
+                jiff::Timestamp::now(),
+            )
+        })?;
         let result = match outcome {
             ResolveOutcome::Resolved => {
                 // A gateway tool approval wakes its waiting call, never a
@@ -2906,7 +3728,6 @@ impl HostConnection {
                     .host
                     .tools
                     .resolve_approval(&params.request_id, params.decision);
-                let mut state = slot.lock()?;
                 state.publish(
                     &slot.id,
                     SessionFrame::ApprovalResolved {
@@ -2915,7 +3736,11 @@ impl HostConnection {
                         by: self.identity.actor_label(),
                     },
                 );
-                let resume = state.parked && !tool_approval;
+                let resume = state.parked && driver_request && !tool_approval
+                    && !state.record.state.is_terminal();
+                if resume {
+                    state.approval_deadline = None;
+                }
                 drop(state);
                 return Ok((RespondResult::Resolved, resume.then_some(slot)));
             }
@@ -3506,6 +4331,7 @@ impl HostConnection {
         let creation_guarded = creation_authority.is_some();
         #[cfg(not(feature = "owner-creation-receipts"))]
         let creation_guarded = false;
+        self.granted()?;
         let mut publication = UnpublishedCreation {
             host: &self.host,
             session_id: record.session_id.clone(),
@@ -3518,6 +4344,7 @@ impl HostConnection {
                 .prepare_execution(&record.session_id, admission)
                 .await?;
         }
+        self.granted()?;
         if let Some((_, project, root)) = &displayed {
             let target = self.host.driver.archive_journal_binding(&record.session_id)?;
             if std::fs::canonicalize(&target.root)? != *root {
@@ -3532,10 +4359,24 @@ impl HostConnection {
                 })?;
             }
         }
-        self.host
-            .driver
-            .create_session(&record.session_id, record.title.as_deref())
-            .await?;
+        self.granted()?;
+        // The embedded phone host already has everything needed to publish an
+        // empty chat and keep its upload scope. The turn pump will assemble the
+        // same core after rechecking the creator and acquiring the turn lease.
+        let defer_runtime = self.host.config.defer_empty_local_chat_runtime
+            && record.fresh_human_origin
+            && record.title.is_none()
+            && record.workspace.is_none()
+            && displayed.is_none()
+            && self.identity.zone == harw_types::TrustZone::Local
+            && self.identity.strength == harw_types::AuthStrength::PeerCredential
+            && self.identity.principal.kind() == harw_types::PrincipalKind::Human;
+        if !defer_runtime {
+            self.host
+                .driver
+                .create_session(&record.session_id, record.title.as_deref())
+                .await?;
+        }
         let head = match (displayed, &params.fork_from) {
             (Some((items, _, _)), Some(fork)) => {
                 let source = self.observed_slot(&fork.session_id)?;
@@ -3547,6 +4388,7 @@ impl HostConnection {
             (None, None) => 0,
             (Some(_), None) => return Err(HostError::Protocol("missing fork source".into())),
         };
+        self.granted()?;
         self.initialize_title_source(&record);
         if creation_guarded {
             #[cfg(feature = "owner-creation-receipts")]
@@ -3773,10 +4615,22 @@ impl HostConnection {
         tool: Option<&str>,
     ) -> Result<ToolAdmission, HostError> {
         let granted = self.granted()?;
+        #[cfg(feature = "read-only-workspace-tools")]
+        self.host.tools.check_read_only_agent(&self.identity)?;
         let slot = self.host.slot(session_id)?;
         let record = slot.lock()?.record.clone();
+        #[cfg(feature = "read-only-workspace-tools")]
+        if record.state.is_terminal() && self.host.tools.read_only_workspace_scope().is_some() {
+            return Err(HostError::NotFound);
+        }
         let tenant = record.tenant.clone();
         let workspace = record.workspace.clone();
+        #[cfg(feature = "read-only-workspace-tools")]
+        self.host.tools.check_read_only_scope(&SessionScope {
+            session_id,
+            tenant: tenant.as_ref(),
+            workspace: workspace.as_deref(),
+        })?;
         let live = match &self.identity.agent {
             Some(agent) => match self.host.tools.agents().state(&agent.id) {
                 Ok(state) => Some(state),
@@ -3801,7 +4655,11 @@ impl HostConnection {
         }
         let mut effective = self.identity.clone();
         effective.agent = live.as_ref().map(|state| state.principal.clone());
-        let known = tool.map(|name| (name, self.host.tools.serves(name)));
+        let standalone = !self.ordinary_presence;
+        if live.as_ref().is_some_and(|state| state.standalone_lease != standalone) {
+            return Err(HostError::NotFound);
+        }
+        let known = tool.map(|name| (name, self.host.tools.serves_on_route(name, standalone)));
         let principal = admit_tool_call(&effective, granted, tenant.as_ref(), known)?.clone();
         // Step 6: revocation of the connection, device or agent principal.
         if live.as_ref().is_some_and(|state| state.revoked) || self.host.is_revoked(&self.identity)
@@ -3819,13 +4677,24 @@ impl HostConnection {
     fn list_tools_sync(&self, params: &ToolListParams) -> Result<ToolListResult, HostError> {
         let admission = self.tool_admission(&params.session_id, None)?;
         Ok(ToolListResult {
-            tools: self.host.tools.descriptors_for(&admission.principal.tools),
+            tools: self.host.tools.descriptors_on_route(
+                &admission.principal.tools,
+                !self.ordinary_presence,
+            ),
         })
     }
 
     async fn call_tool_inner(
         &self,
         params: ToolCallParams,
+    ) -> Result<ToolCallResultFrame, HostError> {
+        self.call_tool_with_authority(params, None).await
+    }
+
+    pub(crate) async fn call_tool_with_authority(
+        &self,
+        params: ToolCallParams,
+        authority: Option<crate::tool_host::StandaloneToolAuthority>,
     ) -> Result<ToolCallResultFrame, HostError> {
         let admission = self.tool_admission(&params.session_id, Some(&params.tool_name))?;
         // Step 7.
@@ -3852,15 +4721,43 @@ impl HostConnection {
             &admission.principal.id,
             self.identity.connection,
         )?;
+        // Keep the reservation cancellable during the file check. Re-read
+        // the grant and session afterwards because the check can suspend.
+        #[cfg(feature = "read-only-workspace-tools")]
+        if let Some(policy) = &self.host.tools.workspace_policy {
+            policy.check().await?;
+            let request = call.params();
+            let live = self.tool_admission(&request.session_id, Some(&request.tool_name))?;
+            if !Arc::ptr_eq(&live.slot, &admission.slot)
+                || live.principal != admission.principal
+                || live.tenant != admission.tenant
+                || live.workspace != admission.workspace
+                || self.host.is_draining()
+            {
+                return Err(HostError::Revoked);
+            }
+        }
         // A revocation between step 6 and the reservation found nothing to
         // cancel; re-check now that the call is visible to revocation.
-        if self.host.is_revoked(&self.identity) {
+        if !self.identity_is_current() {
             return Err(HostError::Revoked);
+        }
+        if let Some(authority) = authority {
+            if !authority.is_current() {
+                return Err(HostError::Revoked);
+            }
+            return Ok(self.host.tools.run(call, None, Some(authority)).await);
         }
         let events = SlotEvents {
             slot: admission.slot,
         };
-        Ok(self.host.tools.run(call, &events).await)
+        Ok(self.host.tools.run(call, Some(&events), None).await)
+    }
+
+    pub(crate) fn cancel_scoped_tool(&self, params: &ToolCancelParams) -> Result<(), HostError> {
+        self.tool_admission(&params.session_id, None)?;
+        self.host.tools.cancel_scoped_call(&params.session_id, &params.call_id, self.identity.connection);
+        Ok(())
     }
 
     fn cancel_tool_sync(&self, params: &ToolCancelParams) -> Result<(), HostError> {
@@ -3909,12 +4806,7 @@ impl HostConnection {
                 })
             })
             .count();
-        let listeners = self
-            .host
-            .listeners
-            .lock()
-            .map(|listeners| listeners.len())
-            .unwrap_or(0);
+        let listeners = self.host.listeners.len();
         Ok(GatewayStatus {
             host_epoch: self.host.epoch,
             node: self.host.tools.node().map(str::to_owned),
@@ -3972,12 +4864,7 @@ impl HostConnection {
 
     fn listeners_sync(&self) -> Result<GatewayListenersResult, HostError> {
         self.gateway_admit(Need::GatewayRead)?;
-        let listeners = self
-            .host
-            .listeners
-            .lock()
-            .map_err(|_| HostError::Storage("listener table poisoned".into()))?
-            .clone();
+        let listeners = self.host.listeners.snapshot()?;
         Ok(GatewayListenersResult { listeners })
     }
 
@@ -4043,25 +4930,17 @@ impl HostConnection {
     ) -> Result<GatewayListenerInfo, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
         self.require_unscoped()?;
-        let mut listeners = self
-            .host
-            .listeners
-            .lock()
-            .map_err(|_| HostError::Storage("listener table poisoned".into()))?;
-        let listener = listeners
-            .iter_mut()
-            .find(|listener| listener.name == params.name)
-            .ok_or(HostError::NotFound)?;
-        listener.enabled = params.enabled;
-        Ok(listener.clone())
+        let _decision = self.host.human_decision.lock()
+            .map_err(|_| HostError::Storage("human authority gate unavailable".into()))?;
+        self.host.listeners.set_enabled(&params.name, params.enabled)
     }
 
     /// Admission of `gateway.tools.*`: admin cap and the agent visible to
     /// the caller's tenant (a foreign agent reads as `NotFound`).
     fn tool_rights_target(&self, params: &GatewayToolRightsParams) -> Result<ToolGrant, HostError> {
         self.gateway_admit(Need::GatewayAdmin)?;
-        let tenant = self.host.tools.agents().tenant_of(&params.agent)?;
-        if !tenant_admits(self.caller_tenant(), tenant.as_ref()) {
+        let agent = self.host.tools.agents().state(&params.agent)?;
+        if agent.standalone_lease || !tenant_admits(self.caller_tenant(), agent.tenant.as_ref()) {
             return Err(HostError::NotFound);
         }
         Ok(ToolGrant::from_names(params.tools.iter()))
@@ -4095,8 +4974,10 @@ impl HostConnection {
 enum ManageFeature {
     /// `commands.list`, `command.run`, `catalog.get`, `config.get`.
     Manage,
-    /// `config.set|reset`, `secret.put`, `stepup.confirm|cancel`.
+    /// `config.set|reset`, `secret.put`: general step-up only.
     Stepup,
+    /// `stepup.confirm|cancel`: the backend validates the exact parked operation.
+    StepupDecision,
 }
 
 /// Caps of the step-up confirmed global writes (K-W3b 7.4, R8).
@@ -4167,7 +5048,13 @@ impl HostConnection {
             ManageFeature::Stepup if !self.stepup.load(Ordering::SeqCst) => {
                 return Err(HostError::Denied("feature `stepup` not negotiated".into()));
             }
-            ManageFeature::Manage | ManageFeature::Stepup => {}
+            ManageFeature::StepupDecision
+                if !self.stepup.load(Ordering::SeqCst)
+                    && !self.uia_stepup.load(Ordering::SeqCst) =>
+            {
+                return Err(HostError::Denied("feature `stepup` not negotiated".into()));
+            }
+            ManageFeature::Manage | ManageFeature::Stepup | ManageFeature::StepupDecision => {}
         }
         let ops =
             self.host.ops.get().ok_or_else(|| {
@@ -4184,7 +5071,58 @@ impl HostConnection {
         for need in needs {
             need.require(granted)?;
         }
-        Ok((ops, self.ops_caller(granted, share)))
+        let mut caller = self.ops_caller(granted, share);
+        if self.uia_stepup.load(Ordering::SeqCst)
+            && matches!(
+                method,
+                METHOD_COMMANDS_LIST
+                    | METHOD_COMMAND_RUN
+                    | METHOD_STEPUP_CONFIRM
+                    | METHOD_STEPUP_CANCEL
+            )
+        {
+            caller.uia_stepup = self.uia_stepup_allowed(ops.as_ref(), &caller);
+        }
+        if feature == ManageFeature::StepupDecision
+            && !self.stepup.load(Ordering::SeqCst)
+            && !caller.uia_stepup
+        {
+            return Err(HostError::Denied("UIA model change unavailable".into()));
+        }
+        Ok((ops, caller))
+    }
+
+    /// An owner may request only a subset of its caps. Respect both the
+    /// effective listener ceiling and the authenticated principal's actual tier.
+    fn uia_stepup_allowed(&self, ops: &dyn OpsPort, caller: &OpsCaller) -> bool {
+        use harw_types::{AuthStrength, IngressSurface, PermissionTier, PrincipalKind, TrustZone};
+
+        let id = &caller.identity;
+        let Some(device) = &id.device else {
+            return false;
+        };
+        id.zone == TrustZone::Remote
+            && id.strength == AuthStrength::MutualTls
+            && id.agent.is_none()
+            && id.principal.kind() == PrincipalKind::Human
+            && id.principal.surface() == IngressSurface::Gateway
+            && id.principal.tier() == PermissionTier::Owner
+            && id.principal.id() == format!("device:{}", device.as_str())
+            && id.authenticated_node.is_some()
+            && id
+                .authenticated_key_fingerprint
+                .is_some_and(|key| key != [0; 32])
+            && id.tenant.is_some()
+            && self
+                .host
+                .share_for(id.tenant.as_ref())
+                .is_some_and(|share| share.settings.mode == ShareMode::Continue)
+            && caller.tier >= PermissionTier::Maintainer
+            && caller.granted.observe
+            && caller.granted.control
+            && caller.granted.approve
+            && !self.host.is_draining()
+            && ops.uia_stepup_enabled(caller)
     }
 
     /// Step 7: the caller the ops backend sees. Effective tier is the
@@ -4196,6 +5134,7 @@ impl HostConnection {
             granted,
             tier: share.map_or(tier, |share| tier.min(share.settings.listener_tier)),
             profile_tenant: share.map(|share| share.settings.tenant.clone()),
+            uia_stepup: false,
         }
     }
 
@@ -4470,7 +5409,7 @@ impl HostConnection {
     ) -> Result<CommandRunResult, HostError> {
         let (ops, caller) = self.manage_admit(
             METHOD_STEPUP_CONFIRM,
-            ManageFeature::Stepup,
+            ManageFeature::StepupDecision,
             NEED_CONTROL_APPROVE,
         )?;
         ops.stepup_confirm(caller, params).await
@@ -4479,7 +5418,7 @@ impl HostConnection {
     async fn stepup_cancel_inner(&self, params: StepUpCancelParams) -> Result<(), HostError> {
         // Observe only: the registry cancels the caller's own step-ups only.
         let (ops, caller) =
-            self.manage_admit(METHOD_STEPUP_CANCEL, ManageFeature::Stepup, NEED_OBSERVE)?;
+            self.manage_admit(METHOD_STEPUP_CANCEL, ManageFeature::StepupDecision, NEED_OBSERVE)?;
         ops.stepup_cancel(caller, params).await
     }
 }
@@ -4493,6 +5432,167 @@ fn port<T: Send + 'static>(result: Result<T, HostError>) -> PortFuture<'static, 
 }
 
 impl SessionPort for HostConnection {
+    fn dod_snapshot(&self, request: harw_protocol::dod::SnapshotRequest)
+        -> PortFuture<'_, harw_protocol::dod::Snapshot> {
+        Box::pin(async move {
+            let caps = self.granted()?;
+            if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
+                || self.host.is_draining() {
+                return Err(PortError::Denied("DoD read unavailable".into()));
+            }
+            let service = self.dod_read_service().ok_or_else(|| PortError::Denied("DoD read unavailable".into()))?;
+            request.validate()?;
+            if request.include_inbox && !self.dod_inbox_negotiated.load(Ordering::Acquire) {
+                return Err(PortError::Denied("DoD inbox not negotiated".into()));
+            }
+            if request.feed.is_some() && !self.dod_feed_negotiated.load(Ordering::Acquire) {
+                return Err(PortError::Denied("DoD feed not negotiated".into()));
+            }
+            if request.include_verdicts && !self.dod_verdicts_negotiated.load(Ordering::Acquire) {
+                return Err(PortError::Denied("DoD verdicts not negotiated".into()));
+            }
+            // Fixed global limit; no unbounded blocking workers on slow exports.
+            static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD read busy".into()))?;
+            let question_paging = self.dod_pages_negotiated.load(Ordering::Acquire);
+            if !question_paging && (request.question_after.is_some() || request.receipt_request_id.is_some()) {
+                return Err(PortError::Denied("DoD inbox paging not negotiated".into()));
+            }
+            let actor = service.answer(&self.identity).map(|(_, actor)| actor);
+            let answer_scope = if question_paging && self.dod_answer_negotiated.load(Ordering::Acquire) {
+                actor.clone()
+            } else {
+                None
+            };
+            if request.receipt_request_id.is_some() && answer_scope.is_none() {
+                return Err(PortError::Denied("DoD receipt read unavailable".into()));
+            }
+            let options = crate::dod_read::DodReadOptions {
+                question_paging, actor,
+            };
+            let expected_receipt = request.receipt_request_id.clone();
+            let read = Arc::clone(service.read());
+            let mut snapshot = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                read(request, options)
+            }).await.map_err(|_| PortError::Busy("DoD read failed".into()))??;
+            self.granted()?;
+            if self.dod_read_service().is_none() || self.host.is_draining() {
+                return Err(PortError::Denied("DoD read no longer admitted".into()));
+            }
+            if let Some(inbox) = &mut snapshot.inbox { inbox.answer_scope = answer_scope; }
+            snapshot.validate()?;
+            if snapshot.inbox.as_ref().and_then(|inbox| inbox.receipt.as_ref())
+                .is_some_and(|receipt| expected_receipt.as_deref() != Some(receipt.request.request_id.as_str()))
+            {
+                return Err(PortError::Protocol("DoD receipt query mismatch".into()));
+            }
+            Ok(snapshot)
+        })
+    }
+
+    fn dod_answer(&self, request: harw_protocol::dod::AnswerRequest)
+        -> PortFuture<'_, harw_protocol::dod::AnswerReceipt> {
+        Box::pin(async move {
+            let caps = self.granted()?;
+            if !caps.observe || !self.dod_read_negotiated.load(Ordering::Acquire)
+                || !self.dod_inbox_negotiated.load(Ordering::Acquire)
+                || !self.dod_answer_negotiated.load(Ordering::Acquire) || self.host.is_draining() {
+                return Err(PortError::Denied("DoD answer unavailable".into()));
+            }
+            request.validate()?;
+            static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD answer busy".into()))?;
+            let (answer, actor) = self.dod_read_service()
+                .and_then(|service| service.answer(&self.identity).map(|(answer, actor)| (Arc::clone(answer), actor)))
+                .ok_or_else(|| PortError::Denied("DoD answer unavailable".into()))?;
+            let unix = self.local_dod.clone();
+            let onion = self.dod_read_current.clone();
+            let host = Arc::clone(&self.host);
+            let identity = self.identity.clone();
+            let decision_identity = identity.clone();
+            let current_host = Arc::clone(&host);
+            let current_identity = identity.clone();
+            let local = unix.is_some();
+            let permits = Arc::new(move || {
+                if let Some(service) = &unix {
+                    return service.admits(&identity);
+                }
+                current_host.dod_read.get().is_some_and(|service| {
+                    service.grant.admits(&identity)
+                        && service.answer.as_ref().is_some_and(|answer| answer.grant.admits(&identity))
+                })
+            });
+            let check = Arc::clone(&permits);
+            let current_host = Arc::clone(&host);
+            let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                !current_host.is_draining() && !current_host.is_revoked(&current_identity)
+                    && check() && (local || onion.as_ref().is_some_and(|current| current()))
+            });
+            let carrier = self.dod_carrier_gate.get().cloned();
+            let policy = self.dod_policy_gate.clone();
+            let authority = crate::dod_read::DodAnswerAuthority::new(Arc::clone(&current), Arc::new(move |write| {
+                // Lock order: in-process authority, carrier retirement,
+                // connection, node policy, managed publication, then exact listener registration.
+                // No remote prepare, apply or journal fsync under these guards.
+                let carrier = carrier.as_ref().ok_or(PortError::Revoked)?;
+                host.with_current_human(&decision_identity, || {
+                    if !permits() {
+                        return Err(PortError::Revoked);
+                    }
+                    if local {
+                        carrier(write)
+                    } else {
+                        let policy = policy.as_ref().ok_or(PortError::Revoked)?;
+                        carrier(&mut || policy(write))
+                    }
+                }).ok_or(PortError::Revoked)?
+            }));
+            let worker_authority = authority.clone();
+            let expected = request.clone();
+            let receipt = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                answer(&actor, request, worker_authority)
+            }).await.map_err(|_| PortError::Busy("DoD answer outcome unknown".into()))??;
+            if !authority.committed() && !current() {
+                self.granted()?;
+                return Err(PortError::Denied("DoD answer admission changed".into()));
+            }
+            receipt.validate()?;
+            if receipt.request != expected { return Err(PortError::Protocol("DoD receipt mismatch".into())); }
+            Ok(receipt)
+        })
+    }
+
+    fn dod_answer_receipt(&self, request: harw_protocol::dod::AnswerRequest)
+        -> PortFuture<'_, Option<harw_protocol::dod::AnswerReceipt>> {
+        Box::pin(async move {
+            let (service, current) = self.dod_answer_authority()?;
+            let lookup = service.receipt.as_ref()
+                .filter(|_| self.dod_receipt_negotiated.load(Ordering::Acquire))
+                .cloned()
+                .ok_or_else(|| PortError::Denied("DoD answer receipt unavailable".into()))?;
+            request.validate()?;
+            static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let permit = WORKERS.try_acquire().map_err(|_| PortError::Busy("DoD receipt lookup busy".into()))?;
+            let actor = service.grant.answer_actor();
+            let check = Arc::clone(&current);
+            let expected = request.clone();
+            let receipt = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                lookup(&actor, &request, check)
+            }).await.map_err(|_| PortError::Busy("DoD receipt lookup failed".into()))??;
+            if !current() { return Err(PortError::Revoked); }
+            if let Some(receipt) = &receipt {
+                receipt.validate()?;
+                if receipt.request != expected {
+                    return Err(PortError::Protocol("DoD receipt mismatch".into()));
+                }
+            }
+            Ok(receipt)
+        })
+    }
+
     fn manual_cloud_work(
         &self, command: harw_protocol::session_wire::ManualCloudWorkCommandV1,
     ) -> PortFuture<'_, harw_protocol::session_wire::ManualCloudWorkReplyV1> {
@@ -4547,6 +5647,30 @@ impl SessionPort for HostConnection {
                 return Err(HostError::Denied("Cloud Assistant recall not negotiated".into()).into());
             }
             store.submit_with_recall(grant, params).await.map_err(PortError::from)
+        })
+    }
+
+    fn cloud_assistant_models(&self) -> PortFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            let (store, grant) = self.cloud_assistant_owner()?;
+            if !self.cloud_assistant_models.load(Ordering::SeqCst) {
+                return Err(HostError::Denied("Cloud Assistant model selection not negotiated".into()).into());
+            }
+            store.models(grant).await.map_err(PortError::from)
+        })
+    }
+
+    fn cloud_assistant_submit_model(
+        &self, params: harw_protocol::session_wire::CloudAssistantModelSubmitV1,
+    ) -> PortFuture<'_, harw_protocol::session_wire::CloudAssistantSnapshot> {
+        Box::pin(async move {
+            let (store, grant) = self.cloud_assistant_owner()?;
+            if !self.cloud_assistant_models.load(Ordering::SeqCst)
+                || (!params.recall_message_ids.is_empty() && !self.cloud_assistant_recall.load(Ordering::SeqCst))
+            {
+                return Err(HostError::Denied("Cloud Assistant model or recall selection not negotiated".into()).into());
+            }
+            store.submit_model(grant, params).await.map_err(PortError::from)
         })
     }
 
@@ -4638,6 +5762,21 @@ impl SessionPort for HostConnection {
         Box::pin(async move { self.previous_checkpoint_wire(params).await.map_err(PortError::from) })
     }
 
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    fn cloud_files(&self, input: harw_protocol::cloud_files::FilesCommand)
+        -> PortFuture<'_, harw_protocol::cloud_files::FilesReply>
+    {
+        Box::pin(self.with_files_session(move |session| Ok(session.command(input))))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion-files"))]
+    fn cloud_file_chunk(&self, input: harw_protocol::cloud_files::ChunkRequest)
+        -> PortFuture<'_, harw_protocol::cloud_files::FileChunk>
+    {
+        Box::pin(self.with_files_session(move |session| session.chunk(input)
+            .map_err(harw_protocol::cloud_files::FilesError::into_port_error)))
+    }
+
     fn cloud_library(&self, input: CloudLibraryCommandV1) -> PortFuture<'_, CloudLibraryReplyV1> {
         Box::pin(async move {
             self.run_cloud_library(input).await.map_err(PortError::from)
@@ -4691,6 +5830,19 @@ impl SessionPort for HostConnection {
         )
     }
 
+    fn submit_fleet_turn(
+        &self,
+        params: harw_protocol::fleet_turn::FleetTurnRequest,
+    ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
+        Box::pin(async move { self.submit_fleet_turn_for(params).await.map_err(PortError::from) })
+    }
+
+    fn fleet_turn_receipt(
+        &self, prior: harw_protocol::fleet_turn::FleetTurnReceiptRef,
+    ) -> PortFuture<'_, harw_protocol::fleet_turn::FleetTurnReceipt> {
+        Box::pin(async move { self.read_fleet_turn_receipt(prior).await.map_err(PortError::from) })
+    }
+
     fn interrupt(&self, params: InterruptParams) -> PortFuture<'_, ()> {
         port(self.interrupt_sync(&params))
     }
@@ -4711,7 +5863,7 @@ impl SessionPort for HostConnection {
     fn respond(&self, params: ApprovalRespondParams) -> PortFuture<'_, RespondResult> {
         let result = self.respond_sync(&params).map(|(result, resume)| {
             if let Some(slot) = resume {
-                resume_parked(Arc::clone(&self.host), slot);
+                drop(resume_parked(Arc::clone(&self.host), slot, params.request_id));
             }
             result
         });
@@ -4741,6 +5893,22 @@ impl SessionPort for HostConnection {
 
     fn projects(&self, params: ProjectsParams) -> PortFuture<'_, ProjectsResult> {
         port(self.projects_sync(&params))
+    }
+
+    fn file_begin(&self, params: harw_protocol::session_wire::FileBeginParams) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
+        Box::pin(async move { self.session_file_begin(params).await }.map_err_port())
+    }
+
+    fn file_chunk(&self, params: harw_protocol::session_wire::FileChunkParams) -> PortFuture<'_, harw_protocol::session_wire::FileUploadState> {
+        Box::pin(async move { self.session_file_chunk(params).await }.map_err_port())
+    }
+
+    fn file_finish(&self, params: harw_protocol::session_wire::FileFinishParams) -> PortFuture<'_, harw_protocol::session_wire::SessionFileRef> {
+        Box::pin(async move { self.session_file_finish(params).await }.map_err_port())
+    }
+
+    fn file_read(&self, params: harw_protocol::session_wire::FileReadParams) -> PortFuture<'_, harw_protocol::session_wire::FileReadResult> {
+        Box::pin(async move { self.session_file_read(params).await }.map_err_port())
     }
 
     fn session_media_preview(
@@ -4868,6 +6036,13 @@ impl SessionPort for HostConnection {
 
 impl ToolPort for HostConnection {
     fn list_tools(&self, params: ToolListParams) -> PortFuture<'_, ToolListResult> {
+        #[cfg(feature = "read-only-workspace-tools")]
+        if let Some(policy) = &self.host.tools.workspace_policy {
+            return Box::pin(async move {
+                policy.check().await?;
+                self.list_tools_sync(&params).map_err(PortError::from)
+            });
+        }
         port(self.list_tools_sync(&params))
     }
 
@@ -4945,13 +6120,72 @@ where
 #[allow(dead_code, reason = "archived fork is an internal host capability, not negotiated by wire")]
 mod manual_cloud_work;
 mod media_preview;
+mod session_files;
 mod owner_relay;
+mod fleet_turn;
+mod persistent_uia;
+mod profile_journals;
+mod endpoint_diagnostics;
+pub use endpoint_diagnostics::{
+    EndpointDiagnosticIdentity, EndpointDiagnosticScope, EndpointDiagnosticTransport,
+    EndpointDiagnostics, PassiveEndpointGrant, PassiveEndpointGrants, PassiveEndpointStatus,
+    PassiveMetadataState,
+};
+pub use persistent_uia::{
+    CompletedPersonalUiaReceipt, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
+    AssistantDeliveryGuard, AssistantDeliveryScope,
+    AssistantJobStatusProvider, AssistantWorkDriverOrigin, AssistantWorkDriverStatusProvider,
+    AssistantAdmission, AssistantDeviceGrant, AssistantGrantAuthority, AssistantPresentationProvider,
+    AssistantSendGate, AssistantTrust, AssistantTurnTarget, AssistantTurnWriter,
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage,
+    AssistantHistoryPartCursor, AssistantHistoryPartPage, AssistantHistoryRequest,
+    AssistantHistoryRole, AssistantSubmitHorizon, AssistantSubmitStatus,
+    MAX_ASSISTANT_HISTORY_MESSAGES, canonical_persistent_uia_user_message_id,
+};
+pub use fleet_turn::{FleetTurnAdmission, FleetTurnAuthority, FleetTurnCompletion, FleetTurnCurrent, FleetTurnOwner};
 pub use owner_relay::{
     ClaimedOwnerObservation, CurrentOwnerPlacement, DirectOwnerPlacementAuthority, OwnerObservationScope,
-    OwnerObservationStatus, OwnerProcessPin,
+    ManagedOwnerStatusPublication, OwnerObservationStatus, OwnerProcessPin,
 };
 mod archived_import;
 mod auto_title;
+
+impl SessionHost {
+    /// Install one explicitly scoped read provider; never grants execution.
+    pub fn install_dod_read(&self, grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider) -> Result<(), HostError> {
+        self.install_dod_owner(grant, read, false, None)
+    }
+
+    /// Optional inbox and independent answer grant. Read-only and older
+    /// clients remain unchanged. A different identity needs its own read
+    /// grant; one startup grant cannot silently widen to another tenant.
+    pub fn install_dod_owner(&self, grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider, inbox_mounted: bool,
+        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>) -> Result<(), HostError> {
+        self.install_dod_owner_with_receipts(grant, read, inbox_mounted, answer, None)
+    }
+
+    /// Install read-only recovery under the exact answer grant.
+    pub fn install_dod_owner_with_receipts(
+        &self,
+        grant: crate::dod_read::DodReadGrant,
+        read: crate::dod_read::DodReadProvider,
+        inbox_mounted: bool,
+        answer: Option<(crate::dod_read::DodReadGrant, crate::dod_read::DodAnswerProvider)>,
+        receipt: Option<crate::dod_read::DodReceiptProvider>,
+    ) -> Result<(), HostError> {
+        if receipt.is_some() && answer.is_none() {
+            return Err(HostError::Denied("DoD receipt requires the exact answer grant".into()));
+        }
+        if answer.as_ref().is_some_and(|(other, _)| !inbox_mounted || other != &grant) {
+            return Err(HostError::Denied("DoD answer grant does not match read identity".into()));
+        }
+        let answer = answer.map(|(grant, answer)| crate::dod_read::DodAnswerService { grant, answer, receipt });
+        self.inner.dod_read.set(crate::dod_read::DodReadService { grant, read, inbox_mounted, answer })
+            .map_err(|_| HostError::Denied("DoD read already installed".into()))
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -5223,6 +6457,89 @@ mod share_tests {
     }
 
     #[tokio::test]
+    async fn profile_observe_excludes_personal_jobs_and_keeps_child_events() -> TestResult {
+        use harw_job_core::JobKind;
+        use harw_protocol::session_wire::{JobTargetParams, JobsListParams, SESSION_WIRE_MINOR};
+        use harw_session_store::JobStore;
+        use harw_types::ContentDigest;
+
+        use crate::driver::DriverEvent;
+        use crate::overview::{Overview, tests::fixture_job};
+
+        for mode in [ShareMode::Read, ShareMode::Continue] {
+            let fx = share_fixture(mode, 20)?;
+            let session = fx.add_row(ThreadOrigin::Cli, None, "profile session")?;
+            let store = Arc::new(JobStore::new(fx.profile.path()));
+            let cycle = JobKind::Custom("intent_cycle".into());
+            store.admit(&fixture_job(
+                &fx.tenant,
+                "trigger-ordinary",
+                cycle.clone(),
+                serde_json::json!({}),
+            )?)?;
+            let source = ContentDigest::of(b"private source");
+            let private = format!("trigger-{source}");
+            store.admit(&fixture_job(
+                &fx.tenant,
+                &private,
+                cycle,
+                serde_json::json!({"personal_execution": source, "title": "private task"}),
+            )?)?;
+            fx.host.install_overview(Arc::new(Overview::new(Some(store), None)))?;
+            let caller = fx.host.connect(scoped(22, PermissionTier::Observer, &fx.tenant))?;
+            let ack = caller.hello(HelloParams {
+                client_label: "profile observer".into(),
+                wire_minor: SESSION_WIRE_MINOR,
+                features: vec![features::OVERVIEW.into(), features::JOB_FRAMES.into()],
+                requested_caps: None,
+            }).await?;
+            assert!(ack.features.iter().any(|name| name == features::OVERVIEW));
+            let list = caller.jobs_list(JobsListParams::default()).await?;
+            let [ordinary] = list.jobs.as_slice() else {
+                return Err("expected exactly one profile job".into());
+            };
+            assert_eq!(ordinary.work_id, "trigger-ordinary");
+            let target = |work_id: &str| JobTargetParams {
+                work_id: work_id.to_owned(),
+                client_msg_id: String::new(),
+            };
+            assert!(matches!(caller.jobs_get(target(&private)).await, Err(PortError::NotFound)));
+            assert_eq!(&caller.jobs_get(target("trigger-ordinary")).await?.job, ordinary);
+
+            let (_, mut frames) = caller.attach(attach(&session)).await?;
+            let sink = super::SlotSink {
+                host: Arc::downgrade(&fx.host.inner),
+                slot: fx.host.inner.loaded_slot(&session).ok_or("missing profile slot")?,
+                rewrite_receipt: None,
+            };
+            for (work_id, kind) in [
+                (private.as_str(), "intent_cycle"),
+                (private.as_str(), "agent"),
+                ("work-driver-private", "agent"),
+                ("unclassified", "work_driver"),
+                ("child", "agent"),
+            ] {
+                sink.emit(DriverEvent::Job {
+                    work_id: work_id.into(),
+                    kind: kind.into(),
+                    state: "running".into(),
+                    summary: None,
+                });
+            }
+            let jobs: Vec<_> = drain(&mut frames)
+                .await?
+                .into_iter()
+                .filter_map(|frame| match frame {
+                    SessionFrame::Job { work_id, .. } => Some(work_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(jobs, ["child"]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dream_rows_require_negotiation_and_do_not_grant_transcript_actions() -> TestResult {
         use harw_protocol::session_wire::{SessionRowPurpose, SESSION_WIRE_MINOR};
         let fx = share_fixture(ShareMode::Continue, 20)?;
@@ -5297,6 +6614,7 @@ mod share_tests {
 
     fn submit(session: &SessionId) -> SubmitParams {
         SubmitParams {
+            files: Vec::new(),
             session_id: session.clone(),
             text: "weiter".into(),
             expect_head: Cursor {

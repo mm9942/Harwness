@@ -10,6 +10,12 @@ use clap::{Subcommand, ValueHint};
 /// Aktionen des `harw agent`-Subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum AgentAction {
+    /// Verwaltet lokale Freigaben für interne Agentenwerkzeuge.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    Tools {
+        #[command(subcommand)]
+        action: ToolGrantAction,
+    },
     /// Richtet interaktiv eine neue Benutzeroberflächen-Agentin ein.
     UiaNew,
     /// Listet die startbaren Agenten (eingebaut und benutzerdefiniert) mit
@@ -67,6 +73,9 @@ pub enum AgentAction {
         /// Installationsvermerk von `make install`).
         #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
         harw_src: Option<PathBuf>,
+        /// Auswahl des eingebetteten Transports durch den Betreiber.
+        #[arg(long, value_name = "PROFIL")]
+        transport_profile: Option<harw_agent_artifact::TransportProfile>,
     },
     /// Zeigt Manifest, Hashes, Schnittstellen, Skills, Kinder und Modelle
     /// eines Binaries, Artefakts oder installierten Agenten.
@@ -210,5 +219,67 @@ pub enum AgentAction {
             value_hint = ValueHint::Other
         )]
         args: Vec<String>,
+    },
+}
+
+/// Wählt ein internes Onion-Ziel und die eigene Standalone-Laufzeitfreigabe.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, clap::Args)]
+pub struct AgentToolRemoteArgs {
+    /// Private JSON-Datei mit dem vom Zielbetreiber bestätigten internen Pin.
+    #[arg(long, value_hint = ValueHint::FilePath)]
+    pub internal_profile: PathBuf,
+    /// Name des getrennten Dienstschlüssels im lokalen AuthHub.
+    #[arg(long)]
+    pub caller_node: String,
+    /// Privat bereitgestellter Laufzeitnachweis aus der Freigabe.
+    #[arg(long, value_hint = ValueHint::FilePath)]
+    pub runtime_proof: PathBuf,
+    #[arg(long)]
+    pub runtime_instance: String,
+    #[arg(long)]
+    pub tenant: String,
+    #[arg(long)]
+    pub session: String,
+    #[arg(long)]
+    pub workspace: String,
+}
+
+/// Lokale Verwaltung eines exakt gebundenen Agentenlaufes.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+#[derive(Debug, Clone, Subcommand)]
+pub enum ToolGrantAction {
+    /// Zeigt die von der Zielverbindung bestätigten Werkzeuge und den Geltungsbereich.
+    List(AgentToolRemoteArgs),
+    /// Ruft ein freigegebenes lesendes Werkzeug im ausgewählten Export auf.
+    Run {
+        #[command(flatten)]
+        target: AgentToolRemoteArgs,
+        #[arg(long, value_parser = ["fs.read", "fs.list"])]
+        tool: String,
+        #[arg(long)]
+        path: String,
+    },
+    /// Erzeugt eine private Laufzeitberechtigung für einen vorgegebenen Agentenschlüssel.
+    Issue {
+        #[arg(long)]
+        node: String,
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        public_key: PathBuf,
+        #[arg(long)]
+        tenant: String,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long, default_value_t = 900, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        ttl_secs: u64,
+        #[arg(long, required = true, value_parser = ["fs.read", "fs.list"])]
+        tool: Vec<String>,
+    },
+    /// Widerruft die Werkzeugfreigabe eines Agentenknotens.
+    Revoke {
+        #[arg(long)]
+        node: String,
     },
 }

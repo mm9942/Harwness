@@ -52,15 +52,15 @@ import uniffi.harw_mobile_ffi.ManageConfigEntry
 import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.setLocalImageConcurrency
 
-internal enum class SettingsRoute { Hub, Connection, Models, Commands, Providers, Agents, Jobs, LocalModels, Files, Termux, Uias, Knowledge, PinBiometrics }
+internal enum class SettingsRoute { Hub, Connection, Models, Commands, Providers, Agents, Jobs, LocalModels, Files, Termux, Uias, Knowledge, PinBiometrics, Vpn, Fleet, Terminal, PersonalUia }
 
 /** Eltern-Route fuer Zurueck; `null` = Einstellungen schliessen. */
 internal fun settingsParent(route: SettingsRoute): SettingsRoute? = when (route) {
-    SettingsRoute.Hub -> null
+    SettingsRoute.Hub, SettingsRoute.PersonalUia -> null
     SettingsRoute.Connection, SettingsRoute.Models, SettingsRoute.Commands,
     SettingsRoute.Providers, SettingsRoute.Agents, SettingsRoute.Jobs, SettingsRoute.LocalModels,
     SettingsRoute.Files, SettingsRoute.Termux, SettingsRoute.Uias, SettingsRoute.Knowledge,
-    SettingsRoute.PinBiometrics -> SettingsRoute.Hub
+    SettingsRoute.PinBiometrics, SettingsRoute.Vpn, SettingsRoute.Fleet, SettingsRoute.Terminal -> SettingsRoute.Hub
 }
 
 internal const val UI_PREFS = "harw_ui"
@@ -225,6 +225,8 @@ internal fun SettingsHub(
     onOpen: (SettingsRoute) -> Unit,
     diagnosticsConnection: HarwConnection = connection,
     diagnosticsLocal: Boolean = false,
+    localDisconnected: Boolean,
+    disconnectLocal: () -> Unit,
 ) {
     val context = LocalContext.current
     val cloudBlock = manageOpenBlock(state)?.let { stringResource(it) }
@@ -240,6 +242,13 @@ internal fun SettingsHub(
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
             HubSection(stringResource(R.string.settings_hub_profile_section), first = true) {
                 HubRow(stringResource(R.string.settings_hub_connection), connectionSubtitle(state), null) { onOpen(SettingsRoute.Connection) }
+                HubRow("Fleet", "Hub role, execution workers and handover receipts", null) { onOpen(SettingsRoute.Fleet) }
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    val vpnPhase by HarwVpnService.phase.collectAsState()
+                    HubRow(stringResource(R.string.vpn_title), stringResource(vpnPhase.text), null) {
+                        onOpen(SettingsRoute.Vpn)
+                    }
+                }
             }
             HubSection(stringResource(R.string.settings_hub_models_section)) {
                 HubRow(stringResource(R.string.settings_hub_cloud_models), stringResource(R.string.settings_hub_cloud_models_detail), cloudBlock) {
@@ -286,6 +295,9 @@ internal fun SettingsHub(
                 HubRow(stringResource(R.string.settings_hub_knowledge), stringResource(R.string.settings_hub_knowledge_detail), null) {
                     onOpen(SettingsRoute.Knowledge)
                 }
+                HubRow(stringResource(R.string.remote_terminal_title), stringResource(R.string.terminal_volume_settings), null) {
+                    onOpen(SettingsRoute.Terminal)
+                }
                 HubRow("Termux", stringResource(R.string.settings_hub_termux_detail), null) { onOpen(SettingsRoute.Termux) }
             }
             HubSection(stringResource(R.string.settings_hub_app_section)) {
@@ -298,6 +310,7 @@ internal fun SettingsHub(
                     openNotificationSettings(context)
                 }
                 AppUpdateHubRow(context)
+                LocalBackupSettings(localDisconnected, disconnectLocal)
                 HubRow(stringResource(R.string.settings_hub_share_diagnostics), stringResource(R.string.settings_hub_share_diagnostics_detail), null) {
                     shareDiagnostic(context, diagnosticReport(state, appVersionOf(context)))
                 }
@@ -474,29 +487,52 @@ private fun LocalImageSettings(context: Context) {
 @Composable
 private fun AppUpdateHubRow(context: Context) {
     val availableUpdate by AppUpdates.available.collectAsState()
-    var updateStatus by remember { mutableStateOf<String?>(null) }
-    val updateScope = rememberCoroutineScope()
-    val subtitle = availableUpdate?.let { "Version ${it.versionName} ist verfügbar. Tippen zum Installieren." }
-        ?: updateStatus
+    val channel by AppUpdates.channel.collectAsState()
+    var selectingChannel by remember { mutableStateOf(false) }
+    val label = if (channel == AppReleaseChannel.Beta) "Beta" else "Stabil"
+    HubRow("Update-Kanal", label, null) { selectingChannel = true }
+    if (selectingChannel) {
+        AlertDialog(
+            onDismissRequest = { selectingChannel = false },
+            title = { Text("Update-Kanal") },
+            text = { Text("Beta enthält Vorabversionen. Beim Wechsel zu Stabil wird die nächste höhere stabile Version angeboten.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    AppUpdates.selectChannel(context, AppReleaseChannel.Beta)
+                    selectingChannel = false
+                }) { Text("Beta") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    AppUpdates.selectChannel(context, AppReleaseChannel.Stable)
+                    selectingChannel = false
+                }) { Text("Stabil") }
+            },
+        )
+    }
+
+    var updateStatus by remember(channel, availableUpdate) { mutableStateOf<String?>(null) }
+    var checking by remember(channel) { mutableStateOf(false) }
+    val subtitle = updateStatus
+        ?: availableUpdate?.let { "Version ${it.versionName} ist verfügbar. Tippen, um das aktuelle Angebot zu prüfen." }
         ?: "Installiert: ${AppUpdates.installedName(context)}. Tippen, um nach Updates zu suchen."
-    HubRow(stringResource(R.string.settings_hub_updates), subtitle, null) {
-        val known = availableUpdate
-        if (known != null) {
-            AppUpdates.consider(context, known, force = true)
-        } else {
-            updateStatus = "Suche nach Updates …"
-            updateScope.launch(Dispatchers.IO) {
-                val latest = AppUpdates.fetchLatest()
-                if (latest == null) {
-                    updateStatus = "Keine Verbindung zum Update-Dienst."
-                } else if (latest.versionCode > AppUpdates.installedCode(context)) {
-                    AppUpdates.consider(context, latest, force = true)
-                    updateStatus = null
-                } else {
-                    AppUpdates.consider(context, latest)
-                    updateStatus = "Du hast die neueste Version (${AppUpdates.installedName(context)})."
-                }
+    HubRow(stringResource(R.string.settings_hub_updates), subtitle, if (checking) "Suche läuft …" else null) {
+        checking = true
+    }
+    if (checking) LaunchedEffect(channel) {
+        val requested = channel
+        try {
+            val latest = withContext(Dispatchers.IO) { AppUpdates.fetchLatest(requested) }
+            if (AppUpdates.channel.value != requested) return@LaunchedEffect
+            if (latest == null) {
+                updateStatus = "Keine Verbindung zum Update-Dienst. Tippen zum Wiederholen."
+                return@LaunchedEffect
             }
+            AppUpdates.consider(context, latest, force = true)
+            updateStatus = if (AppUpdates.available.value != null) null
+            else "Keine neuere Version im Kanal $label (installiert: ${AppUpdates.installedName(context)})."
+        } finally {
+            checking = false
         }
     }
 }

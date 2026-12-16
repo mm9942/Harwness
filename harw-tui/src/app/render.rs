@@ -56,6 +56,8 @@ const CHAT_TITLE: &str = " Chat ";
 /// Heights `render_viewport` reserves below the body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BodyRows {
+    /// Rows occupied by the independent operator command pane.
+    pub(super) top_rows: u16,
     /// Status line rows.
     pub(super) status_rows: u16,
     /// Composer rows (or the height of the dialog replacing it).
@@ -74,9 +76,9 @@ impl BodyRows {
         let area = frame.area();
         Rect::new(
             area.x,
-            area.y,
+            area.y.saturating_add(self.top_rows),
             area.width,
-            area.height.saturating_sub(self.footer_rows),
+            area.height.saturating_sub(self.footer_rows).saturating_sub(self.top_rows),
         )
     }
 }
@@ -107,6 +109,10 @@ struct MissionContent<'a> {
     live: live_window::LiveView,
     /// Finished / Failed aggregate rows.
     finished: Vec<TerminalRow>,
+    /// Compact status retained for agent overrides and shallow layouts.
+    work_driver: Option<String>,
+    /// Whether `live` holds the active WorkDriver body.
+    work_driver_body: bool,
     /// Reference time of the frame.
     now: Instant,
 }
@@ -115,7 +121,16 @@ impl<'a> MissionContent<'a> {
     fn new(app: &'a ChatApp, width: u16, now: Instant) -> Self {
         let source = app.mission.live_source(&app.agent_monitor, now);
         let tool_started = source.and_then(|(live, _)| app.mission.tool_started(live));
-        let live = live_window::view(source, tool_started, &app.recency, width, app.theme, now);
+        let activity = app.jobs_ui.work_driver.as_ref();
+        let active_work_driver = activity.filter(|activity| {
+            activity.is_active()
+                && !source.is_some_and(|(_, pinned)| pinned)
+                && app.mission.live_detail_agent().is_none()
+        });
+        let live = match active_work_driver {
+            Some(activity) => live_window::work_driver_view(activity, app.theme),
+            None => live_window::view(source, tool_started, &app.recency, width, app.theme, now),
+        };
         let mut finished =
             projection::terminal_aggregate(&app.agent_monitor, app.agent_monitor.jobs());
         // PL-97 M3: die Fehlschlag-Bursts des Reducers speisen das NEW-Abzeichen.
@@ -128,8 +143,35 @@ impl<'a> MissionContent<'a> {
             tool_started,
             live,
             finished,
+            work_driver: activity.map(super::jobs_glue::work_driver_line),
+            work_driver_body: active_work_driver.is_some(),
             now,
         }
+    }
+
+    fn render_work_driver(&self, app: &ChatApp, area: Rect, buf: &mut Buffer, focused: bool) -> bool {
+        if !self.work_driver_body {
+            return false;
+        }
+        let body_rows = area.height.saturating_sub(2);
+        let mut limited;
+        let view = if body_rows < self.live.body_lines_wanted() {
+            limited = self.live.clone();
+            limited.limit_body_rows(body_rows);
+            &limited
+        } else {
+            &self.live
+        };
+        live_window::render_window(
+            view,
+            area,
+            buf,
+            app.theme,
+            &app.mission.live_scroll,
+            focused,
+            None,
+        );
+        true
     }
 
     /// Geometry input: the reserved bottom rows plus what LIVE and
@@ -188,7 +230,7 @@ pub(super) fn compose_body(
             } else {
                 revealed_presence(app, area, rows, &content)
             };
-            compose_side_or_summary(frame, app, queue_lines, rows, revealed, &content.finished)
+            compose_side_or_summary(frame, app, queue_lines, rows, revealed, &content)
         }
     }
 }
@@ -353,8 +395,16 @@ fn compose_portrait(
         frame.buffer_mut(),
         theme,
     );
-    if let Some(live_area) = areas.live {
-        render_reasoning_window(frame, app, live_area, focus == PaneFocus::Live);
+    if let Some(live_area) = areas.live
+        && !content.render_work_driver(app, live_area, frame.buffer_mut(), focus == PaneFocus::Live)
+    {
+        render_reasoning_window(
+            frame,
+            app,
+            live_area,
+            focus == PaneFocus::Live,
+            content.work_driver.as_deref(),
+        );
     }
     let buf = frame.buffer_mut();
     if let Some(finished_area) = areas.finished {
@@ -486,10 +536,16 @@ fn compose_columns(
     if let Some(live_area) = areas.live {
         if three_columns {
             render_live_window(app, content, live_area, buf, focus == PaneFocus::Live);
+        } else if let Some(activity) = content.work_driver.as_deref() {
+            let title = tr("mission.live", live_window::LIVE_TITLE);
+            live_window::render_activity_row(
+                &format!("{title} · {activity}"),
+                live_area,
+                buf,
+                theme,
+            );
         } else {
-            // Der Kopfzeilen-Streifen ist nur so breit wie die Chat-Spalte:
-            // die Zeilen für diese Breite aufbereiten, nicht für das ganze
-            // Terminal (sonst fällt das neueste Ende der Begründung weg).
+            // Der Kopfzeilen-Streifen ist nur so breit wie die Chat-Spalte.
             let strip = live_window::view(
                 content.source,
                 content.tool_started,
@@ -615,6 +671,10 @@ fn render_live_window(
     focused: bool,
 ) {
     if let Some(agent) = app.mission.live_detail_agent() {
+        // Keep the WorkDriver footer when the pane shows an agent's detail.
+        // Leave enough height for the detail border and one content line.
+        let activity = content.work_driver.as_deref().filter(|_| area.height > 3);
+        let area = live_window::reserve_activity_row(area, activity, buf, app.theme);
         app.agent_monitor.render_agent_detail(
             &harw_types::SessionId(agent.to_owned()),
             area,
@@ -622,6 +682,9 @@ fn render_live_window(
             &app.mission.live_scroll,
             app.mission.live_detail_reasoning,
         );
+        return;
+    }
+    if content.render_work_driver(app, area, buf, focused) {
         return;
     }
     // Die Zeilen für die Innenbreite des Fensters aufbereiten (der Rahmen
@@ -645,16 +708,26 @@ fn render_live_window(
         app.theme,
         &app.mission.live_scroll,
         focused,
+        content.work_driver.as_deref(),
     );
 }
 
 /// The portrait Reasoning window: the bordered, scrollable mixed stream of
 /// all agents (or only the agent pinned with `p`), scrolled by
 /// [`crate::mission::MissionUi::live_scroll`] like the landscape LIVE window.
-fn render_reasoning_window(frame: &mut Frame<'_>, app: &ChatApp, area: Rect, focused: bool) {
+fn render_reasoning_window(
+    frame: &mut Frame<'_>,
+    app: &ChatApp,
+    area: Rect,
+    focused: bool,
+    work_driver: Option<&str>,
+) {
+    let area = area.intersection(frame.area());
     let pinned = app.mission.pinned_agent.as_deref();
     let inner_width = area.width.saturating_sub(2);
-    let viewport = usize::from(area.height.saturating_sub(2));
+    let viewport = usize::from(
+        area.height.saturating_sub(2 + u16::from(work_driver.is_some())),
+    );
     // Wie der Chat-Verlauf: umbrochene Zeilen zählen, der Versatz zählt vom
     // Ende (0 folgt der neuesten Zeile). `scroll_total` ist monoton (Zeilen
     // plus verdrängte Zeilen), damit eine hochgescrollte Ansicht stabil
@@ -679,6 +752,7 @@ fn render_reasoning_window(frame: &mut Frame<'_>, app: &ChatApp, area: Rect, foc
         focused,
         pinned,
         app.theme,
+        work_driver,
     );
 }
 
@@ -742,7 +816,7 @@ fn compose_side_or_summary(
     queue_lines: Vec<Line<'static>>,
     rows: BodyRows,
     revealed: MissionPresence,
-    finished: &[TerminalRow],
+    content: &MissionContent<'_>,
 ) -> BodyAreas {
     let theme = app.theme;
     let area = rows.body_area(frame);
@@ -751,7 +825,7 @@ fn compose_side_or_summary(
         input_height,
         history_min,
         dialog_open,
-        footer_rows: _,
+        ..
     } = rows;
     // Schmale Terminals: das Agenten-Panel klappt zu einer Zeile über der
     // Statuszeile zusammen (ab `AGENTS_SUMMARY_MIN_HEIGHT` Zeilen, darunter
@@ -759,16 +833,33 @@ fn compose_side_or_summary(
     let agents_collapsed = app.panels.agents_visible
         && !app.panels.maximized
         && area.width < crate::panes::AGENTS_PANEL_MIN_TERMINAL_WIDTH;
-    let agents_summary = if agents_collapsed
-        && area.height >= crate::panes::AGENTS_SUMMARY_MIN_HEIGHT
+    let agents_summary = if area.height >= crate::panes::AGENTS_SUMMARY_MIN_HEIGHT
         && area.height > input_height + history_min + 2
     {
-        compact_summary_line(
-            app,
-            finished,
-            area.width,
-            app.panels.focus == PaneFocus::Agents,
-        )
+        let mut line = if agents_collapsed {
+            compact_summary_line(
+                app,
+                &content.finished,
+                area.width,
+                app.panels.focus == PaneFocus::Agents,
+            )
+        } else {
+            None
+        };
+        if app.panels.agents_visible && !app.panels.maximized
+            && let Some(activity) = content.work_driver.as_deref()
+        {
+            let mut summary = Line::styled(
+                fit_width(activity, usize::from(area.width)),
+                style::dim_style(theme),
+            );
+            if let Some(counters) = line {
+                summary.spans.push(Span::raw(" · "));
+                summary.spans.extend(counters.spans);
+            }
+            line = Some(summary);
+        }
+        line
     } else {
         None
     };

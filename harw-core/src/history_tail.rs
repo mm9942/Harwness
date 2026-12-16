@@ -283,14 +283,7 @@ pub fn render_history_tail(
 /// Extrahiert die `ItemId` eines beliebigen `TurnItem`, unabhängig von der
 /// Variante — jede Variante trägt ein `id`-Feld.
 fn item_id(item: &TurnItem) -> &ItemId {
-    match item {
-        TurnItem::UserMessage(m) => &m.id,
-        TurnItem::AssistantMessage(m) => &m.id,
-        TurnItem::ToolCall(c) => &c.id,
-        TurnItem::ToolResult(r) => &r.id,
-        TurnItem::Reasoning(r) => &r.id,
-        TurnItem::Error(e) => &e.id,
-    }
+    item.id()
 }
 
 /// Leitet das Fragment-Label einer Gruppe aus der `ItemId` ihres ersten
@@ -331,7 +324,9 @@ fn render_group_body(group: &[&TurnItem]) -> Option<String> {
                 serde_json::to_string(&r.result)
                     .unwrap_or_else(|_| "<unserializable tool result>".to_owned()),
             ),
-            TurnItem::Reasoning(_) | TurnItem::Error(_) => return None,
+            TurnItem::BackgroundResult(item) if item.result.is_valid() =>
+                format!("background result: {}", item.result.body()),
+            TurnItem::BackgroundResult(_) | TurnItem::Reasoning(_) | TurnItem::Error(_) => return None,
         };
         lines.push(line);
     }

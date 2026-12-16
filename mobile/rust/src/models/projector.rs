@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -211,24 +211,28 @@ pub(crate) fn compatibility(model: &GgufInfo, projector: &GgufInfo) -> Result<()
 
 // ------------------------------------------------------------ mapping
 
-fn read_map(dir: &Path) -> BTreeMap<String, String> {
-    let Ok(file) = File::open(dir.join(MAP_FILE)) else {
-        return BTreeMap::new();
+fn read_map(dir: &Path) -> Result<BTreeMap<String, String>, MobileError> {
+    let file = match File::open(dir.join(MAP_FILE)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(internal(error)),
     };
     let mut bytes = Vec::new();
-    if file
-        .take(MAP_MAX_BYTES)
+    file.take(MAP_MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return BTreeMap::new();
+        .map_err(internal)?;
+    if bytes.len() as u64 > MAP_MAX_BYTES {
+        return Err(internal("Die Projektor-Zuordnungsdatei ist zu groß."));
     }
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    serde_json::from_slice(&bytes).map_err(internal)
 }
 
 fn write_map(dir: &Path, map: &BTreeMap<String, String>) -> Result<(), MobileError> {
     let tmp = dir.join(MAP_TMP_FILE);
     let bytes = serde_json::to_vec_pretty(map).map_err(internal)?;
+    if bytes.len() as u64 > MAP_MAX_BYTES {
+        return Err(internal("Die Projektor-Zuordnungsdatei ist zu groß."));
+    }
     let written = OpenOptions::new()
         .write(true)
         .create(true)
@@ -251,7 +255,7 @@ fn write_map(dir: &Path, map: &BTreeMap<String, String>) -> Result<(), MobileErr
 
 /// Complete mapped projector file of `model_id`, if mapped and on disk.
 pub(crate) fn mapped_projector_in(dir: &Path, model_id: &str) -> Option<PathBuf> {
-    let name = read_map(dir).remove(model_id)?;
+    let name = read_map(dir).ok()?.remove(model_id)?;
     if !valid_model_name(&name) {
         return None;
     }
@@ -263,7 +267,7 @@ pub(crate) fn mapped_projector_in(dir: &Path, model_id: &str) -> Option<PathBuf>
 
 /// Drops the mapping of a deleted model (and its projector file when unused).
 pub(crate) fn forget_in(dir: &Path, model_id: &str) -> Result<(), MobileError> {
-    let mut map = read_map(dir);
+    let mut map = read_map(dir)?;
     let Some(name) = map.remove(model_id) else {
         return Ok(());
     };
@@ -385,7 +389,7 @@ pub fn suggest_projectors(models_dir: String, model_id: String) -> Result<Vec<Pr
         return Ok(Vec::new());
     };
     let stem = strip_model_suffix(&local.file_name).to_lowercase();
-    let mapped = read_map(&dir).remove(&model_id);
+    let mapped = read_map(&dir).ok().and_then(|mut map| map.remove(&model_id));
     let mut found: Vec<(bool, ProjectorInfo)> = fs::read_dir(&dir)
         .map(|entries| {
             entries
@@ -439,7 +443,10 @@ fn attach_existing(dir: &Path, model_id: &str, file_name: &str) -> ProjectorAtta
     if !info.compatible {
         return failure(info.detail);
     }
-    let mut map = read_map(dir);
+    let mut map = match read_map(dir) {
+        Ok(map) => map,
+        Err(error) => return failure(format!("Projektor-Zuordnungen nicht lesbar: {error}")),
+    };
     let previous = map.insert(model_id.to_owned(), file_name.to_owned());
     if let Err(error) = write_map(dir, &map) {
         return failure(format!("Zuordnung nicht gespeichert: {error}"));
@@ -470,9 +477,12 @@ pub fn attach_projector_import(
             let target = dir.join(&final_name);
             fs::rename(&staged, &target).map_err(rename_error)?;
             sync_dir(&dir);
-            let attached = attach_existing(&dir, &model_id, &final_name);
+            let mut attached = attach_existing(&dir, &model_id, &final_name);
             if attached.info.is_none() {
-                remove_if_present(&target)?;
+                attached.message = format!(
+                    "{} Die Datei bleibt als {final_name} im Modellordner.",
+                    attached.message
+                );
             }
             Ok(attached)
         }

@@ -216,6 +216,121 @@ impl OwnerProcessCustody {
         Ok(signature)
     }
 
+    /// Sign a managed claim only after independently reconstructing the exact
+    /// checkpoint, original device, current publication and exporter binding.
+    #[cfg(feature = "hub-owner-onion")]
+    pub(crate) async fn sign_managed_observe(
+        &self,
+        channel: &OwnerProcessChannelBinding,
+        claim: &harw_session_host::ClaimedOwnerObservation,
+        policy: &crate::owner_proof_exchange::LocalManagedOwnerStatusPolicy<'_>,
+        context: &super::managed_status::ManagedStatusProofContext<'_>,
+        reservation: &harw_protocol::owner_placement::OwnerObservationReservationId,
+        expected_stamp: harw_protocol::onion_rollover::hub_observer::managed_status::ManagedStatusStamp,
+        challenge: &[u8],
+    ) -> Result<[u8; ML_DSA_65_SIGNATURE_LEN], ProcessProofError> {
+        use super::managed_status::{
+            VerifiedManagedStatusStamp, managed_status_nonce, reconstruct_managed_status_challenge,
+        };
+
+        let deadline = Instant::now()
+            .checked_add(LOCAL_DEADLINE)
+            .ok_or(ProcessProofError::Unavailable)?
+            .min(claim.expires_at());
+        let _capacity = SIGNING_CAPACITY
+            .try_acquire()
+            .map_err(|_| ProcessProofError::Unavailable)?;
+        let revalidate = || async {
+            ensure_before(deadline)?;
+            self.pin.ensure_live()?;
+            self.accepted_binding(channel)?;
+            policy.refresh().await?;
+            claim
+                .revalidate_managed(expected_stamp)
+                .await
+                .map_err(|_| ProcessProofError::Scope)?;
+            if !policy.is_current() {
+                return Err(ProcessProofError::Scope);
+            }
+            ensure_before(deadline)
+        };
+        let work = async {
+            revalidate().await?;
+            let verified = VerifiedManagedStatusStamp::verify(
+                &self.pin,
+                policy.scope,
+                policy.checkpoint,
+                policy.observer_key,
+                policy.observer_signature,
+                &policy.current,
+            )?;
+            if verified.stamp() != expected_stamp {
+                return Err(ProcessProofError::Scope);
+            }
+            let transcript = reconstruct_managed_status_challenge(
+                &verified,
+                &policy.current,
+                channel,
+                context,
+                reservation,
+                challenge,
+            )?;
+            if !policy.is_current() {
+                return Err(ProcessProofError::Scope);
+            }
+            self.claim_nonce(managed_status_nonce(&expected_stamp, &transcript)?)?;
+            let mut signature = [0; ML_DSA_65_SIGNATURE_LEN];
+            let written = self
+                .key
+                .sign(&transcript, &mut signature)
+                .map_err(|_| ProcessProofError::Unavailable)?;
+            if written != signature.len() {
+                return Err(ProcessProofError::Unavailable);
+            }
+            revalidate().await?;
+            verified.revalidate(&policy.current)?;
+            Ok(signature)
+        };
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), work)
+            .await
+            .map_err(|_| ProcessProofError::Expired)?
+    }
+
+    #[cfg(feature = "hub-owner-onion")]
+    pub(super) fn sign_hub_successor(
+        &self,
+        channel: &OwnerProcessChannelBinding,
+        policy: &super::hub_observer::LocalHubSuccessorPolicy<'_>,
+        nonce: [u8; NONCE_BYTES],
+        requested_checkpoint: [u8; 32],
+    ) -> Result<[u8; ML_DSA_65_SIGNATURE_LEN], ProcessProofError> {
+        use super::hub_observer::{checkpoint_for_pin, peer_binding, proof_transcript};
+
+        let _capacity = SIGNING_CAPACITY.try_acquire().map_err(|_| ProcessProofError::Unavailable)?;
+        if self.hub_node != policy.scope.hub_node || !policy.is_current() {
+            return Err(ProcessProofError::Scope);
+        }
+        let checkpoint = checkpoint_for_pin(&self.pin, policy.scope, policy.candidate)?;
+        if checkpoint != requested_checkpoint {
+            return Err(ProcessProofError::Scope);
+        }
+        let binding = peer_binding(channel, false, &policy.scope.hub_node, policy.scope.hub_transport_key)?;
+        let transcript = proof_transcript(&self.pin, &nonce, &binding, &policy.candidate.scope, &checkpoint)?;
+        self.claim_nonce(nonce)?;
+        let mut signature = [0; ML_DSA_65_SIGNATURE_LEN];
+        let written = self.key.sign(&transcript, &mut signature).map_err(|_| ProcessProofError::Unavailable)?;
+        if written != signature.len() {
+            return Err(ProcessProofError::Unavailable);
+        }
+        self.pin.ensure_live()?;
+        if !policy.is_current()
+            || peer_binding(channel, false, &policy.scope.hub_node, policy.scope.hub_transport_key)? != binding
+        {
+            return Err(ProcessProofError::Scope);
+        }
+        Ok(signature)
+    }
+
     fn accepted_binding(&self, channel: &OwnerProcessChannelBinding) -> Result<[u8; 32], ProcessProofError> {
         let peer = channel.peer();
         if channel.is_dialer() || peer.node_id.as_str() != self.hub_node {

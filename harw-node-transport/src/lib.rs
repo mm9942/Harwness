@@ -33,6 +33,8 @@ pub mod tls;
 pub mod upgrade;
 pub mod uplink;
 mod wire;
+#[cfg(all(target_os = "linux", feature = "workload-ipc"))]
+pub mod workload_ipc;
 
 #[cfg(test)]
 mod test_support;
@@ -49,7 +51,7 @@ pub use handshake::{
     AuthenticatedPeer, HandshakePolicy, PROTOCOL_VERSION, ReplayCache, TRANSCRIPT_DOMAIN,
 };
 pub use identity::{
-    ENROLLMENT_PROOF_DOMAIN, LocalNode, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, NodeIdentity, NodeSigner,
+    ENROLLMENT_PROOF_DOMAIN, LivePinnedPeers, LocalNode, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, NodeIdentity, NodeSigner,
     NodeVerifier, PinnedPeers, SignFuture, enrollment_proof_message, node_key_fingerprint,
 };
 pub use owner_process_channel::{OwnerProcessChannelBinding, owner_process_channel_binding_of};

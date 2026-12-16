@@ -198,6 +198,7 @@ struct CounterArgs {
 #[tool(
     name = "test.counter",
     description = "Adds a step to the stored base",
+    model_description = "Adds step to stored base with ReadWorkspace permission.",
     permission = "read_workspace",
     state = u32,
     schema_from = counter_spec,
@@ -261,6 +262,25 @@ harw_tools::tool_provider_core! {
         CounterTool => CounterTool::new(*base),
         PlainTool => PlainTool,
     }
+}
+
+#[test]
+fn provider_authored_model_help_retains_full_spec_and_legacy_fallback() -> TestResult {
+    let full = CounterTool::spec();
+    let projected = MixedProvider::tool_model_spec("test.counter")
+        .ok_or(TestError::Missing("authored model spec"))?;
+    harw_tools::model_schema::authored_model_spec(&full, projected.clone())
+        .map_err(ctx("unchanged callable contract"))?;
+    let (ToolSpec::Function(full), ToolSpec::Function(projected)) = (full, projected);
+    assert_eq!(full.description, "Adds a step to the stored base");
+    assert_eq!(
+        projected.description,
+        "Adds step to stored base with ReadWorkspace permission."
+    );
+    assert_eq!(projected.parameters, full.parameters);
+    assert!(MixedProvider::tool_model_spec(PlainTool::NAME).is_none());
+    assert!(MixedProvider::tool_model_spec("unknown").is_none());
+    Ok(())
 }
 
 #[test]

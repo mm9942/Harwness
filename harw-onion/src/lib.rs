@@ -27,20 +27,41 @@
 use std::fmt;
 use std::str::FromStr;
 mod error;
+mod publication;
+mod scope;
+pub mod rotation;
 
-pub use error::{OnionError, OnionStage};
+pub use publication::{OnionPlane, OnionPublication, OnionServiceId};
+
+pub use scope::IsolationScope;
+
+pub use error::{OnionError, OnionFailureKind, OnionStage};
 
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "service")]
 mod server;
 
+#[cfg(all(feature = "vpn-client", unix))]
+pub use client::vpn::{ProtectedOnionClient, RelaySocketProtector};
+#[cfg(feature = "stream-retirement")]
+mod relay_stream;
+#[cfg(feature = "stream-retirement")]
+pub use relay_stream::scope_onion_stream;
 #[cfg(feature = "client")]
 pub use client::{OnionClient, OnionClientConfig};
 #[cfg(feature = "service")]
 pub use server::{
-    AcceptLimits, DEFAULT_NICKNAME, OnionServer, OnionServerConfig, OnionServiceStatus,
-    OnionSupervisor,
+    AcceptLimits, DEFAULT_NICKNAME, IsolatedOnionPair, IsolatedOnionPlan, IsolatedOnionSpec,
+    OnionAggregateLimits, OnionCandidatePublisher, OnionCandidateTurn, OnionPublisherStatus,
+    OnionServer, OnionServerConfig, OnionServiceManager, OnionServiceSpec, OnionServiceStatus,
+    OnionSupervisor, PublisherBudget,
+};
+
+#[cfg(all(unix, feature = "protected-service"))]
+pub use server::{
+    ProtectedOnionNetwork, ProtectedOnionNetworkOwner, ProtectedOnionPublisher, ProtectedOnionRole,
+    ProtectedOnionRoleClient, ProtectedPublisherRetirement, ProtectedPublisherStatus,
 };
 
 /// Virtual port an onion service listens on unless configured otherwise.
@@ -216,6 +237,121 @@ impl<T> OnionIo for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Se
 
 /// A boxed, pinned onion stream (`Unpin + Send + 'static`).
 pub type OnionStream = std::pin::Pin<Box<dyn OnionIo>>;
+
+/// Created exclusively by Arti after dialing a validated v3 Onion service.
+pub struct DialedOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
+
+impl DialedOnionStream {
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
+}
+
+/// Created exclusively by the dedicated DoD-purpose Arti dial.
+pub struct DialedDodOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
+
+impl DialedDodOnionStream {
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
+}
+
+/// Created exclusively by the dedicated Assistant-purpose Arti dial.
+pub struct DialedAssistantOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
+
+impl DialedAssistantOnionStream {
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
+}
+
+/// Created exclusively by the dedicated Terminal-purpose Arti dial.
+pub struct DialedTerminalOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
+
+impl DialedTerminalOnionStream {
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
+}
+
+/// Created exclusively by the dedicated operator command Arti dial.
+pub struct DialedOperatorCommandOnionStream {
+    io: OnionStream,
+    locator: OnionLocator,
+}
+
+impl DialedOperatorCommandOnionStream {
+    #[must_use]
+    pub fn locator(&self) -> &OnionLocator {
+        &self.locator
+    }
+
+    #[must_use]
+    pub fn into_io(self) -> OnionStream {
+        self.io
+    }
+}
+
+/// Delivered by the embedded Onion service after accepting a rendezvous.
+pub struct AcceptedOnionStream(OnionStream, AcceptedOnionIngress);
+
+/// Provenance passed internally from the accepted stream to its upgraded session.
+pub struct AcceptedOnionIngress(OnionPublication);
+
+impl AcceptedOnionIngress {
+    #[must_use]
+    pub fn publication(&self) -> &OnionPublication {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_client(&self) -> bool {
+        self.0.plane() == OnionPlane::Client && self.0.is_live()
+    }
+}
+
+impl AcceptedOnionStream {
+    #[must_use]
+    pub fn into_parts(self) -> (OnionStream, AcceptedOnionIngress) {
+        (self.0, self.1)
+    }
+}
 
 #[cfg(test)]
 mod tests {

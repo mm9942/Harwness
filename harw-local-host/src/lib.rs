@@ -46,6 +46,16 @@ use std::sync::Arc;
 
 mod projects;
 mod read_ops;
+#[cfg(unix)]
+pub mod personal_uia;
+#[cfg(unix)]
+mod personal_uia_presentation;
+#[cfg(unix)]
+mod personal_uia_runtime;
+#[cfg(unix)]
+pub use personal_uia_presentation::CatalogPersonalUiaPresentation;
+#[cfg(unix)]
+pub use personal_uia_runtime::build_personal_uia_composer;
 pub use projects::FolderProfileIndex;
 
 use harw_authority::FileWriteScope;
@@ -232,6 +242,7 @@ pub struct LocalCoreFactory {
     surface: Option<ToolSurface>,
     /// Working directory per session (project folder); `None` answer = `base_spec.cwd`.
     session_cwd: Option<SessionCwdResolver>,
+    durable_model_notices: bool,
 }
 
 /// Resolves the working directory of a hosted session (its project folder).
@@ -289,6 +300,7 @@ impl LocalCoreFactory {
             contributors: Vec::new(),
             surface: None,
             session_cwd: None,
+            durable_model_notices: false,
         }
     }
 
@@ -394,6 +406,9 @@ impl LocalCoreFactory {
             .or_else(|| admission.map(|admission| admission.approval_actor().clone()))
             .unwrap_or_else(|| self.owner_actor.clone());
         let mut session = with_operator_actor(root.session, actor)?;
+        if self.durable_model_notices {
+            session.enable_durable_model_notices();
+        }
         if let Some(surface) = &self.surface {
             let activation = session.activation_mut();
             activation.set_profile(harw_core::ToolProfile::Minimal);
@@ -704,7 +719,7 @@ impl LocalHost {
         contributors: Vec<Arc<dyn AssemblyContributor>>,
         surface: Option<ToolSurface>,
         projects_root: Option<PathBuf>,
-        phone_read_ops: bool,
+        embedded_phone: bool,
     ) -> Result<Self, LocalHostError> {
         std::fs::create_dir_all(&config.workspace).map_err(|error| {
             LocalHostError::Setup(format!("{}: {error}", config.workspace.display()))
@@ -717,6 +732,7 @@ impl LocalHost {
         let stores =
             open_durable_stores(&sessions_root, &host_state_dir).map_err(LocalHostError::Setup)?;
         let mut factory = config.core_factory(model);
+        factory.durable_model_notices = embedded_phone;
         for contributor in contributors {
             factory = factory.with_contributor(contributor);
         }
@@ -734,7 +750,7 @@ impl LocalHost {
                 harw_session_host::ProfileIndex::workdir(&*index, id).ok().flatten()
             }));
         }
-        let read_ops = phone_read_ops.then(|| {
+        let read_ops = embedded_phone.then(|| {
             read_ops::PhoneReadOps::new(
                 config.owner.actor(),
                 factory.base_spec.clone(),
@@ -747,15 +763,17 @@ impl LocalHost {
         )
         .and_then(|driver| driver.with_media_root(&config.home.join("media")))
         .map_err(|error| LocalHostError::Setup(format!("session driver: {error}")))?;
+        let mut host_config = HostConfig::new(host_state_dir);
+        host_config.defer_empty_local_chat_runtime = embedded_phone;
         let host = match index {
             None => SessionHost::open(
-                HostConfig::new(host_state_dir),
+                host_config,
                 Arc::new(driver),
                 stores.transcripts,
                 stores.approvals,
             ),
             Some(index) => SessionHost::open_with_profile(
-                HostConfig::new(host_state_dir),
+                host_config,
                 Arc::new(driver),
                 stores.transcripts,
                 stores.approvals,
@@ -1045,6 +1063,7 @@ mod tests {
         port.hello(hello()).await?;
         let source = port.create(CreateParams::default()).await?.session_id;
         let submit = |text: &str, head| SubmitParams {
+            files: Vec::new(),
             session_id: source.clone(),
             text: text.to_owned(),
             expect_head: head,
@@ -1202,6 +1221,263 @@ mod tests {
         history.push_user_text("offline fixture");
         factory.archive_state_store().ok_or("factory omitted its writer")?.save_history(&session, &history).await?;
         assert_eq!(driver.archive_published_head(&session)?.map(std::num::NonZeroU64::get), Some(3));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_files_reach_the_model_as_bounded_user_data_and_survive_restart() -> TestResult {
+        use harw_protocol::{SessionFrame, SessionEvent, StreamProfile, TurnEvent};
+        use harw_protocol::session_wire::{
+            AttachParams, FileBeginParams, FileChunkParams, FileFinishParams, FileReadParams,
+            SubmitImage, SubmitParams, SubmitResult, features,
+        };
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        struct GatedAssembly {
+            entered: Notify,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl AssemblyContributor for GatedAssembly {
+            fn contribute(
+                &self,
+                _: &ext::AssemblyInputs<'_>,
+                _: &mut ext::AssemblyParts,
+            ) -> ext::RuntimeResult<()> {
+                self.entered.notify_one();
+                let release = self
+                    .release
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(release) = release {
+                    // The sender is dropped on either success or test failure.
+                    let _ = release.recv();
+                }
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Vec<harw_core::ModelMessage>>);
+        impl ModelProvider for Capture {
+            fn respond<'a>(&'a self, request: harw_core::ModelRequest) -> harw_core::ModelFuture<'a> {
+                Box::pin(async move {
+                    *self.0.lock().expect("capture request") = request.history.to_model_messages();
+                    Ok(harw_core::ModelResponse::text("done"))
+                })
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let config = config_in(temp.path())?;
+        let model = Arc::new(Capture::default());
+        let (release, blocker) = mpsc::channel();
+        let assembly = Arc::new(GatedAssembly {
+            entered: Notify::new(),
+            release: Mutex::new(Some(blocker)),
+        });
+        let host = LocalHost::open_phone_with_projects(
+            config.clone(),
+            model.clone(),
+            vec![assembly.clone()],
+            Some(ToolSurface::default()),
+            Some(temp.path().join("projects")),
+        )?;
+        let port = host.connect_owner()?;
+        let hello = HelloParams { features: vec![features::SESSION_FILES_V1.into()], ..hello() };
+        assert!(port.hello(hello.clone()).await?.features.contains(&features::SESSION_FILES_V1.to_owned()));
+        // Keep the assembly gate closed through both acknowledgements. The
+        // host may still yield while persisting the new session and attachments.
+        let id = tokio::time::timeout(Duration::from_secs(15), port.create(CreateParams::default()))
+            .await
+            .map_err(|_| "creating an empty chat waited for the blocked runtime")??
+            .session_id;
+        assert!(port.list().await?.iter().any(|session| session.session_id == id));
+        let attach = AttachParams { session_id: id.clone(), from: None, profile: StreamProfile::Full, tail_items: 200 };
+        let (ack, mut frames) = port.attach(attach.clone()).await?;
+        // The 4-byte UTF-8 scalar starts one byte before the excerpt limit.
+        let samples = [
+            ("notes.txt", 4099, "c472ef6d81c2aec586cc97894641d46a81bf0672b65f0231e1ba9b7152645a1b", "YWJj".repeat(1365) + "8J+SoQ=="),
+            ("app.apk", 18, "259e360a7265fddd009c7d38cef5525ee72c93a60caa3d3917c7ea5d7c642ed5", "UEsDBGJpbmFyeS1zZWNyZXQA".into()),
+            ("invalid.txt", 19, "cd084d29cd958f4d27458166f622f15faa01fe747e990df2c02ba0b407ecc34b", "dW5kZWNvZGFibGUtc2VjcmV0/w==".into()),
+        ];
+        let mut refs = Vec::new();
+        for (name, size_bytes, digest, data) in &samples {
+            let start = port.file_begin(FileBeginParams { session_id: id.clone(), name: name.to_string(),
+                mime: "application/octet-stream".into(), size_bytes: *size_bytes, sha256: digest.to_string() }).await?;
+            port.file_chunk(FileChunkParams { session_id: id.clone(), file_id: start.file_id.clone(),
+                offset: 0, data_b64: data.clone() }).await?;
+            refs.push(port.file_finish(FileFinishParams { session_id: id.clone(), file_id: start.file_id }).await?);
+        }
+        let submit = port.submit(SubmitParams {
+            session_id: id.clone(),
+            text: "Read the attached notes".into(),
+            expect_head: ack.head,
+            client_msg_id: "first-phone-turn".into(),
+            files: refs.iter().map(|f| f.file_id.clone()).collect(),
+            images: vec![SubmitImage {
+                mime: "image/png".into(),
+                data_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==".into(),
+            }],
+            force: false,
+            rewind_before: None,
+        });
+        let receipt = tokio::time::timeout(Duration::from_secs(15), submit)
+            .await
+            .map_err(|_| "first submit waited for the blocked runtime")??;
+        assert!(matches!(receipt, SubmitResult::Accepted { .. }));
+        tokio::time::timeout(Duration::from_secs(15), assembly.entered.notified()).await?;
+        assert!(model.0.lock().map_err(|_| "capture poisoned")?.is_empty());
+        release.send(())?;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut saw_reply = false;
+            while let Some(frame) = frames.next().await? {
+                match frame.frame {
+                    SessionFrame::Session(SessionEvent::SessionError { message, .. }) =>
+                        return Err::<(), Box<dyn std::error::Error + Send + Sync>>(message.into()),
+                    SessionFrame::Turn(TurnEvent::ItemAdded {
+                        item: harw_protocol::TurnItem::AssistantMessage(message),
+                        ..
+                    }) => {
+                        saw_reply |= message.content.iter().any(|part| matches!(
+                            part, harw_protocol::items::ContentPart::Text { text } if text == "done"
+                        ));
+                    }
+                    SessionFrame::Turn(TurnEvent::TurnCompleted { .. }) => {
+                        return if saw_reply {
+                            Ok(())
+                        } else {
+                            Err("missing first reply".into())
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            Err("no completed file turn".into())
+        }).await??;
+        {
+            let messages = model.0.lock().map_err(|_| "capture poisoned")?;
+            let (user, images) = messages.iter().find_map(|m| match m {
+                harw_core::ModelMessage::User { text, images } if text.contains("notes.txt") => Some((text, images)),
+                _ => None,
+            }).ok_or("model did not receive user file data")?;
+            assert!(user.contains("Read the attached notes"));
+            assert_eq!(images.len(), 1);
+            assert!(images[0].bytes().is_some());
+            assert!(user.contains(&"abc".repeat(1365)));
+            assert!(user.contains("\"truncated\":true"));
+            assert!(!user.contains('💡') && !user.contains('�'));
+            assert!(user.contains("app.apk") && user.contains("invalid.txt"));
+            assert!(!user.contains("binary-secret") && !user.contains("undecodable-secret"));
+            assert!(!user.contains(&samples[1].3));
+        }
+        drop(frames);
+        drop(port);
+        host.shutdown();
+        drop(host);
+
+        let host = LocalHost::open(config, echo_model())?;
+        let port = host.connect_owner()?;
+        port.hello(hello).await?;
+        let (_, mut history) = port.attach(attach).await?;
+        let message = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(frame) = history.next().await? {
+                if let SessionFrame::Turn(TurnEvent::ItemAdded {
+                    item: harw_protocol::TurnItem::UserMessage(message), ..
+                }) = frame.frame { return Ok::<_, harw_protocol::PortError>(message); }
+            }
+            Err(harw_protocol::PortError::NotFound)
+        }).await??;
+        assert_eq!(message.files, refs);
+        for (index, sample) in samples.iter().enumerate() {
+            let original = port.file_read(FileReadParams { session_id: id.clone(),
+                item_id: message.id.clone(), attachment_index: index as u32, offset: 0 }).await?;
+            assert_eq!(original.file, refs[index]);
+            assert_eq!(original.data_b64, sample.3);
+        }
+        host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phone_reports_a_cold_runtime_error_on_the_first_turn() -> TestResult {
+        use harw_protocol::session_wire::{AttachParams, SubmitParams, SubmitResult};
+        use harw_protocol::{HostedState, SessionEvent, SessionFrame, StreamProfile};
+        use std::time::Duration;
+
+        struct UnavailableAssembly;
+
+        impl AssemblyContributor for UnavailableAssembly {
+            fn contribute(
+                &self,
+                _: &ext::AssemblyInputs<'_>,
+                _: &mut ext::AssemblyParts,
+            ) -> ext::RuntimeResult<()> {
+                Err(harw_runtime::RuntimeError::Config {
+                    detail: "fixture runtime unavailable".into(),
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let host = LocalHost::open_phone_with_projects(
+            config_in(temp.path())?,
+            echo_model(),
+            vec![Arc::new(UnavailableAssembly)],
+            Some(ToolSurface::default()),
+            None,
+        )?;
+        let port = host.connect_owner()?;
+        port.hello(hello()).await?;
+        let id = port.create(CreateParams::default()).await?.session_id;
+        let (ack, mut frames) = port
+            .attach(AttachParams {
+                session_id: id.clone(),
+                from: None,
+                profile: StreamProfile::Full,
+                tail_items: 10,
+            })
+            .await?;
+        assert!(matches!(
+            port.submit(SubmitParams {
+                session_id: id.clone(),
+                text: "first prompt".into(),
+                expect_head: ack.head,
+                client_msg_id: "first".into(),
+                files: vec![],
+                images: vec![],
+                force: false,
+                rewind_before: None,
+            })
+            .await?,
+            SubmitResult::Accepted { .. }
+        ));
+
+        let reason = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(frame) = frames.next().await? {
+                if let SessionFrame::Session(SessionEvent::SessionError {
+                    message,
+                    retryable,
+                    ..
+                }) = frame.frame
+                {
+                    assert!(retryable);
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(message);
+                }
+            }
+            Err("missing first-turn failure".into())
+        })
+        .await??;
+        assert!(reason.contains("fixture runtime unavailable"));
+        assert!(
+            port.list()
+                .await?
+                .iter()
+                .any(|session| session.session_id == id && session.state == HostedState::Idle)
+        );
         Ok(())
     }
 

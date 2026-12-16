@@ -262,6 +262,10 @@ fn summary(meta: &OperationMeta) -> Option<&'static str> {
             "operations.summary.plugins",
             "List or inspect plugins from the loaded configuration",
         ),
+        "proactive" => tr(
+            "operations.summary.proactive",
+            "View, configure or turn off proactive conversations for this profile",
+        ),
         "provider" => tr(
             "operations.summary.provider",
             "Show the active provider; list or test configured providers",
@@ -410,19 +414,19 @@ mod tests {
         let operations = all_runtime_operations()?;
         let english = CommandRegistry::from_operation_registry(&operations)
             .map_err(ctx("English registry"))?;
-        // The inventory's 95 declarations include web routes, which must never
+        // The operation declarations include web routes, which must never
         // appear as TUI commands. Derive coverage from the real constructors.
         let command_count = operations
             .iter()
             .flat_map(|op| &op.meta().surfaces)
             .filter(|surface| matches!(surface, Surface::Command { .. }))
             .count();
-        assert_eq!(command_count, 67);
+        assert_eq!(command_count, 68);
         assert_eq!(english.specs().len(), command_count);
         let catalog: serde_json::Value =
             serde_json::from_str(include_str!("../locales/operations.json"))
                 .map_err(ctx("operation catalog"))?;
-        assert_eq!(catalog.as_object().map(|values| values.len()), Some(62));
+        assert_eq!(catalog.as_object().map(|values| values.len()), Some(63));
         let adapters: Vec<_> = operations
             .iter()
             .flat_map(|op| CommandAdapter::from_operation(Arc::clone(op)))
@@ -498,7 +502,19 @@ mod tests {
         }
         // Knowing an optional operation must not change ordinary availability.
         let base = CommandRegistry::built_in().map_err(ctx("base registry"))?;
-        assert_eq!(base.specs().len(), 46);
+        assert_eq!(base.specs().len(), 47);
+        let proactive = base
+            .find("proactive")
+            .ok_or(TestError::Missing("proactive profile policy"))?;
+        assert_eq!(proactive.scope, crate::command::CommandScope::TuiOnly);
+        assert_eq!(
+            proactive.permission,
+            harw_operations::operation::PermissionTier::Operator
+        );
+        assert_eq!(
+            proactive.usage,
+            "/proactive [show|set <revision> <policy-json>|off <revision>]"
+        );
         for optional in [
             "plan",
             "goal",

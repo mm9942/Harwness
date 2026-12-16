@@ -114,6 +114,7 @@ pub mod embed;
 mod error;
 mod kind;
 mod path;
+mod transport;
 
 pub use artifact::{
     ARTIFACT_MAGIC, Artifact, ArtifactBuilder, FORMAT_FLAGS, FORMAT_VERSION, MAX_ARTIFACT_LEN,
@@ -131,6 +132,9 @@ pub use embed::{
 pub use error::{ArtifactError, Limit, PathRejection, TamperScope};
 pub use kind::{MAX_KIND_NAME_LEN, PayloadKind};
 pub use path::{MAX_PATH_LEN, normalize_path};
+pub use transport::{
+    TRANSPORT_MANIFEST_VERSION, TransportManifest, TransportProfile, UnknownTransportProfile,
+};
 
 #[cfg(test)]
 mod test_support;

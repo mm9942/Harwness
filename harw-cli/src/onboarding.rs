@@ -77,6 +77,13 @@ pub fn run_wizard(home: &Path) -> Result<(), String> {
     run_wizard_with_interaction_mode(home, interactive)
 }
 
+/// The first-run wizard can be skipped when this local configuration has setup evidence.
+pub(crate) fn workspace_setup_seen(config: &harw_config::ResolvedConfig) -> bool {
+    config.harness.onboarding.seen.is_complete()
+        || config.harness.default_provider.is_some()
+        || !config.providers.is_empty()
+}
+
 /// Führt den Wizard mit explizit vorgegebenem Interaktionsmodus aus.
 ///
 /// Der private Seam hält den nicht-interaktiven Pfad deterministisch: Tests

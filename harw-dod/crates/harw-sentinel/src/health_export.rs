@@ -49,7 +49,11 @@
 //!   `degraded`); `degrade_reason` (`permanent`, `retries_exhausted`) is
 //!   present only for `degraded`; `last_ok_at` only after a successful poll.
 //! - `readings_total`/`errors_total` count successful and failed polls of
-//!   that sensor since process start ([`SensorTracker`]).
+//!   that sensor since process start ([`SensorTracker`]). For the opt-in
+//!   `audit-auth-ipc` row, they count verified-source authentication
+//!   observations and probe degradation reports received since startup.
+//!   The row uses the same schema with reasons `unsupported`, `stale`
+//!   and `probe_degraded`.
 //! - `ipc.peers_rejected_total` (PL-100 WP0.5, additive) counts probe
 //!   socket connections closed because their `SO_PEERCRED` uid is not on
 //!   the probe allowlist (`crate::peer_allow`). Expected: `0`.
@@ -130,6 +134,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use harw_dod_sentinel::{DegradeReason, SensorHealth};
+#[cfg(any(target_os = "linux", test))]
+use harw_dod_signals::{EventKind, SecurityEvent};
 use harw_observe::{MetricValue, TelemetrySink};
 use harw_types::SensorId;
 use jiff::{SignedDuration, Timestamp};
@@ -140,7 +146,7 @@ use crate::sandbox::LandlockReport;
 use crate::spool_writer::{SpoolCounters, SpoolFailure, SpoolStats};
 
 /// Schema version of the health document (`schema_version`).
-pub const HEALTH_SCHEMA_VERSION: u32 = 1;
+pub const HEALTH_SCHEMA_VERSION: u32 = harw_types::dod_health::SCHEMA_V1;
 
 /// File name of the default health export next to `--findings-export`.
 pub const DEFAULT_HEALTH_FILE_NAME: &str = "health.json";
@@ -439,6 +445,73 @@ struct SensorLine<'a> {
     errors_total: u64,
 }
 
+/// Freshness of a witnessed login event, matching the Audit probe's
+/// one-hour stream-silence threshold.
+const AUTH_EVIDENCE_MAX_AGE: SignedDuration = SignedDuration::from_secs(60 * 60);
+
+/// Bounded, informational coverage for the explicitly admitted Audit account.
+#[derive(Debug, Default)]
+struct AuthProbeCoverage {
+    uid: Option<u32>,
+    counters: SensorCounters,
+    last_fault_at: Option<Timestamp>,
+}
+
+impl AuthProbeCoverage {
+    #[cfg(any(target_os = "linux", test))]
+    fn observe(&mut self, uid: u32, event: &SecurityEvent, received_at: Timestamp) {
+        if self.uid != Some(uid) {
+            return;
+        }
+
+        match &event.kind {
+            EventKind::AuthEvent { .. } => {
+                self.counters.readings_total = self.counters.readings_total.saturating_add(1);
+                let observed_at = event.observed_at;
+                let age = received_at.duration_since(observed_at);
+                if !age.is_negative() && age < AUTH_EVIDENCE_MAX_AGE {
+                    self.counters.last_ok_at = self.counters.last_ok_at.max(Some(observed_at));
+                }
+            }
+            EventKind::SensorDegraded { .. } => {
+                self.counters.errors_total = self.counters.errors_total.saturating_add(1);
+                let fault_at = event.observed_at.min(received_at);
+                self.last_fault_at = self.last_fault_at.max(Some(fault_at));
+            }
+            _ => {}
+        }
+    }
+
+    fn line(&self, now: Timestamp) -> SensorLine<'static> {
+        let last_ok_at = self.counters.last_ok_at;
+        let fresh = last_ok_at.is_some_and(|last_ok_at| {
+            let age = now.duration_since(last_ok_at);
+            !age.is_negative() && age < AUTH_EVIDENCE_MAX_AGE
+        });
+        let degrade_reason = if self.uid.is_none() {
+            Some("unsupported")
+        } else if self.last_fault_at.is_some() && self.last_fault_at >= last_ok_at {
+            Some("probe_degraded")
+        } else if !fresh {
+            Some("stale")
+        } else {
+            None
+        };
+        SensorLine {
+            id: "audit-auth-ipc",
+            health: if degrade_reason.is_some() {
+                "degraded"
+            } else {
+                "bound"
+            },
+            degrade_reason,
+            last_ok_at,
+            readings_total: self.counters.readings_total,
+            errors_total: self.counters.errors_total,
+        }
+    }
+}
+
 /// The `ipc` object: cumulative counters plus their windowed deltas.
 #[derive(Debug, Serialize)]
 struct IpcLine {
@@ -580,6 +653,15 @@ impl ListenerHistoryLine {
     }
 }
 
+/// Coverage of optional or independently managed observation sources.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Coverage {
+    pub filesystem: &'static str,
+    pub advisory_db: &'static str,
+    pub docker_cgroupfs: &'static str,
+    pub ipc_listener: &'static str,
+}
+
 /// The whole document.
 #[derive(Debug, Serialize)]
 struct HealthDocument<'a> {
@@ -594,6 +676,8 @@ struct HealthDocument<'a> {
     spool: Option<SpoolLine>,
     landlock: Option<LandlockLine>,
     listener_history: Option<ListenerHistoryLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<Coverage>,
 }
 
 /// Identity of the resolved DoD configuration, as reported in the document.
@@ -621,6 +705,8 @@ pub struct DocumentInputs<'a> {
     pub tracker: &'a SensorTracker,
     /// Cumulative receive-path counters (`ipc`).
     pub ipc: IpcCounters,
+    /// Optional coverage for the named kernel Audit probe.
+    auth_probe: Option<&'a AuthProbeCoverage>,
     /// Cumulative ring overflow counters (`ring`).
     pub ring: RingCounters,
     /// The finding spool writer's counters; `None` without a spool
@@ -633,6 +719,8 @@ pub struct DocumentInputs<'a> {
     pub landlock: Option<LandlockReport>,
     /// The listener history (`listener_history`); `None` without one.
     pub listener_history: Option<ListenerHistoryHealth>,
+    /// Optional source coverage, independent of findings and sample counts.
+    pub coverage: Option<Coverage>,
     /// Reported as `written_at`.
     pub now: Timestamp,
 }
@@ -656,6 +744,7 @@ impl<'a> DocumentInputs<'a> {
             identity,
             snapshot,
             tracker,
+            auth_probe: None,
             ipc: IpcCounters {
                 probes_connected: 0,
                 events_total: 0,
@@ -671,6 +760,7 @@ impl<'a> DocumentInputs<'a> {
             windows,
             landlock: None,
             listener_history: None,
+            coverage: None,
             now,
         }
     }
@@ -689,12 +779,14 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
         identity,
         snapshot,
         tracker,
+        auth_probe,
         ipc,
         ring,
         spool,
         windows,
         landlock,
         listener_history,
+        coverage,
         now,
     } = *inputs;
     let sensors = snapshot
@@ -715,6 +807,7 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
                 errors_total: counters.errors_total,
             }
         })
+        .chain(auth_probe.map(|probe| probe.line(now)))
         .collect();
     let document = HealthDocument {
         schema_version: HEALTH_SCHEMA_VERSION,
@@ -748,6 +841,7 @@ pub fn encode_document(inputs: &DocumentInputs<'_>) -> Result<String, serde_json
         spool: spool.map(|spool| SpoolLine::of(spool, windows)),
         landlock: landlock.map(LandlockLine::of),
         listener_history: listener_history.map(ListenerHistoryLine::of),
+        coverage,
     };
     let mut encoded = serde_json::to_string_pretty(&document)?;
     encoded.push('\n');
@@ -936,6 +1030,7 @@ pub struct HealthExporter {
     path: PathBuf,
     identity: ConfigIdentity,
     tracker: SensorTracker,
+    auth_probe: Option<AuthProbeCoverage>,
     /// Per-cycle snapshots behind the windowed deltas.
     windows: WindowTracker,
     /// Counters of the finding spool writer (`spool`), if one runs.
@@ -944,6 +1039,7 @@ pub struct HealthExporter {
     landlock: Option<LandlockReport>,
     /// The listener history as of the latest cycle (`listener_history`).
     listener_history: Option<ListenerHistoryHealth>,
+    coverage: Option<Coverage>,
     written: u64,
     failures: u64,
     /// Whether the previous write failed (rate-limits the warning).
@@ -958,13 +1054,38 @@ impl HealthExporter {
             path,
             identity,
             tracker: SensorTracker::default(),
+            auth_probe: None,
             windows: WindowTracker::default(),
             spool: None,
             landlock: None,
             listener_history: None,
+            coverage: None,
             written: 0,
             failures: 0,
             failing: false,
+        }
+    }
+
+    /// Reports the configured Audit probe, with no UID when unavailable.
+    #[must_use]
+    pub fn with_auth_probe(mut self, uid: Option<u32>) -> Self {
+        self.auth_probe = Some(AuthProbeCoverage {
+            uid,
+            ..AuthProbeCoverage::default()
+        });
+        self
+    }
+
+    /// Observes an Audit probe event after admission and before rule evaluation.
+    #[cfg(target_os = "linux")]
+    pub fn note_auth_probe_event(
+        &mut self,
+        uid: u32,
+        event: &SecurityEvent,
+        received_at: Timestamp,
+    ) {
+        if let Some(probe) = self.auth_probe.as_mut() {
+            probe.observe(uid, event, received_at);
         }
     }
 
@@ -1002,6 +1123,11 @@ impl HealthExporter {
     ///   `"listener_history": null`.
     pub fn note_listener_history(&mut self, health: Option<ListenerHistoryHealth>) {
         self.listener_history = health;
+    }
+
+    /// Record the current coverage independently of the finding export.
+    pub fn note_coverage(&mut self, coverage: Coverage) {
+        self.coverage = Some(coverage);
     }
 
     /// Target path of the health document.
@@ -1069,11 +1195,13 @@ impl HealthExporter {
         }
         let windows = self.windows.record(now, current);
         let result = encode_document(&DocumentInputs {
+            auth_probe: self.auth_probe.as_ref(),
             ipc,
             ring,
             spool: spool.as_ref(),
             landlock: self.landlock,
             listener_history: self.listener_history,
+            coverage: self.coverage,
             ..DocumentInputs::new(&self.identity, after, &self.tracker, &windows, now)
         })
         .map_err(io::Error::other)
@@ -1247,6 +1375,87 @@ mod tests {
     fn read_document(path: &Path) -> TestResult<Document> {
         let text = fs::read_to_string(path).map_err(ctx("read health export"))?;
         serde_json::from_str(&text).map_err(ctx("parse health export"))
+    }
+
+    #[test]
+    fn test_auth_probe_requires_fresh_evidence_from_its_named_uid() -> TestResult {
+        let uid = 992;
+        let mut probe = AuthProbeCoverage {
+            uid: Some(uid),
+            ..AuthProbeCoverage::default()
+        };
+        let observed_at = at(10_000)?;
+        let mut event = SecurityEvent {
+            sensor: id("probe-netlink-auth-0"),
+            observed_at,
+            actor: None,
+            kind: EventKind::AuthEvent {
+                outcome: harw_dod_signals::AuthOutcome::Success,
+            },
+        };
+
+        assert_eq!(probe.line(observed_at).degrade_reason, Some("stale"));
+        probe.observe(0, &event, observed_at);
+        probe.observe(uid + 1, &event, observed_at);
+        probe.observe(uid, &event, at(9_999)?);
+        assert_eq!(probe.line(observed_at).degrade_reason, Some("stale"));
+        assert_eq!(probe.line(observed_at).readings_total, 1);
+
+        probe.observe(uid, &event, observed_at);
+        assert_eq!(probe.line(observed_at).health, "bound");
+        assert_eq!(probe.line(observed_at).last_ok_at, Some(observed_at));
+        assert_eq!(probe.line(at(13_599)?).health, "bound");
+        assert_eq!(probe.line(at(13_600)?).degrade_reason, Some("stale"));
+
+        let outcome = event.kind.clone();
+        let unavailable_at = at(10_001)?;
+        event.observed_at = unavailable_at;
+        event.kind = EventKind::SensorDegraded {
+            sensor: event.sensor.clone(),
+        };
+        probe.observe(uid + 1, &event, unavailable_at);
+        assert_eq!(probe.line(unavailable_at).health, "bound");
+        probe.observe(uid, &event, unavailable_at);
+        let degraded = probe.line(unavailable_at);
+        assert_eq!(degraded.degrade_reason, Some("probe_degraded"));
+        assert_eq!(degraded.errors_total, 1);
+
+        event.kind = outcome;
+        event.observed_at = observed_at;
+        probe.observe(uid, &event, unavailable_at);
+        assert_eq!(
+            probe.line(unavailable_at).degrade_reason,
+            Some("probe_degraded")
+        );
+        let recovered_at = at(10_002)?;
+        event.observed_at = recovered_at;
+        probe.observe(uid, &event, recovered_at);
+        assert_eq!(probe.line(recovered_at).health, "bound");
+        Ok(())
+    }
+
+    #[test]
+    fn test_unavailable_auth_probe_uses_existing_health_schema() -> TestResult {
+        let dir = tempfile::tempdir().map_err(ctx("tempdir"))?;
+        let path = dir.path().join(DEFAULT_HEALTH_FILE_NAME);
+        let mut exporter = HealthExporter::new(path.clone(), identity()).with_auth_probe(None);
+        assert!(exporter.record_cycle(
+            &NullSink,
+            &[],
+            &[],
+            IpcCounters::default(),
+            RingCounters::default(),
+            at(10_000)?,
+        ));
+        let document = read_document(&path)?;
+        assert_eq!(document.schema_version, HEALTH_SCHEMA_VERSION);
+        assert_eq!(document.sensors.len(), 1);
+        let row = &document.sensors[0];
+        assert_eq!(row.id, "audit-auth-ipc");
+        assert_eq!(row.health, "degraded");
+        assert_eq!(row.degrade_reason.as_deref(), Some("unsupported"));
+        assert_eq!(row.last_ok_at, None);
+        Ok(())
     }
 
     #[test]

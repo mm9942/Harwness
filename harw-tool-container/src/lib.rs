@@ -72,6 +72,8 @@ pub use error::ContainerPolicyError;
 pub use hostpath::HostPath;
 pub use image::{ImageCatalog, ImageRef};
 pub use mount::{ExpectedMount, Mount, MountKind};
+#[cfg(target_os = "linux")]
+pub use mount::{WORKER_BROKER_DST, WorkerBrokerSocket};
 pub use plan::{
     CACHE_DST, ContainerPlan, Expected, RunConfig, RunRequest, Stage, StartRefusal,
     VerifiedContainer, WORKSPACE_DST,

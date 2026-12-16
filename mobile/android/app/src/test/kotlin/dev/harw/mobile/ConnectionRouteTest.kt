@@ -9,8 +9,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.harw_mobile_ffi.ConnectionPhase
 import uniffi.harw_mobile_ffi.ConnectionRoute
+import uniffi.harw_mobile_ffi.OwnerStatusHubPin
 import uniffi.harw_mobile_ffi.RoutePreference
 import uniffi.harw_mobile_ffi.ServerProfile
+import uniffi.harw_mobile_ffi.SessionSnapshot
 import uniffi.harw_mobile_ffi.TorBootstrap
 
 class ConnectionRouteTest {
@@ -86,17 +88,106 @@ class ConnectionRouteTest {
     }
 
     @Test
-    fun shortOnionKeepsPrefixAndPort() {
-        assertEquals("2gzyxa….onion:443", shortOnion(vector))
-    }
-
-    @Test
     fun missingOrMalformedScopedPreferenceNeverChoosesDirectOrAuto() {
         assertEquals(RoutePreference.ONION, storedProfileRoute(null))
         assertEquals(RoutePreference.ONION, storedProfileRoute("garbled"))
         assertEquals(RoutePreference.ONION, storedProfileRoute("direct"))
         assertEquals(RoutePreference.DIRECT, storedProfileRoute("DIRECT"))
         assertEquals(RoutePreference.AUTO, storedProfileRoute("AUTO"))
+    }
+
+    @Test
+    fun statusHubVerificationAppliesOnlyToTheExactCurrentOnionConnection() {
+        val hub = OwnerStatusHubPin(nodeId = "status-hub", publicKeyHex = "02".repeat(1952), onion = "hub.onion:443")
+        val saved = profile(vector).copy(ownerStatusHub = hub)
+        val verified = OwnerStatusHubVerification(saved, generation = 4L, resetEpoch = 8L)
+        val connected = WorkspaceState(
+            profile = saved,
+            generation = 4L,
+            sessionResetEpoch = 8L,
+            phase = ConnectionPhase.CONNECTED,
+            activeRoute = ConnectionRoute.ONION,
+            ownerStatusHubVerification = verified,
+        )
+        assertTrue(verified.currentFor(connected))
+        assertFalse(verified.currentFor(connected.copy(profile = saved.copy(ownerStatusHub = null))))
+        assertFalse(verified.currentFor(connected.copy(profile = saved.copy(ownerStatusHub = hub.copy(publicKeyHex = "new")))))
+        assertFalse(verified.currentFor(connected.copy(profile = saved.copy(onion = "replacement.onion:443"))))
+        assertFalse(verified.currentFor(connected.copy(sessionResetEpoch = 9L)))
+        assertFalse(verified.currentFor(connected.copy(generation = 5L)))
+        assertFalse(verified.currentFor(connected.copy(phase = ConnectionPhase.RECONNECTING)))
+        assertNull(connected.routeStatus(ConnectionRoute.DIRECT, null).ownerStatusHubVerification)
+        assertNull(connected.connectionStatus(ConnectionPhase.RECONNECTING, null, false, null).ownerStatusHubVerification)
+        assertNull(connected.clearSessions().ownerStatusHubVerification)
+    }
+
+    @Test
+    fun settingsExplainHowToReachTheStatusCheckWithoutStartingARoute() {
+        val saved = profile(vector).copy(
+            ownerStatusHub = OwnerStatusHubPin(
+                nodeId = "status-hub", publicKeyHex = "02".repeat(1952), onion = "hub.onion:443",
+            ),
+        )
+        val connected = WorkspaceState(profile = saved, phase = ConnectionPhase.CONNECTED, activeRoute = ConnectionRoute.ONION)
+        assertEquals(R.string.harw_route_status_hub_check_chat, ownerStatusHubInstruction(connected))
+        for (unavailable in listOf(
+            connected.copy(activeRoute = ConnectionRoute.DIRECT),
+            connected.copy(phase = ConnectionPhase.RECONNECTING),
+            connected.copy(stopping = true),
+            connected.copy(local = true),
+        )) {
+            assertEquals(R.string.harw_route_status_hub_needs_onion, ownerStatusHubInstruction(unavailable))
+        }
+    }
+
+    @Test
+    fun aLateStatusReplyRequiresTheSameSelectedChatAndOnlineWindow() {
+        val saved = profile(vector).copy(
+            ownerStatusHub = OwnerStatusHubPin(
+                nodeId = "status-hub", publicKeyHex = "02".repeat(1952), onion = "hub.onion:443",
+            ),
+        )
+        fun targetFor(visit: String?) = OwnerStatusTarget(
+            saved, generation = 4L, resetEpoch = 8L, deviceNodeId = "phone", sessionId = "session-a",
+            attachmentVisit = visit,
+        )
+        val chat = SessionSnapshot(
+            approvalVisit = "attachment-1", sessionId = "session-a", head = null, online = true,
+            canSubmit = true, canApprove = false, canInterrupt = false, runningTurnId = null,
+            lastTurnInterrupted = false, turnContext = null, transcript = emptyList(),
+            liveText = "", liveReasoning = "", approvals = emptyList(), lastFailure = null,
+            lastSyncMillis = null, detail = null, agents = emptyList(), jobs = emptyList(),
+            reasoning = emptyList(), finished = emptyList(),
+        )
+        val connected = WorkspaceState(
+            profile = saved, phase = ConnectionPhase.CONNECTED, activeRoute = ConnectionRoute.ONION,
+            generation = 4L, sessionResetEpoch = 8L, deviceNodeId = "phone",
+            windows = mapOf("session-a" to WindowState(chat, 4L)),
+        )
+        val target = targetFor(chat.approvalVisit)
+        val verification = target.verificationFor(connected, stillSelected = true)
+        assertTrue(verification?.currentFor(connected) == true)
+        // The same chat can reattach without a new connection generation or a visible offline frame.
+        for (visit in listOf("attachment-2", null)) {
+            val next = connected.copy(windows = mapOf("session-a" to WindowState(chat.copy(approvalVisit = visit), 4L)))
+            assertFalse(target.currentFor(next))
+            assertNull(target.verificationFor(next, stillSelected = true))
+            // The token is only compared for freshness. Native Observe checks still decide availability.
+            assertTrue(targetFor(visit).currentFor(next))
+        }
+        // The previous window can remain attached after selecting another chat.
+        assertNull(target.verificationFor(connected, stillSelected = false))
+        for (changed in listOf(
+            connected.copy(windows = emptyMap()),
+            connected.copy(windows = mapOf("session-a" to WindowState(chat.copy(sessionId = "session-b"), 4L))),
+            connected.copy(windows = mapOf("session-a" to WindowState(chat.copy(online = false), 4L))),
+            connected.copy(windows = mapOf("session-a" to WindowState(chat, 3L))),
+            connected.copy(deviceNodeId = "replacement"),
+            connected.copy(activeRoute = ConnectionRoute.DIRECT),
+            connected.copy(profile = saved.copy(ownerStatusHub = saved.ownerStatusHub?.copy(onion = "replacement.onion:443"))),
+        )) {
+            assertNull(target.verificationFor(changed, stillSelected = true))
+        }
     }
 
     @Test

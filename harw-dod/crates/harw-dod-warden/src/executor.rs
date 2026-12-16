@@ -91,8 +91,7 @@
 //! `harw-warden` (`isolation.rs`). Ein echtes Backend implementiert
 //! [`NetworkIsolator`] in einem eigenen Crate (genau wie
 //! `harw_dod_netpolicy::NetBackend` es für `NetPlan` vorsieht) — das ist ein
-//! Austausch der Implementierung, keine Umschreibung dieses Traits: die
-//! Signatur `fn isolate(&self, cgroup: &CgroupId) -> WardenResult<()>`
+//! Austausch der Implementierung. Das signierte cgroup-Ziel am Trait
 //! enthält kein backend-spezifisches Detail (kein Netlink-Handle, kein
 //! `nft`-Prozess-Handle), genau wie `NetBackend::apply` keines enthält.
 
@@ -193,20 +192,34 @@ pub trait NetworkIsolator {
     /// Isoliert die angegebene cgroup vom Netz.
     ///
     /// # Description
-    /// Das nftables-Backend löst den Pfad beim Einfügen selbst auf; der
-    /// Warden beobachtet das Ziel deshalb **nach** dieser Methode erneut und
-    /// hebt die Isolation sofort wieder auf, wenn dort nicht mehr die
-    /// signierte cgroup liegt (`warden.rs`).
+    /// Übernimmt das bereits verifizierte Ziel mit seiner signierten Kernel-ID.
+    /// Ein pfadbasiertes Backend kann den Pfad beim Einfügen erneut auflösen;
+    /// daher beobachtet der Warden das Ziel nach dieser Methode und hebt die
+    /// Isolation auf, wenn dort nicht mehr die signierte cgroup liegt.
     ///
     /// # Arguments
-    /// - `cgroup` (`&CgroupId`): die zu isolierende cgroup.
+    /// - `target` (`&CgroupTarget`): das signierte Ziel-Tripel.
     ///
     /// # Returns
     /// `Ok(())` bei Erfolg.
     ///
     /// # Errors
     /// Implementierungsabhängig.
-    fn isolate(&self, cgroup: &CgroupId) -> WardenResult<()>;
+    fn isolate(&self, target: &CgroupTarget) -> WardenResult<()>;
+
+    /// Installs isolation and corroborates the exact live identity after readback.
+    fn isolate_checked_target(
+        &self,
+        target: &CgroupTarget,
+        verify_target: &dyn Fn() -> bool,
+    ) -> WardenResult<()> {
+        self.isolate(target)?;
+        if verify_target() {
+            return Ok(());
+        }
+        self.release_target(target)?;
+        Err(WardenError::TargetChanged)
+    }
 
     /// Hebt eine zuvor gesetzte Netz-Isolation wieder auf (idempotent).
     ///
@@ -220,6 +233,11 @@ pub trait NetworkIsolator {
     /// # Errors
     /// Implementierungsabhängig.
     fn release_isolation(&self, cgroup: &CgroupId) -> WardenResult<()>;
+
+    /// Remove only the isolation belonging to the signed kernel identity.
+    fn release_target(&self, target: &CgroupTarget) -> WardenResult<()> {
+        self.release_isolation(&target.path)
+    }
 }
 
 /// Beendet den Prozessbaum einer cgroup (Aktion
@@ -580,8 +598,8 @@ impl CgroupThawer for RecordingExecutor {
 }
 
 impl NetworkIsolator for RecordingExecutor {
-    fn isolate(&self, cgroup: &CgroupId) -> WardenResult<()> {
-        self.record(RecordedCall::Isolate(cgroup.clone()))
+    fn isolate(&self, target: &CgroupTarget) -> WardenResult<()> {
+        self.record(RecordedCall::Isolate(target.path.clone()))
     }
 
     fn release_isolation(&self, cgroup: &CgroupId) -> WardenResult<()> {
@@ -994,14 +1012,15 @@ mod tests {
     #[test]
     fn test_recording_executor_records_isolate_and_lift_via_trait() -> TestResult {
         let executor = RecordingExecutor::new();
-        let cg = cgroup("cgroup-1")?;
-        NetworkIsolator::isolate(&executor, &cg).map_err(ctx("records, does not act"))?;
-        NetworkIsolator::release_isolation(&executor, &cg).map_err(ctx("records, does not act"))?;
+        let job = target("cgroup-1", 7)?;
+        NetworkIsolator::isolate(&executor, &job).map_err(ctx("records, does not act"))?;
+        NetworkIsolator::release_isolation(&executor, &job.path)
+            .map_err(ctx("records, does not act"))?;
         assert_eq!(
             executor.calls(),
             vec![
-                RecordedCall::Isolate(cg.clone()),
-                RecordedCall::LiftIsolation(cg)
+                RecordedCall::Isolate(job.path.clone()),
+                RecordedCall::LiftIsolation(job.path)
             ]
         );
         Ok(())

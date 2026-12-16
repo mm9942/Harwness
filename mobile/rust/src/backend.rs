@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use harw_protocol::SessionPort;
 use harw_protocol::session_wire::{ClientCaps, HelloAck};
-use harw_session_remote::{RemoteConnection, RemotePort};
+use harw_session_remote::RemotePort;
+#[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+use harw_session_remote::RemoteConnection;
 
 /// Which kind of host a [`Backend`] talks to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,8 +20,10 @@ pub(crate) enum BackendKind {
 /// guard (for example an on-device host handle) outlives every user of the port.
 pub(crate) struct Backend {
     port: Arc<dyn SessionPort>,
+    remote: Option<Arc<RemotePort>>,
     ack: HelloAck,
     kind: BackendKind,
+    managed_rollover: bool,
     #[cfg(feature = "local-host")]
     pub(crate) hybrid_model: Option<Arc<crate::local::SwitchingModel>>,
     _guard: Option<Box<dyn Any + Send + Sync>>,
@@ -27,12 +31,34 @@ pub(crate) struct Backend {
 
 impl Backend {
     /// Wraps an established remote connection.
-    pub(crate) fn remote(connection: RemoteConnection) -> Self {
-        let ack = connection.hello_ack().clone();
+    pub(crate) fn remote(port: RemotePort) -> Self {
+        let ack = port.connection().hello_ack().clone();
+        let port = Arc::new(port);
         Self {
-            port: Arc::new(RemotePort::new(connection)),
+            port: port.clone(),
+            remote: Some(port),
             ack,
             kind: BackendKind::Remote,
+            managed_rollover: false,
+            #[cfg(feature = "local-host")]
+            hybrid_model: None,
+            _guard: None,
+        }
+    }
+
+    #[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+    pub(crate) fn remote_managed(
+        connection: Arc<RemoteConnection>,
+        owner: Arc<harw_session_remote::rollover::MountedRollover>,
+    ) -> Self {
+        let ack = connection.hello_ack().clone();
+        let port = Arc::new(RemotePort::from_rollover_session(connection, owner));
+        Self {
+            port: port.clone(),
+            remote: Some(port),
+            ack,
+            kind: BackendKind::Remote,
+            managed_rollover: true,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
             _guard: None,
@@ -49,8 +75,10 @@ impl Backend {
     ) -> Self {
         Self {
             port,
+            remote: None,
             ack,
             kind: BackendKind::Local,
+            managed_rollover: false,
             #[cfg(feature = "local-host")]
             hybrid_model: None,
             _guard: Some(guard),
@@ -61,9 +89,26 @@ impl Backend {
         self.port.as_ref()
     }
 
+    pub(crate) fn peer_revoked(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|port| port.connection().peer_revoked())
+    }
+
+    pub(crate) async fn wait_for_peer_revocation(&self) {
+        match &self.remote {
+            Some(port) => port.connection().wait_for_peer_revocation().await,
+            None => std::future::pending().await,
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn ack(&self) -> &HelloAck {
         &self.ack
+    }
+
+    pub(crate) fn managed_rollover(&self) -> bool {
+        self.managed_rollover
     }
 
     pub(crate) fn granted(&self) -> ClientCaps {

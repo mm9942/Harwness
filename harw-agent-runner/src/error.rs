@@ -77,6 +77,8 @@ pub enum RunnerError {
     /// Runtime admission (PL-90) refused the agent on this host; lists
     /// every unmet requirement.
     Admission(AdmissionRefused),
+    /// A required transport cannot be mounted by this runner.
+    Transport(harw_runtime::RuntimeError),
 }
 
 impl RunnerError {
@@ -92,7 +94,7 @@ impl RunnerError {
             Self::Sdk(_) | Self::Runtime(_) => EXIT_SOFTWARE,
             Self::Io { .. } => EXIT_IO,
             Self::Json(_) => EXIT_DATA,
-            Self::Admission(_) => EXIT_ADMISSION,
+            Self::Admission(_) | Self::Transport(_) => EXIT_ADMISSION,
         }
     }
 }
@@ -132,6 +134,7 @@ impl fmt::Display for RunnerError {
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::Json(error) => write!(f, "{error}"),
             Self::Admission(refused) => write!(f, "{refused}"),
+            Self::Transport(error) => write!(f, "{error}"),
         }
     }
 }
@@ -142,7 +145,7 @@ impl std::error::Error for RunnerError {
             Self::Artifact(error) => Some(error),
             Self::Bundle(error) => Some(error),
             Self::Sdk(error) => Some(error),
-            Self::Runtime(error) => Some(error),
+            Self::Runtime(error) | Self::Transport(error) => Some(error),
             Self::Io { source, .. } => Some(source),
             Self::Json(error) => Some(error),
             Self::Admission(refused) => Some(refused),

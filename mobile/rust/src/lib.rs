@@ -7,7 +7,14 @@ mod codex_local;
 mod core;
 mod device;
 mod device_tools;
+mod dod;
+#[cfg(all(feature = "android-vpn", unix))]
+mod android_vpn_jni;
 pub mod diagnostics;
+#[cfg(all(unix, feature = "fleet-hub-custody"))]
+mod fleet_hub_custody;
+#[cfg(all(unix, feature = "fleet-hub-publisher"))]
+mod fleet_hub_publisher;
 mod home;
 mod hybrid;
 mod identity;
@@ -72,6 +79,10 @@ mod vision_admission;
 #[cfg(test)]
 mod vision_batch;
 
+pub use dod::{
+    MobileDodDefenseAction, MobileDodDefenseAudit, MobileDodDefenseAuditRow,
+    MobileDodDefenseAuditState, MobileDodDefenseOutcome,
+};
 pub use chatgpt_local::{ChatgptLocal, ChatgptLocalStatus};
 pub use claude_local::{ClaudeLocal, ClaudeLocalStatus};
 pub use codex_local::{CodexLocal, CodexLocalStatus, CodexSignInStart};
@@ -81,7 +92,40 @@ pub use core::cloud_assistant::{
     MobileCloudAssistantSnapshot, MobileCloudAssistantStatus, MobileCloudAssistantTurn,
 };
 pub use core::auto_title::{AutoTitleAccess, AutoTitlePublication, AutoTitleSeedPair};
-pub use core::MobileCore;
+pub use core::{MobileApprovalAuthorization, MobileCore};
+pub use core::uia_model::MobileUiaModelAccess;
+pub use core::personal_uia::{
+    MobilePersonalUiaActivityKind, MobilePersonalUiaActivityReference, MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState, MobilePersonalUiaActivityStatus,
+    MobilePersonalUiaWorkDriverObservation,
+    MobilePersonalUiaAvailability, MobilePersonalUiaChoice, MobilePersonalUiaConversationPage,
+    MobilePersonalUiaCyclePreview, MobilePersonalUiaCycleStartResult, MobilePersonalUiaHistoryPage,
+    MobilePersonalUiaMessage, MobilePersonalUiaMessageRole, MobilePersonalUiaPresentation,
+    MobilePersonalUiaPendingSend, MobilePersonalUiaReceipt, MobilePersonalUiaReceiptStatus, MobilePersonalUiaRecovery,
+    MobilePersonalUiaSelection, MobilePersonalUiaSubmitResult, MobilePersonalUiaVisit,
+};
+#[cfg(all(unix, feature = "android-vpn", feature = "onion"))]
+pub use core::route::managed::{
+    MobileOnionRolloverCheckpointStore, MobileOnionRolloverReview, MobileOnionRolloverStorageError,
+};
+
+pub use dod::{MobileDodDispatchEvent, MobileDodJournal, MobileDodJournalCursor, MobileDodAnswer, MobileDodAnswerRequest, MobileDodAnswerReceipt, MobileDodDisposition, MobileDodInbox, MobileDodQuery, MobileDodQuestion, MobileDodQuestionCursor, MobileDodRead, MobileDodTerminalRow, MobileDodTicket, MobileDodCursor, MobileDodFeedPage, MobileDodFeedRequest, MobileDodFinding, MobileDodHealthCoverage, MobileDodProbeCounters, MobileDodSensor, MobileDodSnapshot, MobileDodVerdict, MobileDodVerdictCursor, MobileDodVerdictPage};
+pub use core::cloud_files::{CloudBrowseError, MobileFileBlock, MobileFileDownload, MobileFileEntry, MobileFileExport, MobileFilePage, MobileFileSource};
+#[cfg(feature = "onion")]
+pub use core::operator_command::{
+    MobileCommandCatalog, MobileCommandError, MobileCommandOutput, MobileCommandProfile,
+    MobileCommandReceipt, MobileCommandRun, MobileCommandSource, MobileCommandState,
+    MobileCommandStatus, MobileCommandUpdate,
+};
+#[cfg(feature = "onion")]
+pub use core::remote_terminal::{
+    MobileTerminalChoice, MobileTerminalDirectory, MobileTerminalError, MobileTerminalFrame,
+    MobileTerminalOpen, MobileTerminalPhase, MobileTerminalProfile, MobileTerminalReceipt,
+    MobileTerminalPartialInput, MobileTerminalResizeReceipt, MobileTerminalRow, MobileTerminalRowChange,
+    MobileTerminalScreenUpdate, MobileTerminalSource, MobileTerminalStart, MobileTerminalStatus,
+    MobileTerminalStyle,
+    MobileTerminalWindow,
+};
+pub use core::chat_files::{MobileChatFile, MobileChatFileScope, MobileStagedChatFile};
 pub use core::manual_cloud_work::ManualCloudWorkAccess;
 pub use core::local_assistant_sessions::LocalAssistantSessionAccess;
 pub use core::media_preview::{MobileMediaPreview, MobileMediaPreviewMode, MobileMediaScope};
@@ -99,6 +143,20 @@ pub use device::{
     ShellRequest, check_shell_request, device_limits, normalize_device_path,
 };
 pub use device_tools::{device_tools_enabled, set_device_tools_enabled};
+#[cfg(all(unix, feature = "fleet-hub-custody"))]
+pub use fleet_hub_custody::{
+    FleetHubRoleInputs, MobileFleetHubCustody, MobileFleetHubCustodyError,
+    MobileFleetHubKeyMaterialSink, MobileFleetHubKeyPin, MobileFleetHubKeyPreparation,
+    MobileFleetHubKeyRetirement, MobileFleetHubKeyState, MobileFleetHubKeyStore,
+};
+#[cfg(all(unix, feature = "fleet-hub-publisher"))]
+pub use fleet_hub_publisher::{
+    AndroidFleetPublisherError, BoundAndroidFleetPublisher, MobileFleetHubCandidate,
+    MobileFleetHubOrigin, MobileFleetHubOwner, MobileFleetHubOwnerError, MobileFleetHubPhase,
+    MobileFleetHubReview, MobileFleetHubReviewKind, MobileFleetHubSavedReceipts, MobileFleetHubStart,
+    MobileFleetHubStatus, MobileFleetHubWorker, MobileFleetLocalIdentityError, MobileFleetWorkerProof,
+    validate_fleet_hub_origin, validate_fleet_worker_session_profile,
+};
 pub use hybrid::{
     ApiVisionChoice, ApiVisionObservation, ApiVisionStatus, HybridVisionChoice,
     HybridVisionProgress,

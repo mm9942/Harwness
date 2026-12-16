@@ -16,6 +16,7 @@ use harw_node_listener::{DeviceRecord, DeviceRegistry};
 use harw_session_host::{
     ClientIdentity, HostError,
     membership::{UserMembershipResolver, VerifiedUserMembership},
+    uia_grants::AssistantMembershipGate,
 };
 use harw_types::{AuthStrength, DeviceId, NodeId, PrincipalKind, TenantId, TrustZone};
 use serde::{Deserialize, Serialize};
@@ -265,6 +266,47 @@ impl Registry {
         self.current_policy(device).map(|(binding, _)| binding)
     }
 
+    /// Resolve the locally issued membership of one operator-selected device.
+    /// An effect still needs the applicable policy guards and separate authorization.
+    #[cfg(any(feature = "owner-placement-hub", all(target_os = "linux", feature = "onion")))]
+    pub(crate) fn owner_provisioning_membership(&self, device: &DeviceId) -> Result<VerifiedUserMembership> {
+        let _reader = self.read_lock().map_err(|error| error.to_string())?.ok_or_else(policy_error)?;
+        let enrolled = self.current_device(device)?;
+        let state = self.load()?;
+        let row = state.bindings.iter()
+            .find(|row| row.revoked_revision.is_none() && row.device == enrolled)
+            .ok_or_else(policy_error)?;
+        if self.current_device(device)? != enrolled {
+            return Err(policy_error());
+        }
+        Ok(VerifiedUserMembership {
+            user_id: row.user.clone(),
+            tenant: enrolled.tenant,
+            device: enrolled.device,
+            node: enrolled.node,
+            key_fingerprint: enrolled.fingerprint,
+            issued_revision: row.issued_revision,
+        })
+    }
+
+    /// Keep enrollment, peer pins and the exact issued membership stable
+    /// through the local placement write. Never wait for a competing writer.
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+    pub(crate) fn with_owner_provisioning<T>(
+        &self,
+        member: &VerifiedUserMembership,
+        effect: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _policy = harw_node_listener::RegistryIdentityMapper::new(&self.path)
+            .try_lock_human_policy()
+            .map_err(|_| policy_error())?;
+        let _reader = self
+            .current_binding_guard(member)
+            .map_err(|error| error.to_string())?
+            .ok_or("Owner Hub: selected membership changed")?;
+        effect()
+    }
+
     fn current_policy(&self, device: &DeviceId) -> Result<(DeviceBinding, DeviceRecord)> {
         self.require_pinned_path()?;
         let registry = DeviceRegistry::new(&self.path);
@@ -339,8 +381,8 @@ fn member_storage() -> HostError {
     HostError::Storage("User membership authority unavailable".into())
 }
 
-impl UserMembershipResolver for Registry {
-    fn resolve_current(&self, identity: &ClientIdentity)
+impl Registry {
+    fn resolve_member(&self, identity: &ClientIdentity, revision: Option<u64>)
         -> std::result::Result<Option<VerifiedUserMembership>, HostError>
     {
         if identity.zone != TrustZone::Remote || identity.strength != AuthStrength::MutualTls
@@ -365,6 +407,9 @@ impl UserMembershipResolver for Registry {
         let admitted = authorize()?;
         let Some(_reader) = lock else { return Ok(None); };
         let state = self.load().map_err(|_| member_storage())?;
+        if revision.is_some_and(|expected| state.revision != expected) {
+            return Ok(None);
+        }
         let Some(row) = state.bindings.iter()
             .find(|row| row.device == admitted && row.revoked_revision.is_none())
         else { return Ok(None); };
@@ -379,22 +424,130 @@ impl UserMembershipResolver for Registry {
         }))
     }
 
-    fn binding_is_current(&self, binding: &VerifiedUserMembership) -> std::result::Result<bool, HostError> {
+    /// Retain the membership policy lock across any use of this exact row.
+    fn current_binding_guard(
+        &self,
+        binding: &VerifiedUserMembership,
+    ) -> std::result::Result<Option<File>, HostError> {
         self.require_pinned_path().map_err(|_| member_storage())?;
-        let Some(_reader) = self.read_lock()? else { return Ok(false); };
-        let current = || -> Result<DeviceBinding> { self.current_device(&binding.device) };
-        let Ok(enrolled) = current() else { return Ok(false); };
-        if enrolled.node != binding.node || enrolled.tenant != binding.tenant
-            || enrolled.fingerprint != binding.key_fingerprint
+        let Some(reader) = self.read_lock()? else { return Ok(None); };
+        let Ok(enrolled) = self.current_device(&binding.device) else { return Ok(None); };
+        if enrolled.device != binding.device || enrolled.node != binding.node
+            || enrolled.tenant != binding.tenant || enrolled.fingerprint != binding.key_fingerprint
         {
-            return Ok(false);
+            return Ok(None);
         }
         let state = self.load().map_err(|_| member_storage())?;
         let exists = state.bindings.iter().any(|row| {
             row.revoked_revision.is_none() && row.issued_revision == binding.issued_revision
                 && row.user == binding.user_id && row.device == enrolled
         });
-        Ok(exists && current().is_ok_and(|now| now == enrolled))
+        if !exists || !self.current_device(&binding.device).is_ok_and(|now| now == enrolled) {
+            return Ok(None);
+        }
+        Ok(Some(reader))
+    }
+}
+
+impl UserMembershipResolver for Registry {
+    fn resolve_current(&self, identity: &ClientIdentity)
+        -> std::result::Result<Option<VerifiedUserMembership>, HostError>
+    {
+        self.resolve_member(identity, None)
+    }
+
+    fn resolve_rollover(&self, identity: &ClientIdentity, policy_revision: u64)
+        -> std::result::Result<Option<VerifiedUserMembership>, HostError>
+    {
+        self.resolve_member(identity, Some(policy_revision))
+    }
+
+    fn binding_is_current(&self, binding: &VerifiedUserMembership) -> std::result::Result<bool, HostError> {
+        Ok(self.current_binding_guard(binding)?.is_some())
+    }
+}
+
+impl AssistantMembershipGate for Registry {
+    fn with_current_member(
+        &self,
+        member: &VerifiedUserMembership,
+        operation: &mut dyn FnMut() -> std::result::Result<(), HostError>,
+    ) -> std::result::Result<(), HostError> {
+        // The authenticated carrier holds its independent device and peer-pin
+        // policy guard. Keep the membership writer excluded through the effect.
+        let _reader = self.current_binding_guard(member)?.ok_or(HostError::Revoked)?;
+        operation()
+    }
+}
+
+#[cfg(feature = "direct-owner-placement")]
+impl Registry {
+    fn verified_service_member(&self, node: &NodeId, verified_key_fingerprint: [u8; 32])
+        -> Option<(VerifiedUserMembership, DeviceRecord)>
+    {
+        if verified_key_fingerprint == [0; 32] || !safe_id(node.as_str()) {
+            return None;
+        }
+        self.require_pinned_path().ok()?;
+        let _reader = self.read_lock().ok()??;
+        let scan = DeviceRegistry::new(&self.path).scan_bounded(MAX_POLICY_BYTES).ok()?;
+        if !scan.rejected.is_empty() {
+            return None;
+        }
+        let mut rows = scan.records.iter().filter(|row| &row.node_id == node);
+        let enrolled = rows.next()?;
+        if enrolled.revoked || rows.next().is_some() {
+            return None;
+        }
+        let admitted = self.current_device(&enrolled.device).ok()?;
+        if &admitted.node != node
+            || admitted.tenant != enrolled.tenant
+            || admitted.fingerprint != verified_key_fingerprint
+        {
+            return None;
+        }
+        let state = self.load().ok()?;
+        let mut active = state.bindings.iter()
+            .filter(|row| row.device == admitted && row.revoked_revision.is_none());
+        let binding = active.next()?;
+        let (current, record) = self.current_policy(&admitted.device).ok()?;
+        if active.next().is_some() || current != admitted {
+            return None;
+        }
+        Some((VerifiedUserMembership {
+            user_id: binding.user.clone(),
+            tenant: admitted.tenant,
+            device: admitted.device,
+            node: admitted.node,
+            key_fingerprint: admitted.fingerprint,
+            issued_revision: binding.issued_revision,
+        }, record))
+    }
+
+    #[cfg(feature = "onion-fleet")]
+    pub(crate) fn fleet_owner(&self, node: &NodeId, fingerprint: [u8; 32])
+        -> Option<harw_cloud_gateway::fleet::Member>
+    {
+        let (member, record) = self.verified_service_member(node, fingerprint)?;
+        if record.tier != harw_types::PermissionTier::Owner {
+            return None;
+        }
+        Some(harw_cloud_gateway::fleet::Member {
+            tenant: member.tenant.as_str().into(),
+            user: member.user_id,
+            device: member.device.as_str().into(),
+            node: member.node.as_str().into(),
+            fingerprint: member.key_fingerprint,
+            issued_revision: member.issued_revision,
+        })
+    }
+
+    #[cfg(feature = "onion-fleet")]
+    pub(crate) fn fleet_owner_for_device(&self, device: &DeviceId)
+        -> Option<harw_cloud_gateway::fleet::Member>
+    {
+        let binding = self.current_device(device).ok()?;
+        self.fleet_owner(&binding.node, binding.fingerprint).filter(|member| member.device == device.as_str())
     }
 }
 
@@ -411,38 +564,11 @@ impl harw_cloud_gateway::owner_session_grants::DirectObserveMembershipSource for
         use std::num::NonZeroU64;
         use harw_cloud_gateway::owner_session_grants::DirectObserveMembership;
 
-        if verified_key_fingerprint == [0; 32] || !safe_id(caller.node_id.as_str()) {
-            return None;
-        }
-        self.require_pinned_path().ok()?;
-        let _reader = self.read_lock().ok()??;
-        let scan = DeviceRegistry::new(&self.path).scan_bounded(MAX_POLICY_BYTES).ok()?;
-        if !scan.rejected.is_empty() {
-            return None;
-        }
-        let mut rows = scan.records.iter().filter(|row| row.node_id == caller.node_id);
-        let enrolled = rows.next()?;
-        if enrolled.revoked || rows.next().is_some() {
-            return None;
-        }
-        let admitted = self.current_device(&enrolled.device).ok()?;
-        if admitted.node != caller.node_id
-            || admitted.tenant != enrolled.tenant
-            || admitted.fingerprint != verified_key_fingerprint
-        {
-            return None;
-        }
-        let state = self.load().ok()?;
-        let mut active = state.bindings.iter()
-            .filter(|row| row.device == admitted && row.revoked_revision.is_none());
-        let binding = active.next()?;
-        if active.next().is_some() || self.current_device(&admitted.device).ok()? != admitted {
-            return None;
-        }
+        let (binding, _) = self.verified_service_member(&caller.node_id, verified_key_fingerprint)?;
         Some(DirectObserveMembership {
-            tenant: admitted.tenant.as_str().to_owned(),
-            device: admitted.device.as_str().to_owned(),
-            authenticated_node: admitted.node.as_str().to_owned(),
+            tenant: binding.tenant.as_str().to_owned(),
+            device: binding.device.as_str().to_owned(),
+            authenticated_node: binding.node.as_str().to_owned(),
             key_fingerprint: verified_key_fingerprint,
             issued_revision: NonZeroU64::new(binding.issued_revision)?,
         })
@@ -502,4 +628,153 @@ pub(super) fn run(home: &Path, action: AdminMembershipAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    use harw_types::PermissionTier;
+
+    use crate::test_support::{TestResult, ctx};
+
+    fn issued_membership() -> TestResult<(
+        tempfile::TempDir,
+        Registry,
+        Registry,
+        DeviceBinding,
+        VerifiedUserMembership,
+    )> {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(ctx("temporary membership authority"))?;
+        let registry = Registry::open(directory.path().to_path_buf()).map_err(ctx("open registry"))?;
+        let rival = Registry::open(directory.path().to_path_buf()).map_err(ctx("open writer"))?;
+        let node = NodeId::try_from_str("phone").map_err(ctx("device node"))?;
+        let device = DeviceId::try_from_str("handset").map_err(ctx("device identity"))?;
+        let tenant = TenantId::try_from_str("profile-tenant").map_err(ctx("tenant"))?;
+        DeviceRegistry::new(directory.path())
+            .enroll(&DeviceRecord {
+                node_id: node.clone(),
+                device: device.clone(),
+                tenant: tenant.clone(),
+                tier: PermissionTier::Operator,
+                revoked: false,
+                label: "test device".into(),
+                approve_optin: false,
+            })
+            .map_err(ctx("enroll test device"))?;
+        let key = [7; harw_node_transport::ML_DSA_65_PUBLIC_KEY_LEN];
+        std::fs::write(
+            directory.path().join(crate::session_listener::PEERS_FILE),
+            format!("{} | {}\n", node.as_str(), hex(&key)),
+        )
+        .map_err(ctx("pin test device"))?;
+        let enrolled = DeviceBinding {
+            device,
+            node,
+            tenant,
+            fingerprint: *blake3::hash(&key).as_bytes(),
+        };
+        let (user_id, issued_revision) = registry.issue(enrolled.clone(), None)
+            .map_err(ctx("issue test membership"))?;
+        let member = VerifiedUserMembership {
+            user_id,
+            tenant: enrolled.tenant.clone(),
+            device: enrolled.device.clone(),
+            node: enrolled.node.clone(),
+            key_fingerprint: enrolled.fingerprint,
+            issued_revision,
+        };
+        Ok((directory, registry, rival, enrolled, member))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+    #[test]
+    fn owner_provisioning_serializes_enrollment_and_membership_with_assignment() -> TestResult {
+        let (_directory, registry, rival, enrolled, member) = issued_membership()?;
+        let mut writes = 0;
+        registry
+            .with_owner_provisioning(&member, || {
+                assert!(matches!(
+                    rival.dir.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                assert!(rival.revoke(&enrolled, &member.user_id).is_err());
+                writes += 1;
+                Ok(())
+            })
+            .map_err(ctx("prepare while both policies are current"))?;
+
+        let stale = VerifiedUserMembership {
+            issued_revision: member.issued_revision + 1,
+            ..member.clone()
+        };
+        assert!(
+            registry
+                .with_owner_provisioning(&stale, || {
+                    writes += 1;
+                    Ok(())
+                })
+                .is_err()
+        );
+        rival
+            .dir
+            .try_lock()
+            .map_err(ctx("enrollment writer after assignment"))?;
+        assert!(
+            registry
+                .with_owner_provisioning(&member, || {
+                    writes += 1;
+                    Ok(())
+                })
+                .is_err()
+        );
+        rival
+            .dir
+            .unlock()
+            .map_err(ctx("release enrollment writer"))?;
+        rival
+            .revoke(&enrolled, &member.user_id)
+            .map_err(ctx("revoke after assignment"))?;
+        assert!(
+            registry
+                .with_owner_provisioning(&member, || {
+                    writes += 1;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(writes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_membership_holds_writer_out_through_the_effect() -> TestResult {
+        let (_directory, registry, rival, enrolled, member) = issued_membership()?;
+        let issued_revision = member.issued_revision;
+        let mut effects = 0;
+        registry.with_current_member(&member, &mut || {
+            assert!(rival.revoke(&enrolled, &member.user_id).is_err());
+            effects += 1;
+            Ok(())
+        }).map_err(ctx("admit tested membership"))?;
+
+        let stale = VerifiedUserMembership { issued_revision: issued_revision + 1, ..member.clone() };
+        assert!(matches!(
+            registry.with_current_member(&stale, &mut || { effects += 1; Ok(()) }),
+            Err(HostError::Revoked)
+        ));
+        rival.revoke(&enrolled, &member.user_id).map_err(ctx("revoke after the effect"))?;
+        assert!(matches!(
+            registry.with_current_member(&member, &mut || { effects += 1; Ok(()) }),
+            Err(HostError::Revoked)
+        ));
+        assert_eq!(effects, 1);
+        Ok(())
+    }
 }

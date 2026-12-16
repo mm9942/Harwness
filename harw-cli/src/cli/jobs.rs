@@ -24,7 +24,8 @@ pub enum JobsAction {
     },
     /// Gibt einen wartenden Auftrag frei.
     Approve {
-        /// Auftrags-ID.
+        /// Auftrags-ID. Für persönliche WorkDriver-Pausen die vollständige
+        /// ApprovalId aus `harw jobs show <Auftrags-ID>`.
         #[arg(value_hint = ValueHint::Other)]
         id: String,
         /// Optionale Notiz zur Freigabe.

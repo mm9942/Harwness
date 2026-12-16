@@ -105,6 +105,8 @@ pub struct WorkspaceSandbox {
     pub host_path: Option<HostPathBinding>,
     /// Size of the sandbox's `/tmp`.
     pub tmpfs_size: Option<NonZeroU64>,
+    /// A delegated per-attempt cgroup is a prerequisite for this launch.
+    pub requires_job_cgroup: bool,
 }
 
 impl WorkspaceSandbox {
@@ -124,6 +126,7 @@ impl WorkspaceSandbox {
             modules: SandboxProfile::Strict,
             host_path: None,
             tmpfs_size: None,
+            requires_job_cgroup: false,
         }
     }
 }
@@ -614,6 +617,16 @@ pub trait CommandPort: std::fmt::Debug + Send + Sync {
         let _ = profile;
         None
     }
+
+    /// The workspace backend of this exact port when it is configured to
+    /// create a dedicated cgroup before starting every attempt.
+    fn workspace_backend_with_job_cgroup(
+        &self,
+        profile: SandboxProfileName,
+    ) -> Option<BackendKind> {
+        let _ = profile;
+        None
+    }
 }
 
 /// [`CommandPort`] over a [`JobRuntime`].
@@ -624,6 +637,7 @@ pub struct JobCommandPort<S, E> {
     /// Attempts the host executor started in their own cgroup (host port
     /// on Linux only; PL-97 E4).
     cgroups: Option<Arc<AttemptCgroups>>,
+    job_cgroups_enabled: bool,
 }
 
 /// What a workspace request's attempt needs besides its spec (module docs).
@@ -639,6 +653,7 @@ struct WorkspaceLaunch {
     host_path: Option<HostPathBinding>,
     /// Size of `/tmp`.
     tmpfs_size: Option<NonZeroU64>,
+    read_only_workspace_program: bool,
 }
 
 /// The registrations of workspace requests between submission and attempt
@@ -1051,6 +1066,7 @@ impl JobCommandPort<harw_job::FsJobRecordStore, HostCommandExecutor> {
             }
             Err(error) => return Err(format!("job executor: {error}")),
         };
+        let job_cgroups_enabled = executor.host_executor().options().cgroup_root.is_some();
         let runtime = JobRuntime::builder()
             .store(store)
             .executor(executor)
@@ -1061,6 +1077,7 @@ impl JobCommandPort<harw_job::FsJobRecordStore, HostCommandExecutor> {
             runtime,
             router: Some(router),
             cgroups: Some(cgroups),
+            job_cgroups_enabled,
         })
     }
 }
@@ -1155,6 +1172,9 @@ impl HostCommandExecutor {
             if let Some(size) = launch.tmpfs_size {
                 bwrap = bwrap.with_tmpfs_size(size);
             }
+            if launch.read_only_workspace_program {
+                bwrap = bwrap.with_read_only_workspace_program();
+            }
             bwrap
         };
         // Only the Bubblewrap backends mount modules; the others share one
@@ -1181,6 +1201,7 @@ impl HostCommandExecutor {
                     modules: SandboxProfile::Strict,
                     host_path: None,
                     tmpfs_size: None,
+                    read_only_workspace_program: false,
                 },
             ),
         };
@@ -1367,6 +1388,7 @@ impl<S: CoordinatorStore, E: Executor> JobCommandPort<S, E> {
             runtime,
             router: None,
             cgroups: None,
+            job_cgroups_enabled: false,
         }
     }
 
@@ -1378,6 +1400,7 @@ impl<S: CoordinatorStore, E: Executor> JobCommandPort<S, E> {
             runtime,
             router: None,
             cgroups: Some(cgroups),
+            job_cgroups_enabled: false,
         }
     }
 
@@ -1400,12 +1423,16 @@ impl<S: CoordinatorStore, E: Executor> JobCommandPort<S, E> {
                     .to_owned(),
             );
         };
+        if workspace.requires_job_cgroup && !self.job_cgroups_enabled {
+            return Err("workspace requires a delegated job cgroup".to_owned());
+        }
         let guard = router.register(WorkspaceLaunch {
             root: workspace.root.clone(),
             networked: needs_network(workspace.profile),
             modules: workspace.modules.clone(),
             host_path: workspace.host_path.clone(),
             tmpfs_size: workspace.tmpfs_size,
+            read_only_workspace_program: workspace.requires_job_cgroup,
         });
         spec.idempotency_key =
             Some(IdempotencyKey::new(guard.key.clone()).map_err(|error| error.to_string())?);
@@ -1514,6 +1541,16 @@ fn output_files(request: &CommandRequest) -> Option<OutputFiles> {
 impl<S: CoordinatorStore, E: Executor> CommandPort for JobCommandPort<S, E> {
     fn workspace_backend(&self, profile: SandboxProfileName) -> Option<BackendKind> {
         self.router.as_ref().map(|router| router.backend(profile))
+    }
+
+    fn workspace_backend_with_job_cgroup(
+        &self,
+        profile: SandboxProfileName,
+    ) -> Option<BackendKind> {
+        self.router
+            .as_ref()
+            .filter(|_| self.job_cgroups_enabled)
+            .map(|router| router.backend(profile))
     }
 
     fn start(&self, request: CommandRequest) -> StartFuture<'_> {

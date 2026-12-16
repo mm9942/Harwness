@@ -86,6 +86,13 @@ pub enum AdminAction {
         #[command(subcommand)]
         action: AdminMembershipAction,
     },
+    /// Verwaltet die getrennte Onion-Identität für interne Laufzeit-Peers.
+    OnionInternalIdentity {
+        #[arg(long)]
+        config: std::path::PathBuf,
+        #[arg(value_enum)]
+        operation: InternalOnionIdentityOperation,
+    },
     /// Rotiert die Onion-Identität bewusst: neue .onion-Adresse beim nächsten Gateway-Start.
     /// Alle Geräte müssen danach einmal direkt neu verbunden werden. Ohne `--yes` passiert nichts.
     OnionRotate {
@@ -93,6 +100,13 @@ pub enum AdminAction {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum InternalOnionIdentityOperation {
+    Provision,
+    Backup,
+    Restore,
 }
 
 /// Explizite Mitgliedschaftsverwaltung durch den lokalen Eigentümer des Gateway-Zustands.

@@ -252,16 +252,22 @@ pub(crate) fn fingerprint(input: &TurnInput, expect_head: Cursor, force: bool) -
         field(&mut hash, image.mime.as_bytes());
         field(&mut hash, image.data_b64.as_bytes());
     }
+    if !input.files.is_empty() {
+        field(&mut hash, b"session files v1");
+        for file in &input.files {
+            field(&mut hash, file.file_id.as_bytes());
+        }
+    }
     hash.finalize()
 }
 
 fn validate(input: &TurnInput) -> Result<(), String> {
     if let Some(target) = &input.rewind_before
-        && (target.is_empty() || target.len() > 128 || !target.bytes().all(|b| b.is_ascii_graphic()) || !input.images.is_empty())
+        && (target.is_empty() || target.len() > 128 || !target.bytes().all(|b| b.is_ascii_graphic()) || !input.images.is_empty() || !input.files.is_empty())
     {
         return Err("invalid exact edit target or client image payload".into());
     }
-    if input.text.trim().is_empty() && !(input.rewind_before.is_some() && input.text.is_empty()) {
+    if input.text.trim().is_empty() && input.files.is_empty() && !(input.rewind_before.is_some() && input.text.is_empty()) {
         return Err("empty submission".into());
     }
     if input.text.len() > MAX_TEXT_BYTES {
@@ -288,6 +294,8 @@ mod tests {
 
     fn input(id: &str, origin: ConnectionId) -> Result<TurnInput, InvalidId> {
         Ok(TurnInput {
+            files: Vec::new(),
+            file_context: String::new(),
             session_id: SessionId::try_from_str("s1")?,
             text: "hello".into(),
             images: Vec::new(),

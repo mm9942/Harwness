@@ -13,7 +13,9 @@ use harw_agent_dsl::ir_v2::{
     NetworkMode, ReturnContract,
 };
 use harw_agent_dsl::layers::DefinitionLayer;
-use harw_agent_dsl::lower_v2::{LowerSources, MapInstructionsLoader, compile_agent};
+use harw_agent_dsl::lower_v2::{
+    LowerSources, MapInstructionsLoader, ParsedAgentSources, compile_agent, lower_v2,
+};
 use harw_agent_dsl::parse::parse_toml;
 use harw_agent_dsl::resolve::resolve_definition;
 use harw_agent_dsl::{ExecutableAgentIr, lower};
@@ -172,6 +174,61 @@ fn compile_with(
 fn compile(agent: &str) -> TestResult<AgentIr> {
     compile_with(agent, "Review carefully.", OffsetDateTime::UNIX_EPOCH)
         .map_err(|diagnostics| TestError::Unexpected(diagnostics.to_string()))
+}
+
+#[test]
+fn parsed_batch_keeps_target_context_and_trace_per_resolution() -> TestResult {
+    let files = files(AGENT);
+    let loader = loader("Review carefully.");
+    let sources = LowerSources::new(&files).with_instructions(&loader);
+    let batch = ParsedAgentSources::parse(sources).map_err(ctx("parse source batch"))?;
+    let base = id("harwness.agent.v2-base@1")?;
+    let reviewer = id("acme.agent.reviewer@1")?;
+    assert_eq!(batch.ids().collect::<Vec<_>>(), vec![&base, &reviewer]);
+    let layers = [
+        (DefinitionLayer::BuiltIn, parse_toml(BASE)?),
+        (DefinitionLayer::UserGlobal, parse_toml(AGENT)?),
+    ];
+    let now = OffsetDateTime::UNIX_EPOCH;
+    for (target, when) in [
+        (&reviewer, now),
+        (&base, now),
+        (&reviewer, now + time::Duration::hours(1)),
+    ] {
+        let resolved = resolve_definition(target, &layers, when)?;
+        let direct = lower_v2(&resolved, &sources).map_err(ctx("lower one definition"))?;
+        assert_eq!(
+            batch
+                .compile(target, when)
+                .map_err(ctx("lower batch target"))?,
+            direct
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parsed_batch_rejects_all_malformed_files_before_lowering_any_target() -> TestResult {
+    let mut files = files(AGENT);
+    files.push(SourceFile::new(
+        DefinitionLayer::UserGlobal,
+        "syntax.toml",
+        "id = [",
+    ));
+    files.push(SourceFile::new(
+        DefinitionLayer::UserGlobal,
+        "structure.toml",
+        "id = 3",
+    ));
+    let Err(errors) = ParsedAgentSources::parse(LowerSources::new(&files)) else {
+        return Err(TestError::Unexpected(
+            "accepted malformed unrelated definitions".into(),
+        ));
+    };
+    assert_eq!(errors.len(), 2);
+    let report = errors.to_string();
+    assert!(report.contains("syntax.toml") && report.contains("structure.toml"));
+    Ok(())
 }
 
 #[test]

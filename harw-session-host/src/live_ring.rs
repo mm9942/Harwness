@@ -56,9 +56,13 @@ pub struct LiveRing {
     /// evicted or belongs to an earlier turn.
     floor: u32,
     turn: Option<TurnId>,
+    /// First terminal frame for this turn, even if its payload is evicted.
+    terminal_index: Option<u32>,
     assistant_text: String,
     reasoning_seen: bool,
     reasoning_text: String,
+    context_round: Option<(u32, TurnEvent)>,
+    context_compaction: Option<(u32, TurnEvent)>,
 }
 
 impl Default for LiveRing {
@@ -78,9 +82,12 @@ impl LiveRing {
             next: 0,
             floor: 0,
             turn: None,
+            terminal_index: None,
             assistant_text: String::new(),
             reasoning_seen: false,
             reasoning_text: String::new(),
+            context_round: None,
+            context_compaction: None,
         }
     }
 
@@ -91,7 +98,10 @@ impl LiveRing {
         self.assistant_text.clear();
         self.reasoning_seen = false;
         self.reasoning_text.clear();
+        self.context_round = None;
+        self.context_compaction = None;
         self.turn = Some(turn_id);
+        self.terminal_index = None;
     }
 
     /// Append a frame and return its live index.
@@ -101,6 +111,15 @@ impl LiveRing {
     /// or `max_bytes` (the new frame itself too, if it alone is too large).
     pub fn push(&mut self, frame: SessionFrame) -> u32 {
         self.accumulate(&frame);
+        if let SessionFrame::Turn(
+            TurnEvent::TurnCompleted { turn_id, .. }
+            | TurnEvent::TurnFailed { turn_id, .. }
+            | TurnEvent::TurnAborted { turn_id },
+        ) = &frame
+            && self.turn.as_ref() == Some(turn_id)
+        {
+            self.terminal_index.get_or_insert(self.next);
+        }
         if self.next == u32::MAX {
             // Saturated: no unique index left. Stop buffering so every
             // earlier position falls back to a snapshot.
@@ -138,8 +157,25 @@ impl LiveRing {
         )
     }
 
-    /// Snapshot of the running turn (`None` when no turn is active).
+    /// Whether this turn published a terminal event ahead of driver settlement.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.terminal_index.is_some()
+    }
+
+    /// The original terminal frame and cursor index, if still within the replay budget.
+    pub(crate) fn terminal_frame(&self) -> Option<(u32, &SessionFrame)> {
+        let index = self.terminal_index?;
+        self.slots
+            .iter()
+            .find(|slot| slot.index == index)
+            .map(|slot| (index, &slot.frame))
+    }
+
+    /// Snapshot while the current turn is still producing output.
     pub fn snapshot(&self) -> Option<SessionFrame> {
+        if self.is_finished() {
+            return None;
+        }
         self.turn.as_ref().map(|turn_id| SessionFrame::Snapshot {
             turn_id: turn_id.clone(),
             assistant_text: self.assistant_text.clone(),
@@ -148,13 +184,23 @@ impl LiveRing {
         })
     }
 
+    /// Latest redacted observations for the active snapshot, in their original order.
+    pub(crate) fn snapshot_context(&self) -> impl Iterator<Item = SessionFrame> + '_ {
+        let mut observations = [self.context_round.as_ref(), self.context_compaction.as_ref()];
+        observations.sort_by_key(|event| event.map(|(index, _)| *index));
+        observations.into_iter().flatten().map(|(_, event)| SessionFrame::Turn(event.clone()))
+    }
+
     /// Turn ended: clear buffered frames, keep the counter, no active turn.
     pub fn end_turn(&mut self) {
         self.clear_frames();
         self.assistant_text.clear();
         self.reasoning_seen = false;
         self.reasoning_text.clear();
+        self.context_round = None;
+        self.context_compaction = None;
         self.turn = None;
+        self.terminal_index = None;
     }
 
     /// Live index the next pushed frame gets.
@@ -199,6 +245,26 @@ impl LiveRing {
             return;
         };
         match frame {
+            SessionFrame::Turn(event @ TurnEvent::ContextUpdated { turn_id, .. })
+                if turn_id == active =>
+            {
+                self.context_round = Some((self.next, event.clone()));
+            }
+            SessionFrame::Turn(TurnEvent::CompactionApplied {
+                turn_id: Some(turn_id), items_before, items_after, tokens_before, tokens_after,
+                summarized, elided_results, ..
+            }) if turn_id == active => {
+                self.context_compaction = Some((self.next, TurnEvent::CompactionApplied {
+                    turn_id: Some(turn_id.clone()),
+                    reason: "retained context compaction".into(),
+                    items_before: *items_before,
+                    items_after: *items_after,
+                    tokens_before: *tokens_before,
+                    tokens_after: *tokens_after,
+                    summarized: *summarized,
+                    elided_results: *elided_results,
+                }));
+            }
             SessionFrame::Turn(TurnEvent::AssistantDelta { turn_id, text })
                 if turn_id == active =>
             {
@@ -387,6 +453,83 @@ mod tests {
         assert_eq!(id, t2);
         assert_eq!(text, "Hello, world");
         assert!(reasoning);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_event_prevents_snapshot_even_after_ring_eviction() -> TestResult {
+        let mut ring = LiveRing::new(1, DEFAULT_MAX_BYTES);
+        let current = turn("current")?;
+        ring.begin_turn(current.clone());
+        ring.push(SessionFrame::Turn(TurnEvent::TurnAborted {
+            turn_id: turn("foreign")?,
+        }));
+        assert!(
+            ring.snapshot().is_some(),
+            "a foreign terminal event ended the turn"
+        );
+
+        let terminal = ring.push(SessionFrame::Turn(TurnEvent::TurnAborted {
+            turn_id: current.clone(),
+        }));
+        assert_eq!(
+            ring.terminal_frame().map(|(index, _)| index),
+            Some(terminal)
+        );
+        assert!(ring.snapshot().is_none());
+
+        ring.push(delta(&current, "late output"));
+        assert!(ring.terminal_frame().is_none());
+        assert!(
+            ring.snapshot().is_none(),
+            "eviction restored a terminal turn"
+        );
+
+        ring.end_turn();
+        assert!(!ring.is_finished());
+        ring.begin_turn(turn("next")?);
+        assert!(ring.snapshot().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_keeps_the_current_redacted_context_after_ring_eviction() -> TestResult {
+        let mut ring = LiveRing::new(1, DEFAULT_MAX_BYTES);
+        let current = turn("context-current")?;
+        let prior = turn("context-prior")?;
+        let round = |turn_id, used_tokens| SessionFrame::Turn(TurnEvent::ContextUpdated {
+            turn_id,
+            used_tokens,
+            window_tokens: 8192,
+            history_items_dropped: 0,
+            estimated_next_tokens: None,
+            threshold_tokens: None,
+            reserve_tokens: None,
+            diagnostics: None,
+        });
+        ring.begin_turn(current.clone());
+        ring.push(round(current.clone(), 42));
+        ring.push(SessionFrame::Turn(TurnEvent::CompactionApplied {
+            turn_id: Some(current.clone()),
+            reason: "source-specific details".into(),
+            items_before: 5,
+            items_after: 2,
+            tokens_before: Some(50),
+            tokens_after: Some(20),
+            summarized: true,
+            elided_results: 0,
+        }));
+        ring.push(round(prior, 99));
+        ring.push(delta(&current, "visible"));
+
+        assert!(ring.since(0).is_none());
+        let observations: Vec<_> = ring.snapshot_context().collect();
+        assert!(matches!(observations.as_slice(), [
+            SessionFrame::Turn(TurnEvent::ContextUpdated { used_tokens: 42, .. }),
+            SessionFrame::Turn(TurnEvent::CompactionApplied { reason, items_after: 2, .. }),
+        ] if reason == "retained context compaction"));
+        ring.end_turn();
+        assert_eq!(ring.snapshot_context().count(), 0);
         Ok(())
     }
 

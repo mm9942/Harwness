@@ -21,6 +21,9 @@ pub struct OpsCaller {
     pub tier: PermissionTier,
     /// Tenant of the shared profile the ops act on (`ShareSettings::tenant`); `None` for a local unscoped host.
     pub profile_tenant: Option<TenantId>,
+    /// This connection negotiated the dedicated UIA model change and passed
+    /// its current device gate. Never authorizes general step-up operations.
+    pub uia_stepup: bool,
 }
 
 /// The session a call refers to, after host admission.
@@ -66,6 +69,12 @@ pub enum OpsRun {
 pub trait OpsPort: Send + Sync + 'static {
     /// Whether feature `stepup` may be granted (B5: `REMOTE_ENABLED_SLICE >= Global`).
     fn stepup_enabled(&self) -> bool;
+    /// Check the current device policy for the dedicated UIA model change.
+    /// Called at hello and again at admission, with `caller.uia_stepup` still false.
+    /// Backends must independently restrict staging and confirmation to this verb.
+    fn uia_stepup_enabled(&self, _caller: &OpsCaller) -> bool {
+        false
+    }
     /// Lists the commands the caller may see.
     fn commands_list(
         &self,

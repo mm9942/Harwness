@@ -7,7 +7,7 @@ fn item(id: &str, text: &str, user: bool) -> serde_json::Value {
     let id = ItemId::try_from_str(id).expect("test item ID");
     let content = vec![ContentPart::Text { text: text.into() }];
     let item = if user {
-        TurnItem::UserMessage(UserMessageItem { id, content })
+        TurnItem::UserMessage(UserMessageItem { id, content, files: Vec::new(), file_context: String::new() })
     } else {
         TurnItem::AssistantMessage(AssistantMessageItem {
             id,

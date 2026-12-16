@@ -35,10 +35,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -52,6 +54,39 @@ import uniffi.harw_mobile_ffi.providerDefaults
 
 private const val MAX_SHOWN_MODELS = 50
 private const val CHATGPT_DIRECT_LABEL = "ChatGPT direkt"
+
+internal enum class ProviderValidationAction { Check, Save }
+
+internal data class RouteValidation(
+    val route: ProviderRoute,
+    val result: ProviderValidation,
+    val action: ProviderValidationAction,
+) {
+    val persisted: Boolean get() = action == ProviderValidationAction.Check || result.saved
+    val activatableModels: List<String> get() =
+        if (persisted && result.outcome == ValidationOutcome.VALID) result.models else emptyList()
+}
+
+// Reordering a provider's catalog does not activate its new first model.
+// Show the saved profile choice until the owner explicitly activates another.
+internal data class ProviderOverview(
+    val routes: List<ProviderRoute> = emptyList(),
+    val activeProvider: String? = null,
+    val activeModel: String? = null,
+) {
+    fun activeLabel(route: ProviderRoute): String? {
+        if (route.id != activeProvider || activeModel.isNullOrBlank()) return null
+        return if (activeModel == route.defaultModel) "Aktiv" else "Im Profil aktiv · $activeModel"
+    }
+}
+
+internal enum class ProviderCredentialAction { Enter, Replace }
+
+internal fun providerCredentialAction(hasSecret: Boolean, imported: Boolean): ProviderCredentialAction? = when {
+    hasSecret -> ProviderCredentialAction.Replace
+    imported -> ProviderCredentialAction.Enter
+    else -> null
+}
 
 private val KIND_CHOICES = listOf(
     ProviderKind.ANTHROPIC to "Claude (Anthropic)",
@@ -70,12 +105,12 @@ private fun failureText(error: Exception): String =
 private fun validationText(v: ProviderValidation): String =
     when (v.outcome) {
         ValidationOutcome.VALID -> "Schlüssel funktioniert – ${v.modelCount} Modelle"
-        ValidationOutcome.DISCOVERY_UNSUPPORTED -> "Gespeichert – dieser Endpunkt listet keine Modelle"
+        ValidationOutcome.DISCOVERY_UNSUPPORTED -> "Dieser Endpunkt listet keine Modelle"
         ValidationOutcome.REJECTED -> "Der Anbieter hat den Schlüssel abgelehnt (HTTP ${v.httpStatus?.toString() ?: "?"})"
         ValidationOutcome.UNREACHABLE -> "Anbieter nicht erreichbar"
         ValidationOutcome.FAILED -> "Anbieterfehler (HTTP ${v.httpStatus?.toString() ?: "?"})"
         ValidationOutcome.INVALID_ROUTE -> v.detail ?: "Ungültige Anbieter-Route"
-        ValidationOutcome.NOT_CHECKED -> "Ohne Prüfung gespeichert (Prüfung in diesem Build nicht verfügbar)"
+        ValidationOutcome.NOT_CHECKED -> "Prüfung in diesem Build nicht verfügbar"
     }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -97,11 +132,11 @@ internal fun ProvidersScreen(
     var presetId by remember { mutableStateOf<String?>(null) }
     var modelQuery by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
-    var routes by remember { mutableStateOf<List<ProviderRoute>>(emptyList()) }
-    var busy by remember { mutableStateOf(false) }
+    var overview by remember { mutableStateOf(ProviderOverview()) }
+    val routes = overview.routes
+    var busy by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf<String?>(null) }
-    var result by remember { mutableStateOf<ProviderValidation?>(null) }
-    var resultRouteId by remember { mutableStateOf("") }
+    var result by remember { mutableStateOf<RouteValidation?>(null) }
     var pendingDelete by remember { mutableStateOf<ProviderRoute?>(null) }
 
     var kind by remember { mutableStateOf(ProviderKind.ANTHROPIC) }
@@ -112,35 +147,50 @@ internal fun ProvidersScreen(
     var editingModels by remember { mutableStateOf<ProviderRoute?>(null) }
     val defaults = providerDefaults(kind)
 
+    suspend fun reloadRoutes() {
+        try {
+            overview = withContext(Dispatchers.IO) {
+                val catalog = store.routes()
+                val profile = store.homeInfo()
+                ProviderOverview(catalog, profile.activeProvider, profile.activeModel)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (message == null) message = failureText(error)
+        }
+    }
+
     // Runs one store call off the main thread and reloads the route list afterwards.
-    fun run(block: suspend () -> Unit) {
+    fun run(invalidateValidation: Boolean = false, block: suspend () -> Unit) {
         if (busy) return
         busy = true
         message = null
+        if (invalidateValidation) result = null
         scope.launch {
             try {
-                block()
-            } catch (e: Exception) {
-                message = failureText(e)
+                try {
+                    block()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    message = failureText(error)
+                }
+                reloadRoutes()
+                imported = readImportedRoutes(context)
+            } finally {
+                busy = false
             }
-            try {
-                routes = withContext(Dispatchers.IO) { store.routes() }
-            } catch (e: Exception) {
-                message = failureText(e)
-            }
-            imported = readImportedRoutes(context)
-            busy = false
         }
     }
 
     LaunchedEffect(Unit) {
         busy = true
         try {
-            routes = withContext(Dispatchers.IO) { store.routes() }
-        } catch (e: Exception) {
-            message = failureText(e)
+            reloadRoutes()
+        } finally {
+            busy = false
         }
-        busy = false
     }
 
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -210,8 +260,9 @@ internal fun ProvidersScreen(
                         if (keyMissing) {
                             Text("Schlüssel fehlt", color = MaterialTheme.colorScheme.error)
                         }
-                        if (route.active) {
-                            Text("Aktiv", color = MaterialTheme.colorScheme.primary)
+                        val activeLabel = overview.activeLabel(route)
+                        if (activeLabel != null) {
+                            Text(activeLabel, color = MaterialTheme.colorScheme.primary)
                         } else if (route.hasSecret) {
                             Text("Schlüssel gespeichert", style = MaterialTheme.typography.labelMedium)
                         }
@@ -219,14 +270,13 @@ internal fun ProvidersScreen(
                             OutlinedButton(
                                 enabled = !busy,
                                 onClick = {
-                                    run {
+                                    run(invalidateValidation = true) {
                                         val v = withContext(Dispatchers.IO) { store.validateRoute(route.id) }
-                                        result = v
-                                        resultRouteId = route.id
+                                        result = RouteValidation(route, v, ProviderValidationAction.Check)
                                     }
                                 },
                             ) { Text("Prüfen") }
-                            if (keyMissing) {
+                            providerCredentialAction(route.hasSecret, fromCloud)?.let { action ->
                                 OutlinedButton(
                                     enabled = !busy,
                                     onClick = {
@@ -238,7 +288,14 @@ internal fun ProvidersScreen(
                                         presetId = null
                                         scope.launch { scroll.animateScrollTo(scroll.maxValue) }
                                     },
-                                ) { Text("Schlüssel eintragen") }
+                                ) {
+                                    Text(stringResource(when (action) {
+                                        ProviderCredentialAction.Enter -> R.string.provider_key_enter
+                                        ProviderCredentialAction.Replace -> R.string.provider_key_replace
+                                    }))
+                                }
+                            }
+                            if (keyMissing) {
                                 if (route.kind == ProviderKind.OPEN_AI) {
                                     OutlinedButton(onClick = { mode = ProviderMode.ChatGpt }) { Text(CHATGPT_DIRECT_LABEL) }
                                     OutlinedButton(onClick = { mode = ProviderMode.Codex }) { Text("Codex") }
@@ -371,11 +428,10 @@ internal fun ProvidersScreen(
                         hasSecret = false,
                         active = false,
                     )
-                    run {
+                    run(invalidateValidation = true) {
                         try {
                             val v = withContext(Dispatchers.IO) { store.saveRoute(newRoute, bytes) }
-                            result = v
-                            resultRouteId = newRoute.id
+                            result = RouteValidation(newRoute, v, ProviderValidationAction.Save)
                         } finally {
                             bytes.fill(0)
                         }
@@ -384,7 +440,8 @@ internal fun ProvidersScreen(
                 },
             ) { Text("Prüfen und speichern") }
 
-            result?.let { v ->
+            result?.let { validation ->
+                val (route, v) = validation
                 Surface(
                     tonalElevation = 2.dp,
                     shape = MaterialTheme.shapes.medium,
@@ -392,8 +449,13 @@ internal fun ProvidersScreen(
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(friendlyProviderError(validationText(v)))
-                        Text(if (v.saved) "Gespeichert" else "Nicht gespeichert", style = MaterialTheme.typography.labelMedium)
-                        if (v.models.isNotEmpty()) {
+                        XaiVpnHint(v.outcome, route.baseUrl)
+                        Text(
+                            if (validation.persisted) "Gespeicherte Route" else "Nicht gespeichert",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                        val models = validation.activatableModels
+                        if (models.isNotEmpty()) {
                             Text("Modell antippen, um es zu aktivieren", style = MaterialTheme.typography.labelMedium)
                             OutlinedTextField(
                                 value = modelQuery,
@@ -402,13 +464,13 @@ internal fun ProvidersScreen(
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            val shown = v.models.filter { it.contains(modelQuery.trim(), ignoreCase = true) }
+                            val shown = models.filter { it.contains(modelQuery.trim(), ignoreCase = true) }
                             Text("${shown.size} verfügbare Modelle", style = MaterialTheme.typography.labelMedium)
                             shown.take(MAX_SHOWN_MODELS).forEach { m ->
                                 TextButton(
                                     enabled = !busy,
                                     onClick = {
-                                        run { withContext(Dispatchers.IO) { store.activateRoute(resultRouteId, m) } }
+                                        run { withContext(Dispatchers.IO) { store.activateRoute(route.id, m) } }
                                     },
                                 ) { Text(m) }
                             }
@@ -428,7 +490,7 @@ internal fun ProvidersScreen(
             confirmButton = {
                 TextButton(onClick = {
                     pendingDelete = null
-                    run {
+                    run(invalidateValidation = true) {
                         withContext(Dispatchers.IO) { store.deleteRoute(target.id) }
                         removeImportedRoute(context, target.id)
                     }

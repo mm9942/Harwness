@@ -54,6 +54,11 @@ use crate::items::{ResultTrust, ToolCallResult, ToolPlacement};
 /// - 5: optional durable archive checkpoint and exact inclusive fork (no edit).
 pub const SESSION_WIRE_MINOR: u32 = 5;
 
+/// Maximum frames in the initial approval and readiness controls of one attach.
+pub const INITIAL_ATTACH_CONTROL_MAX_FRAMES: usize = 1024;
+/// Maximum total serialized envelope bytes of the initial attach controls.
+pub const INITIAL_ATTACH_CONTROL_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// First wire minor with feature `archive_checkpoint_v1`.
 pub const ARCHIVE_CHECKPOINT_WIRE_MINOR: u32 = 5;
 
@@ -105,6 +110,8 @@ pub mod features {
     pub const COMPACT: &str = "compact";
     /// The host serves `session.history` paging.
     pub const HISTORY: &str = "history";
+    /// The client understands typed background result items in live and historical frames.
+    pub const BACKGROUND_RESULTS_V1: &str = "background_results_v1";
     /// The host emits [`super::SessionFrame::Child`] frames.
     pub const CHILD_FRAMES: &str = "child_frames";
     /// The host honours [`super::StreamProfile::CompactReasoning`]. A client sends that profile only when the host granted this feature.
@@ -122,10 +129,15 @@ pub mod features {
     /// `config.set`, `config.reset`, `secret.put`, `stepup.confirm`, `stepup.cancel` and the
     /// `stepup_request` frame. Minor >= 4, only together with `manage`.
     pub const STEPUP: &str = "stepup";
+    /// Explicit opt-in for `/models set uia` via `command.run` and its own
+    /// `stepup.confirm` / `stepup.cancel`. Requires `manage` at minor >= 4.
+    /// Grants no general `stepup`, config, provider or secret write access.
+    pub const UIA_MODELS_STEPUP_V1: &str = "uia.models.stepup.v1";
     /// `turn.submit` honours [`super::SubmitParams::images`]. A client sends images only when the host granted this feature (an older host rejects the unknown field).
     pub const IMAGES: &str = "images";
     /// The host serves `media.get`: the stored bytes of a prompt image of a session the caller may observe. A client calls it only when the host granted this feature.
     pub const MEDIA: &str = "media";
+    pub const SESSION_FILES_V1: &str = "session_files_v1";
     pub const SESSION_MEDIA_PREVIEW_V1: &str = "session_media_preview_v1";
     /// Global jobs and agents views (`jobs.list`, `jobs.get`, `jobs.cancel`, `jobs.retry`,
     /// `agents.list`, `agents.stop`). Additive; needs no session.
@@ -144,6 +156,8 @@ pub mod features {
     pub const CLOUD_ASSISTANT_V1: &str = "cloud_assistant_v1";
     /// Explicit, bounded recall of completed pairs from the same Cloud Assistant room.
     pub const CLOUD_ASSISTANT_RECALL_V1: &str = "cloud_assistant_recall_v1";
+    /// Explicit allowlisted model routes for the authenticated device Assistant.
+    pub const CLOUD_ASSISTANT_MODELS_V1: &str = "cloud_assistant_models_v1";
     /// Explicit newly created shared room, separate from device-room v1.
     pub const CLOUD_ASSISTANT_SHARED_V1: &str = "cloud_assistant_shared_v1";
     pub const ARCHIVE_RETAINED_REWRITE_V1: &str = "archive_retained_rewrite_v1";
@@ -154,6 +168,20 @@ pub mod features {
     pub const EXACT_REWIND_RECEIPT_V1: &str = "exact_rewind_receipt_v1";
     /// The host enforces the exact optional TurnId in session.interrupt.
     pub const EXACT_TURN_INTERRUPT_V1: &str = "exact_turn_interrupt_v1";
+    /// Read-only file exports on a pinned v3 Onion connection.
+    pub const CLOUD_FILES_V1: &str = "cloud_files.v1";
+    /// Independently admitted, read-only security snapshot on Onion.
+    pub const DOD_READ_V1: &str = "dod_read_v1";
+    /// Optional, bounded read-only model verdict history.
+    pub const DOD_VERDICTS_V1: &str = "dod_verdicts_v1";
+    /// Bounded cursor replay of the retained verified Sentinel export.
+    pub const DOD_FEED_V1: &str = "dod_feed_v1";
+    pub const DOD_INBOX_V1: &str = "dod_inbox_v1";
+    pub const DOD_ANSWER_V1: &str = "dod_answer_v1";
+    /// Read-only, actor-bound recovery of a retained exact answer receipt.
+    pub const DOD_ANSWER_RECEIPT_V1: &str = "dod_answer_receipt_v1";
+    /// Independently negotiated question pages and exact retained answer lookup.
+    pub const DOD_INBOX_PAGES_V1: &str = "dod_inbox_pages_v1";
     /// Explicitly installed, gateway-owned profile-bound encrypted Library.
     pub const CLOUD_LIBRARY_V1: &str = "cloud_library_v1";
     /// Explicit device-owner empty Cloud work publication with durable operation receipts.
@@ -952,6 +980,23 @@ pub struct HelloAck {
     pub granted: ClientCaps,
 }
 
+impl HelloAck {
+    /// Whether this hello grants the dedicated UIA model change. Clients must
+    /// opt in on this connection and obtain explicit confirmation of its challenge.
+    #[must_use]
+    pub fn supports_uia_models_stepup(&self) -> bool {
+        self.wire_minor >= MANAGE_WIRE_MINOR
+            && self.granted.observe
+            && self.granted.control
+            && self.granted.approve
+            && self.features.iter().any(|name| name == features::MANAGE)
+            && self
+                .features
+                .iter()
+                .any(|name| name == features::UIA_MODELS_STEPUP_V1)
+    }
+}
+
 /// Result of `session.list`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1034,6 +1079,13 @@ pub struct DisplayedForkV1 {
 /// Canonical encoding shared by the phone projection and host verifier.
 pub fn displayed_fork_body_v1(text: &str, media: &[crate::MediaRef]) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&("harw/displayed-fork-body/v1", text, media))
+}
+
+/// Body proof for a displayed row with original-file attachments. Rows without
+/// files preserve their historical digest across client versions.
+pub fn displayed_fork_body_with_files_v1(text: &str, media: &[crate::MediaRef], files: &[SessionFileRef]) -> Result<Vec<u8>, serde_json::Error> {
+    if files.is_empty() { return displayed_fork_body_v1(text, media); }
+    serde_json::to_vec(&("harw/displayed-fork-body/session-files/v1", text, media, files))
 }
 
 /// Default number of durable items sent on an attach without a cursor.
@@ -1254,12 +1306,79 @@ pub struct SubmitParams {
     /// Images attached to the prompt (feature `images`). Empty = none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SubmitImage>,
+    /// Immutable, completed uploads scoped to this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
     /// Item id of an earlier user message of this session: the history is cut before it and replaced,
     /// then `text` runs as a new turn, retaining the original stored media. For
     /// negotiated `exact_rewind_v1`, empty text retries the entire old prompt,
     /// and client image payloads are not allowed when a rewind target is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewind_before: Option<String>,
+}
+
+pub const SESSION_FILE_CHUNK_BYTES: usize = 256 * 1024;
+pub const MAX_SESSION_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_SUBMIT_FILES: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionFileRef {
+    pub file_id: String,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileBeginParams {
+    pub session_id: SessionId,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileUploadState {
+    pub file_id: String,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileChunkParams {
+    pub session_id: SessionId,
+    pub file_id: String,
+    pub offset: u64,
+    pub data_b64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileFinishParams {
+    pub session_id: SessionId,
+    pub file_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileReadParams {
+    pub session_id: SessionId,
+    pub item_id: harw_types::ItemId,
+    pub attachment_index: u32,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileReadResult {
+    pub file: SessionFileRef,
+    pub offset: u64,
+    pub data_b64: String,
 }
 
 /// Largest image (stored bytes) `media.get` returns; bigger ones are refused so the answer fits the 1 MiB transport message.
@@ -2359,10 +2478,31 @@ mod tests {
         assert_eq!(MANAGE_WIRE_MINOR, 4);
         assert_eq!(features::MANAGE, "manage");
         assert_eq!(features::STEPUP, "stepup");
+        assert_eq!(features::UIA_MODELS_STEPUP_V1, "uia.models.stepup.v1");
         assert_eq!(MAX_CLIENT_MSG_ID_BYTES, 128);
         assert_eq!(MAX_COMMAND_LINE_BYTES, 512);
         assert_eq!(MAX_SECRET_VALUE_BYTES, 8194);
         assert_eq!(MAX_CONFIG_KEYS, 32);
+    }
+
+    #[test]
+    fn uia_models_stepup_requires_its_own_grant() {
+        let mut ack = HelloAck {
+            wire_minor: MANAGE_WIRE_MINOR,
+            features: vec![features::MANAGE.into(), features::STEPUP.into()],
+            host_epoch: 0,
+            granted: ClientCaps::ALL,
+        };
+        assert!(!ack.supports_uia_models_stepup());
+        ack.features = vec![features::UIA_MODELS_STEPUP_V1.into()];
+        assert!(!ack.supports_uia_models_stepup());
+        ack.features.push(features::MANAGE.into());
+        assert!(ack.supports_uia_models_stepup());
+        ack.granted.approve = false;
+        assert!(!ack.supports_uia_models_stepup());
+        ack.granted = ClientCaps::ALL;
+        ack.wire_minor = MANAGE_WIRE_MINOR - 1;
+        assert!(!ack.supports_uia_models_stepup());
     }
 
     #[test]
@@ -2571,8 +2711,9 @@ mod tests {
     }
 
     #[test]
-    fn minor_three_constants() {
-        assert_eq!(SESSION_WIRE_MINOR, 4);
+    fn supported_feature_versions() {
+        const { assert!(SESSION_WIRE_MINOR >= PROJECTS_WIRE_MINOR) };
+        const { assert!(SESSION_WIRE_MINOR >= crate::cloud_files::WIRE_MINOR) };
         assert_eq!(PROJECTS_WIRE_MINOR, 3);
         assert_eq!(features::PROJECTS, "projects");
         const { assert!(DEFAULT_PAGE_LIMIT <= MAX_PAGE_LIMIT) };
@@ -3019,6 +3160,26 @@ pub struct CloudAssistantRecallSubmit {
     pub client_message_id: String,
     pub text: String,
     pub recall_message_ids: Vec<String>,
+}
+
+/// Separate versioned method, so old peers retain their exact wire schema.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudAssistantModelSubmitV1 {
+    pub client_message_id: String,
+    pub text: String,
+    pub model: String,
+    pub recall_message_ids: Vec<String>,
+}
+
+/// Provider/model IDs are not URLs or new authority selectors. A provider's
+/// model ID may itself contain slashes.
+#[must_use]
+pub fn valid_cloud_assistant_model_route(value: &str) -> bool {
+    let Some((provider, model)) = value.split_once('/') else { return false; };
+    !provider.is_empty() && provider.len() <= 128 && !model.is_empty() && value.len() <= 384
+        && provider.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && model.bytes().all(|b| b.is_ascii_graphic() && b != b',')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

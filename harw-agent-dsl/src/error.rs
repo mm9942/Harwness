@@ -206,6 +206,16 @@ pub enum DslError {
         location: DiagLocation,
     },
 
+    /// Persona metadata cannot be represented in this definition or layer.
+    InvalidPersona {
+        /// The exact definition that declared the unsupported metadata.
+        of: Box<DefinitionId>,
+        /// Why the declaration is unavailable.
+        reason: &'static str,
+        /// Path to the declaration.
+        location: DiagLocation,
+    },
+
     /// Eine unbekannte Merge-Operation wurde angetroffen (§7).
     UnknownMergeOp {
         /// Name der unbekannten Operation.
@@ -435,6 +445,15 @@ impl std::fmt::Display for DslError {
                     location.format_suffix()
                 )
             }
+            DslError::InvalidPersona {
+                of,
+                reason,
+                location,
+            } => write!(
+                f,
+                "definition '{of}' has unsupported persona metadata: {reason}{}",
+                location.format_suffix(),
+            ),
             DslError::UnknownMergeOp { name } => {
                 write!(f, "Unbekannte Merge-Operation: '{name}'")
             }

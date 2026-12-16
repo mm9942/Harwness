@@ -342,6 +342,8 @@ fn corrupt_approval_records_fail_closed() -> TestResult {
 
 fn item_record(sequence: u64) -> Result<TranscriptRecord, serde_json::Error> {
     let item = TurnItem::UserMessage(UserMessageItem {
+        files: Vec::new(),
+        file_context: String::new(),
         id: ItemId::from_str(format!("item-{sequence}")),
         content: vec![ContentPart::Text {
             text: format!("m{sequence}"),

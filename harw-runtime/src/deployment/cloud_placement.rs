@@ -12,7 +12,7 @@ use harw_placement_model::{
     NodeOffer, RequiredDimensions, RuntimeBackend, RuntimeOffer, RuntimeRejection,
     RuntimeRequirements, UnixMillis, filter_runtime,
 };
-use harw_types::NodeId;
+use harw_types::{ContentDigest, NodeId};
 use serde::Deserialize;
 
 use super::{DeploymentProfile, Service};
@@ -151,6 +151,7 @@ impl ConfiguredWorkloads {
 pub struct CloudWorkloadPolicy {
     authority: Arc<()>,
     revision: NonZeroU64,
+    digest: ContentDigest,
     nodes: BTreeMap<String, ConfiguredWorkloads>,
 }
 
@@ -195,12 +196,18 @@ impl CloudWorkloadPolicy {
                 return Err(CloudPlacementError::InvalidPolicy);
             }
         }
-        Ok(Self { authority: Arc::new(()), revision: raw.revision, nodes })
+        Ok(Self { authority: Arc::new(()), revision: raw.revision, digest: ContentDigest::of(text.as_bytes()), nodes })
     }
 
     #[must_use]
     pub const fn revision(&self) -> NonZeroU64 {
         self.revision
+    }
+
+    /// Digest of the exact reviewed configuration, including its revision.
+    #[must_use]
+    pub const fn digest(&self) -> ContentDigest {
+        self.digest
     }
 
     /// Inspection returns configuration, never a claim about live nodes.

@@ -15,6 +15,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,19 +37,28 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -56,35 +66,67 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import uniffi.harw_mobile_ffi.ApprovalDecision
 import uniffi.harw_mobile_ffi.ConnectionPhase
+import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobileCloudLibraryScope
 import uniffi.harw_mobile_ffi.ServerProfile
 import uniffi.harw_mobile_ffi.SessionCursor
+
+private const val JsonMimeType = "application/json"
+
+private fun serverProfileImportMimeTypes() = arrayOf(JsonMimeType, "text/plain", "application/octet-stream")
 
 private typealias GatewayLibraryTarget = CloudLibraryTarget<ServerProfile, MobileCloudLibraryScope>
 private typealias GatewayLibraryVisit = CloudLibraryVisit<ServerProfile, MobileCloudLibraryScope>
 
 internal open class MainActivity : HarwLocaleActivity() {
     private val window by viewModels<HarwWindowModel>()
+    private val terminalPresentation = Any()
+    private val terminalService get() = (application as HarwApplication).terminalService
+    private var terminalVolumeHandler: ((Int) -> Boolean)? = null
+    private val handledVolumeKeys = mutableSetOf<Int>()
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        val key = event.keyCode
+        if (key == android.view.KeyEvent.KEYCODE_VOLUME_UP || key == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == android.view.KeyEvent.ACTION_UP && handledVolumeKeys.remove(key)) return true
+            if (event.action == android.view.KeyEvent.ACTION_DOWN) {
+                if (key in handledVolumeKeys) return true
+                if (event.repeatCount == 0 && lifecycle.currentState == Lifecycle.State.RESUMED &&
+                    window.remoteTerminal != null && terminalVolumeHandler?.invoke(key) == true) {
+                    handledVolumeKeys.add(key)
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+    private val commandTemplates by lazy { getSharedPreferences("operator_command_templates", MODE_PRIVATE) }
     private val cloud get() = (application as HarwApplication).connection
     private val onDevice get() = (application as HarwApplication).localConnection
 
     /** Welche Liste gezeigt wird; beide Verbindungen laufen unabhaengig davon weiter. */
     private var viewLocal by mutableStateOf(false)
+    private var viewChosen by mutableStateOf(false)
     private val connection get() = when (window.alertTarget?.scope?.backend) {
         SessionHomeBackend.Local -> onDevice
         SessionHomeBackend.Cloud -> cloud
         null -> if (viewLocal && window.cloudOnlyProfile == null) onDevice else cloud
     }
     private val approvalAuthorization = ApprovalAuthorization(this)
+    private val dodAuthorization = ApprovalAuthorization(this)
     private val stepUpAuthorization = StepUpAuthorization(this)
     private var themePref by mutableStateOf("system")
-    private var openUpdate by mutableStateOf(false)
+    private var updateRefresh by mutableStateOf(0L)
+    private var openUpdateAfterUnlock by mutableStateOf(false)
     private var assistantDev by mutableStateOf<LocalUiaDevSession?>(null)
+    private var legacyLocalWorkHandoff by mutableStateOf<(() -> Unit)?>(null)
     private var startupPin by mutableStateOf<LocalUiaProfile?>(null)
     private var startupAuth by mutableStateOf<LocalUiaDevSession?>(null)
     private var startupAuthenticated by mutableStateOf(false)
     private var deferredLink: Intent? = null
     private val startupPinListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        window.retireRemoteTerminal()
+        window.retireOperatorCommands()
         closeExternalSurfaces()
         startupAuthenticated = false
         refreshStartupPin()
@@ -129,6 +171,20 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
     }
 
+    private val statusHubFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        window.statusHubFile.finish(cloud.state.value, uri?.takeIf { it.scheme == "content" })
+    }
+
+    // A full-screen document picker may stop the Activity and lock the workspace.
+    // Accept only the destination here. The unlocked UI exports the original receipt.
+    private val workFilePicker = registerForActivityResult(ActivityResultContracts.CreateDocument(JsonMimeType)) { uri ->
+        window.workExport.finish(uri?.takeIf { it.scheme == "content" }) { it.current(cloud) }
+    }
+
+    private val jobFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        window.jobImport.finish(uri?.takeIf { it.scheme == "content" }) { it.currentJob(cloud) }
+    }
+
     private fun pickPrivateLibraryPhoto(
         owner: LocalUiaDevSession, vault: VaultPinScope, revision: ULong,
     ) {
@@ -146,6 +202,7 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     private fun retireAssistantPresentation(): LocalUiaDevSession? {
         val retired = assistantDev
+        legacyLocalWorkHandoff = null
         assistantDev = null
         assistantStartsInLibrary = false
         return retired
@@ -178,7 +235,16 @@ internal open class MainActivity : HarwLocaleActivity() {
         startupAuth = desired?.let { LocalUiaVaultReset.open(application as HarwApplication, it, VaultAccess.AppStart) }
     }
 
+    private fun canPrepareRemoteTerminal() =
+        !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
+            (startupPin == null || startupAuthenticated)
+
     override fun onPause() {
+        handledVolumeKeys.clear()
+        cloud.clearPersonalUiaNames()
+        window.pauseRemoteTerminal(terminalPresentation)
+        window.retireOperatorCommands()
+        window.discardPreparedCloudFiles()
         cloudLibrary = cloudLibrary.pause()
         cloudAssistant = null
         if (assistantDev?.retainOnlyLockedBiometricPrompt() != true) {
@@ -186,6 +252,11 @@ internal open class MainActivity : HarwLocaleActivity() {
             hideAssistantDevForActivity()
         }
         super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        window.setTerminalWindowFocus(terminalPresentation, hasFocus && canPrepareRemoteTerminal())
     }
 
     override fun onStop() {
@@ -217,7 +288,13 @@ internal open class MainActivity : HarwLocaleActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val dodIntent = intent?.takeIf { it.action == OpenDodAction }
+        // A notification is never a source of window-model initial arguments.
+        if (dodIntent != null) setIntent(Intent(Intent.ACTION_MAIN))
         super.onCreate(savedInstanceState)
+        if (window.remoteTerminal != null) preparePrivateWindow()
+        viewLocal = savedInstanceState?.getBoolean(SelectedLocalBackendKey) ?: false
+        viewChosen = savedInstanceState?.getBoolean("home.backend.chosen") == true
         refreshStartupPin()
         approvalAuthorization.restoreCredentialState(savedInstanceState?.getBoolean(AwaitingCredentialKey) == true)
         lifecycleScope.launch {
@@ -243,28 +320,46 @@ internal open class MainActivity : HarwLocaleActivity() {
         lifecycleScope.launch {
             cloud.state
                 .map { state ->
-                    val reset = state.sessionResetEpoch.takeIf {
-                        state.phase == ConnectionPhase.REVOKED || state.forgetRequired ||
-                            (state.profile == null && state.sessionResetEpoch > 0L)
-                    }
-                    Triple(reset, state.setupPending, state.profile)
+                    val reset = state.sessionResetEpoch.takeIf { it > 0L }
+                    Triple(reset, state.setupPending, state.sessionSourceKey() to state.workerProfile)
                 }
                 .distinctUntilChanged()
-                .collect { (epoch, setupPending, profile) ->
-                    if (epoch != null && window.observeSessionReset(epoch)) {
-                        approvalAuthorization.cancel()
+                .collect { (epoch, setupPending, source) ->
+                    val keepLocalSession = connection === onDevice
+                    if (epoch != null && window.observeSessionReset(epoch, keepLocalSession)) {
+                        if (!keepLocalSession) approvalAuthorization.cancel()
                         intent.removeExtra(InitialSessionKey)
                         intent.removeExtra(WindowProfileKey)
                         intent.removeExtra(HarwConnectionService.ExtraOpenSession)
                         intent.data = null
                     }
-                    if (!setupPending) window.useProfile(profile?.windowKey())
+                    if (!setupPending) window.useProfile(
+                        source.first, requirePrior = source.second, keepLocalSession = keepLocalSession,
+                    )
                 }
         }
-        if (startupPin != null) deferredLink = intent
+        lifecycleScope.launch {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                combine(snapshotFlow { startupPin == null || startupAuthenticated }, cloud.state, terminalService) { unlocked, state, service ->
+                    Triple(unlocked, PinnedOnionAnchor.of(state), service)
+                }.distinctUntilChanged().collect { (unlocked, anchor, service) ->
+                    if (!unlocked || anchor == null) {
+                        window.pauseRemoteTerminal(terminalPresentation)
+                        window.retireOperatorCommands()
+                    } else cloud.pinnedOnionAccess()?.let {
+                        if (service != null && canPrepareRemoteTerminal()) {
+                            val prepared = window.prepareRemoteTerminal(service, it, terminalPresentation, hasWindowFocus())
+                            if (prepared?.isPresented == true) preparePrivateWindow()
+                        }
+                        window.prepareOperatorCommands(it, ::canPrepareRemoteTerminal, commandTemplates)
+                    }
+                }
+            }
+        }
+        if (dodIntent != null) handleDodLink(dodIntent)
+        else if (startupPin != null) deferredLink = intent
         else if (savedInstanceState == null) handleLink(intent)
         enableEdgeToEdge()
-        openUpdate = intent?.getBooleanExtra(ExtraOpenUpdate, false) == true
         themePref = readThemePref(this)
         getSharedPreferences(UI_PREFS, MODE_PRIVATE).registerOnSharedPreferenceChangeListener(themeListener)
         setContent {
@@ -302,8 +397,39 @@ internal open class MainActivity : HarwLocaleActivity() {
                             }
                         }
                     } else {
-                        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) { Workspace() }
-                        if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null) UpdateHost(openRequested = openUpdate)
+                        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                            val commands = window.operatorCommands
+                            val terminal = window.remoteTerminal?.takeIf { it.isPresentedBy(terminalPresentation) }
+                            // A retained terminal can only be hidden by its rebound presenter.
+                            if (openUpdateAfterUnlock && (window.remoteTerminal == null || terminal != null)) {
+                                LaunchedEffect(terminal) { showUpdateRequest() }
+                            }
+                            if (terminal != null) {
+                                RemoteTerminalScreen(
+                                    terminal,
+                                    terminalPresentation,
+                                    volumeAction = { readTerminalVolumeAction(this@MainActivity, it) },
+                                    onVolumeHandler = { terminalVolumeHandler = it },
+                                    onBack = { window.closeRemoteTerminal(terminalPresentation) },
+                                )
+                            } else if (commands == null) {
+                                Workspace()
+                                DodDestinationOverlay()
+                            } else {
+                                OperatorCommandsScreen(commands, window::closeOperatorCommands) { text ->
+                                    val state = cloud.state.value
+                                    if (window.operatorCommands === commands && !viewLocal &&
+                                        state.online && state.profile?.serverNodeId == commands.chatNode &&
+                                        window.openOperatorCommandDraft(ChatFileOwner.of(state), text)
+                                    ) {
+                                        window.closeOperatorCommands()
+                                    }
+                                }
+                            }
+                        }
+                        if (assistantDev == null && cloudAssistant == null && cloudLibrary.visit == null && window.cloudFiles == null &&
+                            window.operatorCommands == null && window.remoteTerminal == null
+                        ) UpdateHost(updateRefresh)
                     }
                 }
             }
@@ -312,24 +438,39 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.action == OpenDodAction) {
+            handleDodLink(intent)
+            return
+        }
         setIntent(intent)
         if (startupPin != null && !startupAuthenticated) {
             deferredLink = intent
-            if (intent.getBooleanExtra(ExtraOpenUpdate, false)) openUpdate = true
             return
         }
-        if (intent.action == HarwConnectionService.OpenSessionAlertAction ||
+        if (intent.requestsUpdate() || intent.action == HarwConnectionService.OpenSessionAlertAction ||
             (intent.data == null && intent.hasExtra(HarwConnectionService.ExtraOpenSession))
         ) {
             handleLink(intent)
             return
         }
         closeExternalSurfaces()
-        if (intent.getBooleanExtra(ExtraOpenUpdate, false)) openUpdate = true
         handleLink(intent)
     }
 
+    private fun Intent.requestsUpdate(): Boolean =
+        action == null && data == null && !hasExtra(HarwConnectionService.ExtraOpenSession) &&
+            getBooleanExtra(ExtraOpenUpdate, false)
+
+    private fun showUpdateRequest() {
+        closeExternalSurfaces()
+        updateRefresh++
+        openUpdateAfterUnlock = false
+    }
+
     private fun closeExternalSurfaces() {
+        window.closeRemoteTerminal(terminalPresentation)
+        window.closeOperatorCommands()
+        window.closeCloudFiles()
         cloudLibrary = cloudLibrary.close()
         cloudAssistant = null
         libraryPick = null
@@ -339,26 +480,38 @@ internal open class MainActivity : HarwLocaleActivity() {
 
     // Deep-Link und Benachrichtigungs-Extra sind unvertrauene Eingabe: nur geprueft navigieren.
     private fun handleLink(intent: Intent?) {
-        if (intent?.action == HarwConnectionService.OpenSessionAlertAction) {
-            val target = alertTargetFromIntent(intent)
-            intent.removeExtra(HarwConnectionService.ExtraOpenSession)
-            intent.removeExtra(HarwConnectionService.ExtraAlertBackend)
-            intent.removeExtra(HarwConnectionService.ExtraAlertProfile)
-            intent.removeExtra(HarwConnectionService.ExtraAlertKind)
-            intent.data = null
-            if (target != null) {
-                val local = target.id.scope.backend == SessionHomeBackend.Local
-                val state = (if (local) onDevice else cloud).state.value
-                if (sessionAlertDirectory(state)?.authorizes(target.id) == true &&
-                    window.selectAlertSession(target.id)
-                ) {
-                    viewLocal = local
-                    closeExternalSurfaces()
-                }
-            }
+        if (intent == null) return
+        when (intent.action) {
+            OpenDodAction -> handleDodLink(intent)
+            HarwConnectionService.OpenSessionAlertAction -> handleSessionAlertLink(intent)
+            else -> handleWorkspaceLink(intent)
+        }
+    }
+
+    private fun handleSessionAlertLink(intent: Intent) {
+        val target = alertTargetFromIntent(intent)
+        intent.removeExtra(HarwConnectionService.ExtraOpenSession)
+        intent.removeExtra(HarwConnectionService.ExtraAlertBackend)
+        intent.removeExtra(HarwConnectionService.ExtraAlertProfile)
+        intent.removeExtra(HarwConnectionService.ExtraAlertKind)
+        intent.data = null
+        if (target == null) return
+        val local = target.id.scope.backend == SessionHomeBackend.Local
+        val state = (if (local) onDevice else cloud).state.value
+        if (sessionAlertDirectory(state)?.authorizes(target.id) == true && window.selectAlertSession(target.id)) {
+            viewLocal = local
+            window.dodRoute = null
+            closeExternalSurfaces()
+        }
+    }
+
+    private fun handleWorkspaceLink(intent: Intent) {
+        if (intent.requestsUpdate()) {
+            intent.removeExtra(ExtraOpenUpdate)
+            if (window.remoteTerminal == null) showUpdateRequest() else openUpdateAfterUnlock = true
             return
         }
-        val uri = intent?.data
+        val uri = intent.data
         if (uri != null && uri.scheme == "harw" && uri.host == "profile") {
             // Rückweg der Admin-Einrichtung: unvertraute Eingabe, geprüft in installAdminProfile.
             val req = try { uri.getQueryParameter("req") } catch (_: Exception) { null }
@@ -368,13 +521,54 @@ internal open class MainActivity : HarwLocaleActivity() {
             return
         }
         val link = linkFromIntent(intent)
-        intent?.removeExtra(HarwConnectionService.ExtraOpenSession)
+        intent.removeExtra(HarwConnectionService.ExtraOpenSession)
         if (link == null) return
+        val cloudSource = cloud.state.value
+        if (cloudSource.workerProfile && intent.getStringExtra(WindowProfileKey) != cloudSource.sessionSourceKey()) return
+        window.dodRoute = null
         window.openLink(link)
-        intent?.data = null
+        intent.data = null
+    }
+
+    private fun handleDodLink(intent: Intent) {
+        val token = runCatching { intent.getStringExtra(ExtraDodScope) }.getOrNull()
+        val inbox = runCatching { intent.getBooleanExtra(ExtraDodInbox, false) }.getOrDefault(false)
+        val route = notificationDodRoute(token, inbox, dodAlertScope(cloud.state.value)) ?: return
+        window.dodRoute = route
+    }
+
+    @Composable
+    private fun DodDestinationOverlay() {
+        val route = window.dodRoute?.takeIf { it.scope != null } ?: return
+        val state by cloud.state.collectAsState()
+        val active = dodAlertScope(state)
+        if (!route.current(active)) {
+            LaunchedEffect(route) { if (window.dodRoute == route) window.dodRoute = null }
+            return
+        }
+        DisposableEffect(route.visit) { onDispose { dodAuthorization.cancel() } }
+        fun close() { if (window.dodRoute == route) window.dodRoute = null }
+        Dialog(
+            onDismissRequest = ::close,
+            properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
+        ) {
+            Surface(Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                    HarwHeader(title = stringResource(R.string.workspace_security_center), onBack = ::close) { ConnectionBadge(state) }
+                    DodScreen(cloud, state, dodAuthorization, route, Modifier.weight(1f)) {
+                        window.dodRoute == route && route.current(dodAlertScope(cloud.state.value)) &&
+                            !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED
+                    }
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
+        window.pauseRemoteTerminal(terminalPresentation)
+        if (isFinishing) window.retireRemoteTerminal()
+        window.retireOperatorCommands()
+        window.discardPreparedCloudFiles()
         cloudLibrary = CloudLibraryNavigation()
         cloudAssistant = null
         libraryPick = null
@@ -384,12 +578,15 @@ internal open class MainActivity : HarwLocaleActivity() {
         startupAuth = null
         deferredLink = null
         approvalAuthorization.cancel()
+        dodAuthorization.cancel()
         stepUpAuthorization.cancel()
         getSharedPreferences(UI_PREFS, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(themeListener)
         super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(SelectedLocalBackendKey, viewLocal)
+        outState.putBoolean("home.backend.chosen", viewChosen)
         outState.putBoolean(AwaitingCredentialKey, approvalAuthorization.awaitingCredential)
         super.onSaveInstanceState(outState)
     }
@@ -397,13 +594,20 @@ internal open class MainActivity : HarwLocaleActivity() {
     @Composable
     private fun Workspace() {
         val cloudState by cloud.state.collectAsState()
+        val personalSelections by cloud.personalUiaSelections.collectAsState()
+        var homeMenuExpanded by rememberSaveable { mutableStateOf(false) }
         val localState by onDevice.state.collectAsState()
         // Capture the concrete backend for this composition and its disposal callbacks.
         val connection = this.connection
         val state by connection.state.collectAsState()
-        val sessionId = window.sessionId
-        val projectKey = window.projectKey
-        val alertTarget = window.alertTarget
+        // A newly selected server can publish before this Activity's collector
+        // discards the old bare session IDs. Never mount that interim window.
+        val sourceCurrent = window.sourceEpochIsCurrent(cloudState.sessionResetEpoch)
+        val selectedSourceCurrent = state.local || sourceCurrent
+        val newChatSourceCurrent = window.newChat?.local == true || sourceCurrent
+        val sessionId = window.sessionId.takeIf { selectedSourceCurrent }
+        val projectKey = window.projectKey.takeIf { selectedSourceCurrent }
+        val alertTarget = window.alertTarget.takeIf { selectedSourceCurrent }
         if (alertTarget != null) {
             val source = if (alertTarget.scope.backend == SessionHomeBackend.Local) localState else cloudState
             if (sessionAlertDirectory(source)?.authorizes(alertTarget) != true) {
@@ -419,12 +623,83 @@ internal open class MainActivity : HarwLocaleActivity() {
         fun openSettings(route: SettingsRoute?) {
             settingsRouteName = route?.name
         }
+        // A file result may arrive behind the startup PIN. Return to the same
+        // profile after unlocking. Opening a document never confirms its pin.
+        LaunchedEffect(window.statusHubFile.item) {
+            if (window.statusHubFile.item != null) {
+                if (window.statusHubFile.source === cloud.state.value) openSettings(SettingsRoute.Connection)
+                else window.statusHubFile.clear()
+            }
+        }
+        val export = window.workExport.request
+        LaunchedEffect(export, export?.document, personalSelections.selectedSlot, cloudState.generation) {
+            if (export != null && export.document != null && window.workExport.request === export) {
+                if (export.current(cloud)) openSettings(SettingsRoute.PersonalUia)
+                else window.workExport.clear(export)
+            }
+        }
+        val jobFile = window.jobImport.request
+        LaunchedEffect(jobFile, jobFile?.document, personalSelections.selected, cloudState.generation) {
+            if (jobFile != null && jobFile.document != null && window.jobImport.request === jobFile) {
+                if (jobFile.currentJob(cloud)) openSettings(SettingsRoute.PersonalUia)
+                else window.jobImport.clear(jobFile)
+            }
+        }
         var devProfile by remember { mutableStateOf<LocalUiaProfile?>(null) }
         val app = application as HarwApplication
         val cloudProfile = cloudState.profile
         val cloudGeneration = cloudState.generation
         val cloudEligible = !viewLocal && cloudState.online && !cloudState.stopping &&
             cloudProfile != null && cloudGeneration != null
+        val fileAuthorityEpoch = CloudFileHandoff.authorityEpoch
+        val fileOwner = remember(cloudProfile, cloudGeneration, cloudState.deviceNodeId, cloudState.sessionResetEpoch, fileAuthorityEpoch) {
+            val pinned = cloudProfile
+            val generation = cloudGeneration
+            val device = cloudState.deviceNodeId
+            val epoch = cloudState.sessionResetEpoch
+            val backend = cloud
+            val current = {
+                val now = backend.state.value
+                pinned != null && device != null && !now.stopping && !now.forgetRequired && !now.setupPending &&
+                    now.phase != ConnectionPhase.REVOKED && now.profile == pinned && now.generation == generation &&
+                    now.deviceNodeId == device && now.sessionResetEpoch == epoch && CloudFileHandoff.authorityEpoch == fileAuthorityEpoch
+            }
+            current
+        }
+        val fileBrowser = window.cloudFiles
+        val filesOnline = cloudState.online && cloudState.activeRoute == ConnectionRoute.ONION
+        LaunchedEffect(fileOwner, filesOnline, fileBrowser) {
+            if (filesOnline && fileBrowser == null) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                if (canPrepareRemoteTerminal()) window.prepareCloudFiles(app, cloud, fileOwner)
+                awaitCancellation()
+            }
+        }
+        if (fileBrowser != null && !viewLocal && fileBrowser.ownerCurrent()) {
+            SideEffect { preparePrivateWindow() }
+            CloudFilesScreen(fileBrowser, onBack = window::closeCloudFiles)
+            return
+        }
+        LaunchedEffect(fileBrowser, viewLocal) {
+            if (fileBrowser != null && (viewLocal || !fileBrowser.ownerCurrent())) window.closeCloudFiles()
+        }
+        fun openCloudFiles() {
+            if (viewLocal || !fileOwner()) return
+            preparePrivateWindow()
+            window.openCloudFiles(app, cloud, fileOwner)
+        }
+        fun openOperatorCommands() {
+            if (viewLocal || !canPrepareRemoteTerminal() || window.newChat != null) return
+            val access = cloud.pinnedOnionAccess() ?: return
+            preparePrivateWindow()
+            window.openOperatorCommands(access, ::canPrepareRemoteTerminal, commandTemplates)
+        }
+        fun openRemoteTerminal() {
+            if (viewLocal || !canPrepareRemoteTerminal() || window.newChat != null) return
+            val access = cloud.pinnedOnionAccess() ?: return
+            val service = terminalService.value ?: return
+            preparePrivateWindow()
+            window.openRemoteTerminal(service, access, terminalPresentation, hasWindowFocus())
+        }
         var availableCloudAssistant by remember(cloudEligible, cloudProfile, cloudGeneration) {
             mutableStateOf<CloudAssistantTarget?>(null)
         }
@@ -480,7 +755,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     cloudLibrary.visible === openLibrary && currentCloudLibraryTarget(target) &&
                         !isFinishing && lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED
                 },
-                server = target.profile.label,
+                server = serverProfileLabel(target.profile.label),
                 photo = cloudLibrary.photo,
                 pickerBusy = cloudLibrary.request != null,
                 onPick = { revision -> pickCloudLibraryPhoto(openLibrary, revision) },
@@ -507,9 +782,9 @@ internal open class MainActivity : HarwLocaleActivity() {
         if (openCloudAssistant != null && openCloudAssistant === availableCloudAssistant) {
             CloudAssistantScreen(
                 openCloudAssistant, cloud, cloudState,
-                onOpenSession = { id ->
+                onOpenSession = open@{ id ->
                     val current = cloud.state.value
-                    val profile = openCloudAssistant.profile.windowKey()
+                    val profile = current.sessionSourceKey() ?: return@open false
                     val valid = cloudAssistant === openCloudAssistant && !viewLocal && !isFinishing &&
                         lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
                         current.profile == openCloudAssistant.profile && current.online &&
@@ -525,8 +800,8 @@ internal open class MainActivity : HarwLocaleActivity() {
             )
             return
         }
-        val cloudOnly = window.cloudOnlyProfile
-        val cloudOnlyMatches = cloudOnly == null || cloudProfile?.windowKey() == cloudOnly
+        val cloudOnly = window.cloudOnlyProfile.takeIf { sourceCurrent }
+        val cloudOnlyMatches = cloudOnly == null || cloudState.sessionSourceKey() == cloudOnly
         if (!cloudOnlyMatches) {
             LaunchedEffect(cloudOnly, cloudProfile, cloudState.setupPending) {
                 if (!cloudState.setupPending) window.select(null)
@@ -599,8 +874,30 @@ internal open class MainActivity : HarwLocaleActivity() {
                             lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED
                     },
                     authorizingWorkApproval = approvalAuthorization.busy,
-                    onDecideWork = { link, id, generation, approval, decision, stillOpen ->
-                        authenticateLocalUiaWorkDecision(assistant, link, id, generation, approval, decision, stillOpen)
+                    onRespondWork = { link, id, generation, response, stillOpen ->
+                        authenticateLocalUiaWorkResponse(assistant, link, id, generation, response, stillOpen)
+                    },
+                )
+            }
+            legacyLocalWorkHandoff?.let { handoff ->
+                AlertDialog(
+                    onDismissRequest = {
+                        if (legacyLocalWorkHandoff === handoff) legacyLocalWorkHandoff = null
+                    },
+                    title = { Text(stringResource(R.string.chat_local_uia_handoff_open)) },
+                    text = { Text(stringResource(R.string.chat_local_uia_legacy_handoff)) },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            if (legacyLocalWorkHandoff === handoff) {
+                                legacyLocalWorkHandoff = null
+                                handoff()
+                            }
+                        }) { Text(stringResource(R.string.chat_local_uia_handoff_open)) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            if (legacyLocalWorkHandoff === handoff) legacyLocalWorkHandoff = null
+                        }) { Text(stringResource(R.string.common_cancel)) }
                     },
                 )
             }
@@ -637,20 +934,26 @@ internal open class MainActivity : HarwLocaleActivity() {
         val shortcuts = if (sessionId == null) {
             homeShortcuts(
                 state.online, state.canCreate, state.creating,
-                assistantDev = canOpenAssistant, privateLibrary = canOpenAssistant,
-                viewingLocal = viewLocal, cloudAssistant = availableCloudAssistant != null,
-                cloudLibrary = availableCloudLibrary != null,
+                privateLibrary = canOpenAssistant,
+                localAssistant = canOpenAssistant,
+                canPrepareLocalChat = localState.canStartLocalChatHost(),
+                selectedPersonalUiaName = personalSelections.selected?.nameFor(personalUiaSource(cloudState)),
+                viewingLocal = viewLocal,
+                cloudLibrary = availableCloudLibrary != null, cloudFiles = fileOwner(),
+                operatorCommands = PinnedOnionAnchor.of(cloudState) != null,
+                remoteTerminal = PinnedOnionAnchor.of(cloudState) != null,
             )
         } else emptyList()
         // Automatisch verbinden: beim Start, nach Fehlern (mit Pause) und wenn ein Profil neu hinzukommt.
-        LaunchedEffect(cloudState.profile != null, cloudState.phase, cloudState.stopping, cloudState.hasConnection) {
-            val eligible = cloudState.profile != null && !cloudState.hasConnection && !cloudState.stopping &&
+        LaunchedEffect(cloudState.profileVisit(), cloudState.phase, cloudState.stopping, cloudState.hasConnection) {
+            val eligible = cloudState.profileReady && !cloudState.hasConnection && !cloudState.stopping &&
                 cloudState.phase in setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.FAILED) &&
                 readAutoConnect(this@MainActivity) && !readManualDisconnect(this@MainActivity)
             if (eligible) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 if (cloudState.phase == ConnectionPhase.FAILED) kotlinx.coroutines.delay(20_000)
                 val current = cloud.state.value
-                if (!isFinishing && current.profile == cloudState.profile && !current.hasConnection && !current.stopping &&
+                if (!isFinishing && current.profileVisit() == cloudState.profileVisit() && current.profileReady &&
+                    !current.hasConnection && !current.stopping &&
                     current.phase in setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.FAILED) &&
                     readAutoConnect(this@MainActivity) && !readManualDisconnect(this@MainActivity)
                 ) startConnection()
@@ -668,10 +971,26 @@ internal open class MainActivity : HarwLocaleActivity() {
         val profilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
             if (it != null) cloud.importProfile(it)
         }
-        val enrollmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {
+        var rolloverReview by remember { mutableStateOf<ReviewedOnionRollover?>(null) }
+        var rolloverRecovery by remember { mutableStateOf<OnionRolloverRecoveryTarget?>(null) }
+        val rolloverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) cloud.reviewOnionRollover(uri) { rolloverReview = it }
+        }
+        val recoveryPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            val target = rolloverRecovery
+            rolloverRecovery = null
+            if (uri != null && target != null) cloud.recoverOnionRollover(target, uri)
+        }
+        rolloverReview?.let { reviewed ->
+            OnionRolloverReviewDialog(reviewed.review, onDismiss = { rolloverReview = null }) {
+                rolloverReview = null
+                cloud.installOnionRollover(reviewed)
+            }
+        }
+        val enrollmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(JsonMimeType)) {
             if (it != null) cloud.exportEnrollment(it)
         }
-        val selectedProfileKey = remember(cloudState.profile) { cloudState.profile?.windowKey() }
+        val selectedProfileKey = cloudState.sessionSourceKey()
         var scannerOpen by rememberSaveable { mutableStateOf(false) }
         var enrollmentQr by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
         val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -682,6 +1001,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
         enrollmentQr?.let { EnrollmentQrDialog(it, onClose = { enrollmentQr = null }) }
         if (scannerOpen) {
+            SideEffect { preparePrivateWindow() }
             QrScanDialog(
                 onDismiss = { scannerOpen = false },
                 onImport = {
@@ -695,12 +1015,12 @@ internal open class MainActivity : HarwLocaleActivity() {
             startConnection()
         }
 
+        val localOnlyHome = localOnlyHomeAvailable(firstRunDone, localState, cloudState)
         val showSetup = settingsRoute == SettingsRoute.Connection || (
-            sessionId == null && state.sessions.isEmpty() && !state.sessionsLoaded && !state.online &&
+            !localOnlyHome && sessionId == null && state.sessions.isEmpty() && !state.sessionsLoaded && !state.online &&
                 state.phase != ConnectionPhase.RECONNECTING && !(state.local && cloudState.sessionsLoaded)
             )
         // Ohne Cloud-Profil beginnt die Ansicht bei Lokal; die Zuordnung einer geoeffneten Session folgt ihrem Besitzer.
-        var viewChosen by rememberSaveable { mutableStateOf(false) }
         LaunchedEffect(cloudState.setupPending, cloudState.profile == null) {
             if (!cloudState.setupPending && cloudState.profile == null && !viewChosen) viewLocal = true
         }
@@ -742,9 +1062,10 @@ internal open class MainActivity : HarwLocaleActivity() {
                 }
             }
         }
-        DisposableEffect(sessionId, selectedProfileKey, connection) {
-            if (sessionId != null) connection.retainSession(sessionId)
-            onDispose { if (sessionId != null) connection.releaseSession(sessionId) }
+        val observerEpoch = state.sessionResetEpoch
+        DisposableEffect(sessionId, selectedProfileKey, connection, observerEpoch) {
+            if (sessionId != null) connection.retainSession(sessionId, observerEpoch)
+            onDispose { if (sessionId != null) connection.releaseSession(sessionId, observerEpoch) }
         }
         BackHandler(backStep(settingsRoute != null, sessionId, projectKey) != BackStep.Exit) {
             when (backStep(settingsRoute != null, sessionId, projectKey)) {
@@ -757,7 +1078,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                 BackStep.Exit -> Unit
             }
         }
-        BackHandler(window.newChat != null && settingsRoute == null) {
+        BackHandler(newChatSourceCurrent && window.newChat != null && settingsRoute == null) {
             if (!(if (window.newChat?.local == true) localState else cloudState).creating) window.closeNewChat()
         }
         DeviceApprovalHost()
@@ -770,6 +1091,9 @@ internal open class MainActivity : HarwLocaleActivity() {
         val manageState = if (manageRoute) cloudState else state
         // Step-up-Host: immer ueber allen Zweigen, auch im Hub. Nichts davon ueberlebt Prozesstod.
         manageState.manage.stepUp?.let { stepUp ->
+            DisposableEffect(manageConnection, stepUp) {
+                onDispose { stepUpAuthorization.cancel() }
+            }
             StepUpDialog(
                 stepUp = stepUp,
                 receivedAt = manageState.manage.stepUpReceivedAt,
@@ -800,6 +1124,54 @@ internal open class MainActivity : HarwLocaleActivity() {
             )
         }
         when {
+            settingsRoute == SettingsRoute.PersonalUia -> {
+                val phone = localState.localPersonalUiaSource()
+                var review by remember(phone) { mutableStateOf<LocalUiaDraftReview?>(null) }
+                fun currentPicker() = !isFinishing && lifecycle.currentState == Lifecycle.State.RESUMED &&
+                    settingsRouteName == SettingsRoute.PersonalUia.name && (startupPin == null || startupAuthenticated) &&
+                    phone != null && phone == onDevice.state.value.localPersonalUiaSource()
+
+                PersonalUiaScreen(
+                    connection = cloud,
+                    localConnection = onDevice,
+                    source = personalUiaSource(cloudState),
+                    onProtectHistory = ::preparePrivateWindow,
+                    workExport = window.workExport,
+                    chooseWorkFile = { workFilePicker.launch("harw-owner-work-reference.json") },
+                    jobImport = window.jobImport,
+                    chooseJobFile = { jobFilePicker.launch(serverProfileImportMimeTypes()) },
+                    workUnlocked = {
+                        !isFinishing && settingsRouteName == SettingsRoute.PersonalUia.name &&
+                            (startupPin == null || startupAuthenticated)
+                    },
+                    viewingLocal = viewLocal,
+                    privateChatAvailable = if (viewLocal) canOpenAssistant else availableCloudAssistant != null,
+                    onOpenPrivate = if (viewLocal) ({ openLocalPrivate(false) }) else ::openCloudPrivate,
+                    onOpenLocalUia = selected@{ uiaId ->
+                        if (!currentPicker() || review != null) return@selected
+                        review = window.localUiaDraftReview(uiaId)
+                        if (review == null && window.openLocalUiaDraft(uiaId)) openSettings(null)
+                    },
+                    onBack = { openSettings(null) },
+                )
+                review?.let { request ->
+                    AlertDialog(
+                        onDismissRequest = { review = null },
+                        title = { Text(stringResource(R.string.personal_uia_draft_title)) },
+                        text = { Text(stringResource(R.string.personal_uia_draft_detail)) },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                if (review !== request || !currentPicker()) return@TextButton
+                                review = null
+                                if (window.openLocalUiaDraft(request.uiaId, request)) openSettings(null)
+                            }) { Text(stringResource(R.string.personal_uia_draft_review)) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { review = null }) { Text(stringResource(R.string.directory_cancel)) }
+                        },
+                    )
+                }
+            }
             settingsRoute == SettingsRoute.Hub -> {
                 SettingsHub(
                     state = manageState,
@@ -808,6 +1180,42 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onOpen = ::openSettings,
                     diagnosticsConnection = connection,
                     diagnosticsLocal = viewLocal,
+                    localDisconnected = localState.phase in setOf(ConnectionPhase.DISCONNECTED, ConnectionPhase.FAILED)
+                        && !localState.stopping,
+                    disconnectLocal = {
+                        (application as HarwApplication).localAutostart.suppress()
+                        onDevice.disconnect()
+                    },
+                )
+            }
+            settingsRoute == SettingsRoute.Terminal -> {
+                TerminalSettingsScreen(onBack = { openSettings(SettingsRoute.Hub) })
+            }
+            settingsRoute == SettingsRoute.Vpn -> {
+                VpnSettingsScreen(cloudState, window.vpnAuthorization, onBack = { openSettings(SettingsRoute.Hub) })
+            }
+            settingsRoute == SettingsRoute.Fleet -> {
+                FleetHubScreen(
+                    this, app,
+                    onBack = { openSettings(SettingsRoute.Hub) },
+                    onSessionSourceSelected = selected@{ visit ->
+                        if (isFinishing || lifecycle.currentState != Lifecycle.State.RESUMED ||
+                            settingsRouteName != SettingsRoute.Fleet.name || cloud.state.value.profileVisit() != visit
+                        ) return@selected
+                        viewChosen = true
+                        viewLocal = false
+                        window.select(null)
+                        window.selectProject(null)
+                        openSettings(SettingsRoute.Connection)
+                        connectingFromSetup = true
+                        writeManualDisconnect(this, false)
+                        try {
+                            HarwConnectionService.startSelectedFrom(this, visit)
+                        } catch (error: Exception) {
+                            connectingFromSetup = false
+                            cloud.reportServiceError(error)
+                        }
+                    },
                 )
             }
             settingsRoute == SettingsRoute.PinBiometrics -> {
@@ -911,7 +1319,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onOpenModels = { openSettings(SettingsRoute.Models) },
                 )
             }
-            window.newChat != null && settingsRoute != SettingsRoute.Connection -> {
+            newChatSourceCurrent && window.newChat != null && settingsRoute != SettingsRoute.Connection -> {
                 val draft = window.newChat!!
                 val target = if (draft.local) onDevice else cloud
                 val targetState = if (draft.local) localState else cloudState
@@ -924,32 +1332,50 @@ internal open class MainActivity : HarwLocaleActivity() {
                         cloud.refreshCatalog(null)
                     }
                 }
+                val fileSlot = ChatFileSlot(ChatFileOwner.of(targetState), draft.draftId, newChat = true)
+                fun currentDraft(): Boolean {
+                    val live = target.state.value
+                    return !live.creating && draft.targets(live.local) &&
+                        window.newChat?.draftId == draft.draftId && ChatFileOwner.of(live) == fileSlot.owner
+                }
                 NewChatScreen(
+                    window = window,
+                    fileSlot = fileSlot,
                     draft = draft,
                     targetState = targetState,
                     cloudState = cloudState,
                     connection = target,
-                    onBack = window::closeNewChat,
-                    onSwitch = window::newChatBackend,
-                    onProject = window::newChatProject,
-                    onModel = window::newChatModel,
-                    onEdit = window::newChatEdit,
-                    onAttach = window::newChatAttach,
-                    onDetach = window::newChatDetach,
-                    onImageError = window::newChatError,
+                    onBack = { if (currentDraft()) window.closeNewChat() },
+                    onSwitch = { if (currentDraft()) window.newChatBackend(it) },
+                    onProject = { if (currentDraft()) window.newChatProject(it) },
+                    onModel = { if (currentDraft()) window.newChatModel(it) },
+                    onUia = { if (currentDraft()) window.newChatUia(it) },
+                    onEdit = { if (currentDraft()) window.newChatEdit(it) },
+                    onAttach = { if (currentDraft()) window.newChatAttach(it) },
+                    onDetach = { if (currentDraft()) window.newChatDetach(it) },
+                    onImageError = { if (currentDraft()) window.newChatError(it) },
+                    onStartLocal = { startLocalChatHost() },
                     onSend = {
                         val message = draft.text.trim()
                         val images = draft.images
-                        if (message.isNotBlank() || images.isNotEmpty()) {
+                        val files = window.chatFiles[fileSlot]
+                        val epoch = targetState.generation
+                        if (currentDraft() && window.newChat == draft &&
+                            (draft.operatorCommandOwner == null || draft.operatorCommandOwner == fileSlot.owner) &&
+                            epoch != null && epoch == target.state.value.generation && files.readyFor(epoch) &&
+                            (message.isNotBlank() || images.isNotEmpty() || files.isNotEmpty())) {
                             target.startChat(
                                 projectKey = draft.projectKey,
-                                model = draft.model.takeIf { !draft.local },
-                                opened = { id, assigned ->
+                                model = draft.model,
+                                uiaId = draft.uiaId,
+                                opened = opened@{ id, assigned ->
+                                    if (window.newChat != draft || window.chatFiles[fileSlot] != files) return@opened
+                                    val sessionSlot = ChatFileSlot(fileSlot.owner, id)
+                                    window.chatFiles.move(fileSlot, sessionSlot)
                                     viewChosen = true
                                     viewLocal = draft.local
-                                    window.queueFirstMessage(id, message, images.map { it.image })
-                                    window.finishNewChat()
-                                    window.openLink(DeepLink(assigned, id))
+                                    window.queueFirstMessage(sessionSlot, message, images.map { it.image })
+                                    window.finishNewChat(id, assigned)
                                 },
                                 notice = { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() },
                             )
@@ -966,15 +1392,42 @@ internal open class MainActivity : HarwLocaleActivity() {
                 )
             }
             showSetup -> {
+                fun openPersonalUiaFromSetup() {
+                    if (isFinishing || lifecycle.currentState != Lifecycle.State.RESUMED ||
+                        (startupPin != null && !startupAuthenticated) || settingsRouteName != null ||
+                        window.newChat != null || window.sessionId != null ||
+                        !canBrowsePersonalUiasFromSetup(onDevice.state.value, cloud.state.value)
+                    ) return
+                    // A late connection result must not close the newly opened directory.
+                    connectingFromSetup = false
+                    connectingLocalFromSetup = false
+                    openSettings(SettingsRoute.PersonalUia)
+                }
+                // Stored Onion addresses are visible even before the first connection.
+                if (cloudState.profile?.onion != null) SideEffect { preparePrivateWindow() }
                 ConnectionScreen(
                     state = cloudState,
                     localState = localState,
                     notificationDenied = notificationDenied,
                     canGoBack = settingsRoute == SettingsRoute.Connection &&
-                        (localState.online || cloudState.online || cloudState.sessions.isNotEmpty() || sessionId != null),
+                        (localOnlyHome || localState.online || cloudState.online || cloudState.sessions.isNotEmpty() || sessionId != null),
                     onBack = { openSettings(SettingsRoute.Hub) },
                     onImport = {
-                        profilePicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                        profilePicker.launch(serverProfileImportMimeTypes())
+                    },
+                    statusHubActions = {
+                        StatusHubLinkAction(cloud, cloudState, window.statusHubFile) {
+                            statusHubFilePicker.launch(serverProfileImportMimeTypes())
+                        }
+                    },
+                    onRolloverImport = {
+                        rolloverPicker.launch(serverProfileImportMimeTypes())
+                    },
+                    onRolloverRecovery = {
+                        cloud.prepareOnionRolloverRecovery { target ->
+                            rolloverRecovery = target
+                            recoveryPicker.launch(serverProfileImportMimeTypes())
+                        }
                     },
                     onExport = { enrollmentPicker.launch("harw-device-enrollment.json") },
                     onShowEnrollmentQr = { cloud.showEnrollmentQr { enrollmentQr = it } },
@@ -1007,27 +1460,23 @@ internal open class MainActivity : HarwLocaleActivity() {
                             startConnection()
                         }
                     },
-                    onConnectLocal = localConnect@{
+                    onConnectLocal = {
                         connectingFromSetup = false
-                        if (!localState.online && (localState.stopping || !localState.canSetUp)) {
-                            Toast.makeText(this, "Der lokale Host ist gerade nicht verfügbar.", Toast.LENGTH_LONG).show()
-                            return@localConnect
-                        }
-                        connectingLocalFromSetup = true
-                        try {
-                            // Protect the app-owned host before an explicit Local
-                            // connect; do not connect a configured Cloud profile as a side effect.
-                            HarwConnectionService.startLocalFrom(this@MainActivity)
-                        } catch (error: Exception) {
-                            connectingLocalFromSetup = false
-                            onDevice.reportServiceError(error)
-                            Toast.makeText(this, "Der lokale Host ist gerade nicht verfügbar.", Toast.LENGTH_LONG).show()
-                        }
+                        connectingLocalFromSetup = startLocalChatHost()
                     },
+                    onOpenPersonalUia = if (settingsRoute == null && canBrowsePersonalUiasFromSetup(localState, cloudState)) {
+                        ::openPersonalUiaFromSetup
+                    } else null,
                     onDisconnect = {
                         writeManualDisconnect(this@MainActivity, true)
                         (application as HarwApplication).localAutostart.suppress()
                         cloud.disconnect(); onDevice.disconnect()
+                    },
+                    onStopFailedCloud = { expected ->
+                        if (cloud.stopFailedCloud(expected)) {
+                            writeManualDisconnect(this@MainActivity, true)
+                            connectingFromSetup = false
+                        }
                     },
                     onSelectRoute = cloud::selectRoute,
                     onForgetSetup = cloud::forgetSetup,
@@ -1042,72 +1491,132 @@ internal open class MainActivity : HarwLocaleActivity() {
             }
             projectKey == null && sessionId == null -> {
                 LaunchedEffect(state.online, state.generation) { if (state.online) connection.refreshProjects() }
+                val dodTab = window.dodRoute?.takeIf { it.scope == null }
+                val homeState = rememberSaveableStateHolder()
+                val homeDestination = when {
+                    dodTab != null -> HomeDestination.Dod
+                    state.local -> HomeDestination.Local
+                    else -> HomeDestination.Cloud
+                }
+                val homeNavigationEnabled = !state.stopping || dodTab != null
+                val selectHomeDestination: (HomeDestination) -> Unit = { destination ->
+                    if (destination == HomeDestination.Dod) {
+                        if (dodTab == null) window.dodRoute = DodRoute(null, inbox = false)
+                    } else {
+                        if (window.dodRoute == dodTab) window.dodRoute = null
+                        viewChosen = true
+                        viewLocal = destination == HomeDestination.Local
+                    }
+                }
+                val currentHomeSelection by rememberUpdatedState(selectHomeDestination)
+                BackHandler(enabled = dodTab != null) {
+                    if (window.dodRoute == dodTab) window.dodRoute = null
+                }
                 HomeShortcutLayout(
-                    shortcuts = shortcuts,
-                    onAssistant = { openLocalPrivate(false) },
-                    onCloudAssistant = ::openCloudPrivate,
+                    shortcuts = if (dodTab != null) emptyList() else shortcuts,
+                    onPersonalUia = { openSettings(SettingsRoute.PersonalUia) },
+                    onLocalAssistant = { openLocalPrivate(false) },
                     onLibrary = { openLocalPrivate(true) },
                     onCloudLibrary = ::openCloudLibrary,
+                    onCloudFiles = ::openCloudFiles,
+                    onOperatorCommands = ::openOperatorCommands,
+                    onRemoteTerminal = ::openRemoteTerminal,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, null) },
-                    overlayShortcuts = true,
+                    menuExpanded = homeMenuExpanded,
+                    onMenuExpandedChange = { homeMenuExpanded = it },
                 ) { modifier ->
-                    Column(modifier) {
+                    Column(modifier.pointerInput(homeDestination, homeNavigationEnabled) {
+                        if (!homeNavigationEnabled) return@pointerInput
+                        val threshold = 64.dp.toPx()
+                        var distance = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { distance = 0f },
+                            onHorizontalDrag = { _, amount -> distance += amount },
+                            onDragEnd = {
+                                val offset = when {
+                                    distance <= -threshold -> 1
+                                    distance >= threshold -> -1
+                                    else -> 0
+                                }
+                                if (offset != 0) HomeDestination.entries.getOrNull(homeDestination.ordinal + offset)
+                                    ?.let(currentHomeSelection)
+                            },
+                        )
+                    }) {
                         val backendName = if (state.local) "local" else "cloud"
                         val showInternal = rememberShowSystemSessions(this@MainActivity)
-                        var internalOpen by remember(backendName, state.profile, state.deviceNodeId) { mutableStateOf(false) }
+                        var internalOpen by rememberSaveable(backendName, state.sessionResetEpoch) { mutableStateOf(false) }
                         LaunchedEffect(showInternal) { if (!showInternal) internalOpen = false }
-                        HarwHeader(
-                            title = if (showInternal && internalOpen) "Internal"
-                            else androidx.compose.ui.res.stringResource(R.string.unified_home_overview),
-                        ) { ConnectionBadge(state) }
-                        BackendSwitch(
-                            local = state.local,
-                            enabled = !state.stopping,
-                            onSelect = { viewChosen = true; viewLocal = it },
+                        HarwWorkspaceHeader(
+                            title = when {
+                                dodTab != null -> stringResource(R.string.workspace_security_center)
+                                showInternal && internalOpen -> "Internal"
+                                else -> stringResource(R.string.unified_home_overview)
+                            },
+                        ) {
+                            val badgeState = if (dodTab != null) cloudState else state
+                            if (!badgeState.local) {
+                                if (badgeState.online) ChatRouteBadge(badgeState)
+                                else ConnectionBadge(badgeState)
+                            }
+                        }
+                        val pendingDod by dodPendingQuestions.collectAsState()
+                        HomeDestinationSwitch(
+                            homeDestination, homeNavigationEnabled,
+                            pendingDod?.takeIf { it.scope == dodAlertScope(cloudState) }?.count,
+                            selectHomeDestination,
                         )
-                        if (showInternal && internalOpen) {
-                            SystemSessionsScreen(state, connection, onBack = { internalOpen = false }, modifier = Modifier.weight(1f))
-                        } else {
-                            var projectNames by remember(backendName) { mutableStateOf(readProjectNames(this@MainActivity, backendName)) }
-                            var suggestion by remember(backendName) { mutableStateOf<ProjectSuggestion?>(null) }
-                            LaunchedEffect(connection, state.online, state.generation, state.projects) {
-                                suggestion = if (!state.online) null else suggestProject(
-                                    connection.unassignedRows(), readDismissedSuggestions(this@MainActivity),
+                        if (dodTab != null) {
+                            DisposableEffect(dodTab.visit) { onDispose { dodAuthorization.cancel() } }
+                            DodScreen(cloud, cloudState, dodAuthorization, dodTab, Modifier.weight(1f)) {
+                                window.dodRoute == dodTab && !isFinishing &&
+                                    lifecycle.currentState == Lifecycle.State.RESUMED
+                            }
+                        } else homeState.SaveableStateProvider("$backendName:${state.sessionResetEpoch}") {
+                            if (showInternal && internalOpen) {
+                                SystemSessionsScreen(state, connection, onBack = { internalOpen = false }, modifier = Modifier.weight(1f))
+                            } else {
+                                var projectNames by remember(backendName) { mutableStateOf(readProjectNames(this@MainActivity, backendName)) }
+                                var suggestion by remember(backendName) { mutableStateOf<ProjectSuggestion?>(null) }
+                                LaunchedEffect(connection, state.online, state.generation, state.projects) {
+                                    suggestion = if (!state.online) null else suggestProject(
+                                        connection.unassignedRows(), readDismissedSuggestions(this@MainActivity),
+                                    )
+                                }
+                                SessionHomeScreen(
+                                    state = state,
+                                    connection = connection,
+                                    projectNames = projectNames,
+                                    onOpen = window::select,
+                                    projectLinks = HomeProjectLinks(
+                                        open = window::selectProject,
+                                        create = { newProjectOpen = true },
+                                        newSession = { key ->
+                                            connection.createInProject(key) { id ->
+                                                if (connection === onDevice) applyProjectAgent(this@MainActivity, key, id)
+                                                window.openLink(DeepLink(key, id))
+                                            }
+                                        },
+                                        rename = { key, name ->
+                                            projectNames = writeProjectName(this@MainActivity, backendName, key, name)
+                                        },
+                                        openInternal = if (showInternal) ({ internalOpen = true }) else null,
+                                        suggestion = suggestion,
+                                        acceptSuggestion = { selected ->
+                                            val key = slugify(selected.name)
+                                            connection.assignMany(selected.sessionIds, key)
+                                            projectNames = writeProjectName(this@MainActivity, backendName, key, selected.name)
+                                            suggestion = null
+                                        },
+                                        dismissSuggestion = { selected ->
+                                            dismissSuggestion(this@MainActivity, selected.name)
+                                            suggestion = null
+                                        },
+                                    ),
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
-                            SessionHomeScreen(
-                                state = state,
-                                connection = connection,
-                                projectNames = projectNames,
-                                onOpen = window::select,
-                                projectLinks = HomeProjectLinks(
-                                    open = window::selectProject,
-                                    create = { newProjectOpen = true },
-                                    newSession = { key ->
-                                        connection.createInProject(key) { id ->
-                                            applyProjectAgent(this@MainActivity, key, id)
-                                            window.openLink(DeepLink(key, id))
-                                        }
-                                    },
-                                    rename = { key, name ->
-                                        projectNames = writeProjectName(this@MainActivity, backendName, key, name)
-                                    },
-                                    openInternal = if (showInternal) ({ internalOpen = true }) else null,
-                                    suggestion = suggestion,
-                                    acceptSuggestion = { selected ->
-                                        val key = slugify(selected.name)
-                                        connection.assignMany(selected.sessionIds, key)
-                                        projectNames = writeProjectName(this@MainActivity, backendName, key, selected.name)
-                                        suggestion = null
-                                    },
-                                    dismissSuggestion = { selected ->
-                                        dismissSuggestion(this@MainActivity, selected.name)
-                                        suggestion = null
-                                    },
-                                ),
-                                modifier = Modifier.weight(1f),
-                            )
                         }
                     }
                 }
@@ -1124,12 +1633,17 @@ internal open class MainActivity : HarwLocaleActivity() {
                 }
                 HomeShortcutLayout(
                     shortcuts = shortcuts,
-                    onAssistant = { openLocalPrivate(false) },
-                    onCloudAssistant = ::openCloudPrivate,
+                    onPersonalUia = { openSettings(SettingsRoute.PersonalUia) },
+                    onLocalAssistant = { openLocalPrivate(false) },
                     onLibrary = { openLocalPrivate(true) },
                     onCloudLibrary = ::openCloudLibrary,
+                    onCloudFiles = ::openCloudFiles,
+                    onOperatorCommands = ::openOperatorCommands,
+                    onRemoteTerminal = ::openRemoteTerminal,
                     onSettings = { openSettings(SettingsRoute.Hub) },
                     onNewSession = { window.openNewChat(viewLocal, key?.takeIf { it.isNotEmpty() }) },
+                    menuExpanded = homeMenuExpanded,
+                    onMenuExpandedChange = { homeMenuExpanded = it },
                 ) { modifier ->
                     WorkspaceScreen(
                         onSwitchBackend = { local ->
@@ -1143,7 +1657,7 @@ internal open class MainActivity : HarwLocaleActivity() {
                         window = window,
                         connection = connection,
                         authorizingApproval = approvalAuthorization.busy,
-                        onDecide = ::authenticateDecision,
+                        onRespond = ::authenticateDecision,
                         onOpenSettings = { openSettings(SettingsRoute.Hub) },
                         onNewWindow = ::openWindow,
                         projectView = view,
@@ -1176,39 +1690,124 @@ internal open class MainActivity : HarwLocaleActivity() {
         }
     }
 
-    private fun authenticateLocalUiaWorkDecision(
+    private fun authenticateLocalUiaWorkResponse(
         assistant: LocalUiaDevSession,
         link: LocalUiaWorkLink,
         sessionId: String,
         generation: Long,
-        approvalId: String,
-        decision: ApprovalDecision,
+        response: ChatApprovalResponse,
         stillOpen: () -> Boolean,
     ) {
+        val owner = onDevice
+        val resetEpoch = owner.state.value.sessionResetEpoch
         fun current() = sessionId == link.sessionId && generation == link.generation &&
             assistantDev === assistant && viewLocal && !isFinishing &&
-            lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
-            onDevice.canUseLocalUiaWork(generation) && stillOpen()
-        if (!current()) return
-        approvalAuthorization.confirm(decision.displayName()) { error ->
-            if (!current()) return@confirm
+            lifecycle.currentState == Lifecycle.State.RESUMED &&
+            onDevice === owner && owner.state.value.sessionResetEpoch == resetEpoch &&
+            owner.canUseLocalUiaWork(generation) && stillOpen()
+        if (approvalAuthorization.busy || !current()) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            // The legacy credential Activity pauses this Activity and locks the assistant.
+            offerLegacyLocalWorkHandoff(owner, sessionId, generation, ::current)
+            return
+        }
+        val authorization = owner.pinChatApproval(sessionId, generation, response) ?: return
+        approvalAuthorization.confirm(approvalDecisionLabel(response), onAbandoned = authorization::destroy) { error ->
+            if (!current()) {
+                authorization.destroy()
+                return@confirm
+            }
             if (error != null) {
-                onDevice.approvalFailure(sessionId, generation, error)
-            } else if (!onDevice.decide(sessionId, generation, approvalId, decision)) {
-                onDevice.approvalFailure(sessionId, generation, "Diese Freigabe ist nicht mehr verfügbar.")
+                authorization.destroy()
+                owner.approvalFailure(sessionId, generation, error)
+            } else if (!owner.respondToChatApproval(sessionId, generation, response, authorization)) {
+                authorization.destroy()
+                owner.approvalFailure(sessionId, generation, "Diese Freigabe ist nicht mehr verfügbar.")
             }
         }
     }
 
-    private fun authenticateDecision(sessionId: String, generation: Long, approvalId: String, decision: ApprovalDecision) {
-        approvalAuthorization.confirm(decision.displayName()) { error ->
-            if (error != null) {
-                connection.approvalFailure(sessionId, generation, error)
-            } else if (window.sessionId == sessionId && !isFinishing &&
-                !connection.decide(sessionId, generation, approvalId, decision)
-            ) {
-                connection.approvalFailure(sessionId, generation, "This approval is no longer available.")
+    private fun offerLegacyLocalWorkHandoff(
+        owner: HarwConnection,
+        sessionId: String,
+        generation: Long,
+        current: () -> Boolean,
+    ) {
+        fun destination(): SessionHomeId? {
+            if (!current() || window.newChat != null) return null
+            val directory = sessionAlertDirectory(owner.state.value) ?: return null
+            if (directory.scope.backend != SessionHomeBackend.Local || directory.generation != generation) return null
+            return SessionHomeId(directory.scope, sessionId).takeIf(directory::authorizes)
+        }
+        fun unavailable() {
+            if (current()) owner.approvalFailure(
+                sessionId, generation, getString(R.string.chat_local_uia_handoff_unavailable),
+            )
+        }
+
+        val offered = destination()
+        if (offered == null) {
+            unavailable()
+            return
+        }
+        // Capture navigation only. The ordinary chat will review the request afresh.
+        legacyLocalWorkHandoff = handoff@{
+            if (approvalAuthorization.busy || destination() != offered || !window.selectAlertSession(offered)) {
+                unavailable()
+                return@handoff
             }
+            viewChosen = true
+            viewLocal = true
+            libraryPhoto = null
+            closeAssistantDev()
+        }
+    }
+
+    private fun approvalDecisionLabel(response: ChatApprovalResponse): String =
+        if (response.request.isQuestion) {
+            getString(
+                if (response.decision == ApprovalDecision.REJECTED) R.string.chat_question_skip
+                else R.string.chat_question_send,
+            )
+        } else {
+            response.decision.displayName()
+        }
+
+    private fun authenticateDecision(sessionId: String, generation: Long, response: ChatApprovalResponse) {
+        if (approvalAuthorization.busy || window.sessionId != sessionId) return
+        val owner = connection
+        val visit = owner.state.value
+        val authorization = owner.pinChatApproval(sessionId, generation, response) ?: return
+        approvalAuthorization.confirm(approvalDecisionLabel(response), onAbandoned = authorization::destroy) { error ->
+            val current = owner.state.value
+            if (connection !== owner || window.sessionId != sessionId || isFinishing ||
+                !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || current.profile != visit.profile ||
+                current.deviceNodeId != visit.deviceNodeId || current.sessionResetEpoch != visit.sessionResetEpoch
+            ) {
+                authorization.destroy()
+                return@confirm
+            }
+            if (error != null) {
+                authorization.destroy()
+                owner.approvalFailure(sessionId, generation, error)
+            } else if (!owner.respondToChatApproval(sessionId, generation, response, authorization)) {
+                authorization.destroy()
+                owner.approvalFailure(sessionId, generation, "This approval is no longer available.")
+            }
+        }
+    }
+
+    private fun startLocalChatHost(): Boolean {
+        val current = onDevice.state.value
+        if (current.online || current.hasConnection) return true
+        if (!current.canStartLocalChatHost()) return false
+        return try {
+            HarwConnectionService.startLocalFrom(this)
+            true
+        } catch (error: Exception) {
+            onDevice.reportServiceError(error)
+            Toast.makeText(this, R.string.directory_local_offline, Toast.LENGTH_LONG).show()
+            false
         }
     }
 
@@ -1225,7 +1824,7 @@ internal open class MainActivity : HarwLocaleActivity() {
         startActivity(
             Intent(this, SessionWindowActivity::class.java)
                 .putExtra(InitialSessionKey, sessionId)
-                .putExtra(WindowProfileKey, cloud.state.value.profile?.windowKey())
+                .putExtra(WindowProfileKey, cloud.state.value.sessionSourceKey())
                 .putExtra(CloudOnlyProfileKey, window.cloudOnlyProfile)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT),
         )
@@ -1245,7 +1844,138 @@ internal data class SessionDraft(
 )
 
 internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewModel() {
+    val vpnAuthorization = VpnAuthorization()
     val chatNotices = ChatNoticeLedger()
+    val chatFiles = ChatFileDrafts(viewModelScope)
+    val chatFileRequests = ChatFileRequests(viewModelScope)
+    val statusHubFile = StatusHubFilePick<Uri>()
+    val workExport = PersonalUiaDocumentPicker<PersonalUiaReceiptEntry, Uri>()
+    val jobImport = PersonalUiaJobPicker()
+    var dodRoute by mutableStateOf<DodRoute?>(null)
+    var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
+        private set
+    private var preparedTerminal by mutableStateOf<RemoteTerminalVisit?>(null)
+    val remoteTerminal get() = preparedTerminal?.takeIf { it.isPresented }
+    private val terminalWindowKey = savedState.get<String>("terminal.window") ?: UUID.randomUUID().toString().also {
+        savedState["terminal.window"] = it
+    }
+    private var lastRemoteTerminal: RemoteTerminalVisit.ResumeTarget? = null
+
+    fun prepareRemoteTerminal(
+        service: RemoteTerminalServiceOwner,
+        access: PinnedOnionAccess,
+        presentation: Any,
+        focused: Boolean,
+    ): RemoteTerminalVisit? {
+        val visit = service.prepare(terminalWindowKey, access) ?: return null
+        if (preparedTerminal !== visit) {
+            retireRemoteTerminal()
+            preparedTerminal = visit
+        }
+        visit.resumePresentation(presentation, focused)
+        return visit
+    }
+
+    fun openRemoteTerminal(service: RemoteTerminalServiceOwner, access: PinnedOnionAccess, presentation: Any, focused: Boolean) {
+        val visit = prepareRemoteTerminal(service, access, presentation, focused) ?: return
+        if (!visit.isPresented && visit.present(lastRemoteTerminal)) lastRemoteTerminal = null
+    }
+
+    fun closeRemoteTerminal(presentation: Any) {
+        val previous = remoteTerminal?.takeIf { it.isPresentedBy(presentation) } ?: return
+        lastRemoteTerminal = previous.resumeTarget() ?: lastRemoteTerminal
+        previous.hide()
+    }
+
+    fun pauseRemoteTerminal(presentation: Any) = preparedTerminal?.pausePresentation(presentation)
+
+    fun setTerminalWindowFocus(presentation: Any, focused: Boolean) =
+        preparedTerminal?.setWindowFocus(presentation, focused)
+
+    fun retireRemoteTerminal() {
+        val previous = preparedTerminal
+        lastRemoteTerminal = previous?.resumeTarget() ?: lastRemoteTerminal
+        preparedTerminal = null
+        previous?.close()
+    }
+
+    private var preparedCommands: OperatorCommandsVisit? = null
+
+    fun prepareOperatorCommands(access: PinnedOnionAccess, foreground: () -> Boolean, saved: SharedPreferences) {
+        if (!access.current() || !foreground()) return
+        if (preparedCommands?.matches(access.anchor) == true) return
+        retireOperatorCommands()
+        preparedCommands = OperatorCommandsVisit(viewModelScope, access, foreground, saved, ::retireOperatorCommands)
+    }
+
+    fun openOperatorCommands(access: PinnedOnionAccess, foreground: () -> Boolean, saved: SharedPreferences) {
+        if (!access.current() || !foreground()) return
+        prepareOperatorCommands(access, foreground, saved)
+        val visit = preparedCommands ?: return
+        if (visit.present()) operatorCommands = visit
+    }
+
+    fun closeOperatorCommands() {
+        val previous = operatorCommands
+        operatorCommands = null
+        previous?.hide()
+    }
+
+    fun retireOperatorCommands() {
+        val previous = preparedCommands
+        preparedCommands = null
+        operatorCommands = null
+        previous?.close()
+    }
+
+    // Configuration changes keep the authorized visit, including its native link and one
+    // outstanding picker request. No remote labels, selectors or URI enter SavedStateHandle.
+    var cloudFiles by mutableStateOf<CloudFileBrowser?>(null)
+        private set
+    private var preparedFiles: CloudFileBrowser? = null
+    private var fileOwnerJob: kotlinx.coroutines.Job? = null
+
+    fun prepareCloudFiles(app: HarwApplication, cloud: HarwConnection, ownerCurrent: () -> Boolean) {
+        if (!ownerCurrent() || preparedFiles?.ownerCurrent?.invoke() == true) return
+        closeCloudFiles()
+        val browser = CloudFileBrowser(app, cloud.cloudFilesSources(), viewModelScope, ownerCurrent)
+        preparedFiles = browser
+        fileOwnerJob = viewModelScope.launch {
+            cloud.state.collect {
+                if (preparedFiles === browser && !ownerCurrent()) closeCloudFiles()
+            }
+        }
+        browser.prepare()
+    }
+
+    fun openCloudFiles(app: HarwApplication, cloud: HarwConnection, ownerCurrent: () -> Boolean) {
+        if (!ownerCurrent()) return
+        prepareCloudFiles(app, cloud, ownerCurrent)
+        cloudFiles = preparedFiles
+    }
+
+    fun discardPreparedCloudFiles() {
+        if (cloudFiles == null) closeCloudFiles()
+    }
+
+    fun closeCloudFiles() {
+        fileOwnerJob?.cancel()
+        fileOwnerJob = null
+        val previous = preparedFiles
+        preparedFiles = null
+        cloudFiles = null
+        previous?.close()
+    }
+    private data class FirstMessage(
+        val text: String, val images: List<DraftImage>,
+    )
+    override fun onCleared() {
+        retireOperatorCommands()
+        closeCloudFiles()
+        chatFileRequests.discardWhere { true }
+        chatFiles.clearAll()
+        super.onCleared()
+    }
     var sessionId by mutableStateOf(
         if (savedState.contains(SelectedSessionKey)) savedState.get<String>(SelectedSessionKey)
         else savedState.get<String>(InitialSessionKey),
@@ -1258,37 +1988,89 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         private set
     var projectKey by mutableStateOf(savedState.get<String>(SelectedProjectKey))
         private set
-    private var drafts by mutableStateOf<Map<String, SessionDraft>>(emptyMap())
-    private var firstMessages by mutableStateOf<Map<String, String>>(emptyMap())
+    private var drafts by mutableStateOf<Map<ChatFileSlot, SessionDraft>>(emptyMap())
+    private var firstMessages by mutableStateOf<Map<ChatFileSlot, FirstMessage>>(emptyMap())
 
     /** Ungesendeter neuer Chat (Entwurf ohne Session); `null` = keiner offen. */
     var newChat by mutableStateOf<NewChatDraft?>(null)
         private set
-    private var lastNewChatText = ""
+    // One in-memory draft per backend. Switching tabs never transfers a
+    // prompt, files or an explicit local selection to the other connection.
+    private val parkedNewChats = mutableMapOf<Boolean, NewChatDraft>()
+
+    private fun clearNewChatFiles(id: String) {
+        chatFileRequests.discardWhere { it.newChat && it.id == id }
+        chatFiles.clearNew(id)
+    }
 
     fun openNewChat(local: Boolean, projectKey: String?) {
-        newChat = NewChatDraft(local = local, projectKey = projectKey, text = lastNewChatText)
+        if (newChat != null) return
+        val draft = parkedNewChats.remove(local) ?: NewChatDraft(local = local)
+        newChat = draft.copy(projectKey = projectKey)
+    }
+
+    fun localUiaDraftReview(uiaId: String): LocalUiaDraftReview? {
+        val parked = parkedNewChats[true] ?: return null
+        if (parked.uiaId == uiaId) return null
+        if (parked.text.isEmpty() && parked.images.isEmpty() && parked.model == null &&
+            !chatFiles.hasNew(parked.draftId)
+        ) return null
+        return LocalUiaDraftReview(uiaId, parked)
+    }
+
+    // A directory choice identifies a UIA, not permission to move another draft to it.
+    fun openLocalUiaDraft(uiaId: String, review: LocalUiaDraftReview? = null): Boolean {
+        if (uiaId.isBlank() || newChat != null || sessionId != null) return false
+        val required = localUiaDraftReview(uiaId)
+        if (review?.uiaId != required?.uiaId || review?.draft !== required?.draft) return false
+        openNewChat(local = true, projectKey = null)
+        newChatUia(uiaId)
+        return true
+    }
+
+    fun openOperatorCommandDraft(owner: ChatFileOwner, text: String): Boolean {
+        if (newChat != null || owner.local || owner.profile == null || owner.device == null) return false
+        newChat = NewChatDraft(local = false, text = text, operatorCommandOwner = owner)
+        return true
     }
 
     /** Verwirft den Entwurf; der getippte Text bleibt fuer den naechsten neuen Chat erhalten. */
     fun closeNewChat() {
-        lastNewChatText = newChat?.text.orEmpty()
+        val draft = newChat ?: return
+        clearNewChatFiles(draft.draftId)
+        if (draft.operatorCommandOwner == null && draft.text.isNotEmpty()) {
+            parkedNewChats[draft.local] = NewChatDraft(
+                local = draft.local, text = draft.text, uiaId = draft.uiaId, model = draft.model,
+            )
+        }
         newChat = null
     }
 
     /** Die Session ist angelegt: der Entwurf geht in der echten Unterhaltung auf. */
-    fun finishNewChat() {
-        lastNewChatText = ""
+    fun finishNewChat(id: String, assigned: String?) {
+        newChat?.let { clearNewChatFiles(it.draftId) }
         newChat = null
+        // Unlike a partial deep link, a new chat has an exact project assignment.
+        // Null must also clear any project from the previously visible backend.
+        selectProject(assigned)
+        select(id)
     }
 
     fun newChatBackend(local: Boolean) {
-        newChat = newChat?.let { if (it.local == local) it else it.copy(local = local, projectKey = null, model = null, error = null) }
+        val current = newChat ?: return
+        if (current.operatorCommandOwner != null || current.local == local) return
+        parkedNewChats[current.local] = current
+        newChat = parkedNewChats.remove(local) ?: NewChatDraft(local = local)
     }
 
     fun newChatProject(key: String?) { newChat = newChat?.copy(projectKey = key) }
 
-    fun newChatModel(model: String) { newChat = newChat?.copy(model = model) }
+    fun newChatModel(model: String?) { newChat = newChat?.copy(model = model) }
+
+    fun newChatUia(uiaId: String?) {
+        val draft = newChat ?: return
+        if (draft.local && (uiaId == null || uiaId.isNotBlank())) newChat = draft.copy(uiaId = uiaId)
+    }
 
     fun newChatEdit(text: String) { newChat = newChat?.copy(text = text, error = null) }
 
@@ -1303,49 +2085,72 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     /** Erste Nachricht eines neuen Chats; die Unterhaltung sendet sie, sobald die Session bereit ist. */
-    fun queueFirstMessage(id: String, text: String, images: List<uniffi.harw_mobile_ffi.PromptImage> = emptyList()) {
-        firstMessages = firstMessages + (id to text)
-        if (images.isNotEmpty()) drafts = drafts + (id to SessionDraft(images = images.mapIndexed { i, img -> DraftImage("Bild ${i + 1}", img, img.dataB64.length * 3 / 4) }))
+    fun queueFirstMessage(slot: ChatFileSlot, text: String, images: List<uniffi.harw_mobile_ffi.PromptImage>) {
+        val selected = images.mapIndexed { i, img -> DraftImage("Bild ${i + 1}", img, img.dataB64.length * 3 / 4) }
+        firstMessages = firstMessages + (slot to FirstMessage(text, selected))
     }
 
-    fun firstMessage(id: String): String? = firstMessages[id]
+    fun firstMessage(slot: ChatFileSlot): String? = firstMessages[slot]?.text
 
-    fun takeFirstMessage(id: String): String? {
-        val text = firstMessages[id] ?: return null
-        firstMessages = firstMessages - id
-        return text
+    fun takeFirstMessage(slot: ChatFileSlot): String? {
+        val message = firstMessages[slot] ?: return null
+        firstMessages = firstMessages - slot
+        drafts = drafts + (slot to SessionDraft(message.text, images = message.images))
+        return message.text
     }
-    private var sessionResetEpoch = 0L
+    private var sessionResetEpoch by mutableStateOf(0L)
 
-    fun useProfile(key: String?) {
+    fun sourceEpochIsCurrent(epoch: Long): Boolean = sessionResetEpoch == epoch
+
+    fun useProfile(key: String?, requirePrior: Boolean = false, keepLocalSession: Boolean = false) {
         val prior = savedState.get<String>(WindowProfileKey)
-        if (prior != null && prior != key) {
-            drafts = emptyMap()
-            select(null)
-            selectProject(null)
+        if ((prior != null || requirePrior) && prior != key) {
+            clearDraftsAfterProfileChange()
+            if (!keepLocalSession) clearSessionSelection()
         }
         savedState[WindowProfileKey] = key
     }
 
-    fun observeSessionReset(epoch: Long): Boolean {
+    private fun clearDraftsAfterProfileChange() {
+        newChat?.takeUnless { it.local }?.let {
+            clearNewChatFiles(it.draftId)
+            newChat = null
+        }
+        parkedNewChats.remove(false)
+        firstMessages = firstMessages.filterKeys { it.owner.local }
+        drafts = drafts.filterKeys { it.owner.local }
+        chatFileRequests.discardWhere { !it.owner.local }
+        chatFiles.clearCloud()
+        dodRoute = null
+        closeCloudFiles()
+        closeOperatorCommands()
+        retireRemoteTerminal()
+    }
+
+    fun observeSessionReset(epoch: Long, keepLocalSession: Boolean = false): Boolean {
         if (epoch == sessionResetEpoch) return false
         sessionResetEpoch = epoch
-        drafts = emptyMap()
+        clearDraftsAfterProfileChange()
         savedState[WindowProfileKey] = null
-        select(null)
-        selectProject(null)
+        if (!keepLocalSession) clearSessionSelection()
         return true
     }
 
+    private fun clearSessionSelection() {
+        select(null)
+        selectProject(null)
+    }
+
     /** Legt Text und Bilder als unversendeten Entwurf einer (neuen) Session ab, z. B. nach einem Fork. */
-    fun prefillDraft(id: String, text: String, images: List<uniffi.harw_mobile_ffi.PromptImage>) {
-        drafts = drafts + (id to SessionDraft(
+    fun prefillDraft(slot: ChatFileSlot, text: String, images: List<uniffi.harw_mobile_ffi.PromptImage>) {
+        drafts = drafts + (slot to SessionDraft(
             text,
             images = images.mapIndexed { i, image -> DraftImage("Bild ${i + 1}", image, image.dataB64.length) },
         ))
     }
 
     fun select(id: String?) {
+        chatFileRequests.discardWhere { !it.newChat && it.id != id }
         alertTarget = null
         if (id != sessionId || id == null) updateCloudOnlyProfile(null)
         sessionId = id
@@ -1353,9 +2158,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     fun selectAlertSession(target: SessionHomeId): Boolean {
-        // The old composer and its queued first message are keyed by bare ID.
-        // A notification may not attach that state to a different owner.
-        if (target.sessionId in firstMessages || target.sessionId in drafts) return false
+        if (hasRetainedComposerState(target.sessionId)) return false
         updateCloudOnlyProfile(null)
         selectProject(null)
         alertTarget = target
@@ -1365,9 +2168,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     }
 
     fun selectCloudSession(id: String, profileKey: String): Boolean {
-        // The normal composer can auto-send a queued first message on attach.
-        // Never reuse per-ID phone state from an unknown owner at this boundary.
-        if (id in firstMessages || id in drafts) return false
+        if (hasRetainedComposerState(id)) return false
         useProfile(profileKey)
         selectProject(null)
         select(id)
@@ -1391,22 +2192,29 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         select(link.sessionId)
     }
 
-    fun draft(id: String): SessionDraft = drafts[id] ?: SessionDraft()
+    private fun hasRetainedComposerState(id: String): Boolean =
+        firstMessages.keys.any { it.id == id } || drafts.keys.any { it.id == id }
 
-    fun edit(id: String, text: String) {
-        val previous = draft(id)
-        if (previous.uncertain || previous.sending) return
-        drafts = drafts + (id to SessionDraft(text, images = previous.images))
+    fun hasUnsentDraft(id: String): Boolean = drafts.any { (slot, draft) ->
+        slot.id == id && (draft.text.isNotEmpty() || draft.images.isNotEmpty() || draft.attempt != null || draft.sending)
     }
 
-    fun attachImage(id: String, image: DraftImage) {
-        val previous = draft(id)
+    fun draft(slot: ChatFileSlot): SessionDraft = drafts[slot] ?: SessionDraft()
+
+    fun edit(slot: ChatFileSlot, text: String) {
+        val previous = draft(slot)
+        if (previous.uncertain || previous.sending) return
+        drafts = drafts + (slot to SessionDraft(text, images = previous.images))
+    }
+
+    fun attachImage(slot: ChatFileSlot, image: DraftImage) {
+        val previous = draft(slot)
         if (previous.uncertain || previous.sending || previous.images.size >= MaxPromptImages) return
-        drafts = drafts + (id to previous.copy(images = previous.images + image, error = null))
+        drafts = drafts + (slot to previous.copy(images = previous.images + image, error = null))
     }
 
     private data class RewriteScope(
-        val connection: HarwConnection, val profile: ServerProfile?, val deviceNodeId: String?, val sessionId: String,
+        val connection: HarwConnection, val owner: ChatFileOwner, val sessionId: String,
     )
     private data class PendingRewrite(val attempt: DraftAttempt, val variant: RewriteVersionCandidate)
 
@@ -1415,7 +2223,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
 
     private fun rewriteScope(connection: HarwConnection, id: String): RewriteScope {
         val current = connection.state.value
-        return RewriteScope(connection, current.profile, current.deviceNodeId, id)
+        return RewriteScope(connection, ChatFileOwner.of(current), id)
     }
 
     fun uncertainRewriteRequestId(connection: HarwConnection, id: String): String? =
@@ -1473,9 +2281,11 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         pending: PendingRewrite,
         onResult: (DraftResult, RewriteVersionCandidate) -> Unit,
     ): Boolean {
-        val (connection, _, _, id) = key
-        if (key in rewriting || !connection.exactRewindAvailable(id, generation)) return false
+        val (connection, _, id) = key
         val resolving = unresolvedRewrites[key] === pending
+        if (key in rewriting || !connection.exactRewindAvailable(id, generation, requireReceipt = resolving)) {
+            return false
+        }
         rewriting[key] = Unit
         val admitted = connection.submit(id, generation, pending.attempt) { result ->
             rewriting.remove(key)
@@ -1493,24 +2303,27 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         return admitted
     }
 
-    fun detachImage(id: String, index: Int) {
-        val previous = draft(id)
+    fun detachImage(slot: ChatFileSlot, index: Int) {
+        val previous = draft(slot)
         if (previous.uncertain || previous.sending || index !in previous.images.indices) return
-        drafts = drafts + (id to previous.copy(images = previous.images.filterIndexed { i, _ -> i != index }))
+        drafts = drafts + (slot to previous.copy(images = previous.images.filterIndexed { i, _ -> i != index }))
     }
 
-    fun failImage(id: String, message: String) {
-        val previous = draft(id)
-        drafts = drafts + (id to previous.copy(error = message))
+    fun failImage(slot: ChatFileSlot, message: String) {
+        val previous = draft(slot)
+        drafts = drafts + (slot to previous.copy(error = message))
     }
 
-    fun discardUncertainDraft(id: String) {
-        val draft = draft(id)
-        if (draft.uncertain && !draft.sending) drafts = drafts - id
+    fun discardUncertainDraft(slot: ChatFileSlot) {
+        val draft = draft(slot)
+        if (draft.uncertain && !draft.sending) {
+            chatFiles.clear(slot)
+            drafts = drafts - slot
+        }
     }
 
-    fun submit(connection: HarwConnection, id: String, generation: Long, head: SessionCursor) {
-        submitPrepared(connection, id, generation, head)
+    fun submit(connection: HarwConnection, slot: ChatFileSlot, generation: Long, head: SessionCursor) {
+        submitPrepared(connection, slot, generation, head)
     }
 
     /** Called only by the manual send path after the exact remote Library lookup. */
@@ -1525,33 +2338,39 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         val now = connection.state.value
         val view = now.windows[target.sessionId]
         val snapshot = view?.snapshot
+        val slot = ChatFileSlot(ChatFileOwner.of(now), target.sessionId)
         if (!target.permits(
                 now.profile, currentScope, now.generation, sessionId, now.local,
                 now.online && !now.stopping && view?.generation == target.generation &&
                     snapshot?.online == true && snapshot.canSubmit && snapshot.head == head,
                 // The caller has just checked the lifecycle on the main thread.
                 foreground = true,
-            ) || draft(target.sessionId) != expectedDraft ||
+            ) || draft(slot) != expectedDraft ||
             expectedDraft.rewindBefore != null || expectedDraft.attempt != null ||
-            firstMessage(target.sessionId) != null ||
+            firstMessage(slot) != null ||
             jpeg.size !in 4..180_000
         ) return false
         val encoded = android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP)
         val image = uniffi.harw_mobile_ffi.PromptImage("image/jpeg", encoded)
-        return submitPrepared(connection, target.sessionId, target.generation, head, image, target.scope)
+        return submitPrepared(connection, slot, target.generation, head, image, target.scope)
     }
 
     private fun submitPrepared(
-        connection: HarwConnection, id: String, generation: Long, head: SessionCursor,
+        connection: HarwConnection, fileSlot: ChatFileSlot, generation: Long, head: SessionCursor,
         transientCloudImage: uniffi.harw_mobile_ffi.PromptImage? = null,
         cloudLibraryScope: uniffi.harw_mobile_ffi.MobileCloudLibraryScope? = null,
     ): Boolean {
-        val current = draft(id)
-        if ((current.text.isBlank() && current.images.isEmpty() && transientCloudImage == null) ||
+        val id = fileSlot.id
+        val now = connection.state.value
+        if (fileSlot.newChat || sessionId != id || ChatFileOwner.of(now) != fileSlot.owner || generation != now.generation) return false
+        val current = draft(fileSlot)
+        val files = chatFiles[fileSlot]
+        if (!files.readyFor(generation) || (current.text.isBlank() && current.images.isEmpty() &&
+                transientCloudImage == null && files.isEmpty()) ||
             current.sending || current.uncertain
         ) return false
         val attempt = current.attempt ?: DraftAttempt(
-            current.text.ifBlank { "(Bild)" },
+            if (files.isEmpty()) current.text.ifBlank { "(Bild)" } else current.text,
             head,
             UUID.randomUUID().toString(),
             current.images.map { it.image } + listOfNotNull(transientCloudImage),
@@ -1560,15 +2379,24 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
         // Keep only the receipt identity in the window model for an ephemeral
         // Library send, never the bytes that the transport currently owns.
         val tracked = if (transientCloudImage == null) attempt else attempt.copy(images = emptyList())
-        drafts = drafts + (id to current.copy(attempt = tracked, sending = true, error = null))
-        val admitted = connection.submit(id, generation, attempt, cloudLibraryScope) { result ->
-            val latest = draft(id)
+        drafts = drafts + (fileSlot to current.copy(attempt = tracked, sending = true, error = null))
+        val admitted = connection.submit(id, generation, attempt, cloudLibraryScope, files, fileSlot,
+            fileProgress = { file, phase, detail -> chatFiles.progress(fileSlot, file, phase, detail) }) { result ->
+            val latest = draft(fileSlot)
             if (latest.attempt?.id != attempt.id) return@submit
             drafts = when (result) {
-                DraftResult.Accepted, is DraftResult.ExactAccepted -> drafts - id
+                DraftResult.Accepted, is DraftResult.ExactAccepted -> {
+                    chatFiles.clear(fileSlot)
+                    drafts - fileSlot
+                }
                 is DraftResult.Rejected -> {
+                    for (file in chatFiles[fileSlot]) {
+                        if (file.phase == ChatFilePhase.Uploaded || file.phase == ChatFilePhase.Uploading) {
+                            chatFiles.progress(fileSlot, file.id, ChatFilePhase.Ready)
+                        }
+                    }
                     val uncertain = latest.uncertain || result.ambiguous
-                    drafts + (id to latest.copy(
+                    drafts + (fileSlot to latest.copy(
                         error = result.error,
                         uncertain = uncertain,
                         // Do not keep the transient Cloud Library bytes in an
@@ -1579,7 +2407,7 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
                 }
             }
         }
-        if (!admitted) drafts = drafts + (id to current)
+        if (!admitted) drafts = drafts + (fileSlot to current)
         return admitted
     }
 }
@@ -1589,6 +2417,7 @@ private const val SelectedSessionKey = "selected_session"
 private const val SelectedProjectKey = "selected_project"
 private const val WindowProfileKey = "window_profile"
 private const val CloudOnlyProfileKey = "selected_cloud_session_profile"
+private const val SelectedLocalBackendKey = "selected_local_backend"
 private const val AwaitingCredentialKey = "awaiting_approval_credential"
 
 // ---- Routen Projekte -> Sessions -> Unterhaltung (Paket A6) ----

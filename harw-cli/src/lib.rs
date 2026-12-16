@@ -21,6 +21,7 @@
 //! `--help`/`-h`.
 
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 // jemalloc nur mit Cargo-Feature `jemalloc` (Vorgabe aus, G-067): auf
 // 16K-Seiten-Kerneln (RPi 5) ist ein 4K-gebautes jemalloc absturzgefährdet.
@@ -30,21 +31,39 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 
 mod admin;
 mod onion_identity;
+#[cfg(all(unix, feature = "onion"))]
+mod onion_internal;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod onion_rollover;
 mod agent_cmd;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod agent_tool_policy;
 mod attach_cmd;
+#[cfg(all(unix, feature = "onion-terminal-client"))]
+mod terminal_cmd;
+#[cfg(all(unix, feature = "onion-operator-command-client"))]
+mod operator_command_cmd;
 mod auth;
 mod auth_migrate;
 mod device_cmd;
 // #22: automatischer Artefakt-Build der aktiven UIA im Hintergrund.
 mod auto_build;
 mod chat;
+mod chat_work_driver;
 mod cli;
 mod cloud_policy_cmd;
+#[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+mod fleet_cmd;
+#[cfg(all(target_os = "linux", feature = "onion-fleet-compile"))]
+pub use fleet_cmd::{mount_local_fleet_compile, review_local_fleet_compile};
 mod completions;
 mod connect;
 mod cycle_cmd;
 mod doc_ocr;
 mod dod_cmd;
+mod dod_operator_cmd;
+#[cfg(target_os = "linux")]
+mod dod_session_view;
 // #22: die personalisierte harw mit eingebetteter UIA (`--native`).
 mod cleanup_cmd;
 pub mod embedded_uia;
@@ -87,6 +106,7 @@ mod session_ops;
 mod session_serve;
 mod session_serve_remote;
 mod settings;
+mod setup_cmd;
 mod skill_cmd;
 mod tailscale_cmd;
 mod telegram_launcher;
@@ -94,6 +114,27 @@ mod telegram_launcher;
 mod test_support;
 mod tool_cmd;
 mod uia_bootstrap;
+mod uia_cmd;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_capabilities;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_cycle;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_grant;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_memory;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_model;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_persona;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_provision;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_recall;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_result;
+#[cfg(all(target_os = "linux", feature = "onion"))]
+mod personal_uia_team;
 mod update_cmd;
 mod verify_sandbox;
 mod web;
@@ -536,13 +577,18 @@ fn init_tracing(settings: &TracingSettings, tui_active: bool) {
 /// `info` von einem expliziten `--log info` zu unterscheiden. Geparst wird
 /// gegen [`cli::command`], damit Hilfe und Fehler die deutschen Texte zeigen.
 fn parse_cli() -> (Cli, bool) {
+    try_parse_cli_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+}
+
+fn try_parse_cli_from(args: impl IntoIterator<Item = OsString>) -> Result<(Cli, bool), clap::Error> {
     use clap::FromArgMatches;
-    let mut matches = cli::command().get_matches();
+    let mut command = cli::command();
+    let args = cli::attach_ambiguous_global_values(&command, args);
+    let mut matches = command.try_get_matches_from_mut(args)?;
     let log_explicit = log_flag_explicit(&matches);
-    match Cli::from_arg_matches_mut(&mut matches) {
-        Ok(cli) => (cli, log_explicit),
-        Err(error) => error.format(&mut cli::command()).exit(),
-    }
+    Cli::from_arg_matches_mut(&mut matches)
+        .map(|cli| (cli, log_explicit))
+        .map_err(|error| error.format(&mut command))
 }
 
 /// `true`, wenn `--log` auf der Kommandozeile stand (auch hinter einem
@@ -599,6 +645,10 @@ fn run_kill(_args: Vec<OsString>) -> ExitCode {
 /// gebaute, personalisierte harw ([`run_with_embedded_uia`]) denselben
 /// Einstieg nutzen kann; das Verhalten des `harw`-Binaries ist unverändert.
 pub fn main_entry() -> ExitCode {
+    main_entry_with_first_use(|| {})
+}
+
+pub(crate) fn main_entry_with_first_use(first_use: impl FnOnce()) -> ExitCode {
     // The agent compiler reads the built-in definitions and the capability
     // catalog through an injected contract (`harw agent …`, `/agent …`, the
     // automatic UIA build); this process provides them.
@@ -619,15 +669,36 @@ pub fn main_entry() -> ExitCode {
         parsed => parsed,
     };
     let (cli, log_explicit) = cli;
+    let independent_configuration = match &cli.command {
+        Some(Command::Setup { .. }) => true,
+        Some(Command::Uia { action }) => action.uses_own_configuration_flow(),
+        _ => false,
+    };
+    if !independent_configuration {
+        first_use();
+    }
     // `-C` und `--profile` gelten prozessweit und müssen vor dem ersten
     // Pfadzugriff (auch dem Laden von `[logging]`) wirken.
     if let Err(error) = apply_process_globals(&cli.global) {
-        eprintln!("harw: {error}");
+        if independent_configuration {
+            eprintln!("harw: Arbeitsverzeichnis oder Profil konnte nicht ausgewählt werden.");
+        } else {
+            eprintln!("harw: {error}");
+        }
         return ExitCode::from(2);
     }
+    if independent_configuration {
+        return match dispatch(cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("harw: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let tui_active = starts_tui(&cli);
-    let logging = if matches!(&cli.command, Some(Command::Cloud { .. })) {
-        // Offline policy inspection reads only its explicit file, not the home.
+    let logging = if matches!(&cli.command, Some(Command::Cloud { .. } | Command::Features)) {
+        // These commands do not need the home logging configuration.
         harw_config::LoggingSection::default()
     } else {
         load_logging_section(cli.global.home.clone(), tui_active).unwrap_or_default()
@@ -651,6 +722,16 @@ pub fn main_entry() -> ExitCode {
         // Hinweis auf eine neuere Version aus `version.json`; bei Bedarf
         // prüft `harw update --check` losgelöst im Hintergrund.
         update_cmd::on_start(cli.global.home.clone());
+    }
+    #[cfg(all(unix, feature = "onion-operator-command-client"))]
+    if let Some(Command::OperatorCommand(args)) = &cli.command {
+        return match operator_command_cmd::run(args, cli.global.home.clone()) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("harw: {error}");
+                ExitCode::from(2)
+            }
+        };
     }
     let code = match dispatch(cli) {
         Ok(()) => 0,
@@ -697,6 +778,16 @@ fn starts_tui(cli: &Cli) -> bool {
     match &cli.command {
         None => cli.chat.prompt.is_none(),
         Some(Command::Chat(args)) => args.prompt.is_none(),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Uia {
+            action:
+                cli::UiaAction::Work {
+                    export_activity: None,
+                    ..
+                },
+        }) => true,
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(args)) => args.action.is_interactive(),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => true,
@@ -717,6 +808,10 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Analyze(_) => "analyze",
             Command::Session { .. } => "session",
             Command::Attach(_) => "attach",
+            #[cfg(all(unix, feature = "onion-terminal-client"))]
+            Command::Terminal(_) => "terminal",
+            #[cfg(all(unix, feature = "onion-operator-command-client"))]
+            Command::OperatorCommand(_) => "command",
             Command::Config { .. } => "config",
             Command::Provider { .. } => "provider",
             Command::Model { .. } => "model",
@@ -733,12 +828,17 @@ fn command_label(command: Option<&Command>) -> String {
             Command::Cloud { .. } => "cloud",
             Command::Gateway { .. } => "gateway",
             Command::Serve { .. } => "serve",
+            Command::LocalWorkDriver { .. } => "__local-work-driver",
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            Command::LocalPersonalCycle { .. } => "__local-intent-cycle",
             Command::Web { .. } => "web",
             Command::Service { .. } => "service",
             Command::Mcp { .. } => "mcp",
             Command::Channel { .. } => "channel",
             Command::Init => "init",
             Command::Onboard => "onboard",
+            Command::Setup { .. } => "setup",
+            Command::Features => "features",
             Command::Doctor { .. } => "doctor",
             Command::Update { .. } => "update",
             Command::Device { .. } => "device",
@@ -772,7 +872,7 @@ fn command_label(command: Option<&Command>) -> String {
 /// Befehl würden sie still ignoriert; stattdessen bricht der Aufruf mit
 /// einem Hinweis ab. `analyze` startet keine Sitzung mit zusätzlichen
 /// Arbeitsverzeichnissen, deshalb gilt dort `--add-dir` ebenfalls als
-/// Fehler.
+/// Fehler. Bei `knowledge diary show|search` filtert `--agent` die Einträge.
 ///
 /// # Errors
 /// Ein deutscher Fehlertext, der die Flags, den Befehl und die zulässigen
@@ -781,7 +881,18 @@ fn reject_misplaced_session_flags(
     command: Option<&Command>,
     global: &GlobalArgs,
 ) -> Result<(), String> {
-    let used = global.session_flags_used();
+    let mut used = global.session_flags_used();
+    if matches!(
+        command,
+        Some(Command::Knowledge {
+            action: KnowledgeAction::Diary {
+                action: cli::DiaryAction::Show { .. } | cli::DiaryAction::Search { .. },
+            },
+        })
+    ) {
+        // clap spiegelt den lokalen Filter mit der gemeinsamen Argument-ID an die Wurzel.
+        used.retain(|flag| *flag != "--agent");
+    }
     if used.is_empty() {
         return Ok(());
     }
@@ -829,6 +940,9 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
     }
     let printer = Printer::new(global.output());
     match command {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Uia { action: cli::UiaAction::Work { export_activity: None, .. } }) => printer.require_text("harw uia work"),
+        Some(Command::Uia { action }) if action.uses_own_configuration_flow() => Ok(()),
         Some(Command::Session {
             action: SessionAction::Resume { .. },
         }) => printer.require_text("harw session resume"),
@@ -848,6 +962,8 @@ fn reject_unsupported_json(command: Option<&Command>, global: &GlobalArgs) -> Re
                 ..
             }
             | Command::Provider { .. }
+            | Command::Setup { .. }
+            | Command::Features
             // PL-97 D3: jede `harw dod`-Aktion liefert eine JSON-Form.
             | Command::Dod { .. }
             // PL-97 B2: `harw tool list|describe` ebenso.
@@ -876,6 +992,14 @@ fn legacy_hint(old: &str, new: &str) {
 /// Ein `String` bei Home-, Config-, Modus- oder Ziel-Fehlern sowie aus dem
 /// Chat selbst.
 fn run_chat_entry(global: &GlobalArgs, chat_args: ChatArgs) -> Result<(), String> {
+    run_chat_entry_with_workspace(global, chat_args, None)
+}
+
+fn run_chat_entry_with_workspace(
+    global: &GlobalArgs,
+    chat_args: ChatArgs,
+    remote_workspace: Option<PathBuf>,
+) -> Result<(), String> {
     let (entry, surface) = if chat_args.prompt.is_some() {
         (EntryKind::OneShot, IngressSurface::Cli)
     } else {
@@ -903,6 +1027,7 @@ fn run_chat_entry(global: &GlobalArgs, chat_args: ChatArgs) -> Result<(), String
             all_projects: chat_args.all,
             verbose: global.verbose,
             add_dirs: global.add_dir.clone(),
+            remote_workspace,
         },
     )
 }
@@ -925,6 +1050,65 @@ fn run_debug_classify(input: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Public compile-time capabilities of this executable. They say nothing
+/// about runtime policy, grants, or the readiness of any listener.
+fn compiled_features() -> impl Iterator<Item = &'static str> {
+    [
+        (
+            "linux-product",
+            cfg!(all(target_os = "linux", feature = "linux-product")),
+        ),
+        ("onion", cfg!(all(target_os = "linux", feature = "onion"))),
+        (
+            "direct-owner-placement",
+            cfg!(all(target_os = "linux", feature = "direct-owner-placement")),
+        ),
+        ("eop-client", cfg!(feature = "eop-client")),
+        ("onion-dod-client", cfg!(feature = "onion-dod-client")),
+        (
+            "onion-files-client",
+            cfg!(all(unix, feature = "onion-files-client")),
+        ),
+        (
+            "onion-fleet",
+            cfg!(all(target_os = "linux", feature = "onion-fleet")),
+        ),
+        (
+            "onion-fleet-process",
+            cfg!(all(target_os = "linux", feature = "onion-fleet-process")),
+        ),
+        (
+            "onion-operator-command",
+            cfg!(all(target_os = "linux", feature = "onion-operator-command")),
+        ),
+        (
+            "onion-operator-command-client",
+            cfg!(all(unix, feature = "onion-operator-command-client")),
+        ),
+        (
+            "onion-terminal",
+            cfg!(all(target_os = "linux", feature = "onion-terminal")),
+        ),
+        (
+            "onion-terminal-client",
+            cfg!(all(unix, feature = "onion-terminal-client")),
+        ),
+        (
+            "owner-placement-hub",
+            cfg!(all(target_os = "linux", feature = "owner-placement-hub")),
+        ),
+        (
+            "owner-placement-hub-onion",
+            cfg!(all(
+                target_os = "linux",
+                feature = "owner-placement-hub-onion"
+            )),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, enabled)| enabled.then_some(name))
+}
+
 /// Routet den geparsten Command; ohne Subcommand startet der Chat.
 fn dispatch(cli: Cli) -> Result<(), String> {
     let Cli {
@@ -939,14 +1123,23 @@ fn dispatch(cli: Cli) -> Result<(), String> {
 
     match command {
         None => run_chat_entry(&global, root_chat),
+        Some(Command::Features) => {
+            let names: Vec<_> = compiled_features().collect();
+            Printer::new(global.output())
+                .value(&names.join("\n"), serde_json::json!({ "features": names }))
+        }
         Some(Command::Chat(args)) => run_chat_entry(&global, args),
-        Some(Command::Exec(args)) => run_chat_entry(
+        Some(Command::Exec(args)) => run_chat_entry_with_workspace(
             &global,
             ChatArgs {
                 prompt: Some(args.prompt.join(" ")),
                 resume: None,
                 all: false,
             },
+            #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+            args.remote_workspace,
+            #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
+            None,
         ),
         Some(Command::Session { action }) => match session_cmd::run(&global, action)? {
             Some(id) => run_chat_entry(
@@ -960,11 +1153,21 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             None => Ok(()),
         },
         Some(Command::Attach(args)) => attach_cmd::run(&args, home_override),
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(args)) => terminal_cmd::run(&args, home_override),
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        Some(Command::OperatorCommand(args)) => match operator_command_cmd::run(&args, home_override)? {
+            0 => Ok(()),
+            code => Err(format!("operator command exited with status {code}")),
+        },
         Some(Command::Init) => cmd_init(home_override),
         Some(Command::Onboard) => {
             let home = home::resolve_home(home_override)?;
             home::ensure_home(&home).map_err(|error| error.to_string())?;
             onboarding::run_wizard(&home)
+        }
+        Some(Command::Setup { action: cli::SetupAction::Status }) => {
+            setup_cmd::status(home_override)
         }
         Some(Command::Channel {
             action: ChannelAction::Connect { channel, pair },
@@ -1009,6 +1212,16 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             action: Some(cli::GatewayAction::OwnerPlacementHub { config }),
             ..
         }) => owner_hub::run(home_override, &config),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubPrepareSession { config }),
+            ..
+        }) => owner_hub::prepare_session(home_override, &config),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubOnionIdentity { service_state, service_cache, port }),
+            ..
+        }) => owner_hub::print_onion_identity(&service_state, &service_cache, port),
         Some(Command::Gateway {
             action: Some(action),
             ..
@@ -1021,6 +1234,13 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Serve { config_dir }) => {
             let (layers, storage_root, home) = resolve_serve_paths(home_override, config_dir)?;
             serve_mcp(layers, storage_root, home)
+        }
+        Some(Command::LocalWorkDriver { work_id }) => {
+            chat_work_driver::run_detached(home_override, &work_id)
+        }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::LocalPersonalCycle { work_id }) => {
+            personal_uia_cycle::launch::run_detached(home_override, &work_id)
         }
         Some(Command::Mcp { action }) => mcp::run(home_override, action),
         Some(Command::Web {
@@ -1094,7 +1314,11 @@ fn dispatch(cli: Cli) -> Result<(), String> {
         Some(Command::Tailscale { action }) => tailscale_cmd::run(action),
         Some(Command::Device { action }) => device_cmd::run(&global, action),
         Some(Command::Node { action }) => node_cmd::run(&global, action),
-        Some(Command::Cloud { action }) => cloud_policy_cmd::run(&global, action),
+        Some(Command::Cloud { action: cli::CloudAction::Policy { action } }) => cloud_policy_cmd::run(&global, action),
+        #[cfg(all(target_os = "linux", feature = "onion-fleet"))]
+        Some(Command::Cloud { action: cli::CloudAction::Fleet { action } }) => {
+            fleet_cmd::run(home_override, action, global.output())
+        }
         Some(Command::Admin { action }) => admin::run(&global, action),
         Some(Command::Update {
             check,
@@ -1151,6 +1375,103 @@ fn dispatch(cli: Cli) -> Result<(), String> {
             lifecycle::uninstall(home_override, &scope, dry_run, yes)
         }
         Some(Command::Uia { action }) => match action {
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::List {
+                device: Some(device),
+                instance,
+            } => personal_uia_provision::device_list::run(&global, &device, instance.as_deref()),
+            cli::UiaAction::List { .. } => uia_cmd::list(&global),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Discover { host } => attach_cmd::hosted::discovery::run(&global, &host),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Capabilities {
+                device,
+                instance,
+                purpose,
+            } => personal_uia_capabilities::list(&global, &device, instance.as_deref(), purpose),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Work {
+                device,
+                instance,
+                export_activity,
+            } => {
+                if let Some(work) = export_activity {
+                    personal_uia_capabilities::activity::export(
+                        &global,
+                        &device,
+                        instance.as_deref(),
+                        &work,
+                    )
+                } else {
+                    personal_uia_capabilities::work(&global, &device, instance.as_deref())
+                }
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Workbench {
+                device,
+                instance,
+                work_id,
+            } => personal_uia_capabilities::activity::workbench::run(
+                &global, &device, &instance, &work_id,
+            ),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Memory(args) => personal_uia_memory::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Persona(args) => personal_uia_memory::run_persona(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::CyclePersonal(args) => personal_uia_cycle::run(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::Team(args) => personal_uia_team::execute(&global, args),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::ProvisionPersonal { definition_id, owner_device, confirm } => {
+                personal_uia_provision::run(&global, &definition_id, &owner_device, confirm.as_deref())
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::GrantPersonal {
+                device,
+                instance,
+                expires_at,
+                read_conversation,
+                send_messages,
+                observe_activity,
+                delegate_tasks,
+                read_persona_revision,
+                confirm,
+            } => personal_uia_grant::grant(
+                &global,
+                &device,
+                instance.as_deref(),
+                &expires_at,
+                personal_uia_grant::GrantPermissions {
+                    read_conversation,
+                    send_messages,
+                    observe_activity,
+                    delegate_tasks,
+                    read_persona_revision,
+                },
+                confirm.as_deref(),
+            ),
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::RevokePersonal { device, instance, confirm } => {
+                personal_uia_grant::revoke(&global, &device, instance.as_deref(), confirm.as_deref())
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::ExportPersonalReference { device, instance } => {
+                personal_uia_grant::export_reference(&global, &device, instance.as_deref())
+            }
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            cli::UiaAction::ConfigurePersonalModel {
+                device,
+                instance,
+                selection,
+                confirm,
+            } => personal_uia_model::run(
+                &global,
+                &device,
+                instance.as_deref(),
+                &selection,
+                confirm.as_deref(),
+            ),
             cli::UiaAction::New => {
                 legacy_hint("uia new", "agent uia-new");
                 agent_cmd::run(&global, AgentAction::UiaNew)
@@ -1178,6 +1499,13 @@ fn run_startup_migrations(
     home_override: Option<PathBuf>,
 ) -> Result<(), String> {
     let layers = match command {
+        Some(Command::Uia { action }) if action.uses_own_configuration_flow() => return Ok(()),
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::Agent { action: AgentAction::Tools { .. } }) => return Ok(()),
+        #[cfg(all(unix, feature = "onion-terminal-client"))]
+        Some(Command::Terminal(_)) => return Ok(()),
+        #[cfg(all(unix, feature = "onion-operator-command-client"))]
+        Some(Command::OperatorCommand(_)) => return Ok(()),
         // The dedicated Hub does not read or migrate ordinary application config.
         #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
         Some(Command::Gateway {
@@ -1192,7 +1520,13 @@ fn run_startup_migrations(
         }) => return Ok(()),
         #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
         Some(Command::Gateway {
-            action: Some(cli::GatewayAction::OwnerPlacementHub { .. }),
+            action: Some(cli::GatewayAction::OwnerPlacementHub { .. }
+                | cli::GatewayAction::OwnerHubPrepareSession { .. }),
+            ..
+        }) => return Ok(()),
+        #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+        Some(Command::Gateway {
+            action: Some(cli::GatewayAction::OwnerHubOnionIdentity { .. }),
             ..
         }) => return Ok(()),
         // Der Modell-Katalog und der Wissensindex lesen keine Konfiguration.
@@ -1263,11 +1597,16 @@ fn run_startup_migrations(
                 }
             }
         }
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        Some(Command::LocalPersonalCycle { .. }) => return Ok(()),
         Some(
             Command::Init
+            | Command::Features
+            | Command::Setup { .. }
             | Command::Classify { .. }
             | Command::Run { .. }
             | Command::Debug { .. }
+            | Command::LocalWorkDriver { .. }
             | Command::Completions(_)
             | Command::Device { .. }
             | Command::Node { .. }
@@ -2545,7 +2884,7 @@ pub(crate) fn build_plan_services(
                 goal_root.display()
             )
         })?;
-        (Arc::new(plan_store), Arc::new(goal_store))
+        (Arc::new(plan_store), Arc::new(goal_store.with_live_reads()))
     } else {
         (
             Arc::new(InMemoryPlanStore::new()),
@@ -2740,7 +3079,8 @@ fn seed_startup_goal(
     let plan_id = plan.id.clone();
     let revision = plan.revision;
     let bind_event = goal_store
-        .apply(
+        .apply_at_revision(
+            Some(set_event.revision),
             GoalAction::BindPlan {
                 plan_id: plan_id.clone(),
                 revision,
@@ -2795,7 +3135,15 @@ fn build_plan_node_services(
 ) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
     let project = harw_home::project::discover_project(project_root, &[])
         .map_err(|error| error.to_string())?;
-    let project_home = harw_home::project::ProjectHome::at(&project);
+    build_plan_worker_services(config, &project, project_root)
+}
+
+fn build_plan_worker_services(
+    config: &PlanToolConfig,
+    project: &harw_home::project::ProjectRoot,
+    project_root: &Path,
+) -> Result<Option<Arc<job_worker::PlanNodeServices>>, String> {
+    let project_home = harw_home::project::ProjectHome::at(project);
     let services = build_plan_services(
         &project_home,
         config,
@@ -3710,6 +4058,124 @@ mod tests {
             .try_get_matches_from(["harw", "doctor", "--log", "debug"])
             .map_err(ctx("--log after subcommand parses"))?;
         assert!(log_flag_explicit(&after_subcommand));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_implicit_chat_keeps_required_global_values() -> TestResult {
+        let (cli, log_explicit) = try_parse_cli_from(
+            [
+                "harw",
+                "-C",
+                "/tmp/work tree",
+                "--mode",
+                "chat",
+                "--approval",
+                "ask",
+                "--agent",
+                "uia",
+                "--goal",
+                "help",
+                "--log",
+                "info",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .map_err(ctx("implicit chat with global values that match subcommands"))?;
+        assert!(cli.command.is_none());
+        assert_eq!(cli.chat.prompt, None);
+        assert_eq!(cli.global.cwd.as_deref(), Some(Path::new("/tmp/work tree")));
+        assert_eq!(cli.global.mode.as_deref(), Some("chat"));
+        assert_eq!(cli.global.approval, Some(harw_extension_api::ApprovalMode::AlwaysAsk));
+        assert_eq!(cli.global.agent.as_deref(), Some("uia"));
+        assert_eq!(cli.global.goal.as_deref(), Some("help"));
+        assert!(log_explicit);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_global_values_before_explicit_exec_keep_the_prompt_verbatim() -> TestResult {
+        let (cli, _) = try_parse_cli_from(
+            [
+                "harw",
+                "-vC",
+                "exec",
+                "--profile",
+                "settings",
+                "--mode",
+                "chat",
+                "--model=doctor",
+                "exec",
+                "--",
+                "-prompt",
+                "quoted words",
+                "--mode",
+                "doctor",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .map_err(ctx("exec with global values that match subcommands"))?;
+        assert!(cli.global.verbose);
+        assert_eq!(cli.global.cwd.as_deref(), Some(Path::new("exec")));
+        assert_eq!(cli.global.profile.as_deref(), Some("settings"));
+        assert_eq!(cli.global.mode.as_deref(), Some("chat"));
+        assert_eq!(cli.global.model.as_deref(), Some("doctor"));
+        assert!(matches!(cli.command,
+            Some(Command::Exec(args)) if args.prompt == ["-prompt", "quoted words", "--mode", "doctor"]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_explicit_chat_equals_and_separator_keep_existing_meanings() -> TestResult {
+        let (explicit, _) = try_parse_cli_from(
+            ["harw", "chat", "--cwd=-tree", "--mode", "chat", "--approval=ask"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .map_err(ctx("explicit chat with a dash-prefixed path"))?;
+        assert!(matches!(explicit.command, Some(Command::Chat(_))));
+        assert_eq!(explicit.global.cwd.as_deref(), Some(Path::new("-tree")));
+        assert_eq!(explicit.global.mode.as_deref(), Some("chat"));
+        assert_eq!(explicit.global.approval, Some(harw_extension_api::ApprovalMode::AlwaysAsk));
+
+        let (implicit, _) = try_parse_cli_from(
+            ["harw", "--mode=chat", "--goal=-draft", "--", "exec"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .map_err(ctx("equals-spelling and a literal command-name prompt"))?;
+        assert!(implicit.command.is_none());
+        assert_eq!(implicit.global.mode.as_deref(), Some("chat"));
+        assert_eq!(implicit.global.goal.as_deref(), Some("-draft"));
+        assert_eq!(implicit.chat.prompt.as_deref(), Some("exec"));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_args_preserve_help_version_errors_and_optional_resume() -> TestResult {
+        use clap::error::ErrorKind;
+
+        for (argv, kind) in [
+            (&["harw", "help", "chat"][..], ErrorKind::DisplayHelp),
+            (&["harw", "--help"][..], ErrorKind::DisplayHelp),
+            (&["harw", "--version"][..], ErrorKind::DisplayVersion),
+            (&["harw", "--unknown-option"][..], ErrorKind::UnknownArgument),
+            (&["harw", "--mode"][..], ErrorKind::InvalidValue),
+        ] {
+            let error = try_parse_cli_from(argv.iter().copied().map(OsString::from))
+                .expect_err("clap handles this invocation");
+            assert_eq!(error.kind(), kind, "{argv:?}: {error}");
+        }
+
+        let (cli, _) = try_parse_cli_from(
+            ["harw", "--resume", "doctor"].into_iter().map(OsString::from),
+        )
+        .map_err(ctx("optional resume still allows a following subcommand"))?;
+        assert_eq!(cli.chat.resume, Some(None));
+        assert!(matches!(cli.command, Some(Command::Doctor { .. })));
         Ok(())
     }
 

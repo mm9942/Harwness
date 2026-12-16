@@ -19,38 +19,15 @@
 //! ausschließlich diesen Weg — jeder bestehende Aufrufer von `new` (Tests in
 //! diesem Crate, `harw-tui`) sieht dadurch **keine** Änderung.
 //!
-//! [`ModelRequest::with_context_program`] ist der neue, in diesem Knoten
-//! verdrahtete Weg: er nimmt `harw_context::Fragment` (Sektion, `TrustClass`,
-//! `Stability`, bereits berechnete Kosten) statt
-//! `harw_extension_api::ContextFragment` entgegen, dazu ein optionales
-//! `harw_agent_dsl::executable::ContextProgram` und eine optionale
-//! `harw_context::ContextCeiling`. Sind **beide** `Some`, läuft die
-//! typestate-geführte Montage aus `crate::context_budget::Assembly`
-//! (`gather → admit → budget → render`) und
-//! [`crate::context_budget::ContextAssemblyV2::render_trust_blocks_with_detail`]
-//! trennt das Ergebnis strukturell in Instruktions- und Datenblock (AW4-01),
-//! mit dem `DetailMode` je Sektion aus `program.section_detail()`
-//! (`section_detail_map`, dieses Modul) — der erste Produktionsaufrufer
-//! dieser Angabe. Fehlt
-//! eines von beiden — kein deklariertes Programm, oder ein Programm ohne
-//! geschnittene Decke —, fällt diese Methode auf **genau denselben**
-//! `assemble()`-Aufruf zurück wie `with_context_budget`, nachdem sie die
-//! `harw_context::Fragment`s verlustfrei auf `ContextFragment` projiziert hat
-//! (`label` ← `label.as_str()`, `content` ← `body`) — dieselbe Projektion,
-//! die vor diesem Knoten in `turn_loop::gather_context` lag. Eine Sitzung
-//! ohne deklariertes Programm rendert dadurch **byteidentisch** zu vor diesem
-//! Knoten (`test_with_context_program_without_program_matches_with_context_budget`
-//! in diesem Modul beweist das) — die tragende Auflage dieses Knotens.
-//!
-//! Ein Programm ohne Decke fällt bewusst auf denselben Pfad zurück, statt
-//! eine erfundene, permissive `ContextCeiling` unterzuschieben:
-//! `ContextCeiling` ist eine harte Erlaubnisgrenze
-//! (`harw_context::ceiling`s Moduldoku), und es gibt keinen `Default`, der
-//! „uneingeschränkt" bedeutet — eine leere `sections`-Menge würde
-//! *ausnahmslos jedes* Fragment ablehnen, das Gegenteil von „uneingeschränkt".
-//! Eine Sitzung, die ein Programm, aber keine Decke trägt, bekommt deshalb
-//! den alten, byte-budgetierten Pfad — nicht schlechter als vorher, aber auch
-//! nicht die neue Trennung.
+//! With an explicit ContextCeiling, typed assembly is used even if no
+//! ContextProgram was declared: the default program cannot enlarge the
+//! ceiling. A closed ceiling admits no contributed context. An absent ceiling
+//! retains the bounded legacy compatibility projection, which HTTP builders
+//! do not render. Never invent a permissive ceiling or promote legacy data.
+//! The typed path uses the existing fragment-cost budget, tightened by the
+//! request context budget, then separates instruction and data trust blocks.
+//! Skill injection may use a second rendering pass but spends from the same
+//! cumulative allowance.
 //!
 //! # W3/C-MODEL: `data_block`, Stop-/Reasoning-/Fehlervertrag (F-016, G-023, G-015)
 //!
@@ -150,14 +127,9 @@ pub struct ModelRequest {
     /// Provider in sein Wire-Format rendert (`render_tool_result`, W3/C-PROTO).
     /// `None` lässt den Provider seine eigene Grenze wählen.
     pub tool_result_max_bytes: Option<usize>,
-    /// Optionaler Abbruch-Token (W3/C-CANCEL), gegen den ein Provider seinen
-    /// laufenden Modell-Aufruf racen kann (z. B. via `tokio::select!` mit
-    /// [`CancelToken::cancelled`]). `None` heißt: kein Abbruchpfad für diesen
-    /// Request — der Aufruf läuft unabbrechbar bis zur regulären
-    /// Antwort/zum regulären Fehler. Ein cancelter Token führt zu
-    /// [`ModelError::Cancelled`]; diese Struktur bereitet nur das Feld vor,
-    /// die tatsächliche `select!`-Verdrahtung ist Folgearbeit in
-    /// `harw-provider-http`/`turn_loop.rs`.
+    /// Optional request cancellation raced by cancellation-aware providers.
+    /// The HTTP retry adapter observes it both inside an attempt and while
+    /// waiting to retry. The core outer turn also races its own cancellation.
     pub cancel: Option<CancelToken>,
     /// Identität des anfragenden Agenten für optionale Gateway-Header
     /// (`x-harw-*`). `None` heißt: kein Identitäts-Header für diesen Request
@@ -169,6 +141,16 @@ pub struct ModelRequest {
     /// Optionaler Live-Sink für Token-Streaming (siehe [`crate::stream`]).
     /// `None` oder ein nicht streamender Provider ⇒ Pro-Runde-Fallback.
     pub stream: Option<crate::stream::StreamSink>,
+}
+
+/// One admission result; ordinary and triggered contexts share its limits.
+/// Selected facts carry metadata only and are used for exact ledger matching.
+pub(crate) struct AssembledContextRequest {
+    pub(crate) request: ModelRequest,
+    pub(crate) remaining: Option<harw_context::ContextBudgetSpec>,
+    pub(crate) included_skill_labels: Vec<String>,
+    pub(crate) selected_facts: Option<Vec<crate::context_ledger_hook::FragmentFacts>>,
+    pub(crate) omitted_facts: Option<Vec<crate::context_ledger_hook::OmittedFragment>>,
 }
 
 /// Identität des anfragenden Agenten für optionale Gateway-Header (x-harw-*).
@@ -233,61 +215,13 @@ impl ModelRequest {
         }
     }
 
-    /// Baut einen Request über den programm- und deckenbewussten
-    /// AW1-03/AW4-01-Pfad, sofern beide gegeben sind — sonst über denselben
-    /// Byte-Budget-Pfad wie [`Self::with_context_budget`].
-    ///
-    /// # Description
-    /// Siehe den Modul-Abschnitt „Zwei Wege zur Kontextmontage" für die
-    /// vollständige Begründung. Kurz: `program` und `ceiling` beide `Some`
-    /// ⇒ [`crate::context_budget::Assembly::gather`] →
-    /// [`crate::context_budget::Assembly::admit`] →
-    /// [`crate::context_budget::Assembly::budget`] →
-    /// [`crate::context_budget::Assembly::render`] →
-    /// [`crate::context_budget::ContextAssemblyV2::render_trust_blocks_with_detail`].
-    /// Der Instruktionsblock wird an `instructions.system_prompt` angehängt
-    /// (beide sind vertrauenswürdiger Text, aus derselben Quelle wie ein vom
-    /// Betreiber gesetzter System-Prompt); der Datenblock landet in
-    /// [`Self::data_block`] — einem eigenen, strukturell getrennten Feld
-    /// (F-016/G-023: [`Self::context`] wird von keinem der drei
-    /// Wire-Builder gelesen, siehe die Moduldoku „W3/C-MODEL"). Ein leerer
-    /// Datenblock wird als `None` abgelegt, nicht als leerer `Some(String::new())`.
-    ///
-    /// Fehlt `program` oder `ceiling`, projiziert diese Methode jedes
-    /// `harw_context::Fragment` verlustfrei zurück auf ein
-    /// `harw_extension_api::ContextFragment` (`label` ← `label.as_str()`,
-    /// `content` ← `body`) und ruft [`Self::with_context_budget`] auf —
-    /// dieselbe Projektion, die vor diesem Knoten in
-    /// `turn_loop::gather_context` lag, nur eine Ebene weiter innen.
-    ///
-    /// # Arguments
-    /// - `instructions` (`LoadedInstructions`): System-Prompt und
-    ///   Instruction-Fragmente.
-    /// - `fragments` (`Vec<harw_context::Fragment>`): der von
-    ///   `turn_loop::gather_context` gesammelte, noch ungeprüfte Kontext.
-    /// - `history` (`ConversationHistory`): der bisherige Verlauf.
-    /// - `tools` (`Vec<ToolSpec>`): die angebotenen Tools.
-    /// - `budget` (`ContextBudget`): das Byte-Budget für Historie (immer) und
-    ///   Kontext (nur im Rückfallpfad — der Programm-Pfad budgetiert über
-    ///   `ceiling.budget` statt über dieses Byte-Budget).
-    /// - `program` (`Option<&ContextProgram>`): das deklarierte Programm der
-    ///   Sitzung, `AgentSession::context_program()`.
-    /// - `ceiling` (`Option<&ContextCeiling>`): die geschnittene Decke der
-    ///   Sitzung, `AgentSession::spawn_context().and_then(|c| c.ceiling.as_ref())`.
-    ///
-    /// # Returns
-    /// `Ok(Self)` mit der fertigen Anfrage.
+    /// Assemble typed context under the explicitly supplied ceiling, using
+    /// the default program when none was declared. Without a ceiling, retain
+    /// the legacy bounded projection for compatibility (no new wire data).
     ///
     /// # Errors
-    /// [`ModelError::ContextAssembly`], wenn ein `must_include`-Fragment die
-    /// Decke oder das Budget verletzt — siehe
-    /// [`crate::context_budget::ContextAssemblyError`]. Nur im Programm-Pfad
-    /// erreichbar; der Rückfallpfad ist unfehlbar (`assemble()` kennt kein
-    /// `must_include`).
-    ///
-    /// # Concurrency
-    /// Synchron; `TRUST_BLOCK_VIOLATION` (falls berührt) ist selbst
-    /// nebenläufigkeitssicher, siehe dessen eigene Dokumentation.
+    /// Returns ModelError::ContextAssembly if a mandatory fragment cannot be
+    /// admitted or budgeted.
     pub fn with_context_program(
         instructions: LoadedInstructions,
         fragments: Vec<ContextFragmentV2>,
@@ -297,16 +231,89 @@ impl ModelRequest {
         program: Option<&ContextProgram>,
         ceiling: Option<&ContextCeiling>,
     ) -> Result<Self, ModelError> {
-        match (program, ceiling) {
-            (Some(program), Some(ceiling)) => {
-                let assembled = Assembly::gather(fragments)
-                    .admit(program, ceiling)?
-                    .budget(&ceiling.budget)?
-                    .render();
+        Self::with_context_program_and_remaining(
+            instructions, fragments, history, tools, budget, program, ceiling,
+        )
+        .map(|(request, _)| request)
+    }
 
+    /// Internal variant returning the remaining typed fragment-cost allowance.
+    /// None denotes the legacy path.
+    pub(crate) fn with_context_program_and_remaining(
+        instructions: LoadedInstructions,
+        fragments: Vec<ContextFragmentV2>,
+        history: ConversationHistory,
+        tools: Vec<ToolSpec>,
+        budget: ContextBudget,
+        program: Option<&ContextProgram>,
+        ceiling: Option<&ContextCeiling>,
+    ) -> Result<(Self, Option<harw_context::ContextBudgetSpec>), ModelError> {
+        let assembled = Self::with_context_program_parts(
+            instructions, fragments, &[], history, tools, budget, program, ceiling,
+        )?;
+        Ok((assembled.request, assembled.remaining))
+    }
+
+    /// Admit all regular and triggered fragments together, then render the
+    /// selected skill excerpts after the stable instruction prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_context_program_parts(
+        instructions: LoadedInstructions,
+        mut fragments: Vec<ContextFragmentV2>,
+        skills: &[ContextFragmentV2],
+        history: ConversationHistory,
+        tools: Vec<ToolSpec>,
+        budget: ContextBudget,
+        program: Option<&ContextProgram>,
+        ceiling: Option<&ContextCeiling>,
+    ) -> Result<AssembledContextRequest, ModelError> {
+        match ceiling {
+            Some(ceiling) => {
+                let default_program = ContextProgram::default();
+                let program = program.unwrap_or(&default_program);
+                // The fragment estimator uses ceil(rendered bytes / 4).
+                // Tighten the granted cost allowance; this is not a tokenizer
+                // guarantee (the complete request still passes token preflight).
+                let mut effective_budget = ceiling.budget.clone();
+                effective_budget.total.total = effective_budget
+                    .total
+                    .total
+                    .min(u32::try_from(budget.max_context_bytes / 4).unwrap_or(u32::MAX));
+                // One admission, deduplication and budget transaction.
+                fragments.extend_from_slice(skills);
+                let (assembled, omitted_facts) = Assembly::gather(fragments)
+                    .admit(program, ceiling)?
+                    .budget(&effective_budget)?
+                    .render_with_omitted_facts();
+                let remaining = effective_budget.remaining_after(
+                    assembled.spent.0,
+                    &assembled.spent_per_section(),
+                );
+
+                let is_skill = |fragment: &ContextFragmentV2| {
+                    skills.iter().any(|skill| {
+                        skill.section == fragment.section
+                            && skill.label == fragment.label
+                            && skill.trust == fragment.trust
+                            && skill.stability == fragment.stability
+                            && skill.origin == fragment.origin
+                            && skill.digest == fragment.digest
+                            && skill.body == fragment.body
+                    })
+                };
                 let detail_by_section = section_detail_map(program);
-                let blocks =
-                    assembled.render_trust_blocks_with_detail(&NullSink, &detail_by_section);
+                let blocks = assembled.render_nonempty_trust_blocks(
+                    &NullSink, &detail_by_section, |fragment| !is_skill(fragment),
+                );
+                let skill_blocks = assembled.render_nonempty_trust_blocks(
+                    &NullSink, &detail_by_section, is_skill,
+                );
+                let rendered_context_bytes = blocks
+                    .instruction_block
+                    .len()
+                    .saturating_add(blocks.data_block.len())
+                    .saturating_add(skill_blocks.instruction_block.len())
+                    .saturating_add(skill_blocks.data_block.len());
 
                 let (bounded_history, history_bytes, history_items_dropped) =
                     history.tail_within_estimated_bytes(budget.max_history_bytes);
@@ -319,11 +326,33 @@ impl ModelRequest {
                     system_prompt.push_str(&blocks.instruction_block);
                 }
 
-                let data_block = if blocks.data_block.is_empty() {
-                    None
-                } else {
-                    Some(blocks.data_block)
-                };
+                let mut instruction_fragments = instructions.fragments;
+                if !skill_blocks.instruction_block.is_empty() {
+                    instruction_fragments.push(skill_blocks.instruction_block);
+                }
+
+                let mut data = blocks.data_block;
+                if !skill_blocks.data_block.is_empty() {
+                    if !data.is_empty() {
+                        data.push_str("\n\n");
+                    }
+                    data.push_str(&skill_blocks.data_block);
+                }
+                let data_block = (!data.is_empty()).then_some(data);
+
+                let selected_facts = assembled
+                    .sections
+                    .iter()
+                    .flat_map(|section| section.fragments.iter())
+                    .map(crate::context_ledger_hook::FragmentFacts::from_fragment)
+                    .collect();
+                let included_skill_labels = assembled
+                    .sections
+                    .iter()
+                    .flat_map(|section| section.fragments.iter())
+                    .filter(|fragment| is_skill(fragment))
+                    .map(|fragment| fragment.label.as_str().to_owned())
+                    .collect();
 
                 let included_fragment_labels = assembled
                     .sections
@@ -341,21 +370,15 @@ impl ModelRequest {
                     .omissions
                     .iter()
                     .map(|(label, reason)| {
-                        let text = match reason {
-                            harw_context::OmissionReason::OverBudget => "over-budget",
-                            harw_context::OmissionReason::BelowCeiling => "below-ceiling",
-                            harw_context::OmissionReason::ExcludedByProgram => {
-                                "excluded-by-program"
-                            }
-                            harw_context::OmissionReason::Superseded => "superseded",
-                        };
+                        let text = crate::context_ledger_hook::omission_reason_slug(reason);
                         (label.as_str().to_owned(), text.to_owned())
                     })
                     .collect();
 
-                Ok(Self {
+                Ok(AssembledContextRequest {
+                    request: Self {
                     system_prompt,
-                    instruction_fragments: instructions.fragments,
+                    instruction_fragments,
                     context: Vec::new(),
                     history: bounded_history,
                     tools,
@@ -364,7 +387,7 @@ impl ModelRequest {
                         omitted_fragment_labels,
                         omission_reasons,
                         history_items_dropped,
-                        estimated_context_bytes: assembled.spent.0 as usize,
+                        estimated_context_bytes: rendered_context_bytes,
                         estimated_history_bytes: history_bytes,
                     },
                     reasoning_effort: None,
@@ -376,17 +399,22 @@ impl ModelRequest {
                     cancel: None,
                     identity: None,
                     stream: None,
+                    },
+                    remaining: Some(remaining),
+                    included_skill_labels,
+                    selected_facts: Some(selected_facts),
+                    omitted_facts: Some(omitted_facts),
                 })
             }
-            _ => {
+            None => {
                 let legacy = fragments.into_iter().map(fragment_to_v1).collect();
-                Ok(Self::with_context_budget(
-                    instructions,
-                    legacy,
-                    history,
-                    tools,
-                    budget,
-                ))
+                Ok(AssembledContextRequest {
+                    request: Self::with_context_budget(instructions, legacy, history, tools, budget),
+                    remaining: None,
+                    included_skill_labels: Vec::new(),
+                    selected_facts: None,
+                    omitted_facts: None,
+                })
             }
         }
     }
@@ -1165,6 +1193,103 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ordinary_and_triggered_fragments_share_one_deduplication_decision() -> TestResult {
+        use harw_context::{ContextBudgetSpec, TrustClass};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let section = SectionName::try_new("skills.triggered")?;
+        let ceiling = ContextCeiling {
+            sections: BTreeSet::from([section]),
+            max_trust: TrustClass::Instruction,
+            budget: ContextBudgetSpec {
+                total: harw_lens_types::BudgetSpec { total: 1_000 },
+                per_section: BTreeMap::new(),
+            },
+        };
+        let mut ordinary = v2_fragment(
+            "skill:duplicate", "skills.triggered", TrustClass::Data, "ordinary marker",
+        )?;
+        ordinary.stability = harw_context::Stability::Pinned;
+        let skill = v2_fragment(
+            "skill:duplicate", "skills.triggered", TrustClass::Evidence, "skill marker",
+        )?;
+        let result = ModelRequest::with_context_program_parts(
+            LoadedInstructions { system_prompt: "base".to_owned(), fragments: Vec::new() },
+            vec![ordinary], &[skill], ConversationHistory::new(), Vec::new(),
+            ContextBudget::conservative(), None, Some(&ceiling),
+        )?;
+        assert!(result.included_skill_labels.is_empty());
+        assert_eq!(result.request.context_assembly.included_fragment_labels.len(), 1);
+        assert_eq!(result.request.context_assembly.omitted_fragment_labels.len(), 1);
+        let data = result.request.data_block.as_deref().ok_or(TestError::Missing("data"))?;
+        assert!(data.contains("ordinary marker"));
+        assert!(!data.contains("skill marker"));
+        assert_eq!(result.request.system_prompt, "base");
+        Ok(())
+    }
+
+    #[test]
+    fn default_program_respects_open_and_closed_ceilings() -> TestResult {
+        use harw_context::{ContextBudgetSpec, TrustClass};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let section = SectionName::try_new("history.tail")?;
+        let ceiling = ContextCeiling {
+            sections: BTreeSet::from([section.clone()]),
+            max_trust: TrustClass::Data,
+            budget: ContextBudgetSpec {
+                total: harw_lens_types::BudgetSpec { total: 1_000 },
+                per_section: BTreeMap::from([(section.clone(), 400)]),
+            },
+        };
+        let fragments = || -> TestResult<Vec<ContextFragmentV2>> {
+            Ok(vec![
+                v2_fragment("allowed", "history.tail", TrustClass::Data, "DATA MARKER")?,
+                v2_fragment("forbidden", "history.tail", TrustClass::Instruction, "BAD RULE")?,
+                v2_fragment("outside", "secret.values", TrustClass::Data, "OUTSIDE")?,
+            ])
+        };
+        let instructions = || LoadedInstructions {
+            system_prompt: "base".to_owned(),
+            fragments: Vec::new(),
+        };
+        let (request, remaining) = ModelRequest::with_context_program_and_remaining(
+            instructions(), fragments()?, ConversationHistory::new(), Vec::new(),
+            ContextBudget::conservative(), None, Some(&ceiling),
+        )?;
+        let block = request.data_block.as_deref().ok_or(TestError::Missing("data block"))?;
+        assert!(block.contains("DATA MARKER"));
+        assert!(!block.contains("OUTSIDE"));
+        assert!(!request.system_prompt.contains("BAD RULE"));
+        assert!(request.context.is_empty());
+        assert_eq!(request.system_prompt, "base");
+        assert_eq!(request.context_assembly.estimated_context_bytes, block.len());
+        assert_eq!(request.context_assembly.included_fragment_labels, vec!["allowed"]);
+        let remaining = remaining.ok_or(TestError::Missing("remaining budget"))?;
+        assert!(remaining.section_budget(&section) < 400);
+
+        let closed = ContextCeiling {
+            sections: BTreeSet::new(),
+            max_trust: TrustClass::Data,
+            budget: ContextBudgetSpec {
+                total: harw_lens_types::BudgetSpec { total: 0 },
+                per_section: BTreeMap::new(),
+            },
+        };
+        let request = ModelRequest::with_context_program(
+            instructions(), fragments()?, ConversationHistory::new(), Vec::new(),
+            ContextBudget::conservative(), None, Some(&closed),
+        )?;
+        assert!(request.context.is_empty());
+        assert!(request.data_block.is_none());
+        assert_eq!(request.system_prompt, "base");
+        assert_eq!(request.context_assembly.estimated_context_bytes, 0);
+        assert!(request.context_assembly.included_fragment_labels.is_empty());
+        assert_eq!(request.context_assembly.omitted_fragment_labels.len(), 3);
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // W3/C-MODEL: `data_block`-Builder, `StopReason`, `ModelError`-Vertrag.
     // ------------------------------------------------------------------
@@ -1424,22 +1549,81 @@ mod tests {
     }
 }
 
+mod retry_progress;
+pub use retry_progress::{ModelRetryProgress, ModelRetryWait, begin_rate_limit_wait};
+
 tokio::task_local! {
-    /// Session, deren Turn gerade das Modell aufruft (gesetzt von der Turn-Schleife).
+    /// Session whose turn is calling the provider.
     static CURRENT_SESSION: harw_types::SessionId;
 }
 
-/// Die Session, für die der aktuell laufende Modellaufruf gemacht wird; `None` außerhalb eines Turns.
+/// Die Session, für die der aktuell laufende Modellaufruf gemacht wird; \`None\` außerhalb eines Turns.
 /// So kann ein Modell-Wrapper (z. B. der der Telefon-App) pro Session eine andere Persona einsetzen.
 #[must_use]
 pub fn current_session_id() -> Option<harw_types::SessionId> {
     CURRENT_SESSION.try_with(Clone::clone).ok()
 }
 
-/// Führt `future` mit gesetzter aktueller Session aus (siehe [`current_session_id`]).
-pub(crate) async fn with_current_session<F: std::future::Future>(
-    session: harw_types::SessionId,
+tokio::task_local! {
+    static MODEL_CONTEXT_ATTEMPT: Option<std::sync::Arc<crate::turn_loop::retrieval::ContextAttempt>>;
+}
+
+/// A check captured from the active model future for a transport or local
+/// worker that moves an attempt to a different task or thread.
+#[derive(Clone, Default)]
+pub struct ModelContextCheck(Option<std::sync::Weak<crate::turn_loop::retrieval::ContextAttempt>>);
+
+impl ModelContextCheck {
+    /// A captured required check stays required when moved off-task.
+    /// A request whose owning future ended cannot dispatch any more bytes.
+    pub fn check(&self) -> Result<(), ModelError> {
+        let current = self.0.as_ref().is_none_or(|attempt| {
+            attempt
+                .upgrade()
+                .is_some_and(|attempt| attempt.is_current())
+        });
+        if current {
+            Ok(())
+        } else {
+            Err(ModelError::RequestFailed(
+                crate::turn_loop::retrieval::STALE_CONTEXT.to_owned(),
+            ))
+        }
+    }
+}
+
+/// Capture the active model future's context check before moving work off-task.
+#[must_use]
+pub fn capture_model_context_check() -> ModelContextCheck {
+    ModelContextCheck(
+        MODEL_CONTEXT_ATTEMPT
+            .try_with(|attempt| attempt.as_ref().map(std::sync::Arc::downgrade))
+            .ok()
+            .flatten(),
+    )
+}
+
+/// Recheck versioned context on the model future's task. Call this after
+/// asynchronous waits and immediately before handing bytes to the transport.
+pub fn check_model_context_freshness() -> Result<(), ModelError> {
+    capture_model_context_check().check()
+}
+
+pub(crate) async fn with_context_attempt<F: std::future::Future>(
+    attempt: Option<crate::turn_loop::retrieval::ContextAttempt>,
     future: F,
 ) -> F::Output {
-    CURRENT_SESSION.scope(session, future).await
+    MODEL_CONTEXT_ATTEMPT
+        .scope(attempt.map(std::sync::Arc::new), future)
+        .await
+}
+
+pub(crate) async fn with_current_session<F: std::future::Future>(
+    session: harw_types::SessionId,
+    retry_progress: Option<ModelRetryProgress>,
+    future: F,
+) -> F::Output {
+    CURRENT_SESSION
+        .scope(session, retry_progress::scope(retry_progress, future))
+        .await
 }

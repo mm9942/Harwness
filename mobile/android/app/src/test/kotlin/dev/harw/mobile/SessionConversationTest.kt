@@ -9,6 +9,7 @@ import org.junit.Test
 import uniffi.harw_mobile_ffi.MobileHolder
 import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.MobileHolderKind
+import uniffi.harw_mobile_ffi.MobileSessionState
 import uniffi.harw_mobile_ffi.TranscriptEntry
 import uniffi.harw_mobile_ffi.TranscriptKind
 
@@ -33,10 +34,81 @@ class SessionConversationTest {
     }
 
     @Test
+    fun failedLocalReplyOverridesAnOlderRunningSummaryUntilAnotherTurnStarts() {
+        val sent = TranscriptEntry("prompt", TranscriptKind.USER, "Hello", null, emptyList(), null)
+        val failed = TranscriptEntry("error", TranscriptKind.ERROR, "Model unavailable", null, emptyList(), null)
+        val next = sent.copy(id = "next")
+        assertEquals(failed, latestReplyError(listOf(sent, failed)))
+        assertNull(latestReplyError(listOf(sent, failed, next)))
+        assertFalse(conversationReplyRunning(null, MobileSessionState.RUNNING, failedLocally = true))
+        assertTrue(conversationReplyRunning("new-turn", MobileSessionState.RUNNING, failedLocally = true))
+        assertTrue(conversationReplyRunning(null, MobileSessionState.RUNNING, failedLocally = false))
+    }
+
+    @Test
+    fun localModelFailureIsAvailableWhenReopeningTheChatAfterAMinute() {
+        var now = 0L
+        val ledger = ChatNoticeLedger { now }
+        val failure = "local-turn-1"
+        assertNull(ledger.show(failure, persistent = true))
+        ledger.show("transient")
+        now = 120_000L
+        assertFalse(ledger.isDismissed(failure))
+        assertTrue(ledger.isDismissed("transient"))
+        assertNull(ledger.show(failure, persistent = true))
+        ledger.dismiss(failure)
+        assertTrue(ledger.isDismissed(failure))
+        assertFalse(ledger.isDismissed("local-turn-2"))
+    }
+
+    @Test
+    fun failedReplyCanOpenTheScopedModelPickerOnlyWhileItIsAvailable() {
+        val pickers = ChatQuickPickers()
+        var modelOpened = 0
+        var agentOpened = 0
+        pickers.publish(ChatQuickChoice(enabled = true), ChatQuickChoice(enabled = true),
+            onAgent = { agentOpened++ }, onModel = { modelOpened++ })
+        pickers.openModel()
+        pickers.publish(ChatQuickChoice(), ChatQuickChoice(),
+            onAgent = { agentOpened++ }, onModel = { modelOpened++ })
+        pickers.openModel()
+        assertEquals(1, modelOpened)
+        assertEquals(0, agentOpened)
+    }
+
+    @Test
     fun incompleteMarkerRecognizesOnlySpecificFailure() {
         assertTrue(isIncompleteResponseNotice("Antwort unvollständig: Das Ausgabe- oder Kontextlimit wurde erreicht."))
         assertTrue(isIncompleteResponseNotice("model output was truncated"))
         assertFalse(isIncompleteResponseNotice("Die Verbindung wurde beendet."))
+    }
+
+    @Test
+    fun partialReplyKeepsItsLabelAfterAnotherQuestionWithoutShowingOldErrors() {
+        val user = TranscriptEntry("q", TranscriptKind.USER, "Question", null, emptyList(), null)
+        val partial = user.copy(id = "a", kind = TranscriptKind.ASSISTANT, text = "Partial answer")
+        val stop = user.copy(id = "e", kind = TranscriptKind.ERROR, text = "Antwort unvollständig: details")
+        val next = user.copy(id = "q2")
+        val complete = partial.copy(id = "a2", text = "Complete answer")
+        val history = listOf(user, partial, stop, next, complete)
+        assertNull(latestReplyError(history))
+        assertEquals(R.string.chat_reply_incomplete, incompleteReplyLabel(history, 1))
+        assertNull(incompleteReplyLabel(history, 4))
+        assertNull(incompleteReplyLabel(listOf(user, stop), 0))
+        assertNull(incompleteReplyLabel(listOf(partial, stop.copy(kind = TranscriptKind.USER)), 0))
+        assertNull(incompleteReplyLabel(listOf(partial, stop.copy(text = "Connection lost")), 0))
+        assertNull(incompleteReplyLabel(listOf(partial, next, stop), 0))
+    }
+
+    @Test
+    fun livePreviewWindowUsesUtf8BytesIncludingSnapshotBoundaryRounding() {
+        val cap = 1024 * 1024
+        assertNull(liveReplyPreviewLabel("Ordinary answer"))
+        assertNull(liveReplyPreviewLabel("x".repeat(cap - 4)))
+        assertNull(liveReplyPreviewLabel("🧭".repeat(cap / 4 - 1)))
+        assertEquals(R.string.chat_reply_live_window, liveReplyPreviewLabel("x".repeat(cap)))
+        assertEquals(R.string.chat_reply_live_window, liveReplyPreviewLabel("🧭".repeat(cap / 4)))
+        assertEquals(R.string.chat_reply_live_window, liveReplyPreviewLabel("界".repeat((cap - 4) / 3) + "a"))
     }
 
     @Test
@@ -119,6 +191,20 @@ class SessionConversationTest {
         approve = true,
         control = control,
     )
+
+    @Test
+    fun newChatNeverInheritsTheLiveModelOfAnotherSession() {
+        val catalog = uniffi.harw_mobile_ffi.CloudCatalog(
+            emptyList(), emptyList(), emptyList(), "personal", "vendor/model", "",
+        )
+        val previous = ManageState(catalog = catalog, catalogSessionId = "other-chat")
+        assertNull(previous.modelCatalogFor(null))
+        assertNull(previous.modelCatalogFor("current-chat"))
+        assertEquals(catalog, previous.modelCatalogFor("other-chat"))
+        val defaults = previous.copy(catalogSessionId = null)
+        assertEquals(catalog, defaults.modelCatalogFor(null))
+        assertNull(defaults.modelCatalogFor("other-chat"))
+    }
 
     @Test
     fun modelChipLabelPrefersLive() {

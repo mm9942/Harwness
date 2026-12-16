@@ -17,16 +17,14 @@
 #                       non-root warden needs. It also reads the root-owned
 #                       0600 proof keys in proof_key_dir (PL-100 WP 3.1).
 #                       Landlock (harw-warden/src/landlock.rs) confines all
-#                       file access to --cgroup-root and the StateDirectory,
-#                       marker files in the containment index (below), plus
-#                       read/exec of nft when isolation is allowed.
+#                       file access to --cgroup-root, the StateDirectory,
+#                       and marker files in the containment index (below).
 #   CAP_NET_ADMIN    -- NOT granted by this unit. The default warden.toml
-#                       allows freeze/thaw only. Network isolation runs
-#                       /usr/sbin/nft as a child (harw-warden/src/
-#                       isolation.rs, NftCommandBackend); nftables requires
-#                       CAP_NET_ADMIN, inherited through the ambient set. The
-#                       installer adds it with a drop-in only when
-#                       warden.toml allows isolate-network/lift-isolation,
+#                       allows freeze/thaw only. When warden.toml permits
+#                       isolate-network or lift-isolation, the Warden uses
+#                       its own NETLINK_NETFILTER socket. The installer
+#                       leaves the capability disabled. To opt in, an
+#                       administrator must approve the policy and add
 #                       harw-warden.service.d/isolation.conf:
 #                         [Service]
 #                         CapabilityBoundingSet=CAP_NET_ADMIN
@@ -62,9 +60,9 @@
 # allowlist for all threads (harw-warden/src/seccomp.rs). Every call on it is
 # in @system-service (the marker calls flock, unlinkat without AT_REMOVEDIR,
 # getdents64 and geteuid included); the `seccomp` call itself is not, so it
-# is allowed explicitly below. Process start (execve, ...), AF_NETLINK
-# sockets and kill(SIGKILL) for an nft child that overruns its 10 s limit
-# are on the warden's own list only when isolation is allowed.
+# is allowed explicitly below. When isolation is allowed, the Warden
+# opens its netlink socket before installing its own filter and uses the
+# IPC allowlist for sendto, recvfrom and close on the open socket.
 #
 # Keys: `harw-warden keygen --key-id <id>` (run as root, outside this unit)
 # writes a new 0600 key into proof_key_dir; the warden loads keys at start,
@@ -135,8 +133,8 @@ ProtectHostname=yes
 RestrictNamespaces=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 # No AF_INET/AF_INET6 ("no network in the warden"). AF_UNIX is the activation
-# socket; AF_NETLINK is only for the nft child, which talks nftables over
-# netlink. RestrictAddressFamilies= is inherited by that child.
+# socket; AF_NETLINK lets the Warden open its own netfilter socket when
+# network isolation is enabled by policy.
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictRealtime=yes

@@ -1,0 +1,311 @@
+use std::{num::NonZeroU64, os::unix::fs::PermissionsExt as _};
+
+use harw_protocol::uia::{
+    AssistantInstanceId, AssistantInstanceKey, AssistantScope, DefinitionRef,
+};
+use harw_types::{NodeId, SessionId, TenantId};
+
+use super::*;
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn fixture() -> Result<PersonalUiaRecord, Box<dyn std::error::Error>> {
+    Ok(PersonalUiaRecord {
+        profile_policy: None,
+        instance: AssistantInstanceKey {
+            scope: AssistantScope {
+                issuer: NodeId::try_from_str("persona-issuer")?,
+                issuer_key_fingerprint: [1; 32],
+                tenant: TenantId::try_from_str("persona-tenant")?,
+                user_id: "u_10000000000000000000000000000000".to_owned(),
+            },
+            instance_id: AssistantInstanceId::parse("first")?,
+        },
+        coordinator_node: NodeId::try_from_str("persona-coordinator")?,
+        coordinator_key: [2; 32],
+        canonical_session: SessionId::try_from_str("persona-session")?,
+        definition: DefinitionRef {
+            id: "harwness.agent.fixture-uia@1".to_owned(),
+            revision: NonZeroU64::MIN,
+            digest: ContentDigest::of(b"compiled base"),
+        },
+        config_revision: NonZeroU64::MIN,
+        model_route: None,
+    })
+}
+
+#[test]
+fn revision_survives_reopen_and_rollback_appends_to_the_exact_instance() -> TestResult {
+    let folder = private_fixture_dir()?;
+    let instance = open_private(folder.path())?;
+    let record = fixture()?;
+    let empty = current(&instance, &record)?;
+    assert_eq!(empty.revision, 0);
+    let mut second = record.clone();
+    second.instance.instance_id = AssistantInstanceId::parse("second")?;
+    let first = append(
+        &instance,
+        folder.path(),
+        &record,
+        &empty,
+        PersonalPersonaOverrides::new(Some("New name".to_owned()), None, None)?,
+        ContentDigest::of(b"first receipt"),
+        None,
+    )?;
+    assert_eq!(first.revision, 1);
+    assert_eq!(current(&instance, &second)?.revision, 0);
+    let renamed_ir = PersonalUiaRecord {
+        definition: DefinitionRef {
+            digest: ContentDigest::of(b"different compiled base"),
+            ..record.definition.clone()
+        },
+        ..record.clone()
+    };
+    assert_eq!(current(&instance, &renamed_ir)?.revision, 0);
+    let known_path = folder.path();
+    let reopened = open_private(known_path)?;
+    assert_eq!(current(&reopened, &record)?.fields.name(), Some("New name"));
+    assert!(matches!(
+        append(
+            &reopened,
+            known_path,
+            &record,
+            &empty,
+            PersonalPersonaOverrides::default(),
+            ContentDigest::of(b"stale receipt"),
+            None,
+        ),
+        Err(HostError::Busy(_))
+    ));
+    let base = fields_at(&reopened, &record, 0)?;
+    let rolled_back = append(
+        &reopened,
+        known_path,
+        &record,
+        &first,
+        base,
+        ContentDigest::of(b"owner approved rollback"),
+        Some(0),
+    )?;
+    assert_eq!(rolled_back.revision, 2);
+    assert_eq!(rolled_back.fields.name(), None);
+    assert_eq!(fields_at(&reopened, &record, 1)?.name(), Some("New name"));
+    assert_eq!(record.config_revision, NonZeroU64::MIN);
+    Ok(())
+}
+
+#[test]
+fn the_current_head_rejects_a_missing_old_or_replaced_journal() -> TestResult {
+    let folder = private_fixture_dir()?;
+    let instance = open_private(folder.path())?;
+    let record = fixture()?;
+    let scope = scope(&record)?;
+    let first = store_name(&instance, folder.path(), &record, "first")?;
+    let older = Journal::A.name(scope);
+    let stale = std::fs::read(folder.path().join(older))?;
+    let second = store_name(&instance, folder.path(), &record, "second")?;
+    assert_eq!(first.revision, 1);
+    assert_eq!(second.revision, 2);
+    let active = Journal::B.name(scope);
+    let current_bytes = std::fs::read(folder.path().join(&active))?;
+    write_private(&instance, &active, &stale)?;
+    assert!(current(&instance, &record).is_err());
+    assert!(fields_at(&instance, &record, 0).is_err());
+
+    let mut same_revision = decode_ledger(scope, &current_bytes)?;
+    same_revision.entries[1].receipt = ContentDigest::of(b"replaced receipt");
+    write_private(&instance, &active, &encode_ledger(&same_revision)?)?;
+    assert!(current(&instance, &record).is_err());
+
+    write_private(&instance, &active, &current_bytes)?;
+    assert_eq!(current(&instance, &record)?.revision, 2);
+    std::fs::remove_file(folder.path().join(&active))?;
+    assert!(current(&instance, &record).is_err());
+    std::fs::remove_file(folder.path().join(head_name(scope)))?;
+    // The alternate is evidence of prior anchoring, never a fallback.
+    assert!(current(&instance, &record).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_durable_inactive_image_is_invisible_until_the_head_is_published() -> TestResult {
+    let folder = private_fixture_dir()?;
+    let instance = open_private(folder.path())?;
+    let record = fixture()?;
+    let scope = scope(&record)?;
+    let first = store_name(&instance, folder.path(), &record, "first")?;
+    {
+        let _lock = write_lock(&instance)?;
+        let (_, mut staged) = under_write_lock(&instance, scope)?;
+        staged.entries.push(Revision {
+            fields: PersonalPersonaOverrides::new(Some("unpublished".to_owned()), None, None)?,
+            receipt: ContentDigest::of(b"unfinished transition"),
+            restored_revision: None,
+        });
+        write_private(&instance, &Journal::B.name(scope), &encode_ledger(&staged)?)?;
+    }
+
+    let reopened = open_private(folder.path())?;
+    let before = current(&reopened, &record)?;
+    assert!(before == first);
+    assert!(fields_at(&reopened, &record, 2).is_err());
+    let committed = store_name(&reopened, folder.path(), &record, "approved")?;
+    assert_eq!(committed.revision, 2);
+    let reopened = open_private(folder.path())?;
+    assert_eq!(current(&reopened, &record)?.fields.name(), Some("approved"));
+    Ok(())
+}
+
+#[test]
+fn a_valid_legacy_journal_is_adopted_once_with_its_existing_revision() -> TestResult {
+    let folder = private_fixture_dir()?;
+    let instance = open_private(folder.path())?;
+    let record = fixture()?;
+    let scope = scope(&record)?;
+    let mut ledger = Ledger::empty(scope);
+    ledger.entries.push(Revision {
+        fields: PersonalPersonaOverrides::new(Some("legacy approval".to_owned()), None, None)?,
+        receipt: ContentDigest::of(b"legacy receipt"),
+        restored_revision: None,
+    });
+    let old_name = Journal::Legacy.name(scope);
+    let old_bytes = encode_ledger(&ledger)?;
+    write_private(&instance, &old_name, &old_bytes)?;
+    let adopted = current(&instance, &record)?;
+    assert_eq!(adopted.revision, 1);
+    assert_eq!(adopted.fields.name(), Some("legacy approval"));
+    let anchor = read_head(&instance, scope)?.ok_or("missing adopted anchor")?;
+    assert_eq!(anchor.digest, ContentDigest::of(&old_bytes));
+    assert_eq!(anchor.revision, 1);
+    assert!(anchor.journal == Some(Journal::A));
+    let head = folder.path().join(head_name(scope));
+    std::fs::remove_file(&head)?;
+    assert!(current(&instance, &record).is_err());
+    write_head(&instance, &anchor)?;
+    std::fs::remove_file(folder.path().join(Journal::A.name(scope)))?;
+    assert!(current(&instance, &record).is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_restore_must_match_an_earlier_revision_before_adoption() -> TestResult {
+    let folder = private_fixture_dir()?;
+    let instance = open_private(folder.path())?;
+    let record = fixture()?;
+    let scope = scope(&record)?;
+    let legacy = Journal::Legacy.name(scope);
+    let mut ledger = Ledger::empty(scope);
+    for name in ["first", "second"] {
+        ledger.entries.push(Revision {
+            fields: PersonalPersonaOverrides::new(Some(name.to_owned()), None, None)?,
+            receipt: ContentDigest::of(name.as_bytes()),
+            restored_revision: None,
+        });
+    }
+    let first = ledger.entries[0].fields.clone();
+    let second = ledger.entries[1].fields.clone();
+    // Entry three can only restore revision zero or one, with its exact fields.
+    for (source, fields) in [
+        (0, &first),
+        (1, &second),
+        (2, &second),
+        (3, &first),
+        (u64::MAX, &first),
+    ] {
+        ledger.entries.push(Revision {
+            fields: fields.clone(),
+            receipt: ContentDigest::of(b"invalid restoration"),
+            restored_revision: Some(source),
+        });
+        write_private(&instance, &legacy, &encode_ledger(&ledger)?)?;
+        assert!(current(&instance, &record).is_err());
+        assert!(read_head(&instance, scope)?.is_none());
+        ledger.entries.truncate(2);
+    }
+    ledger.entries.push(Revision {
+        fields: first.clone(),
+        receipt: ContentDigest::of(b"approved restoration"),
+        restored_revision: Some(1),
+    });
+    write_private(&instance, &legacy, &encode_ledger(&ledger)?)?;
+    let adopted = current(&instance, &record)?;
+    assert_eq!(adopted.revision, 3);
+    assert!(adopted.fields == first);
+    let reopened = open_private(folder.path())?;
+    assert!(current(&reopened, &record)? == adopted);
+    assert!(fields_at(&reopened, &record, 2)? == second);
+    Ok(())
+}
+
+#[test]
+fn legacy_upgrade_resumes_from_its_published_baseline() -> TestResult {
+    let folder = private_fixture_dir()?;
+    let instance = open_private(folder.path())?;
+    let record = fixture()?;
+    let scope = scope(&record)?;
+    let legacy = Ledger::empty(scope);
+    let bytes = encode_ledger(&legacy)?;
+    write_private(&instance, &Journal::Legacy.name(scope), &bytes)?;
+    write_head(
+        &instance,
+        &Head::new(&legacy, Some(Journal::Legacy), &bytes),
+    )?;
+    // The coordinator stopped before copying to the new slot. The committed
+    // baseline identifies which legacy bytes the next read may complete.
+    let reopened = open_private(folder.path())?;
+    assert_eq!(current(&reopened, &record)?.revision, 0);
+    let head = read_head(&reopened, scope)?.ok_or("missing promoted head")?;
+    assert!(head.journal == Some(Journal::A));
+    assert_eq!(head.digest, ContentDigest::of(&bytes));
+    Ok(())
+}
+
+#[test]
+fn approved_snapshot_excludes_edit_and_never_runs_publication_after_replacement() -> TestResult {
+    let folder = private_fixture_dir()?;
+    let instance = open_private(folder.path())?;
+    let record = fixture()?;
+    let reviewed = current(&instance, &record)?;
+    assert_eq!(reviewed.revision, 0);
+    let writes = std::cell::Cell::new(0);
+    let publish = || {
+        writes.set(writes.get() + 1);
+        // A separate descriptor shares the same filesystem lock as an edit
+        // or restore on another CLI process.
+        assert!(matches!(write_lock(&instance), Err(HostError::Busy(_))));
+        Ok(())
+    };
+    with_current_snapshot(&instance, &record, &reviewed, publish)?;
+    store_name(&instance, folder.path(), &record, "replacement")?;
+    assert!(matches!(
+        with_current_snapshot(&instance, &record, &reviewed, publish),
+        Err(HostError::Revoked),
+    ));
+    assert_eq!(writes.get(), 1);
+    Ok(())
+}
+
+fn private_fixture_dir() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
+    let folder = tempfile::tempdir()?;
+    std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o700))?;
+    Ok(folder)
+}
+
+fn store_name(
+    instance: &File,
+    path: &Path,
+    record: &PersonalUiaRecord,
+    name: &str,
+) -> Result<Snapshot, HostError> {
+    let previous = current(instance, record)?;
+    let fields = PersonalPersonaOverrides::new(Some(name.to_owned()), None, None)
+        .map_err(|_| unavailable())?;
+    append(
+        instance,
+        path,
+        record,
+        &previous,
+        fields,
+        ContentDigest::of(name.as_bytes()),
+        None,
+    )
+}

@@ -153,7 +153,7 @@ fn enabled(link: &Link) -> bool {
         && names.iter().any(|name| name == features::AUTO_TITLE_SEED_V1)
 }
 
-fn profile_matches(state: &CoreState, link: &Link, expected: Option<&ServerProfile>) -> bool {
+pub(super) fn profile_matches(state: &CoreState, link: &Link, expected: Option<&ServerProfile>) -> bool {
     match (link.backend.kind(), expected) {
         (BackendKind::Local, None) => state.profile.is_none(),
         (BackendKind::Remote, Some(expected)) =>

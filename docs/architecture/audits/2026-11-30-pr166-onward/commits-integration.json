@@ -1,0 +1,962 @@
+[
+  {
+    "sha": "6c88c1592166480656ef1834c799415dd52e721f",
+    "parents": [
+      "78b224088bfbdb3ae0a0560c7f85a4fb0d055485"
+    ],
+    "subject": "fix(release): require executed evidence before 0.10.0 publication",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\t.github/workflows/release.yml",
+      "M\tMakefile",
+      "A\tdocs/releases/0.10.0-readiness.md",
+      "M\tdocs/setup/install.md",
+      "A\tdocs/superpowers/plans/2026-10-30-release-readiness.md",
+      "A\tscripts/mirror-release.sh",
+      "A\tscripts/release_bundle.py",
+      "A\tscripts/release_gate.py",
+      "A\tscripts/smoke-release.sh",
+      "A\tscripts/smoke-source-release.sh",
+      "A\tscripts/tests/test_release.py"
+    ]
+  },
+  {
+    "sha": "a7a09628308c8c3352a79ecedac36624e4bad6f8",
+    "parents": [
+      "6c88c1592166480656ef1834c799415dd52e721f"
+    ],
+    "subject": "fix(release): harden bundle staging and narrow workflow permissions",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\t.github/workflows/release.yml",
+      "M\tscripts/release_bundle.py",
+      "M\tscripts/release_gate.py",
+      "M\tscripts/smoke-source-release.sh"
+    ]
+  },
+  {
+    "sha": "d9a4f1f2d7af5ae84ff3026ae840c23c68b58a5a",
+    "parents": [
+      "a7a09628308c8c3352a79ecedac36624e4bad6f8"
+    ],
+    "subject": "fix(release): write fresh validated archive headers",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tscripts/release_bundle.py",
+      "M\tscripts/release_gate.py"
+    ]
+  },
+  {
+    "sha": "af0b63fb1d0591c148cc77495d32ba9de61c9952",
+    "parents": [
+      "d9a4f1f2d7af5ae84ff3026ae840c23c68b58a5a"
+    ],
+    "subject": "fix(release): validate Git tree archives before compression",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tscripts/release_bundle.py"
+    ]
+  },
+  {
+    "sha": "a2e5666ed42952317c831a74a4d3844b6c0ec07e",
+    "parents": [
+      "af0b63fb1d0591c148cc77495d32ba9de61c9952"
+    ],
+    "subject": "fix(release): derive the Git prefix from decimal version fields",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tscripts/release_bundle.py"
+    ]
+  },
+  {
+    "sha": "ac5c68126bfc5922a36a4dfe74507036998ee47e",
+    "parents": [
+      "78b224088bfbdb3ae0a0560c7f85a4fb0d055485",
+      "c125c3dce452a83f1660aac8111969dd1c19b70d"
+    ],
+    "subject": "Merge pull request #166 from mm9942/ccr-dabe3fe9-j479af",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "8a3a125ca473b24bbd4bc368512523cd5e9e3208",
+    "parents": [
+      "ac5c68126bfc5922a36a4dfe74507036998ee47e",
+      "de271f31eda65ce2ca1a513f22d5400433638bfa"
+    ],
+    "subject": "Merge pull request #167 from mm9942/ccr-9a4f6774-dvfwto",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "d89485ab2e8dda6d146d9218db59c0e6d3b92d05",
+    "parents": [
+      "8a3a125ca473b24bbd4bc368512523cd5e9e3208",
+      "a2e5666ed42952317c831a74a4d3844b6c0ec07e"
+    ],
+    "subject": "Merge pull request #165 from mm9942/codex/release-0100-readiness-gates",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "42b85317b15bc2baef362ebd00b51239d7c89324",
+    "parents": [
+      "d89485ab2e8dda6d146d9218db59c0e6d3b92d05",
+      "27278bcb7699d2b10626ec7d0f12c15b0b552c47"
+    ],
+    "subject": "Merge pull request #170 from mm9942/feature/cloud-android-phone-test",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "44cef14e87f6901d8cc6b4413b759ca5df9d87e6",
+    "parents": [
+      "e9e4d1704b5e2aa718f8c58c6179c279a8c20c0c"
+    ],
+    "subject": "Preserve imported projectors and clean up catalog model mappings",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/rust/src/models.rs",
+      "M\tmobile/rust/src/models/projector.rs"
+    ]
+  },
+  {
+    "sha": "917ff66e15b550bd351222f7042540d472a1ea2d",
+    "parents": [
+      "44cef14e87f6901d8cc6b4413b759ca5df9d87e6"
+    ],
+    "subject": "Carry the selected session UIA into lean GGUF prompts",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tharw-llama/src/provider.rs",
+      "M\tmobile/rust/src/local.rs"
+    ]
+  },
+  {
+    "sha": "d2b7ad742b7290cdb5d36194806ca33ef810f6f6",
+    "parents": [
+      "917ff66e15b550bd351222f7042540d472a1ea2d"
+    ],
+    "subject": "Restore editing and resending on hosts with exact rewind",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/HarwConnection.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/MainActivity.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/SessionConversation.kt"
+    ]
+  },
+  {
+    "sha": "9c61d843ae7a88cf48458a787657fde957ea3c34",
+    "parents": [
+      "d2b7ad742b7290cdb5d36194806ca33ef810f6f6",
+      "6bd6b984adcc5d941561d1b55d4206321f36f2d3"
+    ],
+    "subject": "Integrate PR 172 session configuration and vision recovery",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "cdaf0742fde9fcd827934a7ed55f52fc924b2c62",
+    "parents": [
+      "9c61d843ae7a88cf48458a787657fde957ea3c34",
+      "55b53b5079ff65cfbd4f570380fd31ab072f8273"
+    ],
+    "subject": "Merge remote-tracking branch 'github-pr/174' into feature/harw-vpn",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "680109852f25bd65f4f2281c21b9420864cd32db",
+    "parents": [
+      "cdaf0742fde9fcd827934a7ed55f52fc924b2c62",
+      "c0f3b8cb2077b705f14544f624dc5a9949e73e2d"
+    ],
+    "subject": "Integrate PR 171 recovery audit with the current Arti supervisor",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "26e6f8667212eceb69a0a8b3a3c8bca8664acfd6",
+    "parents": [
+      "680109852f25bd65f4f2281c21b9420864cd32db"
+    ],
+    "subject": "Remove trailing blank lines introduced by the module split",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tdocs/planning/modular-architecture/crate-inventory.md",
+      "M\tharw-core/src/turn_loop/mod.rs"
+    ]
+  },
+  {
+    "sha": "3c16090d85377cfd792b9ebc7376ff5b3e1c2bf6",
+    "parents": [
+      "26e6f8667212eceb69a0a8b3a3c8bca8664acfd6"
+    ],
+    "subject": "Plan MCP Skills discovery and reviewed imports",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tdocs/planning/mobile-attachments-extensions/README.md"
+    ]
+  },
+  {
+    "sha": "67da4a6705bec70a7d3cc74a943ca586548df22f",
+    "parents": [
+      "3c16090d85377cfd792b9ebc7376ff5b3e1c2bf6"
+    ],
+    "subject": "Cover per-session models and vision settings in backup round trips",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/src/test/kotlin/dev/harw/mobile/LocalBackupTest.kt"
+    ]
+  },
+  {
+    "sha": "7e1d5d8992b21372d86f44a8b1733891a145953c",
+    "parents": [
+      "67da4a6705bec70a7d3cc74a943ca586548df22f"
+    ],
+    "subject": "Replace failed Android VPN TUN descriptors with bounded recovery",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/HarwVpnService.kt"
+    ]
+  },
+  {
+    "sha": "3662cba6bd3a34b1191898e4bbe67587d7145bbc",
+    "parents": [
+      "7e1d5d8992b21372d86f44a8b1733891a145953c"
+    ],
+    "subject": "Test the Android VPN TUN recovery retry budget",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/HarwVpnService.kt",
+      "M\tmobile/android/app/src/test/kotlin/dev/harw/mobile/VpnProfileSettingsTest.kt"
+    ]
+  },
+  {
+    "sha": "6375ecc6fa840195140c09abc6a8db05d5ecce9a",
+    "parents": [
+      "3662cba6bd3a34b1191898e4bbe67587d7145bbc"
+    ],
+    "subject": "Prepare Android beta build 42",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/build.gradle.kts"
+    ]
+  },
+  {
+    "sha": "db0eb7b88c0a66f090064d94abaebd1d23254921",
+    "parents": [
+      "6375ecc6fa840195140c09abc6a8db05d5ecce9a"
+    ],
+    "subject": "Restore sibling TUI test modules after the wave-one split",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "A\tharw-tui/src/app/approval_arming_tests/mod.rs",
+      "A\tharw-tui/src/app/child_info_render_tests/mod.rs",
+      "M\tharw-tui/src/app/mod.rs",
+      "M\tharw-tui/src/app/terminal/mod.rs",
+      "M\tharw-tui/src/app/tests/mod.rs"
+    ]
+  },
+  {
+    "sha": "a0c9694fe18bae531a17ad196e88b9ce87344936",
+    "parents": [
+      "db0eb7b88c0a66f090064d94abaebd1d23254921"
+    ],
+    "subject": "Record the compiler evidence for modularization wave one",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tdocs/planning/modular-architecture/README.md"
+    ]
+  },
+  {
+    "sha": "5408cbb16042baab15bcb199e36ad193a57352bc",
+    "parents": [
+      "a0c9694fe18bae531a17ad196e88b9ce87344936"
+    ],
+    "subject": "Extract turn cancellation and provider-stop completion",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tdocs/planning/modular-architecture/README.md",
+      "A\tharw-core/src/turn_loop/completion/mod.rs",
+      "M\tharw-core/src/turn_loop/mod.rs"
+    ]
+  },
+  {
+    "sha": "962d75452e61b717c7296a97fe6760312ed88176",
+    "parents": [
+      "5408cbb16042baab15bcb199e36ad193a57352bc"
+    ],
+    "subject": "Extract metered tool dispatch and ordered parallel preflight",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tdocs/planning/modular-architecture/README.md",
+      "A\tharw-core/src/turn_loop/dispatch/mod.rs",
+      "M\tharw-core/src/turn_loop/mod.rs"
+    ]
+  },
+  {
+    "sha": "371f25a7bd196c5ab2f874930addf9852aeb2528",
+    "parents": [
+      "962d75452e61b717c7296a97fe6760312ed88176"
+    ],
+    "subject": "Back up provider model capability metadata on Android",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/LocalBackup.kt",
+      "M\tmobile/android/app/src/test/kotlin/dev/harw/mobile/LocalBackupTest.kt"
+    ]
+  },
+  {
+    "sha": "786fc2956a7ff21f0e5a035a5d8207e20759480b",
+    "parents": [
+      "371f25a7bd196c5ab2f874930addf9852aeb2528"
+    ],
+    "subject": "Keep local chat selections when a restored history conflicts",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/LocalBackup.kt",
+      "M\tmobile/android/app/src/test/kotlin/dev/harw/mobile/LocalBackupTest.kt"
+    ]
+  },
+  {
+    "sha": "21520e239e60b60e3d898e58f6df0f742ddaaef7",
+    "parents": [
+      "786fc2956a7ff21f0e5a035a5d8207e20759480b"
+    ],
+    "subject": "Verify provider errors release the session without becoming retryable",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tdocs/planning/modular-architecture/README.md",
+      "M\tharw-core/src/turn_loop/tests/mod.rs"
+    ]
+  },
+  {
+    "sha": "7bbc4938c9baef1bb10577937b6c790b7829e948",
+    "parents": [
+      "21520e239e60b60e3d898e58f6df0f742ddaaef7"
+    ],
+    "subject": "Document Android model backup and conflict handling",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/FEATURE-RECOVERY.md"
+    ]
+  },
+  {
+    "sha": "5b6efc5f266d6da59aa30050cc4cb610433d48d9",
+    "parents": [
+      "7bbc4938c9baef1bb10577937b6c790b7829e948"
+    ],
+    "subject": "Record native and signed Android APK build provenance",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/RELEASE-APK.md",
+      "A\tmobile/scripts/apk-provenance.py",
+      "M\tmobile/scripts/build-native",
+      "M\tmobile/scripts/release-apk"
+    ]
+  },
+  {
+    "sha": "319d8f878cb15f8dfe375c321f7f4e597888fba8",
+    "parents": [
+      "5b6efc5f266d6da59aa30050cc4cb610433d48d9"
+    ],
+    "subject": "Align TUI fixtures with the portrait layout and restore the command snapshot",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tharw-tui/src/app/mission_landscape_tests.rs",
+      "M\tharw-tui/src/app/tests/mod.rs",
+      "M\tharw-tui/src/panes.rs",
+      "A\tharw-tui/tests/data/command_popup_en.snap"
+    ]
+  },
+  {
+    "sha": "2cbb9b1bf5607bed0b0b4dd4f2b7ecb89eeac32e",
+    "parents": [
+      "319d8f878cb15f8dfe375c321f7f4e597888fba8"
+    ],
+    "subject": "Prepare Android beta build 43",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/build.gradle.kts"
+    ]
+  },
+  {
+    "sha": "1eb8090dc6136e41f8f73f68869ad100dadc92bc",
+    "parents": [
+      "2cbb9b1bf5607bed0b0b4dd4f2b7ecb89eeac32e"
+    ],
+    "subject": "Cover VPN shutdown when the TUN writer is blocked",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tharw-vpn/src/vpn/runner.rs"
+    ]
+  },
+  {
+    "sha": "ed9cb57216b8d1ab86c54d4d976caf22c7d9aae4",
+    "parents": [
+      "1eb8090dc6136e41f8f73f68869ad100dadc92bc"
+    ],
+    "subject": "Stop VPN worker when bootstrapped Arti cannot attach the Hub",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/rust/src/android_vpn_jni.rs"
+    ]
+  },
+  {
+    "sha": "77a94342240a751c4a243a62ebf4cd7ed47ea4cf",
+    "parents": [
+      "ed9cb57216b8d1ab86c54d4d976caf22c7d9aae4"
+    ],
+    "subject": "Clear the Android Hub connection after an unexpected VPN worker exit",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/HarwVpnService.kt"
+    ]
+  },
+  {
+    "sha": "5f030dcdbf4cd03367fc805a124ca114c5c41e92",
+    "parents": [
+      "77a94342240a751c4a243a62ebf4cd7ed47ea4cf"
+    ],
+    "subject": "Prepare Android beta build 44",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/build.gradle.kts"
+    ]
+  },
+  {
+    "sha": "55e5c7dfd85e0e8efd7beab73f6005a1a8cfc798",
+    "parents": [
+      "5f030dcdbf4cd03367fc805a124ca114c5c41e92"
+    ],
+    "subject": "Move TUI session export into a dedicated module",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tharw-tui/src/app/mod.rs",
+      "A\tharw-tui/src/app/session_export/mod.rs"
+    ]
+  },
+  {
+    "sha": "382e0db5af977be1e21165112445b00531e4ec0b",
+    "parents": [
+      "55e5c7dfd85e0e8efd7beab73f6005a1a8cfc798"
+    ],
+    "subject": "Surface failures in local UIA and private Assistant model pickers",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/ChatAgents.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/LocalUiaDevRoute.kt"
+    ]
+  },
+  {
+    "sha": "98028e2bae6cf25dd266d4a673413a9795d04829",
+    "parents": [
+      "382e0db5af977be1e21165112445b00531e4ec0b"
+    ],
+    "subject": "Close native provider handles in the local chat model picker",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/SessionConversation.kt"
+    ]
+  },
+  {
+    "sha": "9b7e45bed785c763881b6375de19047f8144bf4c",
+    "parents": [
+      "98028e2bae6cf25dd266d4a673413a9795d04829"
+    ],
+    "subject": "Prepare Android beta build 45",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/build.gradle.kts"
+    ]
+  },
+  {
+    "sha": "d372e8fa8b7ee7d99c7d5c7c784e714d25a42e4b",
+    "parents": [
+      "9b7e45bed785c763881b6375de19047f8144bf4c"
+    ],
+    "subject": "Apply the verified Onion publisher recovery to the mobile release base",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tharw-onion/Cargo.toml",
+      "M\tharw-onion/src/server/mod.rs"
+    ]
+  },
+  {
+    "sha": "7eb04cf8e4a3422be104a1c38c583b693574ec4d",
+    "parents": [
+      "6bd6b984adcc5d941561d1b55d4206321f36f2d3"
+    ],
+    "subject": "Release Arti directory locks when an onion publisher stops",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tharw-onion/Cargo.toml",
+      "M\tharw-onion/src/server/mod.rs"
+    ]
+  },
+  {
+    "sha": "f8289838cf042f417f0fa7270fb637b362a9f1f2",
+    "parents": [
+      "9b7e45bed785c763881b6375de19047f8144bf4c",
+      "7eb04cf8e4a3422be104a1c38c583b693574ec4d"
+    ],
+    "subject": "Merge commit '7eb04cf8' into integration/android-stable46",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "ea97216e1033fc87381d1914988fe269aecd3f37",
+    "parents": [
+      "f8289838cf042f417f0fa7270fb637b362a9f1f2",
+      "f48d1918de7315061176d32368cd39a161aece51"
+    ],
+    "subject": "Merge commit 'f48d1918' into integration/android-stable46",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "2003924b1d43fb523877475d49248e811b2af543",
+    "parents": [
+      "ea97216e1033fc87381d1914988fe269aecd3f37",
+      "bd3e41106fc9b1e9f2218fc5f4512f4f12127760"
+    ],
+    "subject": "Merge commit 'bd3e4110' into integration/android-stable46",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "3bbcb5d55017b8001a374f6ce52486784cf759a0",
+    "parents": [
+      "d372e8fa8b7ee7d99c7d5c7c784e714d25a42e4b",
+      "2003924b1d43fb523877475d49248e811b2af543"
+    ],
+    "subject": "Merge branch 'integration/android-stable46' into feature/chat-file-attachments",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "ba03cb3e4f8705b704d7769559600cae17dad365",
+    "parents": [
+      "3bbcb5d55017b8001a374f6ce52486784cf759a0"
+    ],
+    "subject": "Send and save original files in local and cloud Android chats",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "A\tdocs/superpowers/plans/2026-11-30-chat-file-attachments.md",
+      "A\tdocs/superpowers/specs/2026-11-30-chat-file-attachments-design.md",
+      "M\tharw-cli/src/session_serve.rs",
+      "M\tharw-cli/src/session_serve_remote.rs",
+      "M\tharw-core/src/compaction.rs",
+      "M\tharw-core/src/history.rs",
+      "M\tharw-core/src/turn_feedback.rs",
+      "M\tharw-core/src/turn_loop/api/mod.rs",
+      "M\tharw-core/src/turn_loop/mod.rs",
+      "M\tharw-local-host/src/lib.rs",
+      "M\tharw-mobile-core/src/controller.rs",
+      "M\tharw-mobile-core/src/lib.rs",
+      "M\tharw-protocol/src/items.rs",
+      "M\tharw-protocol/src/methods.rs",
+      "M\tharw-protocol/src/session_port.rs",
+      "M\tharw-protocol/src/session_wire.rs",
+      "M\tharw-provider-http/src/image_tests.rs",
+      "M\tharw-session-com/tests/approvals_and_tenants.rs",
+      "M\tharw-session-com/tests/client_through_com.rs",
+      "M\tharw-session-driver/src/bridge.rs",
+      "M\tharw-session-driver/tests/bridge_approvals.rs",
+      "M\tharw-session-driver/tests/bridge_turns.rs",
+      "M\tharw-session-host/src/arbiter.rs",
+      "M\tharw-session-host/src/archived_fork.rs",
+      "M\tharw-session-host/src/archived_fork/tests.rs",
+      "M\tharw-session-host/src/driver.rs",
+      "M\tharw-session-host/src/durable_replay.rs",
+      "M\tharw-session-host/src/host.rs",
+      "M\tharw-session-host/src/host/archived_import/tests.rs",
+      "A\tharw-session-host/src/host/session_files.rs",
+      "M\tharw-session-host/src/host/tests.rs",
+      "M\tharw-session-host/src/replay.rs",
+      "M\tharw-session-host/src/replay/fork_tests.rs",
+      "M\tharw-session-host/tests/durable_adapters.rs",
+      "M\tharw-session-remote/src/port.rs",
+      "M\tharw-session-remote/tests/client_loopback.rs",
+      "M\tharw-session-remote/tests/client_negative.rs",
+      "M\tharw-session-ws/src/dispatch.rs",
+      "M\tharw-session-ws/tests/support/archive_checkpoint.rs",
+      "M\tharw-tui/src/app/tests/mod.rs",
+      "M\tharw-tui/src/attach.rs",
+      "M\tharwness-sdk/src/remote.rs",
+      "M\tmobile/android/app/build.gradle.kts",
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/ChatFileControls.kt",
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/ChatFiles.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/ChatVersions.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/HarwConnection.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/HomeChat.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/MainActivity.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/SessionConversation.kt",
+      "M\tmobile/android/app/src/main/res/values-de/chat_attachment_source_strings.xml",
+      "M\tmobile/android/app/src/main/res/values-es/chat_attachment_source_strings.xml",
+      "M\tmobile/android/app/src/main/res/values-fr/chat_attachment_source_strings.xml",
+      "M\tmobile/android/app/src/main/res/values/chat_attachment_source_strings.xml",
+      "A\tmobile/android/app/src/test/kotlin/dev/harw/mobile/ChatFilesTest.kt",
+      "M\tmobile/rust/Cargo.toml",
+      "M\tmobile/rust/src/core.rs",
+      "M\tmobile/rust/src/core/auto_title.rs",
+      "A\tmobile/rust/src/core/chat_files.rs",
+      "M\tmobile/rust/src/core/cloud_library.rs",
+      "M\tmobile/rust/src/lib.rs",
+      "M\tmobile/rust/src/projection.rs",
+      "M\tmobile/rust/src/tests.rs",
+      "M\tmobile/rust/src/types.rs",
+      "M\tmobile/scripts/publish-update"
+    ]
+  },
+  {
+    "sha": "c5644734c8deff8240d2c2ea772e02b32bf8f0c8",
+    "parents": [
+      "ba03cb3e4f8705b704d7769559600cae17dad365"
+    ],
+    "subject": "Keep document selection and save requests with their chat window",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/ChatFileRequests.kt"
+    ]
+  },
+  {
+    "sha": "262964af392be00aa23f72376a5488df6455f43d",
+    "parents": [
+      "c5644734c8deff8240d2c2ea772e02b32bf8f0c8"
+    ],
+    "subject": "Enable standard QR error handling in mobile test fixtures",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/rust/Cargo.toml"
+    ]
+  },
+  {
+    "sha": "d44d33e7bb834de6f58198cf3627ef24905268d3",
+    "parents": [
+      "262964af392be00aa23f72376a5488df6455f43d"
+    ],
+    "subject": "Exercise mobile file round trips with the on-device model tool set",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/rust/src/local.rs",
+      "M\tmobile/rust/src/tests.rs"
+    ]
+  },
+  {
+    "sha": "f65970d8cacfc914a9e430c0e0a863ade7c7c187",
+    "parents": [
+      "d44d33e7bb834de6f58198cf3627ef24905268d3"
+    ],
+    "subject": "Let Android users authorize the Harw VPN profile before starting a tunnel",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/build.gradle.kts",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/MainActivity.kt",
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/VpnAuthorization.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/VpnProfileSettings.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/VpnSettingsScreen.kt",
+      "A\tmobile/android/app/src/main/res/values-de/vpn_setup.xml",
+      "A\tmobile/android/app/src/main/res/values-es/vpn_setup.xml",
+      "A\tmobile/android/app/src/main/res/values-fr/vpn_setup.xml",
+      "A\tmobile/android/app/src/main/res/values/vpn_setup.xml",
+      "A\tmobile/android/app/src/test/kotlin/dev/harw/mobile/VpnAuthorizationTest.kt"
+    ]
+  },
+  {
+    "sha": "38ed4b92d68eb392c1b15a0655eef2647a31c166",
+    "parents": [
+      "f65970d8cacfc914a9e430c0e0a863ade7c7c187",
+      "168e4703a5f21e6116115f729a3a362416fa892f"
+    ],
+    "subject": "Merge remote-tracking branch 'github-pr/176' into feature/onion-cloud-files",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": []
+  },
+  {
+    "sha": "f959e6d9dc8e551f017031e4e3f86c8ae6825396",
+    "parents": [
+      "38ed4b92d68eb392c1b15a0655eef2647a31c166"
+    ],
+    "subject": "Browse explicitly granted Linux files from Android over authenticated Onion connections",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tCargo.lock",
+      "M\tCargo.toml",
+      "M\tharw-cli/Cargo.toml",
+      "M\tharw-cli/src/device_cmd.rs",
+      "M\tharw-cli/src/session_listener.rs",
+      "M\tharw-cli/src/session_serve_remote.rs",
+      "A\tharw-cloud-files/Cargo.toml",
+      "A\tharw-cloud-files/src/admin.rs",
+      "A\tharw-cloud-files/src/boundary.rs",
+      "A\tharw-cloud-files/src/browse.rs",
+      "A\tharw-cloud-files/src/browse/tests.rs",
+      "A\tharw-cloud-files/src/lib.rs",
+      "A\tharw-cloud-files/src/main.rs",
+      "A\tharw-cloud-files/src/policy.rs",
+      "A\tharw-cloud-files/tests/admin-smoke.sh",
+      "M\tharw-node-listener/Cargo.toml",
+      "M\tharw-node-listener/src/identity.rs",
+      "M\tharw-node-listener/src/lib.rs",
+      "M\tharw-node-listener/tests/listener_identity.rs",
+      "A\tharw-node-listener/tests/listener_identity/live_files.rs",
+      "M\tharw-onion/src/client/mod.rs",
+      "M\tharw-onion/src/client/vpn.rs",
+      "M\tharw-onion/src/lib.rs",
+      "M\tharw-onion/src/server/mod.rs",
+      "M\tharw-onion/src/server/supervisor.rs",
+      "A\tharw-protocol/src/cloud_files.rs",
+      "M\tharw-protocol/src/lib.rs",
+      "M\tharw-protocol/src/methods.rs",
+      "M\tharw-protocol/src/session_port.rs",
+      "M\tharw-protocol/src/session_wire.rs",
+      "M\tharw-session-host/Cargo.toml",
+      "M\tharw-session-host/src/host.rs",
+      "M\tharw-session-remote/Cargo.toml",
+      "M\tharw-session-remote/src/conn.rs",
+      "M\tharw-session-remote/src/lib.rs",
+      "M\tharw-session-remote/src/port.rs",
+      "M\tharw-session-ws/src/codec.rs",
+      "M\tharw-session-ws/src/conn.rs",
+      "M\tharw-session-ws/src/conn/tests.rs",
+      "M\tharw-session-ws/src/dispatch.rs",
+      "A\tharw-session-ws/src/file_chunk.rs",
+      "M\tharw-session-ws/src/lib.rs",
+      "A\tmobile/CLOUD-FILES.md",
+      "M\tmobile/android/app/build.gradle.kts",
+      "M\tmobile/android/app/src/main/AndroidManifest.xml",
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/AndroidCloudFilesSources.kt",
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/CloudFileBrowser.kt",
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/CloudFileHandoff.kt",
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/CloudFileNavigation.kt",
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/CloudFileTransfer.kt",
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/CloudFilesPort.kt",
+      "A\tmobile/android/app/src/main/kotlin/dev/harw/mobile/CloudFilesScreen.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/DeviceStore.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/HarwApplication.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/HarwConnection.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/HomeChat.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/HomeNavigation.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/MainActivity.kt",
+      "A\tmobile/android/app/src/main/res/values-de/cloud_files_strings.xml",
+      "A\tmobile/android/app/src/main/res/values-es/cloud_files_strings.xml",
+      "A\tmobile/android/app/src/main/res/values-fr/cloud_files_strings.xml",
+      "A\tmobile/android/app/src/main/res/values/cloud_files_strings.xml",
+      "A\tmobile/android/app/src/main/res/xml/cloud_file_paths.xml",
+      "A\tmobile/android/app/src/test/kotlin/dev/harw/mobile/CloudFileCatalogTest.kt",
+      "A\tmobile/android/app/src/test/kotlin/dev/harw/mobile/CloudFilePinTest.kt",
+      "A\tmobile/android/app/src/test/kotlin/dev/harw/mobile/CloudFileTransferTest.kt",
+      "M\tmobile/android/app/src/test/kotlin/dev/harw/mobile/HomeNavigationTest.kt",
+      "M\tmobile/rust/Cargo.lock",
+      "M\tmobile/rust/Cargo.toml",
+      "M\tmobile/rust/src/core.rs",
+      "A\tmobile/rust/src/core/cloud_files.rs",
+      "M\tmobile/rust/src/core/route.rs",
+      "M\tmobile/rust/src/lib.rs"
+    ]
+  },
+  {
+    "sha": "6e69efd60098fc99a0c6c8cbf1d76df30fda6fe7",
+    "parents": [
+      "f959e6d9dc8e551f017031e4e3f86c8ae6825396"
+    ],
+    "subject": "Allow explicitly configured root file exports only for current Owner devices",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "A\tdocs/superpowers/plans/2026-11-30-cloud-files-server.md",
+      "M\tharw-cli/src/session_serve_remote.rs",
+      "M\tharw-cloud-files/src/admin.rs",
+      "M\tharw-cloud-files/src/boundary.rs",
+      "M\tharw-cloud-files/src/browse.rs",
+      "M\tharw-cloud-files/src/browse/tests.rs",
+      "M\tharw-node-listener/src/identity.rs",
+      "M\tharw-node-listener/src/lib.rs",
+      "M\tharw-node-listener/tests/listener_identity/live_files.rs",
+      "M\tharw-session-host/src/host.rs",
+      "M\tmobile/CLOUD-FILES.md"
+    ]
+  },
+  {
+    "sha": "e6ed5ff7014c136eb64056cf39f535fc4f721f9e",
+    "parents": [
+      "6e69efd60098fc99a0c6c8cbf1d76df30fda6fe7"
+    ],
+    "subject": "Keep upgraded Onion streams alive and isolate Cloud Files from chat circuits",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tharw-node-listener/tests/listener_identity/live_files.rs",
+      "M\tharw-onion/src/client/isolation.rs",
+      "M\tharw-onion/src/client/mod.rs",
+      "M\tharw-onion/src/client/vpn.rs",
+      "M\tharw-onion/src/server/accept.rs",
+      "M\tharw-onion/src/server/mod.rs",
+      "M\tmobile/android/app/build.gradle.kts"
+    ]
+  },
+  {
+    "sha": "a6da2591d5f6de605b2a994f6061d95d794c90d9",
+    "parents": [
+      "e6ed5ff7014c136eb64056cf39f535fc4f721f9e"
+    ],
+    "subject": "Show the installed app version and remove stale release text from server labels",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tmobile/android/app/build.gradle.kts",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/AndroidCloudFilesSources.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/CloudAssistantScreen.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/CloudAssistantSessionPicker.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/CloudSharedAssistantScreen.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/ConnectionScreen.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/MainActivity.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/QrScanner.kt",
+      "M\tmobile/android/app/src/main/kotlin/dev/harw/mobile/ServerProfileScope.kt",
+      "M\tmobile/android/app/src/main/res/values-de/strings.xml",
+      "M\tmobile/android/app/src/main/res/values/strings.xml",
+      "M\tmobile/android/app/src/test/kotlin/dev/harw/mobile/ServerProfileScopeTest.kt"
+    ]
+  },
+  {
+    "sha": "23aba9f75fc0b297887440fc9952da0ea82b37ed",
+    "parents": [
+      "a6da2591d5f6de605b2a994f6061d95d794c90d9"
+    ],
+    "subject": "docs: plan authenticated Onion fleet and movable hub implementation",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "A\tdocs/architecture/onion-fleet-bottom-up-analysis-2026-11-30.md",
+      "A\tdocs/superpowers/plans/2026-11-30-onion-fleet-and-movable-hub.md",
+      "A\tdocs/superpowers/specs/2026-11-30-onion-fleet-and-movable-hub-design.md"
+    ]
+  },
+  {
+    "sha": "47be19e20b2a9c983126d43605803d67ac8638af",
+    "parents": [
+      "23aba9f75fc0b297887440fc9952da0ea82b37ed"
+    ],
+    "subject": "Hold node transport connection slots through HTTP upgrades",
+    "prs": [],
+    "owner": "integration",
+    "in_current": true,
+    "files": [
+      "M\tharw-node-transport/src/server.rs",
+      "A\tharw-node-transport/src/server/connection_io.rs",
+      "M\tharw-node-transport/tests/upgrade_loopback.rs"
+    ]
+  }
+]

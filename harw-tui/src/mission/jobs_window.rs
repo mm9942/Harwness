@@ -6,7 +6,9 @@
 //! same single-line renderer as the legacy jobs group
 //! ([`crate::jobs_panel::job_line`]): never wrapped, clipped with `…`. The
 //! selection is anchored by job id ([`row_keys`]), so it stays on the same
-//! job when a running job finishes and the rows reorder.
+//! job when a running job finishes and remains in the recent completions.
+//! Older completions move out of this window into the grouped history; the
+//! job manager snapshot, underlying records and audit trail are not changed.
 //!
 //! # Scope: managed jobs only
 //! The window lists the session's **managed** jobs (`JobManager`, the
@@ -39,7 +41,7 @@ use ratatui::widgets::{
 };
 
 use super::WindowUi;
-use super::projection::{job_window_rows, running_job_count};
+use super::projection::{job_window_rows, older_job_count, running_job_count};
 use crate::jobs_panel::JobRow;
 use crate::status_line::fit_width;
 use crate::style::{self, Theme};
@@ -64,14 +66,16 @@ pub(crate) fn render(
     let rows = job_window_rows(jobs);
     let running = running_job_count(jobs);
     let inner_width = usize::from(area.width.saturating_sub(2));
-    let title = fit_width(
-        &crate::i18n::tr_args(
-            "mission.jobs_title",
-            " Jobs · {running} active ",
-            &[("running", &(running).to_string())],
-        ),
-        inner_width,
+    let mut title = crate::i18n::tr_args(
+        "mission.jobs_title",
+        " Jobs · {running} active ",
+        &[("running", &running.to_string())],
     );
+    let older = older_job_count(jobs);
+    if older > 0 {
+        title.push_str(&format!("· +{older} "));
+    }
+    let title = fit_width(&title, inner_width);
     let border = if focused {
         Style::default().fg(style::accent_color(theme))
     } else {

@@ -57,6 +57,11 @@ pub(crate) struct InputHistoryStore {
 }
 
 impl InputHistoryStore {
+    /// Keep a composer's submitted lines in its editor only.
+    pub(crate) fn transient(cap: usize) -> Self {
+        Self { path: None, cap }
+    }
+
     /// Open history in the home selected by the runtime (including `--home`).
     pub(crate) fn at_home(home: &std::path::Path, cap: usize) -> Self {
         Self {

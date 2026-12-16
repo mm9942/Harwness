@@ -134,7 +134,7 @@ pub(crate) fn status(
     }
 
     let enabled = section.is_some_and(|s| s.enabled);
-    let bind_loopback = section.and_then(|s| {
+    let bind_loopback = section.filter(|section| !section.onion_only).and_then(|s| {
         s.listen
             .parse::<std::net::SocketAddr>()
             .ok()
@@ -252,21 +252,21 @@ pub(crate) fn status(
             None => add(
                 Level::Warning,
                 format!(
-                    "approval_device '{}' ist nicht enrollt; Freigaben bleiben geparkt.",
+                    "approval_device '{}' ist nicht enrollt. Dieses Gerät kann keine Freigaben bestätigen.",
                     clean(device)
                 ),
             ),
             Some(r) if r.revoked => add(
                 Level::Warning,
                 format!(
-                    "approval_device '{}' ist widerrufen; Freigaben bleiben geparkt.",
+                    "approval_device '{}' ist widerrufen. Dieses Gerät kann keine Freigaben bestätigen.",
                     clean(device)
                 ),
             ),
             Some(r) if !r.approve_optin => add(
                 Level::Warning,
                 format!(
-                    "approval_device '{}' hat kein `approve`-Opt-in in {REGISTRY_FILE}; Freigaben bleiben geparkt.",
+                    "approval_device '{}' hat kein `approve`-Opt-in in {REGISTRY_FILE}. Dieses Gerät kann keine Freigaben bestätigen.",
                     clean(device)
                 ),
             ),
@@ -564,6 +564,8 @@ mod tests {
                 "{device}: {}",
                 messages(&report)
             );
+            assert!(messages(&report).contains("Dieses Gerät kann keine Freigaben bestätigen"));
+            assert!(!messages(&report).contains("bleiben geparkt"));
         }
         Ok(())
     }

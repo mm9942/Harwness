@@ -8,6 +8,7 @@
     <string name="chat_history_retained_unavailable">Keine vollständige ältere Fassung bestätigt. Der aktuelle Chat blieb unverändert.</string>
     <string name="chat_history_retained_fork_unconfirmed">Fork nicht bestätigt. Tippe dieselbe Zeile erneut, um nur diesen Vorgang zu prüfen.</string>
     <string name="chat_quick_picker_model">Modell</string>
+    <string name="chat_local_uia_missing">Lokale UIA nicht verfügbar. Wähle eine UIA oder stelle die bisherige wieder her.</string>
     <string name="chat_quick_picker_uia_unavailable">Keine weitere UIA für diesen Chat verfügbar.</string>
     <string name="chat_quick_picker_uia_local_only">UIA-Auswahl ist nur in lokalen Chats verfügbar.</string>
     <string name="chat_quick_picker_model_unavailable">Modellauswahl für diesen Chat nicht verfügbar.</string>

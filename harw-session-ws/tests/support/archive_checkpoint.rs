@@ -387,6 +387,8 @@ async fn archive_inclusive_v5_pages_pinned_rows_and_retries_one_destination_afte
     let with_media = |id: ItemId, media| -> TestResult<_> {
         Ok(serde_json::to_value(TurnItem::UserMessage(
             UserMessageItem {
+                files: Vec::new(),
+                file_context: String::new(),
                 id,
                 content: vec![
                     ContentPart::Text {

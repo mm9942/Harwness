@@ -70,6 +70,8 @@ fn user(name: &str, text: &str, media: Option<MediaRef>) -> TurnItem {
         });
     }
     TurnItem::UserMessage(UserMessageItem {
+        files: Vec::new(),
+        file_context: String::new(),
         id: id(name),
         content,
     })
@@ -168,7 +170,7 @@ fn archive_prefix_preserves_exact_occurrences_beyond_ui_tail_across_later_branch
         Some(&id("archived-click"))
     );
     for (row, expected) in export.rows[..2].iter().zip([first, distinct]) {
-        assert!(matches!(&row.message, ExportMessageV1::User { content }
+        assert!(matches!(&row.message, ExportMessageV1::User { content, .. }
             if content == &vec![ExportUserPartV1::Text { text: "same text".into() },
                 ExportUserPartV1::StoredMedia {media: expected, detail: None}]));
     }
@@ -458,6 +460,8 @@ fn displayed_retained_prefix_checks_text_and_media_and_drops_unseen_rows() -> Te
     let sid = SessionId::new();
     let photo = fixture_media("exact");
     let shown = TurnItem::UserMessage(UserMessageItem {
+        files: Vec::new(),
+        file_context: String::new(),
         id: id("shown-user"),
         content: vec![
             ContentPart::Text { text: "same text".into() },
@@ -483,7 +487,7 @@ fn displayed_retained_prefix_checks_text_and_media_and_drops_unseen_rows() -> Te
         .expect("verified inclusive prefix");
 
     let user = |media: MediaRef| -> TestResult<DisplayedForkRowV1> {
-        let body = displayed_fork_body_v1("same text\n[image]", &[media])?;
+        let body = harw_protocol::session_wire::displayed_fork_body_v1("same text\n[image]", &[media])?;
         Ok(DisplayedForkRowV1 {
             item_id: "shown-user".into(),
             role: DisplayedForkRoleV1::User,
@@ -491,7 +495,7 @@ fn displayed_retained_prefix_checks_text_and_media_and_drops_unseen_rows() -> Te
         })
     };
     let assistant = |text: &str| -> TestResult<DisplayedForkRowV1> {
-        let body = displayed_fork_body_v1(text, &[])?;
+        let body = harw_protocol::session_wire::displayed_fork_body_v1(text, &[])?;
         Ok(DisplayedForkRowV1 {
             item_id: "shown-answer".into(),
             role: DisplayedForkRoleV1::Assistant,

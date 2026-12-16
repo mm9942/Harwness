@@ -117,8 +117,10 @@
 mod batch;
 pub mod error;
 mod netlink;
+mod readback;
 mod reply;
 mod rule;
+mod rule_readback;
 #[cfg(target_os = "linux")]
 mod socket;
 mod transport;
@@ -127,6 +129,8 @@ mod wire;
 
 #[cfg(test)]
 mod golden_tests;
+#[cfg(test)]
+mod rule_readback_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
@@ -138,3 +142,4 @@ pub use batch::{
 pub use error::{NftError, NftResult, SocketOp};
 pub use netlink::{NETLINK_SYSCALLS, NetlinkSyscalls, NftNetlink, REPLY_TIMEOUT};
 pub use rule::{CgroupRule, MAX_CHAIN_SUFFIX_LEN, MAX_SOCKET_LEVEL};
+pub use rule_readback::{ObservedRuleDirection, verify_observed_drop_rule};

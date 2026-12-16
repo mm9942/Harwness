@@ -1,9 +1,9 @@
 //! Provider routes of the on-device harw home.
 //!
 //! Each route is one `<providers_dir>/<id>.toml` file that deserialises as
-//! `harw_config::ProviderToml`. The API key never touches the file: the file
-//! carries `auth = "secrets:route-<id>"` and the encrypted blob lives in the
-//! Kotlin keystore slot `route-<id>`.
+//! `harw_config::ProviderToml`. The file references an Android keystore
+//! slot bound to the route, API and endpoint. Older route-ID slots remain
+//! readable until the user replaces the key.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,7 +13,9 @@ use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
 use crate::home::{AppHome, LOCAL_ROUTE_ID, write_private_atomic};
-use crate::secrets::{KeystoreSecretResolver, PlatformKeystore, SecretError, route_slot};
+use crate::secrets::{
+    KeystoreSecretResolver, PlatformKeystore, SecretError, route_secret_slot, route_slot,
+};
 use crate::types::{
     AppHomeInfo, MobileError, ProviderDefaults, ProviderKind, ProviderRoute, ProviderValidation,
     ValidationOutcome,
@@ -93,12 +95,14 @@ pub fn configure_local_models_dir(files_dir: String, models_dir: String) -> Resu
     AppHome::open(std::path::Path::new(&files_dir))?.set_local_models_dir(&models_dir)
 }
 
+// Separate settings handles share the same route files and encrypted slots.
+pub(crate) static ROUTE_WRITES: Mutex<()> = Mutex::new(());
+
 /// Provider routes, their secrets and the active selection.
 #[derive(uniffi::Object)]
 pub struct ProviderStore {
     home: AppHome,
     secrets: KeystoreSecretResolver,
-    write_lock: Mutex<()>,
     #[cfg(feature = "local-host")]
     image_edit_owner: Arc<()>,
 }
@@ -307,7 +311,8 @@ impl ProviderStore {
             routes.push(ProviderRoute {
                 kind: derive_kind(&provider.api, &base_url),
                 default_model: provider.models.first().cloned().unwrap_or_default(),
-                has_secret: provider.auth.is_some() && self.secrets.has(&route_slot(&stem)),
+                has_secret: route_secret_slot(&stem, &provider)
+                    .is_some_and(|slot| self.secrets.has(slot)),
                 active: active.as_deref() == Some(stem.as_str()),
                 base_url,
                 id: stem,
@@ -335,8 +340,7 @@ impl ProviderStore {
     ) -> Result<ProviderValidation, MobileError> {
         let secret = Zeroizing::new(secret);
         ensure_outside_runtime()?;
-        let _guard = self
-            .write_lock
+        let _guard = ROUTE_WRITES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let existing = self.read_all()?;
@@ -350,13 +354,7 @@ impl ProviderStore {
             prepared.key.as_ref().map(|key| key.expose_secret()),
         )?;
         if persists(validation.outcome) {
-            if let Some(bytes) = prepared.new_secret {
-                self.secrets
-                    .store(&route_slot(&prepared.id), bytes)
-                    .map_err(secret_failure)?;
-            }
-            write_private_atomic(&self.route_path(&prepared.id), prepared.text.as_bytes())?;
-            self.ensure_model_files(&prepared.id, &prepared.provider, None);
+            self.persist_prepared(prepared)?;
             validation.saved = true;
         }
         Ok(validation)
@@ -380,8 +378,7 @@ impl ProviderStore {
         for model in &models {
             check_model(model, false).map_err(|message| MobileError::Session { detail: message })?;
         }
-        let _guard = self
-            .write_lock
+        let _guard = ROUTE_WRITES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let existing = self.read_all()?;
@@ -419,8 +416,11 @@ impl ProviderStore {
     pub fn validate_route(&self, route_id: String) -> Result<ProviderValidation, MobileError> {
         ensure_outside_runtime()?;
         let provider = self.load_route(&route_id)?.ok_or_else(unknown_route)?;
-        let key = match provider.auth {
-            Some(_) => match self.secrets.resolve_slot(&route_slot(&route_id)) {
+        let key = match provider.auth.as_ref() {
+            Some(_) => match route_secret_slot(&route_id, &provider)
+                .ok_or(SecretError::InvalidSlot)
+                .and_then(|slot| self.secrets.resolve_slot(slot))
+            {
                 Ok(key) => Some(key),
                 Err(_) => {
                     return Ok(invalid_route(
@@ -470,8 +470,7 @@ impl ProviderStore {
         if list.len() > MAX_IMPORT_MODELS {
             return Err(session("too many models"));
         }
-        let _guard = self
-            .write_lock
+        let _guard = ROUTE_WRITES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.load_route(&route_id)?.ok_or_else(unknown_route)?;
@@ -489,7 +488,7 @@ impl ProviderStore {
         let stored = toml::from_str::<ProviderToml>(&rendered)
             .map_err(|_| internal("the rendered provider route is invalid"))?;
         write_private_atomic(&path, rendered.as_bytes())?;
-        self.ensure_model_files(&route_id, &stored, None);
+        let _ = self.ensure_model_files(&route_id, &stored, None);
         Ok(())
     }
 
@@ -507,7 +506,7 @@ impl ProviderStore {
         synchronous: bool,
     ) -> Result<(), MobileError> {
         check_id(&route_id).map_err(|_| unknown_route())?;
-        let _guard = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         self.load_route(&route_id)?.ok_or_else(unknown_route)?;
         let path = self.route_path(&route_id);
         let text = std::fs::read_to_string(&path)
@@ -544,52 +543,90 @@ impl ProviderStore {
         if !(4_096..=2_000_000).contains(&tokens) {
             return Err(MobileError::Session { detail: "Kontextfenster muss zwischen 4096 und 2000000 Token liegen".into() });
         }
-        let _guard = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = ROUTE_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
         let provider = self.load_route(&route_id)?.ok_or_else(unknown_route)?;
-        self.ensure_model_files(&route_id, &provider, Some(tokens));
-        Ok(())
+        self.ensure_model_files(&route_id, &provider, Some(tokens))
     }
 
     /// Removes the route file and its secret, and deselects it when active.
     pub fn delete_route(&self, route_id: String) -> Result<(), MobileError> {
         check_id(&route_id).map_err(|_| unknown_route())?;
-        let _guard = self
-            .write_lock
+        let _guard = ROUTE_WRITES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.load_route(&route_id)?.is_some() {
+        let provider = self.load_route(&route_id)?;
+        let legacy = route_slot(&route_id);
+        if let Some(slot) = provider
+            .as_ref()
+            .and_then(|p| route_secret_slot(&route_id, p))
+            && slot != legacy
+        {
+            self.secrets.remove(slot).map_err(secret_failure)?;
+        }
+        self.secrets.remove(&legacy).map_err(secret_failure)?;
+        // A failed Keystore operation must remain retryable. The exact
+        // destination slot is known only while this route file still exists.
+        if provider.is_some() {
             match std::fs::remove_file(self.route_path(&route_id)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Err(internal("could not remove the provider route file")),
             }
         }
-        self.secrets
-            .remove(&route_slot(&route_id))
-            .map_err(secret_failure)?;
         self.home.clear_active_route_if(&route_id)
+    }
+
+    /// Explicit model binding for an ordinary on-device chat. None inherits
+    /// the profile default; this is intentionally separate from activation.
+    pub fn chat_model(&self, session_id: String) -> Result<Option<String>, MobileError> {
+        crate::uia::chat_model(&self.home, &session_id)
+    }
+
+    /// Validate a draft or existing chat selection without changing any defaults.
+    pub fn validate_chat_model(&self, selection: String) -> Result<(), MobileError> {
+        validated_chat_route(&self.home, &selection).map(|_| ())
+    }
+
+    pub fn set_chat_model(&self, session_id: String, selection: Option<String>) -> Result<(), MobileError> {
+        if let Some(selection) = selection.as_deref() {
+            validated_chat_route(&self.home, selection)?;
+        }
+        crate::uia::set_chat_model(&self.home, &session_id, selection)
+    }
+
+    /// Local GGUF conversation image policy; independent of standalone
+    /// Library descriptions and private Assistant media.
+    pub fn chat_direct_vision(&self, session_id: String) -> Result<bool, MobileError> {
+        crate::uia::chat_direct_vision(&self.home, &session_id)
+    }
+
+    pub fn set_chat_direct_vision(&self, session_id: String, direct: bool) -> Result<(), MobileError> {
+        crate::uia::set_chat_direct_vision(&self.home, &session_id, direct)
     }
 
     /// Makes a route and model the active selection.
     pub fn activate_route(&self, route_id: String, model: String) -> Result<(), MobileError> {
         check_id(&route_id).map_err(|_| unknown_route())?;
         check_model(&model, false).map_err(|message| MobileError::Session { detail: message })?;
-        let _guard = self
-            .write_lock
+        let _guard = ROUTE_WRITES
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.load_route(&route_id)?.is_none() {
-            return Err(unknown_route());
-        }
+        let provider = self.load_route(&route_id)?.ok_or_else(unknown_route)?;
         let path = self.route_path(&route_id);
+        if provider.models.first() == Some(&model) {
+            return self.home.set_active_route(&route_id, &model);
+        }
+        if !provider.models.contains(&model) && provider.models.len() >= MAX_IMPORT_MODELS {
+            return Err(MobileError::Session { detail: "too many models".to_owned() });
+        }
         let text = std::fs::read_to_string(&path)
             .map_err(|_| internal("could not read the provider route file"))?;
         let mut table: toml::Table = toml::from_str(&text)
             .map_err(|_| internal("the provider route file is not valid TOML"))?;
-        table.insert(
-            "models".to_owned(),
-            toml::Value::Array(vec![toml::Value::String(model.clone())]),
-        );
+        let models = std::iter::once(model.clone())
+            .chain(provider.models.into_iter().filter(|id| id != &model))
+            .map(toml::Value::String).collect();
+        table.insert("models".to_owned(), toml::Value::Array(models));
         let rendered = toml::to_string(&table)
             .map_err(|_| internal("could not render the provider route file"))?;
         toml::from_str::<ProviderToml>(&rendered)
@@ -604,7 +641,6 @@ impl ProviderStore {
         Self {
             home,
             secrets: KeystoreSecretResolver::new(keystore),
-            write_lock: Mutex::new(()),
             #[cfg(feature = "local-host")]
             image_edit_owner: Arc::new(()),
         }
@@ -672,52 +708,108 @@ impl ProviderStore {
     ) -> Result<Prepared, String> {
         let clean = clean_route(route)?;
         let given = clean_secret(secret)?;
-        if !existing.iter().any(|(stem, _)| *stem == clean.id) && existing.len() >= MAX_ROUTES {
+        let previous = existing
+            .iter()
+            .find(|(stem, _)| *stem == clean.id)
+            .map(|(_, route)| route);
+        if previous.is_none() && existing.len() >= MAX_ROUTES {
             return Err("too many provider routes".to_owned());
         }
-        let slot = route_slot(&clean.id);
-        let (key, new_secret, with_auth) = match given {
+        let api = api_for(clean.kind);
+        let same_target = previous.filter(|route| {
+            route.base_url.trim_end_matches('/') == clean.base_url.trim_end_matches('/')
+                && route.api == api
+        });
+        let previous_slot = previous.and_then(|route| route_secret_slot(&clean.id, route));
+        let (key, new_secret, slot) = match given {
             Some(bytes) => {
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| "the API key must be UTF-8 text".to_owned())?;
-                (Some(SecretString::from(text.to_owned())), Some(bytes), true)
+                let slot = crate::secrets::next_route_slot(
+                    &clean.id,
+                    &api,
+                    &clean.base_url,
+                    previous_slot,
+                );
+                (
+                    Some(SecretString::from(text.to_owned())),
+                    Some(bytes),
+                    Some(slot),
+                )
             }
-            None if self.secrets.has(&slot) => {
+            None if previous_slot.is_some() || self.secrets.has(&route_slot(&clean.id)) => {
+                let slot = same_target
+                    .and_then(|route| route_secret_slot(&clean.id, route))
+                    .ok_or("an API key is required when the provider endpoint or API changes")?;
                 let key = self
                     .secrets
-                    .resolve_slot(&slot)
+                    .resolve_slot(slot)
                     .map_err(|e: SecretError| e.diagnostic().to_owned())?;
-                (Some(key), None, true)
+                (Some(key), None, Some(slot.to_owned()))
             }
-            None if clean.kind == ProviderKind::OpenAiCompatible => (None, None, false),
+            None if clean.kind == ProviderKind::OpenAiCompatible => (None, None, None),
             None => return Err("an API key is required for this provider".to_owned()),
         };
-        let (mut text, mut provider) = render_route(&clean, with_auth)?;
-        #[cfg(feature = "local-host")]
-        if harw_provider_http::is_azure_foundry_chat(&clean.id, &clean.base_url)
-            && let Some((_, previous)) = existing.iter().find(|(id, route)| {
-                id == &clean.id && route.base_url == clean.base_url && route.api == provider.api
-            })
-        {
+        let (_, mut provider) = render_route(&clean, false)?;
+        provider.auth = slot.map(SecretRef::Secrets);
+        if let Some(previous) = same_target {
+            let mut merged_models = provider.models;
             for model in &previous.models {
-                if !provider.models.iter().any(|id| id.eq_ignore_ascii_case(model)) {
-                    provider.models.push(model.clone());
+                if !merged_models.contains(model) {
+                    merged_models.push(model.clone());
                 }
             }
-            let mut table: toml::Table = toml::from_str(&text)
-                .map_err(|_| "the rendered provider route is invalid".to_owned())?;
-            table.insert("models".to_owned(), toml::Value::try_from(&provider.models)
-                .map_err(|_| "could not render the provider model list".to_owned())?);
-            text = toml::to_string(&table)
-                .map_err(|_| "could not render the provider route".to_owned())?;
+            let auth = provider.auth;
+            provider = previous.clone();
+            provider.auth = auth;
+            provider.api_key = None;
+            provider.headers.retain(|name, value| {
+                !ProviderToml::is_sensitive_header_name(name) || value.parse::<SecretRef>().is_ok()
+            });
+            provider.models = merged_models;
         }
+        let text = toml::to_string(&provider)
+            .map_err(|_| "could not render the provider route".to_owned())?;
         Ok(Prepared {
             id: clean.id,
             text,
             provider,
             key,
             new_secret,
+            previous_slot: previous_slot.map(str::to_owned),
         })
+    }
+
+    fn persist_prepared(&self, prepared: Prepared) -> Result<(), MobileError> {
+        let slot = route_secret_slot(&prepared.id, &prepared.provider);
+        let mut staged = None;
+        if let Some(bytes) = prepared.new_secret {
+            let dest =
+                slot.ok_or_else(|| internal("the provider credential reference is invalid"))?;
+            if prepared.previous_slot.as_deref() != Some(dest) && !self.secrets.has(dest) {
+                staged = Some(dest);
+            }
+            self.secrets.store(dest, bytes).map_err(secret_failure)?;
+        }
+        // The atomic file replacement is the commit point for changing a
+        // destination. Until then old readers still have their original slot.
+        if let Err(error) =
+            write_private_atomic(&self.route_path(&prepared.id), prepared.text.as_bytes())
+        {
+            if let Some(staged) = staged {
+                let _ = self.secrets.remove(staged);
+            }
+            return Err(error);
+        }
+        if let Some(previous) = prepared.previous_slot.as_deref()
+            && Some(previous) != slot
+        {
+            // Publication already committed. A cleanup error must not be
+            // reported as a failed update and invite a duplicate write.
+            let _ = self.secrets.remove(previous);
+        }
+        let _ = self.ensure_model_files(&prepared.id, &prepared.provider, None);
+        Ok(())
     }
 }
 
@@ -727,6 +819,7 @@ struct Prepared {
     provider: ProviderToml,
     key: Option<SecretString>,
     new_secret: Option<Zeroizing<Vec<u8>>>,
+    previous_slot: Option<String>,
 }
 
 struct CleanRoute {
@@ -956,6 +1049,26 @@ fn render_route(clean: &CleanRoute, with_auth: bool) -> Result<(String, Provider
     Ok((text, provider))
 }
 
+/// Resolve an explicit selection only from the app's saved catalog or complete
+/// GGUF store. Split once: provider model IDs may themselves contain slashes.
+pub(crate) fn validated_chat_route(home: &AppHome, selection: &str) -> Result<(String, String), MobileError> {
+    let invalid = |detail: &str| MobileError::Session { detail: detail.to_owned() };
+    let (route, model) = selection.split_once('/').ok_or_else(|| invalid("Ungültige Modellzuordnung."))?;
+    check_id(route).map_err(|_| invalid("Ungültiger Provider."))?;
+    check_model(model, false).map_err(|message| MobileError::Session { detail: message })?;
+    if route == LOCAL_ROUTE_ID {
+        let dir = home.local_models_dir().ok_or_else(|| invalid("Der lokale Modellordner fehlt."))?;
+        crate::models::model_path(dir, model.to_owned())?;
+    } else {
+        let path = home.providers_dir().join(format!("{route}.toml"));
+        let provider = read_route_file(&path, route).ok_or_else(unknown_route)?;
+        if !provider.models.iter().any(|id| id == model) {
+            return Err(invalid("Dieses Modell ist nicht mehr beim Provider gespeichert."));
+        }
+    }
+    Ok((route.to_owned(), model.to_owned()))
+}
+
 /// Parses a route file and keeps it only when the app manages it.
 fn read_route_file(path: &std::path::Path, stem: &str) -> Option<ProviderToml> {
     let meta = std::fs::metadata(path).ok()?;
@@ -968,7 +1081,7 @@ fn read_route_file(path: &std::path::Path, stem: &str) -> Option<ProviderToml> {
         && provider.name == stem
         && match &provider.auth {
             None => true,
-            Some(SecretRef::Secrets(slot)) => *slot == route_slot(stem),
+            Some(SecretRef::Secrets(_)) => route_secret_slot(stem, &provider).is_some(),
             Some(_) => false,
         };
     managed.then_some(provider)
@@ -1024,7 +1137,28 @@ fn discover_blocking(
         .enable_all()
         .build()
         .map_err(|_| internal("could not start the validation runtime"))?;
-    Ok(runtime.block_on(discover(id, provider, key)))
+    // Model discovery may issue several individually timed requests. Keep
+    // the whole Mobile settings operation bounded before committing a route.
+    Ok(runtime.block_on(discover_before(
+        std::time::Duration::from_secs(30),
+        discover(id, provider, key),
+    )))
+}
+
+#[cfg(feature = "local-host")]
+async fn discover_before(
+    deadline: std::time::Duration,
+    probe: impl std::future::Future<Output = ProviderValidation>,
+) -> ProviderValidation {
+    tokio::time::timeout(deadline, probe)
+        .await
+        .unwrap_or_else(|_| {
+            outcome_only(
+                ValidationOutcome::Unreachable,
+                None,
+                "provider model discovery timed out",
+            )
+        })
 }
 
 #[cfg(feature = "local-host")]
@@ -1089,35 +1223,142 @@ async fn discover(id: &str, provider: &ProviderToml, key: Option<&str>) -> Provi
 
 /// Builds the model provider of the active route.
 #[cfg(feature = "local-host")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_model_provider(
     home: &AppHome,
     resolver: &KeystoreSecretResolver,
 ) -> Result<Arc<dyn harw_core::ModelProvider>, MobileError> {
-    match home.active_route()? {
-        Some((_, model)) if !model.is_empty() => {}
-        _ => {
-            return Err(MobileError::Session {
-                detail: "no active provider route".to_owned(),
-            });
-        }
+    let selection = home.active_route()?.ok_or_else(|| MobileError::Session {
+        detail: "no active provider route".to_owned(),
+    })?;
+    build_model_provider_for_route(home, resolver, &selection)
+}
+
+/// Build against an in-memory route selection, never by rewriting config.toml.
+#[cfg(feature = "local-host")]
+pub(crate) fn build_model_provider_for_route(
+    home: &AppHome,
+    resolver: &KeystoreSecretResolver,
+    selection: &(String, String),
+) -> Result<Arc<dyn harw_core::ModelProvider>, MobileError> {
+    if selection.1.is_empty() {
+        return Err(MobileError::Session { detail: "no active model".into() });
     }
     let layers = harw_home::config_layers_report_at(home.home(), home.workspace())
         .map_err(|e| MobileError::Internal {
             detail: e.to_string(),
         })?
         .layers;
-    let config = harw_config::discover_config(&layers).map_err(|e| MobileError::Internal {
+    let mut config = harw_config::discover_config(&layers).map_err(|e| MobileError::Internal {
         detail: e.to_string(),
     })?;
-    let (provider, _load) = harw_provider_http::build_provider_with_load_registry_and_home(
-        &config,
-        home.home(),
-        Some(resolver),
-    )
-    .map_err(|e| MobileError::Internal {
-        detail: e.to_string(),
-    })?;
-    Ok(Arc::from(provider))
+    // Checked app route references may also appear in layered configuration.
+    // Do not let an overlay attach a saved destination-bound key elsewhere.
+    config.providers.retain(|id, provider| {
+        !matches!(provider.auth.as_ref(), Some(SecretRef::Secrets(slot))
+            if slot.starts_with(crate::secrets::ROUTE_SLOT_PREFIX)
+                && route_secret_slot(id, provider).is_none())
+    });
+    let active = config
+        .providers
+        .get(&selection.0)
+        .ok_or_else(unknown_route)?;
+    // The Android "without streaming" switch covers the whole route.
+    // Keep imported model preferences on disk so turning it off restores
+    // their previous behavior, including aliases and provider defaults.
+    if active.stream == Some(false) {
+        for model in config
+            .models
+            .values_mut()
+            .filter(|model| model.provider == selection.0)
+        {
+            model.stream = None;
+        }
+    }
+    config.harness.default_provider = Some(selection.0.clone());
+    config.harness.default_model = Some(selection.1.clone());
+    // The HTTP backend knows the final endpoint for each credential attempt.
+    harw_provider_http::build_device_chat_provider(&config, home.home(), resolver)
+        .map(Arc::from)
+        .map_err(|e| MobileError::Internal {
+            detail: e.to_string(),
+        })
+}
+
+#[cfg(all(test, feature = "local-host"))]
+#[test]
+fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
+    use harw_provider_http::is_direct_xai;
+
+    for api in [API_OPENAI_CHAT, API_OPENAI_RESPONSES] {
+        assert!(!is_direct_xai(api, "http://127.0.0.1:8080/v1"));
+        assert!(is_direct_xai(api, "https://api.x.ai/v1/"));
+        assert!(is_direct_xai(api, "https://api.x.ai:443/v1/"));
+        for url in [
+            "https://api.x.ai/./v1",
+            "https://api.x.ai:0443/v1",
+            "https://api.x.ai./v1",
+        ] {
+            assert!(check_base_url(url, ProviderKind::OpenAiCompatible).is_ok());
+            assert!(harw_provider_http::validate_endpoint(url).is_ok());
+            assert!(is_direct_xai(api, url));
+        }
+        for url in [
+            "https://api.x.ai:8443/v1",
+            "https://api.x.ai/v2",
+            "https://api.x.ai/v1?query",
+            "https://user@api.x.ai/v1",
+            "http://api.x.ai/v1",
+        ] {
+            assert!(!is_direct_xai(api, url));
+        }
+        assert!(!is_direct_xai(api, "https://api.x.ai.invalid/v1"));
+        assert!(!is_direct_xai(api, "https://example.invalid/v1"));
+    }
+    assert!(!is_direct_xai("anthropic-messages", "https://api.x.ai/v1"));
+}
+
+/// Replace only the value of the top-level setting. Aliases, transport
+/// options, nested tables and comments in imported profiles stay intact.
+fn edit_model_context(
+    mut source: String,
+    route_id: &str,
+    model: &str,
+    window: u64,
+) -> Result<String, MobileError> {
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        id: String,
+        provider: String,
+        context_window: Option<toml::Spanned<i64>>,
+    }
+
+    let existing: Identity =
+        toml::from_str(&source).map_err(|_| internal("the model file is invalid"))?;
+    if existing.id != model || existing.provider != route_id {
+        return Err(internal("the model file belongs to a different model"));
+    }
+    if let Some(value) = existing.context_window {
+        let span = value.span();
+        if source.get(span.clone()).is_none() {
+            return Err(internal("the model context window cannot be edited"));
+        }
+        source.replace_range(span, &window.to_string());
+    } else {
+        // Appending at EOF could accidentally write into a nested table.
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let start = if source.starts_with('\u{feff}') {
+            '\u{feff}'.len_utf8()
+        } else {
+            0
+        };
+        source.insert_str(start, &format!("context_window = {window}{newline}"));
+    }
+    Ok(source)
 }
 
 impl ProviderStore {
@@ -1131,15 +1372,35 @@ impl ProviderStore {
 
     /// Writes missing model files with their known context window (128k
     /// fallback). Existing windows change only when explicitly overridden.
-    fn ensure_model_files(&self, route_id: &str, provider: &ProviderToml, force: Option<u64>) {
-        let dir = self.home.home().join("models");
-        if crate::home::create_private_dir(&dir).is_err() {
-            return;
-        }
+    fn ensure_model_files(
+        &self,
+        route_id: &str,
+        provider: &ProviderToml,
+        force: Option<u64>,
+    ) -> Result<(), MobileError> {
+        crate::home::create_private_dir(&self.home.home().join("models"))?;
+        let mut prepared = std::collections::BTreeMap::new();
         for model in &provider.models {
             let path = self.model_file(route_id, model);
-            if force.is_none() && path.exists() {
+            // Different model IDs can have identical file names after escaping.
+            // Preflight every edit before replacing even the first model file.
+            if prepared.contains_key(&path) {
+                if force.is_some() {
+                    return Err(internal("model file names overlap"));
+                }
                 continue;
+            }
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ if force.is_none() => continue,
+                Ok(meta) if meta.is_file() && meta.len() <= MAX_ROUTE_FILE_BYTES => {
+                    let source = std::fs::read_to_string(&path)
+                        .map_err(|_| internal("could not read the model file"))?;
+                    let tokens = force.ok_or_else(|| internal("missing model context window"))?;
+                    prepared.insert(path, edit_model_context(source, route_id, model, tokens)?);
+                    continue;
+                }
+                _ => return Err(internal("the model file is not accessible")),
             }
             let window = force.unwrap_or_else(|| {
                 #[cfg(feature = "local-host")]
@@ -1169,16 +1430,25 @@ impl ProviderStore {
                     toml::Value::String("image".into()),
                 ]));
             }
-            if let Ok(rendered) = toml::to_string(&table) {
-                let _ = write_private_atomic(&path, rendered.as_bytes());
+            let rendered =
+                toml::to_string(&table).map_err(|_| internal("could not render the model file"))?;
+            prepared.insert(path, rendered);
+        }
+        for (path, text) in prepared {
+            let saved = write_private_atomic(&path, text.as_bytes());
+            // Seeding missing model files after a route save is best effort.
+            if force.is_some() {
+                saved?;
             }
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::route_target_slot;
     use crate::secrets::test_support::MemoryKeystore;
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -1202,6 +1472,67 @@ mod tests {
         let files = dir.path().to_str().ok_or("non-utf8 temp path")?.to_owned();
         let store = ProviderStore::new(files, keystore.clone())?;
         Ok((dir, keystore, store))
+    }
+
+    #[test]
+    fn changing_the_window_preserves_imported_chat_settings() -> TestResult {
+        let (_dir, _keystore, store) = store()?;
+        let model = "grok-4.6";
+        store.import_route(
+            route(
+                "xai",
+                ProviderKind::OpenAiCompatible,
+                "https://api.x.ai/v1",
+                model,
+            ),
+            Vec::new(),
+        )?;
+        store.set_route_models("xai".into(), vec![model.into()])?;
+        let path = store.model_file("xai", model);
+        let source = r#"
+id = "grok-4.6"
+provider = "xai"
+context_window = 32_768 # local override
+max_tokens = 128
+aliases = ["private-grok"]
+stream = false
+[rate_limit]
+requests_per_minute = 3
+"#;
+        std::fs::write(&path, source)?;
+        store.set_route_context_window("xai".into(), 128_000)?;
+        let mut expected: toml::Table = toml::from_str(source)?;
+        expected.insert("context_window".into(), toml::Value::Integer(128_000));
+        let actual: toml::Table = toml::from_str(&std::fs::read_to_string(&path)?)?;
+        assert_eq!(actual, expected);
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            source.replace("32_768", "128000")
+        );
+        let missing = source.replace("context_window = 32_768 # local override\n", "");
+        let inserted = edit_model_context(missing.clone(), "xai", model, 128_000)?;
+        assert_eq!(toml::from_str::<toml::Table>(&inserted)?, expected);
+        assert!(inserted.ends_with(&missing));
+
+        for bad in ["invalid =", "id = 'other'\nprovider = 'xai'"] {
+            std::fs::write(&path, bad)?;
+            assert!(
+                store
+                    .set_route_context_window("xai".into(), 64_000)
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&path)?, bad);
+        }
+        std::fs::write(&path, source)?;
+        store.set_route_models("xai".into(), vec![model.into(), "secondary".into()])?;
+        std::fs::write(store.model_file("xai", "secondary"), "invalid =")?;
+        assert!(
+            store
+                .set_route_context_window("xai".into(), 64_000)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, source);
+        Ok(())
     }
 
     #[cfg(feature = "local-host")]
@@ -1346,6 +1677,265 @@ mod tests {
         assert!(provider_defaults(ProviderKind::Anthropic).secret_required);
     }
 
+    #[cfg(feature = "local-host")]
+    #[tokio::test]
+    async fn whole_discovery_timeout_cannot_commit_a_provider_route() -> TestResult {
+        let timed_out = discover_before(
+            std::time::Duration::ZERO,
+            std::future::pending::<ProviderValidation>(),
+        )
+        .await;
+        assert_eq!(timed_out.outcome, ValidationOutcome::Unreachable);
+        assert!(timed_out.models.is_empty());
+        assert!(!timed_out.saved);
+        assert!(!persists(timed_out.outcome));
+
+        let reply = outcome_only(ValidationOutcome::Rejected, Some(401), "fixture rejection");
+        let rejected = discover_before(std::time::Duration::ZERO, std::future::ready(reply)).await;
+        assert_eq!(rejected.outcome, ValidationOutcome::Rejected);
+        assert_eq!(rejected.http_status, Some(401));
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_an_xai_credential_preserves_the_existing_chat_route() -> TestResult {
+        let (_dir, _, store) = store()?;
+        let route = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://api.x.ai/v1",
+            "grok-4.6",
+        );
+        let (_, mut previous) = render_route(&clean_route(&route)?, true)?;
+        previous.stream = Some(false);
+        previous.auth_header = Some("bearer".to_owned());
+        previous.request_timeout_secs = Some(245);
+        previous.max_concurrency = Some(2);
+        previous.models.push("grok-3-mini".to_owned());
+        previous.api_key = Some("legacy-test-credential".to_owned());
+        previous.headers.insert(
+            "Authorization".to_owned(),
+            "header-test-credential".to_owned(),
+        );
+        previous
+            .headers
+            .insert("X-Client-Mode".to_owned(), "chat".to_owned());
+        let prepared = store.prepare(
+            &route,
+            b"new-test-credential",
+            &[(route.id.clone(), previous)],
+        )?;
+        let saved: ProviderToml = toml::from_str(&prepared.text)?;
+        assert_eq!(saved.stream, Some(false));
+        assert_eq!(saved.auth_header.as_deref(), Some("bearer"));
+        assert_eq!(saved.request_timeout_secs, Some(245));
+        assert_eq!(saved.max_concurrency, Some(2));
+        assert_eq!(saved.models, ["grok-4.6", "grok-3-mini"]);
+        assert!(saved.api_key.is_none());
+        assert!(!saved.headers.contains_key("Authorization"));
+        assert_eq!(
+            saved.headers.get("X-Client-Mode").map(String::as_str),
+            Some("chat")
+        );
+        assert_eq!(
+            route_secret_slot("xai", &saved),
+            Some(route_target_slot("xai", API_OPENAI_CHAT, "https://api.x.ai/v1").as_str())
+        );
+        assert!(!prepared.text.contains("test-credential"));
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_endpoint_does_not_reuse_the_original_credential_or_options() -> TestResult {
+        let (_dir, _, store) = store()?;
+        let original = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://api.x.ai/v1",
+            "grok-4.6",
+        );
+        let (_, mut previous) = render_route(&clean_route(&original)?, true)?;
+        previous.stream = Some(false);
+        previous.models.push("grok-3-mini".to_owned());
+        store
+            .secrets
+            .store(
+                &route_slot("xai"),
+                Zeroizing::new(b"original-test-credential".to_vec()),
+            )
+            .map_err(SecretError::diagnostic)?;
+        let replacement = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://other.invalid/v1",
+            "other-model",
+        );
+        let (_, imported) = render_route(&clean_route(&original)?, false)?;
+        assert!(
+            store
+                .prepare(&original, b"", &[(original.id.clone(), imported)])
+                .is_err()
+        );
+        assert!(
+            store
+                .prepare(&original, b"", &[(original.id.clone(), previous.clone())])?
+                .key
+                .is_some()
+        );
+        let existing = [(original.id, previous)];
+        assert!(store.prepare(&replacement, b"", &existing).is_err());
+        let prepared = store.prepare(&replacement, b"new-test-credential", &existing)?;
+        assert_eq!(prepared.provider.stream, None);
+        assert_eq!(prepared.provider.models, ["other-model"]);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_destination_change_preserves_original_credential_and_removes_staged_key() -> TestResult
+    {
+        let (_dir, keystore, store) = store()?;
+        let old = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://api.x.ai/v1",
+            "grok-4.6",
+        );
+        let other = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://replacement.invalid/v1",
+            "m",
+        );
+        let (legacy, _) = render_route(&clean_route(&old)?, true)?;
+        write_private_atomic(&store.route_path("xai"), legacy.as_bytes())?;
+        let original_slot = route_slot("xai");
+        store
+            .secrets
+            .store(&original_slot, Zeroizing::new(b"original-key".to_vec()))
+            .map_err(SecretError::diagnostic)?;
+        let next = store.prepare(&other, b"replacement-key", &store.read_all()?)?;
+        let staged = route_secret_slot("xai", &next.provider)
+            .ok_or("missing staged ref")?
+            .to_owned();
+        assert_ne!(original_slot, staged);
+
+        let marker = store.route_path("xai").with_extension("toml.tmp");
+        std::fs::create_dir(&marker)?;
+        assert!(store.persist_prepared(next).is_err());
+        std::fs::remove_dir(marker)?;
+        assert_eq!(
+            keystore.stored(&original_slot).as_deref(),
+            Some(&b"original-key"[..])
+        );
+        assert!(keystore.stored(&staged).is_none());
+        assert_eq!(store.routes()?[0].base_url, old.base_url);
+        assert!(store.routes()?[0].has_secret);
+
+        let next = store.prepare(&other, b"replacement-key", &store.read_all()?)?;
+        store.persist_prepared(next)?;
+        let reopened = ProviderStore::from_parts(store.home.clone(), keystore.clone());
+        assert_eq!(reopened.routes()?[0].base_url, other.base_url);
+        assert!(reopened.routes()?[0].has_secret);
+        assert_eq!(
+            keystore.stored(&staged).as_deref(),
+            Some(&b"replacement-key"[..])
+        );
+        assert!(keystore.stored(&original_slot).is_none());
+        assert!(
+            reopened
+                .prepare(&other, b"", &reopened.read_all()?)?
+                .key
+                .is_some()
+        );
+        reopened.delete_route("xai".to_owned())?;
+        assert!(keystore.stored(&staged).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn key_rotation_only_becomes_visible_after_route_commit() -> TestResult {
+        let (_dir, keystore, store) = store()?;
+        let route = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://api.x.ai/v1",
+            "grok-4.6",
+        );
+        let save = |bytes: &[u8]| -> TestResult {
+            let prepared = store.prepare(&route, bytes, &store.read_all()?)?;
+            store.persist_prepared(prepared)?;
+            Ok(())
+        };
+        save(b"original")?;
+        let first = route_target_slot("xai", API_OPENAI_CHAT, &route.base_url);
+        let second =
+            crate::secrets::next_route_slot("xai", API_OPENAI_CHAT, &route.base_url, Some(&first));
+        let marker = store.route_path("xai").with_extension("toml.tmp");
+        std::fs::create_dir(&marker)?;
+        assert!(save(b"failed").is_err());
+        std::fs::remove_dir(marker)?;
+        assert_eq!(keystore.stored(&first).as_deref(), Some(&b"original"[..]));
+        assert!(keystore.stored(&second).is_none());
+        save(b"rotated")?;
+        let saved = store.load_route("xai")?.ok_or("missing route")?;
+        assert_eq!(route_secret_slot("xai", &saved), Some(second.as_str()));
+        assert_eq!(keystore.stored(&second).as_deref(), Some(&b"rotated"[..]));
+        assert!(keystore.stored(&first).is_none());
+        save(b"final")?;
+        assert_eq!(keystore.stored(&first).as_deref(), Some(&b"final"[..]));
+        assert!(keystore.stored(&second).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_keystore_keeps_the_destination_reference_for_delete_retry() -> TestResult {
+        let (_dir, keystore, store) = store()?;
+        let route = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://api.x.ai/v1",
+            "grok-4.6",
+        );
+        let prepared = store.prepare(&route, b"fixture-key", &[])?;
+        let slot = route_secret_slot("xai", &prepared.provider)
+            .ok_or("missing bound reference")?
+            .to_owned();
+        store.persist_prepared(prepared)?;
+        keystore.fail_next(crate::secrets::KeystoreError::Unavailable);
+        assert!(store.delete_route("xai".to_owned()).is_err());
+        assert!(store.load_route("xai")?.is_some());
+        assert!(keystore.stored(&slot).is_some());
+
+        keystore.clear_failure();
+        store.delete_route("xai".to_owned())?;
+        assert!(store.load_route("xai")?.is_none());
+        assert!(keystore.stored(&slot).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn restored_destination_bound_reference_cannot_be_reused_at_another_url() -> TestResult {
+        let (_dir, _, store) = store()?;
+        let route = route(
+            "xai",
+            ProviderKind::OpenAiCompatible,
+            "https://api.x.ai/v1",
+            "grok-4.6",
+        );
+        let prepared = store.prepare(&route, b"new-key", &[])?;
+        let mut wrong_destination = prepared.provider.clone();
+        wrong_destination.base_url = "https://other.invalid/v1".to_owned();
+        assert!(route_secret_slot("xai", &wrong_destination).is_none());
+
+        let backup = prepared.text.clone();
+        store.persist_prepared(prepared)?;
+        let (_restored_dir, _, restored) = self::store()?;
+        write_private_atomic(&restored.route_path("xai"), backup.as_bytes())?;
+        assert_eq!(restored.routes()?[0].base_url, route.base_url);
+        assert!(!restored.routes()?[0].has_secret);
+        Ok(())
+    }
+
     #[test]
     fn invalid_input_is_reported_not_saved() -> TestResult {
         let (_dir, keystore, store) = store()?;
@@ -1420,7 +2010,13 @@ mod tests {
         assert_eq!(outcome.outcome, ValidationOutcome::NotChecked);
         assert!(outcome.saved);
         assert_eq!(
-            keystore.stored("route-main").as_deref(),
+            keystore
+                .stored(&route_target_slot(
+                    "main",
+                    API_OPENAI_RESPONSES,
+                    "https://api.openai.com/v1"
+                ))
+                .as_deref(),
             Some(&b"sk-test"[..])
         );
         let routes = store.routes()?;
@@ -1438,16 +2034,28 @@ mod tests {
             route("main", ProviderKind::OpenAi, "", "gpt-x"),
             b"sk-test".to_vec(),
         )?;
+        store.set_route_models("main".to_owned(), vec!["gpt-x".to_owned(), "vision-x".to_owned()])?;
         store.activate_route("main".to_owned(), "gpt-y".to_owned())?;
+        assert_eq!(store.route_models("main".to_owned())?, ["gpt-y", "gpt-x", "vision-x"]);
+        store.save_route(route("main", ProviderKind::OpenAi, "", "gpt-x"), Vec::new())?;
+        assert_eq!(store.route_models("main".to_owned())?, ["gpt-x", "gpt-y", "vision-x"]);
         assert!(
             store
                 .routes()?
                 .iter()
-                .any(|r| r.active && r.default_model == "gpt-y")
+                .any(|r| r.active && r.default_model == "gpt-x")
         );
         store.delete_route("main".to_owned())?;
         assert!(store.routes()?.is_empty());
-        assert!(keystore.stored("route-main").is_none());
+        assert!(
+            keystore
+                .stored(&route_target_slot(
+                    "main",
+                    API_OPENAI_RESPONSES,
+                    "https://api.openai.com/v1"
+                ))
+                .is_none()
+        );
         assert!(store.home().active_route()?.is_none());
         Ok(())
     }
@@ -1522,7 +2130,13 @@ mod tests {
                 .to_ascii_lowercase();
             assert!(request.contains("authorization: bearer sk-test"));
             assert_eq!(
-                keystore.stored("route-local").as_deref(),
+                keystore
+                    .stored(&route_target_slot(
+                        "local",
+                        API_OPENAI_CHAT,
+                        &local_route(port, "m1").base_url,
+                    ))
+                    .as_deref(),
                 Some(&b"sk-test"[..])
             );
             assert_eq!(store.routes()?.len(), 1);
@@ -1540,7 +2154,15 @@ mod tests {
             assert_eq!(outcome.http_status, Some(401));
             assert!(!outcome.saved);
             assert!(store.routes()?.is_empty());
-            assert!(keystore.stored("route-local").is_none());
+            assert!(
+                keystore
+                    .stored(&route_target_slot(
+                        "local",
+                        API_OPENAI_CHAT,
+                        &local_route(port, "").base_url,
+                    ))
+                    .is_none()
+            );
             Ok(())
         }
 
@@ -1563,7 +2185,15 @@ mod tests {
             store.activate_route("local".to_owned(), "m1".to_owned())?;
             store.delete_route("local".to_owned())?;
             assert!(store.routes()?.is_empty());
-            assert!(keystore.stored("route-local").is_none());
+            assert!(
+                keystore
+                    .stored(&route_target_slot(
+                        "local",
+                        API_OPENAI_CHAT,
+                        &local_route(port, "m1").base_url,
+                    ))
+                    .is_none()
+            );
             assert!(store.home().active_route()?.is_none());
             Ok(())
         }

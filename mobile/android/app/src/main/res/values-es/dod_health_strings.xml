@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dod_health_schema">Esquema de estado de Sentinel %1$s</string>
+    <string name="dod_health_schema_unknown">Esquema de estado de Sentinel desconocido</string>
+    <string name="dod_health_schema_unsupported">Esquema de estado de Sentinel %1$s no compatible</string>
+    <string name="dod_health_attention">Reintentando, degradado o desconocido · %1$d</string>
+    <string name="dod_health_attention_partial">Reintentando, degradado o desconocido · ≥ %1$d (lista parcial)</string>
+    <string name="dod_health_bound">Sensores vinculados del informe · %1$d de %2$d</string>
+    <string name="dod_health_bound_partial">Sensores vinculados de la lista parcial · %1$d de %2$d</string>
+    <string name="dod_health_no_rows">El informe no contiene datos de sensores.</string>
+    <string name="dod_health_expected_unknown">Lista de sensores esperados no disponible.</string>
+    <string name="dod_health_stale">El estado de los sensores está desactualizado.</string>
+    <string name="dod_health_age_unknown">Antigüedad de los datos de sensores desconocida.</string>
+    <string name="dod_health_dispatch_stale">La fuente del distribuidor está desactualizada o no disponible.</string>
+    <string name="dod_health_dispatch_gap">Faltan datos en el historial de la fuente del distribuidor.</string>
+    <string name="dod_health_findings_unavailable">Hallazgos recientes no disponibles.</string>
+    <string name="dod_health_findings_empty">Se ha verificado que la exportación de hallazgos está vacía.</string>
+    <string name="dod_health_findings_page">Hallazgos recientes en esta página · %1$d</string>
+    <string name="dod_health_findings_partial">Hallazgos en esta página · %1$d (historial parcial)</string>
+    <string name="dod_health_severity_high">Críticos %1$d · Altos %2$d</string>
+    <string name="dod_health_severity_rest">Medios %1$d · Bajos %2$d · Informativos %3$d</string>
+    <string name="dod_health_severity_other">Otra gravedad · %1$d</string>
+    <string name="dod_health_open_incidents_unknown">Número de incidentes abiertos no disponible.</string>
+    <string name="dod_health_journal_unavailable">Historial de incidentes no disponible.</string>
+    <string name="dod_health_journal_incidents">ID de incidente distintos en esta página del registro · %1$d</string>
+    <string name="dod_health_journal_gap">El registro ha cambiado. Se ha restablecido esta página.</string>
+</resources>

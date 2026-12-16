@@ -54,9 +54,10 @@ pub struct SessionListenerSection {
     /// (`observer|operator|maintainer|owner`). Default `observer`.
     #[serde(default = "default_tier")]
     pub tier: String,
-    /// The one enrolled device allowed to resolve approvals of remote
-    /// sessions (it also needs the `approve` opt-in in `node-devices.conf`).
-    /// `None`: approvals park.
+    /// Device actor bound to new remote approvals at issuance. Restart the
+    /// gateway to change this binding for future requests. Existing records
+    /// retain their actor. A hosted reply requires a matching tenant, the
+    /// approval capability and the device's `approve` opt-in in `node-devices.conf`.
     #[serde(default)]
     pub approval_device: Option<String>,
     /// Enrolled device authorized to manage this gateway’s ChatGPT account.
@@ -68,6 +69,9 @@ pub struct SessionListenerSection {
     /// Also publish this listener as a Tor onion service (embedded arti, in-process; needs a harw build with the `onion` cargo feature). Tor is only a transport: the node handshake and node-devices.conf stay the only authority. Default `false`.
     #[serde(default)]
     pub onion: bool,
+    /// Publish the client Onion ingress without binding a TCP socket.
+    #[serde(default)]
+    pub onion_only: bool,
     /// Absolute directory for the onion service's Tor state (the persistent onion identity, i.e. a stable .onion address), cache and the public `locator` file. `None`: `<profile>/session-host/onion`.
     #[serde(default)]
     pub onion_dir: Option<String>,
@@ -127,6 +131,7 @@ impl Default for SessionListenerSection {
             provider_link_device: None,
             shared_socket_tenant: None,
             onion: false,
+            onion_only: false,
             onion_dir: None,
             share_profile_sessions: default_share_profile_sessions(),
             share_tenant: None,

@@ -6,6 +6,8 @@
 //! (`JobStore::list|get|cancel|retry`, the same ones `/ps`, `/cancel` and
 //! `/retry` use) and applies the tenant rule of `job_tenant`: a caller with a
 //! tenant sees only its own jobs, a foreign job answers like an unknown one.
+//! Personal and ambiguous launches remain outside the profile overview even
+//! for unrestricted callers. The personal activity path owns disclosure.
 //! The host admits every call first (hello, feature, caps, tenant); nothing
 //! here reads rights or tenants from request params.
 
@@ -111,10 +113,10 @@ impl Overview {
             })?;
             scanned += page.jobs.len();
             for record in &page.jobs {
-                if !visible(tenant, record) {
+                if !visible(store, tenant, record) {
                     continue;
                 }
-                let row = row_of(record);
+                let row = row_of(record, Timestamp::now());
                 if params.states.is_empty() || params.states.iter().any(|s| *s == row.state) {
                     rows.push((record.submitted_at, row));
                 }
@@ -143,11 +145,12 @@ impl Overview {
         work_id: &str,
     ) -> Result<JobDetail, HostError> {
         let record = self.visible_job(tenant, work_id)?;
+        let now = Timestamp::now();
         Ok(JobDetail {
-            job: row_of(&record),
+            job: row_of(&record, now),
             spec_summary: spec_summary(&record.input),
             history: history_of(&record),
-            holder: record.lease.as_ref().map(|lease| lease.holder.clone()),
+            holder: active_lease(&record, now).map(|lease| lease.holder.clone()),
             output_tail: output_tail(&record),
         })
     }
@@ -227,15 +230,19 @@ impl Overview {
         }
         let store = self.store()?;
         match store.get(&WorkId::from_str(work_id)) {
-            Ok(record) if visible(tenant, &record) => Ok(record),
-            Ok(_) | Err(SessionStoreError::JobNotFound { .. }) => Err(HostError::NotFound),
+            Ok(record) if visible(store, tenant, &record) => Ok(record),
+            Ok(_)
+            | Err(SessionStoreError::JobNotFound { .. } | SessionStoreError::CorruptJob { .. }) => {
+                Err(HostError::NotFound)
+            }
             Err(error) => Err(error.into()),
         }
     }
 }
 
-fn visible(caller: Option<&TenantId>, record: &StoredJob) -> bool {
+fn visible(store: &JobStore, caller: Option<&TenantId>, record: &StoredJob) -> bool {
     crate::identity::tenant_admits(caller, Some(record.scope.tenant()))
+        && matches!(store.is_ordinary_profile_job(record), Ok(true))
 }
 
 fn applied(text: String) -> CommandRunResult {
@@ -319,8 +326,22 @@ fn reason_of(record: &StoredJob) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// An expired claim remains in history until the store reconciles it.
+/// Only a live lease supports displaying a current holder and elapsed time.
+fn active_lease(record: &StoredJob, now: Timestamp) -> Option<&harw_job_core::Lease> {
+    record.lease.as_ref().filter(|lease| {
+        record.job.state == JobState::Running
+            && record.completion.is_none()
+            && record.cancellation.is_none()
+            && lease.work_id == record.job.id
+            && lease.epoch == record.lease_epoch
+            && lease.acquired_at <= now
+            && !lease.is_expired(now)
+    })
+}
+
 /// One list row of a record.
-fn row_of(record: &StoredJob) -> JobRow {
+fn row_of(record: &StoredJob, now: Timestamp) -> JobRow {
     let kind = kind_label(&record.job.kind);
     let title = TITLE_KEYS
         .iter()
@@ -346,9 +367,9 @@ fn row_of(record: &StoredJob) -> JobRow {
         });
     let started_ms = started.map(millis);
     let finished_ms = finished.map(millis);
-    let duration_ms = started_ms.map(|start| {
-        let end = finished_ms.unwrap_or_else(|| millis(Timestamp::now()));
-        end.saturating_sub(start)
+    let duration_ms = started_ms.and_then(|start| {
+        let end = finished_ms.or_else(|| active_lease(record, now).map(|_| millis(now)))?;
+        end.checked_sub(start)
     });
     let state = record.job.state;
     JobRow {
@@ -462,4 +483,221 @@ fn output_tail(record: &StoredJob) -> Option<String> {
     }
     let tail: String = text.chars().skip(count - OUTPUT_TAIL_CHARS).collect();
     Some(format!("…{tail}"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use harw_job_core::{Budget, Job, JobScope, RetryPolicy};
+    use harw_session_store::ClaimRequest;
+    use harw_types::WorkspaceId;
+    use jiff::SignedDuration;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    pub(crate) fn fixture_job(
+        tenant: &TenantId,
+        id: &str,
+        kind: JobKind,
+        input: serde_json::Value,
+    ) -> TestResult<StoredJob> {
+        let now = Timestamp::UNIX_EPOCH;
+        let ttl = SignedDuration::from_secs(2);
+        let mut job = Job::new(
+            WorkId::from_str(id),
+            kind,
+            Budget::unbounded(),
+            RetryPolicy::try_new(1, ttl, 2.0, ttl)?,
+            now,
+        );
+        job.mark_ready(now)?;
+        Ok(StoredJob {
+            job,
+            scope: JobScope::new(
+                tenant.clone(),
+                WorkspaceId::from_str("fixture"),
+                ApprovalActor::Operator {
+                    id: "fixture".into(),
+                },
+            ),
+            input,
+            submitted_at: now,
+            not_before: now,
+            lease: None,
+            lease_epoch: 0,
+            completion: None,
+            cancellation: None,
+            revision: 0,
+            trace: None,
+        })
+    }
+
+    #[test]
+    fn private_and_inconsistent_jobs_are_absent_before_projection_or_control() -> TestResult {
+        use harw_session_store::CompleteRequest;
+        use harw_session_store::job_store::{WORK_DRIVER_LAUNCHES, WORK_DRIVER_PERSONAL_ROUTES};
+        use harw_types::ContentDigest;
+        use serde_json::json;
+
+        let root = tempfile::tempdir()?;
+        let store = Arc::new(JobStore::new(root.path()));
+        let tenant = TenantId::from_str("fixture");
+        let actor = ApprovalActor::Operator { id: "owner".into() };
+        let overview = Overview::new(Some(Arc::clone(&store)), None);
+        let bindings = store.root().join(WORK_DRIVER_LAUNCHES);
+        std::fs::create_dir_all(bindings.join("unreadable.json"))?;
+        let profile = [9_u8; 32];
+        let route = b"private fixture route";
+        let mut private = [7_u8; 64];
+        private[32..].copy_from_slice(ContentDigest::of(route).as_bytes());
+        let routes = store.root().join(WORK_DRIVER_PERSONAL_ROUTES);
+        std::fs::create_dir_all(&routes)?;
+        std::fs::write(routes.join("private.json"), route)?;
+        std::fs::write(bindings.join("profile.json"), profile)?;
+        std::fs::write(bindings.join("private.json"), private)?;
+        std::fs::write(bindings.join("no-route.json"), private)?;
+        let pinned = |bytes: &[u8]| json!({"admitted_launch_digest": ContentDigest::of(bytes)});
+        for (id, kind, input) in [
+            ("profile", "work_driver", pinned(&profile)),
+            ("direct", "work_driver", json!({})),
+            ("trigger-ordinary", "intent_cycle", json!({})),
+            ("private", "work_driver", pinned(&private)),
+            ("no-route", "work_driver", pinned(&private)),
+            ("unreadable", "work_driver", json!({})),
+            (
+                "malformed",
+                "work_driver",
+                json!({"admitted_launch_digest": null}),
+            ),
+            ("missing", "work_driver", pinned(&profile)),
+            ("invalid", "intent_cycle", json!(null)),
+            (
+                "trigger-null",
+                "intent_cycle",
+                json!({"personal_execution": null}),
+            ),
+        ] {
+            store.admit(&fixture_job(
+                &tenant,
+                id,
+                JobKind::Custom(kind.into()),
+                input,
+            )?)?;
+        }
+        let id = WorkId::from_str("private");
+        let now = Timestamp::now();
+        let request = ClaimRequest {
+            worker_id: "private-holder".into(),
+            lease_ttl: SignedDuration::from_secs(60),
+            now,
+        };
+        let missing = WorkId::from_str("no-route");
+        assert!(matches!(
+            store.claim(&missing, &request),
+            Err(harw_session_store::SessionStoreError::JobApprovalMismatch { work_id })
+                if work_id == missing
+        ));
+        let claim = store.claim(&id, &request)?;
+        store.complete(
+            &id,
+            &CompleteRequest {
+                token: claim.token,
+                completed_at: now,
+                outcome: JobOutcome::Succeeded {
+                    result: json!("private result"),
+                },
+            },
+        )?;
+
+        for caller in [Some(&tenant), None] {
+            let params = JobsListParams {
+                limit: Some(3),
+                ..Default::default()
+            };
+            let list = overview.jobs_list(caller, &params)?;
+            assert!(!list.truncated);
+            assert_eq!(
+                list.jobs
+                    .iter()
+                    .map(|row| row.work_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["direct", "profile", "trigger-ordinary"]
+            );
+            assert_eq!(
+                overview.jobs_get(caller, "profile")?.job.kind,
+                "work_driver"
+            );
+            for hidden in [
+                "private",
+                "no-route",
+                "unreadable",
+                "malformed",
+                "missing",
+                "invalid",
+                "trigger-null",
+            ] {
+                let id = WorkId::from_str(hidden);
+                let before = store.get(&id)?;
+                assert!(matches!(
+                    overview.jobs_get(caller, hidden),
+                    Err(HostError::NotFound)
+                ));
+                assert!(matches!(
+                    overview.jobs_cancel(caller, &actor, hidden),
+                    Err(HostError::NotFound)
+                ));
+                assert!(matches!(
+                    overview.jobs_retry(caller, &actor, hidden),
+                    Err(HostError::NotFound)
+                ));
+                assert!(store.get(&id)? == before);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expired_claim_is_history_without_a_live_holder_or_running_duration() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let store = Arc::new(JobStore::new(root.path()));
+        let id = WorkId::from_str("expired-view");
+        let tenant = TenantId::from_str("fixture");
+        let now = Timestamp::UNIX_EPOCH;
+        let ttl = SignedDuration::from_secs(2);
+        store.admit(&fixture_job(
+            &tenant,
+            id.as_str(),
+            JobKind::Worker,
+            serde_json::json!({}),
+        )?)?;
+        let claim = store.claim(
+            &id,
+            &ClaimRequest {
+                worker_id: "reader".into(),
+                lease_ttl: ttl,
+                now,
+            },
+        )?;
+        let before = store.get(&id)?;
+        let live = now.checked_add(SignedDuration::from_secs(1))?;
+        assert_eq!(row_of(&before, live).duration_ms, Some(1_000));
+        assert_eq!(
+            active_lease(&before, live).map(|lease| lease.holder.as_str()),
+            Some("reader")
+        );
+        assert_eq!(row_of(&before, claim.lease.expires_at).duration_ms, None);
+
+        let overview = Overview::new(Some(Arc::clone(&store)), None);
+        let list = overview.jobs_list(Some(&tenant), &JobsListParams::default())?;
+        let detail = overview.jobs_get(Some(&tenant), id.as_str())?;
+        assert_eq!(list.jobs, vec![detail.job.clone()]);
+        assert_eq!(detail.job.state, "running");
+        assert_eq!(detail.job.started_ms, Some(0));
+        assert_eq!(detail.job.finished_ms, None);
+        assert_eq!(detail.job.duration_ms, None);
+        assert_eq!(detail.holder, None);
+        assert!(detail.history.iter().any(|entry| entry.event == "claimed"));
+        assert!(store.get(&id)? == before);
+        Ok(())
+    }
 }

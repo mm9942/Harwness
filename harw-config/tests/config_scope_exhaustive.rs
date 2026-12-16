@@ -354,7 +354,7 @@ fn test_field_table_exhaustive_tools_section() {
 }
 
 // [tools.doc] (Abschnitt 1.8a, 1 Feld)
-// [session_listener] (16 Felder, alle global-only)
+// [session_listener] (17 Felder, alle global-only)
 #[test]
 fn test_field_table_exhaustive_session_listener_section() {
     let harw_config::SessionListenerSection {
@@ -367,6 +367,7 @@ fn test_field_table_exhaustive_session_listener_section() {
         provider_link_device,
         shared_socket_tenant,
         onion,
+        onion_only,
         onion_dir,
         share_profile_sessions,
         share_tenant,
@@ -385,6 +386,7 @@ fn test_field_table_exhaustive_session_listener_section() {
         provider_link_device,
         shared_socket_tenant,
         onion,
+        onion_only,
         onion_dir,
         share_profile_sessions,
         share_tenant,

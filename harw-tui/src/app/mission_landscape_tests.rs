@@ -52,6 +52,7 @@ fn running(app: &mut ChatApp, id: &str, role: &str) {
             estimated_next_tokens: None,
             threshold_tokens: None,
             reserve_tokens: None,
+            diagnostics: None,
         },
     );
 }
@@ -535,7 +536,7 @@ fn render_viewport_resize_flip_keeps_selection_scroll_and_jobs() -> TestResult {
     let regions = app.last_regions.get();
     assert_eq!(
         regions.agents.map(|rect| (rect.y, rect.height)),
-        Some((0, 18))
+        Some((0, 12))
     );
     assert!(
         regions.presence.live,

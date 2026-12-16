@@ -72,6 +72,14 @@ impl ConfiguredOwnerDirectLink {
     pub(crate) fn node_key(&self) -> &[u8] {
         self.identity.public_key.as_slice()
     }
+
+    #[cfg(feature = "hub-owner-onion")]
+    pub(crate) fn onion_target(&self) -> Option<(&harw_onion::OnionLocator, &NodeIdentity, &TranscriptWrappedVerifier<PinnedPeers>)> {
+        match &self.endpoint {
+            OwnerProofEndpoint::Onion(locator) => Some((locator, &self.identity, &self.verifier)),
+            OwnerProofEndpoint::Tcp(_) => None,
+        }
+    }
 }
 
 /// Immutable address/key selection for one Hub, empty by default.
@@ -159,6 +167,11 @@ impl DirectOwnerStatusPlan {
         self.link.node_key()
     }
 
+    #[cfg(feature = "hub-owner-onion")]
+    pub(crate) fn matches_link(&self, link: &Arc<ConfiguredOwnerDirectLink>) -> bool {
+        Arc::ptr_eq(&self.link, link)
+    }
+
     /// Platform verifier built with only the selected exact owner key.
     pub fn verifier(&self) -> &TranscriptWrappedVerifier<PinnedPeers> {
         &self.link.verifier
@@ -176,8 +189,19 @@ impl DirectOwnerStatusPlan {
         (&self.instance, self.generation, self.owner_epoch)
     }
 
-    /// Original Hub-monotonic preflight expiry, never extended by selection.
+    /// The Hub-monotonic deadline for the current phase.
     pub fn expires_at(&self) -> Instant {
         self.expires_at
+    }
+
+    #[cfg(feature = "hub-owner-onion")]
+    pub(crate) fn for_onion_lookup(mut self, now: Instant) -> Option<Self> {
+        if now >= self.expires_at || !matches!(self.endpoint(), OwnerProofEndpoint::Onion(_)) {
+            return None;
+        }
+        // Round trips for the two lookups start only after proof and policy
+        // verification. The original owner reservation still bounds use.
+        self.expires_at = self.expires_at.max(now.checked_add(std::time::Duration::from_secs(3))?);
+        Some(self)
     }
 }

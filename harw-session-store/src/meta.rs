@@ -340,6 +340,7 @@ pub fn load(root: &Path, id: &SessionId) -> SessionStoreResult<Option<SessionMet
         }
         Err(error) => return Err(SessionStoreError::Io(error)),
     };
+    crate::store::check_session_file(&file.metadata()?)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(SessionStoreError::Io)?;
@@ -450,9 +451,21 @@ fn load_or_derive_unlocked(root: &Path, id: &SessionId) -> SessionStoreResult<Se
     Ok(derived)
 }
 
+/// Read only a supported sidecar bound to the exact requested session.
+/// A different session's metadata cannot supply ordering, previews or project roots.
+///
+/// # Errors
+/// Returns the same path and I/O errors as [`load`].
+pub fn load_for_catalog(root: &Path, id: &SessionId) -> SessionStoreResult<Option<SessionMeta>> {
+    Ok(load(root, id)?.filter(|meta| {
+        meta.session_id == *id && meta.version == SESSION_META_VERSION
+    }))
+}
+
 /// Wie [`load_or_derive`] (inklusive der dort dokumentierten Selbstheilung
 /// eines leeren `first_user_message`), speichert aber nie — weder den
 /// Selbstheilungs-Patch noch einen frisch abgeleiteten Sidecar.
+/// Bei fremder Session-ID oder unbekannter Version zählt nur das Transcript.
 ///
 /// # Description
 /// Für Aufrufer, die nur einen Anzeigewert brauchen (z. B.
@@ -468,7 +481,7 @@ fn load_or_derive_unlocked(root: &Path, id: &SessionId) -> SessionStoreResult<Se
 /// schreibt nie, kann also auch keinen [`SessionStoreError`] daraus
 /// zurückgeben.
 pub fn peek(root: &Path, id: &SessionId) -> SessionStoreResult<SessionMeta> {
-    if let Some(mut meta) = load(root, id)? {
+    if let Some(mut meta) = load_for_catalog(root, id)? {
         if meta.first_user_message.is_none()
             && let Some(text) = first_user_message_from_transcript(root, id)?
         {

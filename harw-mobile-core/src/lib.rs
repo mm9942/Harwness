@@ -13,11 +13,17 @@ pub mod controller;
 mod test_support;
 
 pub use controller::Controller;
+pub use harw_session_client::{
+    ApprovalRequestIdentity, ApprovalResponseAttempt, ApprovalRoster, PendingApprovalsV1,
+    allows_response,
+};
+
+use std::collections::VecDeque;
 
 use harw_protocol::items::{ContentPart, TurnItem};
 use harw_protocol::session_wire::{Cursor, FrameEnvelope, PresenceEntry, SessionFrame};
 use harw_protocol::{ApprovalRequest, TurnEvent};
-use harw_types::{ApprovalId, ReviewDecision, TurnId};
+use harw_types::{ApprovalId, ReviewDecision, SessionId, TurnId};
 
 /// What the client must do after a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +85,8 @@ pub enum EntryKind {
         /// Where it stands.
         state: ToolState,
     },
+    /// Background data delivered into the visible transcript.
+    Notice(String),
     /// A turn-level error item.
     Error(String),
 }
@@ -92,6 +100,8 @@ pub struct Entry {
     pub kind: EntryKind,
     /// Stored images of a user message (from `ContentPart::Media`), in order.
     pub media: Vec<harw_protocol::MediaRef>,
+    /// Original files attached to this user message, in their submitted order.
+    pub files: Vec<harw_protocol::session_wire::SessionFileRef>,
     /// Typed presentation when the flattened user row would contain an image marker.
     /// The existing flattened text stays unchanged for exact displayed-fork proofs.
     pub user_presentation: Option<UserPresentation>,
@@ -135,6 +145,8 @@ pub struct SessionView {
     attached: Vec<PresenceEntry>,
     last_failure: Option<String>,
     transcript: Vec<Entry>,
+    /// Keep only IDs from this attachment, never evicted notice bodies.
+    evicted_notice_ids: VecDeque<String>,
     live: Option<(TurnId, String)>,
 }
 
@@ -160,7 +172,7 @@ impl SessionView {
         }
         self.cursor = Some(envelope.cursor);
         match &envelope.frame {
-            SessionFrame::Turn(event) => self.turn(event),
+            SessionFrame::Turn(event) => self.turn(&envelope.session_id, event),
             SessionFrame::ApprovalRequested(request) => {
                 self.pending.retain(|open| open.id != request.id);
                 self.pending.push(request.clone());
@@ -199,7 +211,7 @@ impl SessionView {
         Action::None
     }
 
-    fn turn(&mut self, event: &TurnEvent) {
+    fn turn(&mut self, session: &SessionId, event: &TurnEvent) {
         match event {
             TurnEvent::TurnStarted { turn_id, .. } => {
                 self.activity = Activity::Running(turn_id.clone());
@@ -214,7 +226,14 @@ impl SessionView {
                 self.live = None;
                 self.last_failure = Some(reason.clone());
             }
-            TurnEvent::ItemAdded { item, .. } => self.item(item),
+            TurnEvent::ItemAdded { turn_id, item } => {
+                if let TurnItem::BackgroundResult(background) = item
+                    && (&background.turn != turn_id || !background.result.valid_for(session))
+                {
+                    return;
+                }
+                self.item(item);
+            }
             TurnEvent::ToolCallCompleted {
                 call_id, result, ..
             } => {
@@ -238,9 +257,11 @@ impl SessionView {
     /// Add the chat entry of `item` unless one with its key exists.
     fn item(&mut self, item: &TurnItem) {
         let mut media = Vec::new();
+        let mut files = Vec::new();
         let mut user_presentation = None;
         let (key, kind) = match item {
             TurnItem::UserMessage(m) => {
+                files.clone_from(&m.files);
                 media = m
                     .content
                     .iter()
@@ -277,6 +298,14 @@ impl SessionView {
                     state: ToolState::Running,
                 },
             ),
+            TurnItem::BackgroundResult(item) => {
+                // turn() has already checked the enclosing turn, recipient and digest.
+                let id = item.result.id().as_str();
+                if self.evicted_notice_ids.iter().any(|seen| seen == id) {
+                    return;
+                }
+                (id, EntryKind::Notice(item.result.body().to_owned()))
+            }
             TurnItem::Error(e) => (e.id.as_str(), EntryKind::Error(e.message.clone())),
             TurnItem::Reasoning(reasoning) => {
                 // This is the same display field as Harw TUI. Never expose raw_content.
@@ -298,10 +327,19 @@ impl SessionView {
             key: key.to_owned(),
             kind,
             media,
+            files,
             user_presentation,
         });
         if self.transcript.len() > KEEP_TRANSCRIPT {
-            self.transcript.remove(0);
+            let oldest = self.transcript.remove(0);
+            if matches!(oldest.kind, EntryKind::Notice(_)) {
+                // A durable copy of a live notice can have a newer cursor.
+                // Do not let it displace a more recent row after truncation.
+                if self.evicted_notice_ids.len() == KEEP_TRANSCRIPT {
+                    self.evicted_notice_ids.pop_front();
+                }
+                self.evicted_notice_ids.push_back(oldest.key);
+            }
         }
     }
 
@@ -312,6 +350,7 @@ impl SessionView {
         self.decided.clear();
         self.last_failure = None;
         self.transcript.clear();
+        self.evicted_notice_ids.clear();
         self.live = None;
     }
 
@@ -586,6 +625,8 @@ mod tests {
         let mut view = SessionView::new();
         let user = TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
             id: harw_types::ItemId::from_str("u1"),
+            files: Vec::new(),
+            file_context: String::new(),
             content: vec![ContentPart::Text {
                 text: "hi".to_owned(),
             }],
@@ -602,6 +643,31 @@ mod tests {
                 ],
             "two entries, the replayed message is not doubled",
         )
+    }
+
+    #[test]
+    fn file_only_row_preserves_references_on_replay() {
+        let file = harw_protocol::session_wire::SessionFileRef {
+            file_id: "attachment-1".into(),
+            name: "notes.txt".into(),
+            mime: "text/plain".into(),
+            size_bytes: 5,
+            sha256: "ab".repeat(32),
+        };
+        let message = item(1, TurnItem::UserMessage(harw_protocol::items::UserMessageItem {
+            id: harw_types::ItemId::from_str("file-message"),
+            content: Vec::new(),
+            files: vec![file.clone()],
+            file_context: "model-visible text".into(),
+        }));
+        let mut view = SessionView::new();
+        view.apply(&message);
+        view.apply(&message);
+        let rows = view.transcript();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key(), "file-message");
+        assert_eq!(rows[0].kind, EntryKind::User(String::new()));
+        assert_eq!(rows[0].files, vec![file]);
     }
 
     #[test]
@@ -700,6 +766,64 @@ mod tests {
             }),
         ));
         ensure(view.live_text().is_none(), "the turn end clears it")
+    }
+
+    #[test]
+    fn notice_replay_after_truncation_does_not_displace_an_answer() -> TestResult {
+        use harw_protocol::items::BackgroundResultItem;
+        use harw_types::background_result::{BackgroundResult, BackgroundSource};
+
+        let result = BackgroundResult::capture(
+            SessionId::from_str("s1"),
+            BackgroundSource::OperatorShell {
+                request: harw_types::ItemId::new(),
+            },
+            "worker result".to_owned(),
+        )
+        .ok_or(crate::test_support::TestError::Missing("background result"))?;
+        let notice = TurnItem::BackgroundResult(BackgroundResultItem {
+            turn: TurnId::from_str("t1"),
+            result,
+        });
+        let mut view = SessionView::new();
+        let mut live = item(1, notice.clone());
+        live.cursor.live = 1;
+        view.apply(&live);
+        for n in (2_u32..).take(KEEP_TRANSCRIPT) {
+            let mut answer = item(1, assistant(&format!("answer-{n}"), "answer"));
+            answer.cursor.live = n;
+            view.apply(&answer);
+        }
+        let before = view.transcript().to_vec();
+        ensure(before.len() == KEEP_TRANSCRIPT, "history was not full")?;
+        view.apply(&item(2, notice.clone()));
+        ensure(
+            view.transcript() == before.as_slice(),
+            "replay displaced a newer row",
+        )?;
+        ensure(
+            view.cursor().is_some_and(|c| c.durable == 2),
+            "cursor stalled",
+        )?;
+
+        let head = Cursor::start(2);
+        view.apply(&at(
+            3,
+            SessionFrame::Resync {
+                reason: "compaction".to_owned(),
+                head,
+            },
+        ));
+        let mut fresh = item(1, notice);
+        fresh.cursor.generation = head.generation;
+        view.apply(&fresh);
+        ensure(
+            matches!(
+                view.transcript(),
+                [Entry { kind: EntryKind::Notice(text), .. }] if text == "worker result"
+            ),
+            "fresh replay lost its notice",
+        )
     }
 
     #[test]

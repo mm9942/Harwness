@@ -191,6 +191,19 @@ pub(super) fn is_intent_cycle_kind(kind: &JobKind) -> bool {
     matches!(kind, JobKind::Custom(name) if name == INTENT_CYCLE_JOB_KIND)
 }
 
+// The durable job determines the expected holder. The generic worker and
+// the detached Personal UIA launcher cannot use each other's claims.
+fn check_cycle_claim_fence(
+    claim: &JobClaim,
+    record: &harw_job_runtime::StoredJob,
+) -> Result<(), String> {
+    if harw_plan_bridge::cycle_job::needs_personal_launcher(record) {
+        super::check_claim_fence_for(claim, super::PERSONAL_CYCLE_WORKER_ID)
+    } else {
+        check_claim_fence(claim)
+    }
+}
+
 /// Executes one claimed intent-cycle job (see module docs).
 pub(super) async fn execute_intent_cycle_claim(
     mut claim: JobClaim,
@@ -201,12 +214,6 @@ pub(super) async fn execute_intent_cycle_claim(
     context: &JobWorkerContext,
 ) -> JobOutcome {
     let work_id = claim.job.id.clone();
-    if let Err(reason) =
-        check_claim_fence(&claim).and_then(|()| check_input_declared_scope(&claim.scope, &input))
-    {
-        tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "intent-cycle job rejected before any model call");
-        return JobOutcome::Failed { reason };
-    }
     let record = match job_store.get(&work_id) {
         Ok(record) => record,
         Err(error) => {
@@ -215,6 +222,12 @@ pub(super) async fn execute_intent_cycle_claim(
             };
         }
     };
+    if let Err(reason) = check_cycle_claim_fence(&claim, &record)
+        .and_then(|()| check_input_declared_scope(&claim.scope, &input))
+    {
+        tracing::warn!(work_id = %work_id.as_str(), reason = %reason, "intent-cycle job rejected before any model call");
+        return JobOutcome::Failed { reason };
+    }
     let Ok(cycle_input) = IntentCycleJobInput::from_job(&record) else {
         return JobOutcome::Failed {
             reason: "intent-cycle input is malformed".to_owned(),
@@ -264,15 +277,61 @@ pub(super) async fn execute_intent_cycle_claim(
     }
     let authority = sandbox.authority().clone();
 
-    let routes = match proposer_routes(context, runtime_root, &job_store, &provider, &claim) {
-        Ok(routes) => routes,
-        Err(failure) => return route_blocked(&failure),
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let personal = if harw_plan_bridge::cycle_job::needs_personal_launcher(&record) {
+        match crate::personal_uia_cycle::execution::Execution::open(
+            &runtime_root.home,
+            sandbox.workspace().canonical_root(),
+            Arc::clone(&job_store),
+            &claim,
+        )
+        .await
+        {
+            Ok(execution) => Some(Arc::new(execution)),
+            Err(_reason) => return personal_authority_unavailable(),
+        }
+    } else {
+        None
     };
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    if harw_plan_bridge::cycle_job::needs_personal_launcher(&record) {
+        return personal_authority_unavailable();
+    }
+
+    let exact_model: Option<ModelId> = {
+        #[cfg(all(target_os = "linux", feature = "onion"))]
+        {
+            personal.as_ref().map(|execution| execution.model_id())
+        }
+        #[cfg(not(all(target_os = "linux", feature = "onion")))]
+        {
+            None
+        }
+    };
+    let routes = if let Some(model) = exact_model {
+        exact_cycle_route(model)
+    } else {
+        match proposer_routes(context, runtime_root, &job_store, &provider, &claim) {
+            Ok(routes) => routes,
+            Err(failure) => return route_blocked(&failure),
+        }
+    };
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let provider = personal
+        .as_ref()
+        .map_or(provider, |execution| execution.model());
 
     // Fenced to the live claim, not only to its epoch (see "Fenced to the
     // live claim"): the driver and the learning drain share this store.
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let liveness: Arc<dyn LeaseLivenessGuard> = match &personal {
+        Some(execution) => execution.clone(),
+        None => lease_liveness(&job_store),
+    };
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let liveness = lease_liveness(&job_store);
     let store = match CycleStore::open_in_job_root(job_store.root()) {
-        Ok(store) => Arc::new(store.with_lease_liveness(lease_liveness(&job_store))),
+        Ok(store) => Arc::new(store.with_lease_liveness(liveness)),
         Err(error) => {
             return JobOutcome::Failed {
                 reason: sanitize_failure(&format!("intent-cycle store unavailable: {error}")),
@@ -293,7 +352,19 @@ pub(super) async fn execute_intent_cycle_claim(
             reason: "budget: the wall-clock budget is already exhausted".to_owned(),
         };
     };
-    if let Err(reason) = ensure_record(&store, &cycle_input, &claim, &plan.admission, &authority) {
+    // Initial creation precedes the driver's fenced store operations.
+    let ensure = || ensure_record(&store, &cycle_input, &claim, &plan.admission, &authority);
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let ensured = match &personal {
+        Some(execution) => match execution.with_current_lease(ensure) {
+            Ok(result) => result,
+            Err(_) => return personal_authority_unavailable(),
+        },
+        None => ensure(),
+    };
+    #[cfg(not(all(target_os = "linux", feature = "onion")))]
+    let ensured = ensure();
+    if let Err(reason) = ensured {
         return JobOutcome::Failed { reason };
     }
     // Shared by the executor (fills it on every read) and the proposer (shows
@@ -325,6 +396,12 @@ pub(super) async fn execute_intent_cycle_claim(
         inner: Arc::clone(&provider),
         ledger: Arc::clone(&ledger),
     });
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    let budgeted = if let Some(execution) = &personal {
+        execution.guard_responses(budgeted)
+    } else {
+        budgeted
+    };
     let proposer = ModelCycleProposer::new(budgeted, routes)
         .with_excerpts(cache.clone())
         .with_lessons(lessons);
@@ -362,9 +439,14 @@ pub(super) async fn execute_intent_cycle_claim(
     let run = async {
         let mut backoff = PROPOSER_RETRY_BACKOFF.iter();
         loop {
-            let result = driver
-                .run(&cycle_id, &claim.token, admission, &cancel)
-                .await;
+            let attempt = driver.run(&cycle_id, &claim.token, admission, &cancel);
+            #[cfg(all(target_os = "linux", feature = "onion"))]
+            let result = match &personal {
+                Some(execution) => execution.during(attempt).await,
+                None => attempt.await,
+            };
+            #[cfg(not(all(target_os = "linux", feature = "onion")))]
+            let result = attempt.await;
             match result {
                 Err(CycleRunError::ProposerUnavailable(reason)) => {
                     let Some(wait) = backoff.next() else {
@@ -409,7 +491,56 @@ pub(super) async fn execute_intent_cycle_claim(
         }
         (other, _) => other,
     };
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    if let Some(execution) = &personal {
+        if execution.verify_after_run().await.is_err()
+            || (matches!(&outcome, JobOutcome::Succeeded { .. })
+                && !control.personal_success.bind(execution))
+        {
+            return personal_authority_unavailable();
+        }
+        return personal_cycle_outcome(outcome);
+    }
     sanitize_outcome(outcome)
+}
+
+// Only success is authorized again during commit. The profile-wide job
+// overview also displays reasons, which can include a model's free-form
+// proposal or a provider error. Keep those out of every other outcome.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+fn personal_cycle_outcome(outcome: JobOutcome) -> JobOutcome {
+    match outcome {
+        JobOutcome::Succeeded { .. } => outcome,
+        JobOutcome::Blocked { .. } => JobOutcome::Blocked {
+            reason: "Personal UIA intent cycle blocked".into(),
+        },
+        JobOutcome::Failed { .. } if outcome.is_timed_out() => {
+            JobOutcome::timed_out("Personal UIA intent cycle")
+        }
+        JobOutcome::Failed { reason } if reason.starts_with("budget:") => JobOutcome::Failed {
+            reason: "budget: Personal UIA intent cycle exceeded its budget".into(),
+        },
+        JobOutcome::Failed { .. } => JobOutcome::Failed {
+            reason: "Personal UIA intent cycle failed".into(),
+        },
+        JobOutcome::Cancelled { .. } => JobOutcome::Cancelled {
+            reason: "Personal UIA intent cycle cancelled".into(),
+        },
+    }
+}
+
+fn personal_authority_unavailable() -> JobOutcome {
+    JobOutcome::Blocked {
+        reason: "the exact Personal UIA work authority is unavailable".to_owned(),
+    }
+}
+
+fn exact_cycle_route(model: ModelId) -> RoutePolicy {
+    RoutePolicy::new(ProposerRoute {
+        model,
+        effort: None,
+        max_output_tokens: PROPOSAL_MAX_OUTPUT_TOKENS,
+    })
 }
 
 /// Lease guard of the cycle store: [`JobStore::hold_live_lease`] renews the
@@ -979,6 +1110,70 @@ mod tests {
     use harw_model_catalog::lifecycle;
 
     #[test]
+    fn cycle_claim_requires_the_worker_for_the_stored_job() -> TestResult {
+        use super::super::{
+            LEASE_TTL_SECONDS, PERSONAL_CYCLE_WORKER_ID, WORKER_ID,
+            prompt_claim_guard_tests::{admit, operator_scope, record, temp_dir},
+        };
+        use harw_job_runtime::Budget;
+        use harw_session_store::ClaimRequest;
+
+        for (personal, worker, accepted) in [
+            (false, WORKER_ID, true),
+            (false, PERSONAL_CYCLE_WORKER_ID, false),
+            (true, WORKER_ID, false),
+            (true, PERSONAL_CYCLE_WORKER_ID, true),
+        ] {
+            let root = temp_dir()?;
+            let store = JobStore::new(root.path());
+            let mut input = serde_json::json!({});
+            if personal {
+                input["personal_execution"] =
+                    serde_json::json!(harw_types::ContentDigest::of(b"review"));
+            }
+            let mut job = record("cycle-fence", input, Budget::unbounded(), operator_scope())?;
+            job.job.kind = JobKind::Custom(INTENT_CYCLE_JOB_KIND.to_owned());
+            admit(&store, &job)?;
+            let mut claim = store
+                .claim(
+                    &job.job.id,
+                    &ClaimRequest {
+                        worker_id: worker.to_owned(),
+                        lease_ttl: jiff::SignedDuration::from_secs(LEASE_TTL_SECONDS),
+                        now: jiff::Timestamp::now(),
+                    },
+                )
+                .map_err(ctx("claim cycle"))?;
+            let stored = store.get(&job.job.id).map_err(ctx("read cycle"))?;
+            assert_eq!(check_cycle_claim_fence(&claim, &stored).is_ok(), accepted);
+            assert_eq!(check_claim_fence(&claim).is_ok(), worker == WORKER_ID);
+            claim.token.work_id = harw_types::WorkId::from_str("other-cycle");
+            assert!(check_cycle_claim_fence(&claim, &stored).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn personal_cycle_route_cannot_escalate_to_the_workers_default() -> TestResult {
+        let expected = ModelId::from("reviewed-model");
+        let policy = exact_cycle_route(expected.clone());
+        let slot = policy.select(u32::MAX, u32::MAX);
+        assert_eq!(
+            policy
+                .route(slot)
+                .ok_or(TestError::Missing("approved route"))?
+                .model,
+            expected
+        );
+        assert!(
+            policy
+                .route(harw_plan_bridge::RouteSlot::Escalation)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn exhausted_wall_budget_is_never_refreshed() {
         use harw_job_runtime::{Budget, BudgetUsage};
         use jiff::SignedDuration;
@@ -1489,6 +1684,39 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "onion"))]
+    #[test]
+    fn personal_cycle_keeps_model_reasons_out_of_the_job_overview() {
+        let marker = "fixture-file-excerpt-4711";
+        for original in [
+            JobOutcome::Blocked {
+                reason: format!("intent cycle blocked: {marker}"),
+            },
+            JobOutcome::Blocked {
+                reason: format!("intent cycle escalated: {marker}"),
+            },
+            JobOutcome::Failed {
+                reason: format!("intent cycle failed: {marker}"),
+            },
+            JobOutcome::Failed {
+                reason: format!("budget: {marker}"),
+            },
+            JobOutcome::timed_out(marker),
+            JobOutcome::Cancelled {
+                reason: marker.into(),
+            },
+        ] {
+            let disposition = original.disposition();
+            let projected = personal_cycle_outcome(original);
+            assert_eq!(projected.disposition(), disposition);
+            assert!(!format!("{projected:?}").contains(marker));
+        }
+        let success = JobOutcome::Succeeded {
+            result: serde_json::json!({"terminal": "completion_proposed"}),
+        };
+        assert_eq!(personal_cycle_outcome(success.clone()), success);
     }
 
     #[test]

@@ -32,7 +32,12 @@ mod provider;
 
 pub use error::RemoteToolError;
 pub use executor::{RemoteToolExecutor, refusal_message};
+mod scoped;
+
+pub use scoped::{ScopedToolClient, ScopedToolTarget};
 pub use provider::RemoteToolProvider;
+mod workspace;
+pub use workspace::RemoteWorkspaceProvider;
 
 // Test-Fehlertyp (Bible R087/R165/R182), nur für Tests.
 #[cfg(test)]

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="notification_title">Espace de travail Harw</string>
+    <string name="notification_connecting">Connexion à votre serveur Harw</string>
+    <string name="notification_connected">Connexion active</string>
+    <string name="notification_reconnecting">En attente de reconnexion</string>
+    <string name="notification_reconnecting_attempt">En attente de reconnexion (tentative %1$d)</string>
+    <string name="notification_battery">Autoriser l’activité en arrière-plan</string>
+    <string name="notification_disconnecting">Déconnexion en cours</string>
+    <string name="notification_forgetting">Suppression de la configuration enregistrée du téléphone</string>
+    <string name="notification_stop">Déconnecter</string>
+
+    <string name="conv_busy_banner">Session occupée</string>
+    <string name="conv_holder_banner">Session utilisée ailleurs depuis %1$s</string>
+    <string name="conv_read_only">Lecture seule</string>
+    <string name="conv_read_only_hint">Ici, vous pouvez uniquement consulter cette session.</string>
+    <string name="conv_input_hint">Message</string>
+    <string name="conv_send">Envoyer</string>
+
+    <string name="markdown_copy_code">Copier le code</string>
+    <string name="markdown_copied">Copié</string>
+
+    <string name="common_cancel">Annuler</string>
+    <string name="common_save">Enregistrer</string>
+    <string name="common_back">Retour</string>
+
+    <string name="notification_channel_sessions">Activité des sessions</string>
+    <string name="notification_approval_title">Approbation requise</string>
+    <string name="notification_approval_text">Une session attend votre approbation</string>
+    <string name="notification_turn_done_title">Réponse terminée</string>
+    <string name="notification_turn_done_text">Une session a fini de répondre</string>
+
+    <string name="model_download_channel">Téléchargements de modèles</string>
+
+    <string name="chat_quick_picker_settings">Paramètres</string>
+    <string name="chat_context_title">Contexte et jetons</string>
+    <string name="chat_context_unknown">inconnu</string>
+    <string name="chat_context_unavailable">Aucune donnée de contexte n’a encore été reçue pour cette conversation.</string>
+    <string name="chat_context_window">Fenêtre de contexte (%1$s / %2$s jetons) · Estimation pour la prochaine requête (%3$s) · Seuil de compactage (%4$s) · Réserve de sortie (%5$s)</string>
+    <string name="chat_context_estimates_unavailable">Le détail de la requête est indisponible. Éléments de l’historique écartés (%1$s).</string>
+    <string name="chat_context_estimate">La dernière interaction observée avec le modèle représente environ %1$s jetons d’entrée et %2$s octets.</string>
+    <string name="chat_context_parts">Octets estimés pour le système (%1$s), les instructions (%2$s), les données (%3$s), l’historique (%4$s), l’équivalent des médias (%5$s) et les schémas des outils (%6$s). L’ancien contexte est compté à part (%7$s octets).</string>
+    <string name="chat_context_counts">Outils proposés (%1$s) · Fragments inclus (%2$s) et omis (%3$s) · Éléments de l’historique écartés (%4$s)</string>
+    <string name="chat_context_observed">Le fournisseur indique le nombre de jetons en entrée (%1$s), en lecture du cache (%2$s), en écriture dans le cache (%3$s), en sortie (%4$s) et pour le raisonnement (%5$s).</string>
+    <string name="chat_context_cache_separate">Le fournisseur indique les jetons du cache séparément des jetons d’entrée.</string>
+    <string name="chat_context_compaction">Compactage de cet échange · Éléments (%1$s → %2$s) · Estimation en jetons (%3$s → %4$s) · Résultats d’outils omis (%5$s)</string>
+    <string name="chat_context_compaction_summary">Un résumé a été ajouté lors du compactage.</string>
+</resources>

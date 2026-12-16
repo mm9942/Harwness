@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_security_center">Centre de sécurité</string>
+    <string name="workspace_pin_title">Code PIN Harw</string>
+    <string name="workspace_pin_repeat">Saisissez à nouveau votre code PIN</string>
+    <string name="workspace_pin_length">8 à 16 chiffres</string>
+    <string name="workspace_pin_cancel">Annuler</string>
+    <string name="workspace_pin_delete">Effacer</string>
+    <string name="workspace_pin_continue">Continuer</string>
+    <string name="workspace_pin_set_up">Configurer le code PIN</string>
+    <string name="workspace_pin_disable_biometric">Désactiver la biométrie</string>
+    <string name="workspace_pin_confirm">Confirmer avec le code PIN Harw</string>
+    <string name="workspace_pin_unlock">Déverrouiller</string>
+    <string name="workspace_pin_new">Nouveau code PIN Harw</string>
+    <string name="workspace_pin_change_biometric">Modifier le code PIN par biométrie</string>
+    <string name="workspace_pin_changed">Votre code PIN Harw a été modifié.</string>
+    <string name="workspace_pin_change_failed">Impossible de confirmer la modification du code PIN. Réessayez avec vos données biométriques enregistrées.</string>
+</resources>

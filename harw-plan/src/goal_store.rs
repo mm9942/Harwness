@@ -25,12 +25,9 @@
 //!   `load()` beim Öffnen.
 //!
 //! # Concurrency
-//! Beide Typen sind `Send + Sync` durch `std::sync::RwLock<Inner>`. `current`,
-//! `revision` und `history` halten einen Lese-Lock, `apply` einen exklusiven
-//! Schreib-Lock. Ein vergifteter Lock wird in
-//! [`PlanError::Io`] überführt (kein `unwrap()`); `revision` kann keinen Fehler
-//! melden und liest deshalb den inneren Wert des vergifteten Locks aus — genau
-//! wie [`crate::memory_store::InMemoryPlanStore::revision`].
+//! The file store serializes changes against other handles and processes.
+//! Interactive readers can follow sealed snapshots. Snapshot-bound consumers
+//! reject writes after an external change. The infallible revision is a hint.
 //!
 //! # Fehler
 //! Alle Operationen geben [`PlanError`] zurück: [`PlanError::GoalNotFound`],
@@ -101,7 +98,7 @@ use time::OffsetDateTime;
 use tracing::{debug, info};
 
 use crate::error::{PlanError, PlanResult};
-use crate::file_store::seal;
+use crate::file_store::{RootLock, seal};
 use crate::goal::{
     Goal, GoalAction, GoalEvent, GoalStore, apply_goal_action, validate_goal_action,
 };
@@ -134,8 +131,6 @@ struct MemoryInner {
 struct FileInner {
     /// Aktuelles Ziel (im RAM gecacht).
     goal: Option<Goal>,
-    /// Event-History (im RAM gecacht; die Wahrheit steht in `history.jsonl`).
-    history: Vec<GoalEvent>,
     /// Nächste zu vergebende Revisionsnummer.
     next_revision: u64,
     /// Letztes Glied der Siegelkette (`None` vor dem ersten Siegel).
@@ -144,9 +139,8 @@ struct FileInner {
     root: PathBuf,
 }
 
-/// Ergebnis von `FileGoalStore::load`: Ziel, History, nächste Revision und
-/// letztes Siegel-Kettenglied.
-type LoadedGoalState = (Option<Goal>, Vec<GoalEvent>, u64, Option<seal::SealLink>);
+/// Latest sealed snapshot and the next available revision.
+type LoadedGoalState = (Option<Goal>, u64, Option<seal::SealLink>);
 
 /// Vollständig synchronisierter, aber noch nicht sichtbarer Snapshot-Write.
 ///
@@ -412,10 +406,9 @@ impl GoalStore for InMemoryGoalStore {
 /// Snapshot existieren, oder keiner von beiden.
 ///
 /// # Concurrency
-/// `Send + Sync` durch `RwLock<FileInner>`. Lesezugriffe halten einen Lese-Lock,
-/// `apply` einen exklusiven Schreib-Lock über Validierung, I/O und Cache-Update.
-/// Der Store synchronisiert *Threads*, nicht *Prozesse*: zwei Prozesse auf
-/// demselben Verzeichnis würden dieselbe Revisionsnummer vergeben.
+/// Writers refresh under the same root lock as other writers. An independent
+/// worker retains its own snapshot and cannot write across an external change.
+/// Use [`FileGoalStore::with_live_reads`] for long-lived interactive sessions.
 ///
 /// # Errors
 /// Zusätzlich zu den Validierungsfehlern [`PlanError::Io`] und
@@ -433,6 +426,7 @@ impl GoalStore for InMemoryGoalStore {
 #[derive(Debug)]
 pub struct FileGoalStore {
     inner: RwLock<FileInner>,
+    live_reads: bool,
 }
 
 impl FileGoalStore {
@@ -453,6 +447,8 @@ impl FileGoalStore {
     /// Verzeichnis bereits einen Stand enthielt, sonst leer.
     ///
     /// # Errors
+    /// - [`PlanError::StoreContended`] wenn ein anderer Prozess schreibt.
+    /// - [`PlanError::StoreRecoveryRequired`] bei History ohne Snapshot.
     /// - [`PlanError::Io`] wenn das Verzeichnis nicht angelegt oder nicht
     ///   gelesen werden kann.
     /// - [`PlanError::Serde`] wenn ein vorhandener Snapshot oder eine
@@ -473,16 +469,52 @@ impl FileGoalStore {
     pub fn new(root: impl AsRef<Path>) -> PlanResult<Self> {
         let root = root.as_ref().to_path_buf();
         std::fs::create_dir_all(&root)?;
-        let (goal, history, next_revision, seal) = Self::load(&root)?;
+        let _lock = Self::read_lock(&root)?;
+        let (goal, next_revision, seal) = Self::load(&root)?;
         Ok(Self {
+            live_reads: false,
             inner: RwLock::new(FileInner {
                 goal,
-                history,
                 next_revision,
                 seal,
                 root,
             }),
         })
+    }
+
+    /// Follow other processes' commits in an interactive session.
+    ///
+    /// An executing worker keeps the default snapshot so an edit cannot
+    /// replace its instructions or redirect its evidence to a different goal.
+    #[must_use]
+    pub fn with_live_reads(mut self) -> Self {
+        self.live_reads = true;
+        self
+    }
+
+    fn read_lock(root: &Path) -> PlanResult<RootLock> {
+        RootLock::acquire_shared(&root.join(".goal-store.lock"))
+    }
+
+    fn lock_root(root: &Path) -> PlanResult<RootLock> {
+        RootLock::acquire(&root.join(".goal-store.lock"))
+    }
+
+    fn refresh(&self, inner: &mut FileInner, state: LoadedGoalState) -> PlanResult<()> {
+        let (goal, next_revision, seal) = state;
+        let revision = goal.as_ref().map(|goal| goal.revision);
+        let previous = inner.goal.as_ref().map(|goal| goal.revision);
+        if revision < previous || (revision == previous && inner.seal != seal) {
+            return Err(PlanError::StoreRecoveryRequired);
+        }
+        if !self.live_reads && revision != previous {
+            return Err(PlanError::StoreContended);
+        }
+        inner.goal = goal;
+        // An interrupted append may already have reserved a later number.
+        inner.next_revision = inner.next_revision.max(next_revision);
+        inner.seal = seal;
+        Ok(())
     }
 
     /// Lädt beim Öffnen den neuesten vollständigen Zielstand aus `root`.
@@ -496,11 +528,7 @@ impl FileGoalStore {
     ///
     /// Nur der neueste Snapshot wird gelesen; sein Siegel wird vor der
     /// Deserialisierung geprüft.
-    fn load(root: &Path) -> PlanResult<LoadedGoalState> {
-        if !root.exists() {
-            return Ok((None, Vec::new(), 1, None));
-        }
-
+    fn snapshot(root: &Path) -> PlanResult<LoadedGoalState> {
         let mut newest: Option<(u64, PathBuf)> = None;
         for entry in std::fs::read_dir(root)? {
             let entry = entry?;
@@ -523,40 +551,39 @@ impl FileGoalStore {
         }
 
         let Some((file_revision, snapshot_path)) = newest else {
-            return Ok((None, Vec::new(), 1, None));
+            return Ok((None, 1, None));
         };
         let bytes = std::fs::read(&snapshot_path)?;
         let dir_sealed = seal::directory_is_sealed(root)?;
         let link = seal::verify(&snapshot_path, file_revision, &bytes, dir_sealed)?;
         let goal: Goal = serde_json::from_slice(&bytes)?;
+        let next = file_revision.max(goal.revision).saturating_add(1);
+        Ok((Some(goal), next, link))
+    }
 
+    fn load(root: &Path) -> PlanResult<LoadedGoalState> {
+        let (goal, mut next, link) = Self::snapshot(root)?;
         let history_path = Self::history_path(root);
-        let history = if history_path.exists() {
+        if history_path.try_exists()? {
+            if goal.is_none() {
+                // A failed first publication may have appended revision 1.
+                // Do not reopen an existing history as a new, empty store.
+                let metadata = history_path.metadata()?;
+                if metadata.is_file() && metadata.len() > 0 {
+                    return Err(PlanError::StoreRecoveryRequired);
+                }
+                return Ok((goal, next, link));
+            }
             let reader = BufReader::new(std::fs::File::open(history_path)?);
-            reader
-                .lines()
-                .filter_map(|line| match line {
-                    Ok(line) if line.trim().is_empty() => None,
-                    Ok(line) => {
-                        Some(serde_json::from_str::<GoalEvent>(&line).map_err(PlanError::Serde))
-                    }
-                    Err(error) => Some(Err(PlanError::Io(error))),
-                })
-                .collect::<PlanResult<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
-
-        let history_revision = history
-            .iter()
-            .map(|event| event.revision)
-            .max()
-            .unwrap_or(0);
-        let next = file_revision
-            .max(goal.revision)
-            .max(history_revision)
-            .saturating_add(1);
-        Ok((Some(goal), history, next, link))
+            for line in reader.lines() {
+                let line = line?;
+                if !line.trim().is_empty() {
+                    let event: GoalEvent = serde_json::from_str(&line)?;
+                    next = next.max(event.revision.saturating_add(1));
+                }
+            }
+        }
+        Ok((goal, next, link))
     }
 
     /// Gibt den Snapshot-Pfad einer Revision zurück.
@@ -657,21 +684,16 @@ impl FileGoalStore {
 /// [`apply_goal_action`]; dieser Block verantwortet Persistenz, Reload, Lock,
 /// Revisionsvergabe und Zeitstempel.
 impl GoalStore for FileGoalStore {
-    /// Gibt eine Kopie des aktuellen Ziels aus dem RAM-Cache zurück.
-    ///
-    /// # Returns
-    /// Das zuletzt dauerhaft geschriebene [`Goal`]. Der Cache wird erst nach
-    /// erfolgreichem Schreiben aktualisiert und kann deshalb nie einen Stand
-    /// zeigen, der nicht auf Platte steht.
-    ///
-    /// # Errors
-    /// - [`PlanError::GoalNotFound`] wenn weder ein `Set` angewendet noch beim
-    ///   Öffnen ein Stand geladen wurde.
-    /// - [`PlanError::Io`] wenn der Lock vergiftet ist.
-    ///
-    /// # Concurrency
-    /// Hält nur einen Lese-Lock; kein Dateizugriff.
+    /// Interactive callers read the most recently committed sealed goal.
     fn current(&self) -> PlanResult<Goal> {
+        if self.live_reads {
+            let mut inner = self.inner.write().map_err(|_| poisoned_lock())?;
+            // The immutable snapshot is published last, after its seal. Idle
+            // discovery neither locks out the worker nor replays all history.
+            let state = Self::snapshot(&inner.root)?;
+            self.refresh(&mut inner, state)?;
+            return inner.goal.clone().ok_or(PlanError::GoalNotFound);
+        }
         let inner = self.inner.read().map_err(|_| poisoned_lock())?;
         inner.goal.clone().ok_or(PlanError::GoalNotFound)
     }
@@ -741,9 +763,17 @@ impl GoalStore for FileGoalStore {
         guard: &dyn Fn(Option<&Goal>) -> PlanResult<()>,
     ) -> PlanResult<GoalEvent> {
         let mut inner = self.inner.write().map_err(|_| poisoned_lock())?;
+        let _lock = Self::lock_root(&inner.root)?;
+        let state = Self::load(&inner.root)?;
+        // A session may preserve evidence appended to the same target, but
+        // never carry an action across a replacement or a tenant change.
+        if let (Some(before), Some(after)) = (&inner.goal, &state.0)
+            && (before.id != after.id || before.tenant != after.tenant)
+        {
+            return Err(PlanError::StoreContended);
+        }
+        self.refresh(&mut inner, state)?;
         guard(inner.goal.as_ref())?;
-
-        // Erste Amtshandlung: die Regeln — vor jedem Dateizugriff.
         validate_goal_action(inner.goal.as_ref(), &action, actor)?;
 
         let now = OffsetDateTime::now_utc();
@@ -815,7 +845,6 @@ impl GoalStore for FileGoalStore {
         inner.next_revision = revision.saturating_add(1);
         inner.goal = Some(candidate);
         inner.seal = Some(link);
-        inner.history.push(event.clone());
         Ok(event)
     }
 
@@ -831,6 +860,7 @@ impl GoalStore for FileGoalStore {
     ///
     /// # Errors
     /// - [`PlanError::Io`] bei Lesefehler oder vergiftetem Lock.
+    /// - [`PlanError::StoreContended`] wenn ein anderer Prozess schreibt.
     /// - [`PlanError::Serde`] wenn eine Zeile kein gültiges `GoalEvent` ist.
     ///
     /// # Concurrency
@@ -838,10 +868,9 @@ impl GoalStore for FileGoalStore {
     /// den Append hineinliest.
     fn history(&self, since: Option<u64>) -> PlanResult<Vec<GoalEvent>> {
         let inner = self.inner.read().map_err(|_| poisoned_lock())?;
+        let _lock = Self::read_lock(&inner.root)?;
         let path = Self::history_path(&inner.root);
-        if !path.exists() {
-            // Ohne Datei kann auch der RAM-Cache nichts halten: ein Event wird
-            // erst nach erfolgreichem Append eingefügt.
+        if !path.try_exists()? {
             return Ok(Vec::new());
         }
 
@@ -1226,6 +1255,126 @@ mod tests {
         assert!(matches!(store.current(), Err(PlanError::GoalNotFound)));
         assert_eq!(store.revision(), 0);
         assert!(history_ok(&store, None)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn interactive_goal_refresh_preserves_evidence_and_rejects_stale_writes() -> TestResult {
+        let dir = temp_dir()?;
+        let session = file_store(&dir)?.with_live_reads();
+        apply_ok(
+            &session,
+            GoalAction::Set {
+                goal: make_goal(GoalStatus::Active),
+            },
+            "human:alice",
+        )?;
+        let worker = file_store(&dir)?;
+        let attach = GoalAction::AttachEvidence {
+            evidence: crate::types::EvidenceRef {
+                kind: crate::types::EvidenceKind::Diff,
+                locator: "proof.txt".into(),
+                attached_at: OffsetDateTime::UNIX_EPOCH,
+                actor: "runtime:work-driver".into(),
+                digest: None,
+            },
+        };
+        apply_ok(&worker, attach.clone(), "runtime:work-driver")?;
+        assert_eq!(current_ok(&session)?.evidence.len(), 1);
+        assert_eq!(session.revision(), 2);
+
+        // A second unobserved evidence commit must also survive the next edit.
+        apply_ok(&worker, attach.clone(), "runtime:work-driver")?;
+        let edited = session.apply_guarded(
+            GoalAction::Refine {
+                patch: GoalPatch {
+                    statement: Some("review the result".into()),
+                    ..GoalPatch::default()
+                },
+            },
+            "human:alice",
+            &|goal| {
+                if goal.is_some_and(|goal| goal.revision == 3) {
+                    Ok(())
+                } else {
+                    Err(PlanError::GoalNotFound)
+                }
+            },
+        )?;
+        assert_eq!(edited.revision, 4);
+        assert!(matches!(
+            worker.apply(attach, "runtime:work-driver"),
+            Err(PlanError::StoreContended)
+        ));
+        let reopened = file_store(&dir)?;
+        assert_eq!(current_ok(&reopened)?.evidence.len(), 2);
+        assert_eq!(current_ok(&reopened)?.statement, "review the result");
+        assert_eq!(history_ok(&reopened, None)?.len(), 4);
+
+        let _lock = FileGoalStore::lock_root(dir.path())?;
+        assert!(matches!(
+            session.apply(GoalAction::Inspect, "human:alice"),
+            Err(PlanError::StoreContended)
+        ));
+        assert_eq!(current_ok(&session)?.revision, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn live_refresh_cannot_revalidate_a_stale_goal_edit() -> TestResult {
+        let dir = temp_dir()?;
+        let session = file_store(&dir)?.with_live_reads();
+        let writer = file_store(&dir)?;
+        let set = GoalAction::Set {
+            goal: make_goal(GoalStatus::Active),
+        };
+        assert!(matches!(session.current(), Err(PlanError::GoalNotFound)));
+        apply_ok(&writer, set.clone(), "human:alice")?;
+        assert!(matches!(
+            session.apply_at_revision(None, set, "human:bob"),
+            Err(PlanError::StoreContended)
+        ));
+        let seen = current_ok(&session)?.revision;
+        let edit = |question: &str| GoalAction::Refine {
+            patch: GoalPatch {
+                open_questions: Some(vec![question.to_owned()]),
+                ..GoalPatch::default()
+            },
+        };
+        apply_ok(&writer, edit("new question"), "human:alice")?;
+        // Simulate an idle poll on the same handle between read and write.
+        assert_eq!(current_ok(&session)?.revision, 2);
+        assert!(matches!(
+            session.apply_at_revision(Some(seen), edit("stale question"), "human:bob"),
+            Err(PlanError::StoreContended)
+        ));
+        let _reader = FileGoalStore::read_lock(dir.path())?;
+        let reopened = file_store(&dir)?;
+        assert_eq!(current_ok(&reopened)?.open_questions, vec!["new question"]);
+        assert_eq!(history_ok(&reopened, None)?.len(), 2);
+        assert!(matches!(
+            writer.apply(GoalAction::Inspect, "human:alice"),
+            Err(PlanError::StoreContended)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn orphan_goal_history_cannot_be_reopened_as_revision_zero() -> TestResult {
+        let dir = temp_dir()?;
+        let store = file_store(&dir)?;
+        apply_ok(
+            &store,
+            GoalAction::Set {
+                goal: make_goal(GoalStatus::Active),
+            },
+            "human:alice",
+        )?;
+        std::fs::remove_file(dir.path().join("rev-1.json"))?;
+        assert!(matches!(
+            FileGoalStore::new(dir.path()),
+            Err(PlanError::StoreRecoveryRequired)
+        ));
         Ok(())
     }
 

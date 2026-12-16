@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="dod_pending_question_count">
+        <item quantity="one">%s demande DoD ouverte</item>
+        <item quantity="other">%s demandes DoD ouvertes</item>
+    </plurals>
+    <string name="dod_pending_question_overflow">99+</string>
+    <string name="dod_inbox_search_page">Rechercher dans cette page</string>
+    <string name="dod_inbox_filter_all">Toutes</string>
+    <string name="dod_inbox_filter_open">Ouvertes</string>
+    <string name="dod_inbox_filter_unconfirmed">Non confirmées</string>
+    <string name="dod_inbox_filter_answered">Réponses reçues</string>
+    <string name="dod_inbox_no_matches">Aucun résultat sur cette page.</string>
+    <string name="dod_answer_allow">Autoriser ce cas</string>
+    <string name="dod_answer_low">Traiter comme mineur</string>
+    <string name="dod_answer_normal">Appliquer le triage habituel</string>
+    <string name="dod_answer_confirm_skip">Ignorer le triage DoD pour ce cas ?</string>
+    <string name="dod_answer_confirm_normal">Demander le triage DoD habituel ?</string>
+    <string name="dod_answer_skip_effect">« %1$s » et « %2$s » ignorent le triage pour ce cas. DoD peut omettre les questions identiques tant qu’il reconnaît le même constat. Le constat et sa gravité restent inchangés. Aucun de ces choix ne donne accès au réseau ni ne crée d’exception permanente.</string>
+</resources>

@@ -368,6 +368,7 @@ struct Slot {
     plan: Plan,
     /// Event-History (gecacht).
     history: Vec<PlanEvent>,
+    committed_revisions: Vec<RevisionId>,
     /// Nächste Revisionsnummer dieses Plans.
     next_revision: RevisionId,
     /// Letztes Glied der Siegelkette (`None` vor dem ersten Siegel).
@@ -498,6 +499,7 @@ struct LoadedPlan {
     receipts: Vec<crate::parent_progress::ParentProgressReceipt>,
     plan: Plan,
     history: Vec<PlanEvent>,
+    committed_revisions: Vec<RevisionId>,
     next_revision: RevisionId,
     seal: Option<seal::SealLink>,
     wal_offset: u64,
@@ -517,8 +519,37 @@ struct LockedInner<'a> {
 /// Explicit unlock matters when another thread forks while this descriptor
 /// is open: merely closing the parent descriptor can leave its inherited
 /// open-file-description lock alive in the child until exec.
-struct RootLock {
+pub(crate) struct RootLock {
     file: std::fs::File,
+}
+
+impl RootLock {
+    pub(crate) fn acquire(path: &Path) -> PlanResult<Self> {
+        Self::open(path, false)
+    }
+
+    pub(crate) fn acquire_shared(path: &Path) -> PlanResult<Self> {
+        Self::open(path, true)
+    }
+
+    fn open(path: &Path, shared: bool) -> PlanResult<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let lock = if shared {
+            FileExt::try_lock_shared(&file)
+        } else {
+            FileExt::try_lock(&file)
+        };
+        match lock {
+            Ok(()) => Ok(Self { file }),
+            Err(fs4::TryLockError::WouldBlock) => Err(PlanError::StoreContended),
+            Err(fs4::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
 }
 
 impl Drop for RootLock {
@@ -598,6 +629,32 @@ fn append_transaction(
 }
 
 impl FilePlanStore {
+    /// Run one bounded operation while the exact durable plan revision is
+    /// held against mutation by this or another store instance. The operation
+    /// must neither call back into this store nor wait on provider or network I/O.
+    pub fn with_exact_revision<T>(
+        &self,
+        id: &PlanId,
+        expected: RevisionId,
+        operation: impl FnOnce(&Plan) -> T,
+    ) -> PlanResult<T> {
+        let inner = self.read_inner()?;
+        let position = inner.position_of(id)?;
+        let plan = &inner
+            .plans
+            .get(position)
+            .ok_or_else(|| PlanError::PlanUnknown { id: id.clone() })?
+            .plan;
+        if plan.revision != expected {
+            return Err(PlanError::RevisionConflict {
+                plan: id.clone(),
+                expected,
+                actual: plan.revision,
+            });
+        }
+        Ok(operation(plan))
+    }
+
     /// Erstellt einen neuen `FilePlanStore` mit dem angegebenen Wurzelverzeichnis.
     ///
     /// # Arguments
@@ -712,6 +769,7 @@ impl FilePlanStore {
                     plans.push(Slot {
                         plan: loaded.plan,
                         history: loaded.history,
+                        committed_revisions: loaded.committed_revisions,
                         bootstrap: loaded.bootstrap,
                         receipts: loaded.receipts,
                         next_revision: loaded.next_revision,
@@ -837,6 +895,7 @@ impl FilePlanStore {
         Ok(LoadedPlan {
             plan,
             history: wal.events,
+            committed_revisions: wal.committed_revisions,
             bootstrap: wal.bootstrap,
             receipts: wal.receipts,
             next_revision,
@@ -959,6 +1018,7 @@ impl FilePlanStore {
                 }
                 slot.next_revision = Self::next_revision(slot.plan.revision)?;
                 slot.history.extend(wal.events);
+                slot.committed_revisions.extend(wal.committed_revisions);
                 slot.receipts.extend(wal.receipts);
                 slot.wal_offset = wal.valid_len;
             } else {
@@ -976,6 +1036,7 @@ impl FilePlanStore {
                 inner.plans.push(Slot {
                     plan: loaded.plan,
                     history: loaded.history,
+                    committed_revisions: loaded.committed_revisions,
                     bootstrap: loaded.bootstrap,
                     receipts: loaded.receipts,
                     next_revision: loaded.next_revision,
@@ -1340,17 +1401,7 @@ impl FilePlanStore {
     }
 
     fn lock_root(root: &Path) -> PlanResult<RootLock> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join(".plan-store.lock"))?;
-        match FileExt::try_lock(&file) {
-            Ok(()) => Ok(RootLock { file }),
-            Err(fs4::TryLockError::WouldBlock) => Err(PlanError::StoreContended),
-            Err(fs4::TryLockError::Error(error)) => Err(error.into()),
-        }
+        RootLock::acquire(&root.join(".plan-store.lock"))
     }
 
     fn read_inner(&self) -> PlanResult<LockedInner<'_>> {
@@ -1459,6 +1510,7 @@ impl FilePlanStore {
             inner.plans.push(Slot {
                 plan: plan.clone(),
                 history: vec![event.clone()],
+                committed_revisions: vec![revision],
                 bootstrap: Some(plan.clone()),
                 receipts: Vec::new(),
                 next_revision: revision.next(),
@@ -1508,11 +1560,34 @@ impl FilePlanStore {
         }
         slot.wal_offset = published.wal_offset;
         slot.history.push(event.clone());
+        slot.committed_revisions.push(slot.plan.revision);
         Ok(event)
     }
 }
 
 impl PlanStore for FilePlanStore {
+    fn admission_snapshot(
+        &self,
+        admission: &crate::parent_progress::ParentAdmission,
+    ) -> PlanResult<Plan> {
+        let inner = self.read_inner()?;
+        let slot = inner
+            .plans
+            .iter()
+            .find(|slot| slot.plan.id == admission.plan_id)
+            .ok_or_else(|| PlanError::PlanUnknown {
+                id: admission.plan_id.clone(),
+            })?;
+        crate::parent_progress::historical_plan(
+            slot.bootstrap.as_ref(),
+            &slot.history,
+            &slot.committed_revisions,
+            &slot.plan,
+            admission,
+            &self.config,
+        )
+    }
+
     fn reconcile_parent_progress(
         &self,
         admission: &crate::parent_progress::ParentAdmission,
@@ -1567,6 +1642,7 @@ impl PlanStore for FilePlanStore {
                 }
                 slot.wal_offset = published.wal_offset;
                 slot.history.extend(events);
+                slot.committed_revisions.push(slot.plan.revision);
                 slot.receipts.push(receipt.clone());
                 Ok(receipt)
             }
@@ -1673,6 +1749,7 @@ impl PlanStore for FilePlanStore {
         }
         slot.wal_offset = published.wal_offset;
         slot.history.extend(events.iter().cloned());
+        slot.committed_revisions.push(slot.plan.revision);
         info!(
             plan_id = %plan,
             revision = %revision,
@@ -3046,6 +3123,30 @@ mod tests {
         );
         drop(lock);
         create(&store, "released", "works")?;
+        Ok(())
+    }
+
+    #[test]
+    fn exact_revision_holds_the_authoritative_plan_against_another_store() -> TestResult {
+        let dir = TempDir::new()?;
+        let store = make_store(&dir)?;
+        create(&store, "held", "exact plan scope")?;
+        let second = FilePlanStore::new(dir.path())?;
+        let id = PlanId::parse("held")?;
+        let revision = store.plan_by_id(&id)?.revision;
+        let held = store.with_exact_revision(&id, revision, |plan| {
+            assert!(matches!(
+                second.plan_by_id(&id),
+                Err(PlanError::StoreContended)
+            ));
+            plan.revision
+        })?;
+        assert_eq!(held, revision);
+        assert_eq!(second.plan_by_id(&id)?.revision, revision);
+        assert!(matches!(
+            store.with_exact_revision(&id, revision.next(), |_| unreachable!()),
+            Err(PlanError::RevisionConflict { .. })
+        ));
         Ok(())
     }
 

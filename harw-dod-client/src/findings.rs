@@ -44,7 +44,10 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::os::fd::AsFd as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -55,7 +58,9 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::error::DodClientError;
 use crate::evidence::EvidenceCard;
-use crate::fsio::{OpenedFile, is_clean, is_unsafe_char, open_regular_nofollow, sanitize};
+use crate::fsio::{
+    OpenedFile, is_clean, is_unsafe_char, open_regular_nofollow, open_sentinel_file, sanitize,
+};
 
 /// Hard ceiling of the findings tail read, in bytes (256 KiB).
 pub const MAX_TAIL_BYTES: u64 = 256 * 1024;
@@ -88,10 +93,10 @@ pub const MAX_SUMMARY_RULES: usize = 32;
 
 /// Highest export line schema version this reader knows.
 ///
-/// Versions `1..=3` are parsed with every check of this module; a higher
+/// Versions `1..=4` are parsed with every check of this module; a higher
 /// version is still accepted, but unknown enum values and unknown
 /// `evidence_card` keys are then ignored (see the module documentation).
-pub const EXPORT_SCHEMA_VERSION: u32 = 3;
+pub const EXPORT_SCHEMA_VERSION: u32 = 4;
 
 /// Length of a v3 `dedup_key`: lowercase hex of the first 16 bytes of a
 /// BLAKE3 digest.
@@ -346,6 +351,31 @@ pub struct FindingLine {
     /// or malformed (the line itself is kept).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence_card: Option<EvidenceCard>,
+    /// v4 complete trigger-set attribution; never synthesized for v1-v3.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<DispatchOrigin>,
+}
+
+/// Exact v4 dispatch attribution from the Sentinel; not a Warden record.
+/// The owning runtime separately checks source provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchOrigin {
+    pub sensor: String,
+    pub uid: Option<u32>,
+    pub loopback: bool,
+}
+
+impl DispatchOrigin {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        !self.sensor.is_empty()
+            && self.sensor.len() <= 64
+            && self
+                .sensor
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
 }
 
 impl FindingLine {
@@ -400,6 +430,8 @@ struct RawFindingLine {
     scope_obfuscated: bool,
     #[serde(default)]
     evidence_card: Option<serde_json::Value>,
+    #[serde(default)]
+    dispatch: Option<serde_json::Value>,
 }
 
 /// Why a raw line was rejected.
@@ -494,6 +526,15 @@ impl TryFrom<RawFindingLine> for FindingLine {
         let evidence_card = raw
             .evidence_card
             .and_then(|value| EvidenceCard::from_export_value(value, lenient));
+        // Malformed or future attribution leaves the finding visible but
+        // cannot enter a dispatch partition or authorize a loopback question.
+        let dispatch = if raw.schema_version == Some(4) {
+            raw.dispatch
+                .and_then(|value| serde_json::from_value::<DispatchOrigin>(value).ok())
+                .filter(DispatchOrigin::valid)
+        } else {
+            None
+        };
         Ok(Self {
             schema_version: raw.schema_version,
             finding_id,
@@ -514,6 +555,7 @@ impl TryFrom<RawFindingLine> for FindingLine {
             cgroup_kid: raw.cgroup_kid,
             scope_obfuscated,
             evidence_card,
+            dispatch,
         })
     }
 }
@@ -599,6 +641,179 @@ fn window_start(window: Duration, now: OffsetDateTime) -> Option<OffsetDateTime>
         .and_then(|window| now.checked_sub(window))
 }
 
+/// A system Sentinel export directory pinned before any finding can be admitted.
+/// The privileged caller supplies the installation path and expected Sentinel uid.
+#[derive(Debug)]
+pub struct VerifiedFindingsExport {
+    path: PathBuf,
+    directory: File,
+    identity: (u64, u64),
+    uid: u32,
+}
+
+/// A descriptor-bound capture that distinguishes unreadable live bytes from
+/// the ordinary historical limit of the retained window.
+#[derive(Debug, Default)]
+pub struct VerifiedExportTail {
+    /// Accepted finding rows and historical coverage information.
+    pub tail: FindingsTail,
+    /// Unsealed, invalid, shortened, or unresolved rotating export data.
+    pub unstable: bool,
+}
+
+impl VerifiedExportTail {
+    fn mark_unstable(mut self) -> Self {
+        self.unstable = true;
+        self.tail.truncated = true;
+        self
+    }
+}
+
+impl VerifiedFindingsExport {
+    /// Pin the final directory descriptor and validate its owner and write mode.
+    pub fn open(path: &Path, uid: u32) -> Result<Self, DodClientError> {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let directory = File::from(
+            rustix::fs::open(path, flags, Mode::empty())
+                .map_err(|error| DodClientError::io(path, error.into()))?,
+        );
+        let metadata = directory
+            .metadata()
+            .map_err(|error| DodClientError::io(path, error))?;
+        let export = Self {
+            path: path.to_owned(),
+            directory,
+            identity: (metadata.dev(), metadata.ino()),
+            uid,
+        };
+        export.check_directory()?;
+        Ok(export)
+    }
+
+    /// Device and inode of the pinned export directory, independent of file rotation.
+    #[must_use]
+    pub fn identity(&self) -> (u64, u64) {
+        self.identity
+    }
+
+    /// Read bounded export bytes using only files opened under the pinned descriptor.
+    pub fn read_since(
+        &self,
+        cursor: Option<&crate::FindingsCursor>,
+        max_bytes: u64,
+        now: OffsetDateTime,
+    ) -> Result<crate::FindingsSince, DodClientError> {
+        let capture = self.read_checked(max_bytes, now)?;
+        if capture.unstable {
+            return Ok(crate::FindingsSince {
+                lines: Vec::new(),
+                gap: true,
+                cursor: cursor.cloned(),
+                truncated: true,
+            });
+        }
+        Ok(crate::lines_after(capture.tail, cursor))
+    }
+
+    /// Read the verified current and rotated generations in file order.
+    pub fn read_tail(
+        &self,
+        max_bytes: u64,
+        now: OffsetDateTime,
+    ) -> Result<FindingsTail, DodClientError> {
+        self.read_checked(max_bytes, now)
+            .map(|capture| capture.tail)
+    }
+
+    /// Read a verified capture with explicit live coverage information.
+    pub fn read_checked(
+        &self,
+        max_bytes: u64,
+        now: OffsetDateTime,
+    ) -> Result<VerifiedExportTail, DodClientError> {
+        self.check_directory()?;
+        let path = self.path.join(crate::paths::FINDINGS_FILE);
+        let result = read_findings_with(&path, max_bytes, now, Some(self), |_| {})?;
+        self.check_directory()?;
+        Ok(result)
+    }
+
+    /// Recheck that the installation still names the pinned descriptor.
+    pub fn confirm(&self) -> Result<(), DodClientError> {
+        self.check_directory()
+    }
+
+    /// Verified health read used for the owner's recency gate.
+    pub fn read_health(&self) -> Result<Option<crate::HealthReport>, DodClientError> {
+        let path = self.path.join(crate::paths::HEALTH_FILE);
+        self.read_health_document()?.into_report(&path)
+    }
+
+    /// Read the health document and preserve an unsupported version after
+    /// confirming that the export directory still names the pinned source.
+    pub fn read_health_document(
+        &self,
+    ) -> Result<crate::health::HealthDocumentRead, DodClientError> {
+        self.check_directory()?;
+        let path = self.path.join(crate::paths::HEALTH_FILE);
+        let report = crate::health::read_health_file(&path, self.open_file(&path)?)?;
+        self.check_directory()?;
+        Ok(report)
+    }
+
+    /// True only if neither the current nor retained recent generations has bytes.
+    /// A valid empty file or missing files can establish a history baseline.
+    pub fn verified_empty(&self) -> Result<bool, DodClientError> {
+        self.check_directory()?;
+        let path = self.path.join(crate::paths::FINDINGS_FILE);
+        for path in [
+            &path,
+            &generation_path(&path, 1),
+            &generation_path(&path, 2),
+        ] {
+            if self.open_file(path)?.is_some_and(|file| file.size != 0) {
+                return Ok(false);
+            }
+        }
+        self.check_directory()?;
+        Ok(true)
+    }
+
+    fn check_directory(&self) -> Result<(), DodClientError> {
+        let expected = |metadata: &fs::Metadata| {
+            metadata.is_dir()
+                && metadata.uid() == self.uid
+                && metadata.mode() & 0o022 == 0
+                && (metadata.dev(), metadata.ino()) == self.identity
+        };
+        let opened = self
+            .directory
+            .metadata()
+            .map_err(|error| DodClientError::io(&self.path, error))?;
+        let named = fs::symlink_metadata(&self.path)
+            .map_err(|error| DodClientError::io(&self.path, error))?;
+        if expected(&opened) && expected(&named) {
+            Ok(())
+        } else {
+            Err(DodClientError::io(
+                &self.path,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "export directory changed or lacks the expected Sentinel owner and write permissions",
+                ),
+            ))
+        }
+    }
+
+    fn open_file(&self, path: &Path) -> Result<Option<OpenedFile>, DodClientError> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| DodClientError::io(path, std::io::ErrorKind::InvalidInput.into()))?;
+        open_sentinel_file(self.directory.as_fd(), Path::new(name), path, self.uid)
+    }
+}
+
 /// How often [`read_findings_tail`] reads the export when it rotates during
 /// the read; the last attempt is returned as truncated.
 const ROTATION_ATTEMPTS: u32 = 2;
@@ -653,32 +868,41 @@ fn read_findings_tail_with(
     path: &Path,
     max_bytes: u64,
     now: OffsetDateTime,
-    mut hook: impl FnMut(ReadStage),
+    hook: impl FnMut(ReadStage),
 ) -> Result<FindingsTail, DodClientError> {
+    read_findings_with(path, max_bytes, now, None, hook).map(|capture| capture.tail)
+}
+
+fn read_findings_with(
+    path: &Path,
+    max_bytes: u64,
+    now: OffsetDateTime,
+    verified: Option<&VerifiedFindingsExport>,
+    mut hook: impl FnMut(ReadStage),
+) -> Result<VerifiedExportTail, DodClientError> {
     let limit = max_bytes.min(MAX_TAIL_BYTES);
     let mut attempt = 1;
     // The lines of the last rotated pass: a failing retry must not discard
     // them (nor report the export as missing and therefore empty).
-    let mut previous: Option<FindingsTail> = None;
+    let mut previous: Option<VerifiedExportTail> = None;
     loop {
-        let pass = match read_once(path, limit, now, &mut hook) {
+        let pass = match read_once(path, limit, now, verified, &mut hook) {
             Ok(pass) => pass,
             Err(error) => {
+                if verified.is_some() && !error.is_not_found() {
+                    return Err(error);
+                }
                 return match previous {
-                    Some(mut tail) => {
-                        tail.truncated = true;
-                        Ok(tail)
-                    }
+                    Some(tail) => Ok(tail.mark_unstable()),
                     None => Err(error),
                 };
             }
         };
         match pass {
             ReadOnce::Stable(tail) => return Ok(tail),
-            ReadOnce::Rotated(mut tail) => {
+            ReadOnce::Rotated(tail) => {
                 if attempt >= ROTATION_ATTEMPTS {
-                    tail.truncated = true;
-                    return Ok(tail);
+                    return Ok(tail.mark_unstable());
                 }
                 previous = Some(tail);
                 attempt += 1;
@@ -690,18 +914,23 @@ fn read_findings_tail_with(
 /// One pass of [`read_findings_tail`].
 enum ReadOnce {
     /// The export kept its identity across the pass.
-    Stable(FindingsTail),
+    Stable(VerifiedExportTail),
     /// The export rotated during the pass; newer data may be missing.
-    Rotated(FindingsTail),
+    Rotated(VerifiedExportTail),
 }
 
 fn read_once(
     path: &Path,
     limit: u64,
     now: OffsetDateTime,
+    verified: Option<&VerifiedFindingsExport>,
     hook: &mut impl FnMut(ReadStage),
 ) -> Result<ReadOnce, DodClientError> {
-    let Some(current) = open_regular_nofollow(path)? else {
+    let open = |path| match verified {
+        Some(export) => export.open_file(path),
+        None => open_regular_nofollow(path),
+    };
+    let Some(current) = open(path)? else {
         return Err(DodClientError::NotFound {
             path: path.to_path_buf(),
         });
@@ -709,58 +938,95 @@ fn read_once(
     let current_identity = current.identity;
     let current_size = current.size;
     let newest = read_tail(path, current, limit)?;
-    if newest.started_mid_file {
-        let tail = FindingsTail {
-            lines: parse_lines(&newest.body, now),
-            truncated: true,
-        };
+    let started_mid_file = newest.started_mid_file;
+    let newest = parse_capture(&newest, now, verified.is_some());
+    if started_mid_file {
         hook(ReadStage::BeforeStability);
-        return Ok(stability(path, current_identity, tail));
+        return Ok(stability(path, current_identity, newest));
     }
     hook(ReadStage::BetweenOpens);
     let rotated = generation_path(path, 1);
     let budget = limit.saturating_sub(current_size);
-    let (mut lines, truncated) = match open_regular_nofollow(&rotated) {
+    let older_exists = || match verified {
+        Some(export) => export
+            .open_file(&generation_path(path, 2))
+            .map(|file| file.is_some()),
+        None => Ok(fs::symlink_metadata(generation_path(path, 2)).is_ok()),
+    };
+    let mut previous = match open(&rotated) {
         // Absent `<path>.1` is full coverage only when no older generation
         // exists: the sentinel shifts `.1` to `.2` before it renames `<path>`
         // to `.1`, so a read in between would otherwise skip a generation.
-        Ok(None) => (
-            Vec::new(),
-            fs::symlink_metadata(generation_path(path, 2)).is_ok(),
-        ),
+        Ok(None) if verified.is_some() && older_exists()? => {
+            return Ok(ReadOnce::Rotated(newest));
+        }
+        Ok(None) => VerifiedExportTail {
+            tail: FindingsTail {
+                lines: Vec::new(),
+                truncated: older_exists()?,
+            },
+            unstable: false,
+        },
         // The sentinel rotated between the two opens: `<path>.1` is the file
         // just read, and `<path>` now names a newer file that was not read.
         // Do not count the old file twice; the pass is retried.
         Ok(Some(older)) if older.identity == current_identity => {
-            let tail = FindingsTail {
-                lines: parse_lines(&newest.body, now),
-                truncated: true,
-            };
-            return Ok(ReadOnce::Rotated(tail));
+            return Ok(ReadOnce::Rotated(newest.mark_unstable()));
         }
         Ok(Some(older)) => match read_tail(&rotated, older, budget) {
-            Ok(older) => (
-                parse_lines(&older.body, now),
-                older.started_mid_file || fs::symlink_metadata(generation_path(path, 2)).is_ok(),
-            ),
-            Err(_) => (Vec::new(), true),
+            Ok(older) => {
+                let mut older = parse_capture(&older, now, verified.is_some());
+                older.tail.truncated |= older_exists()?;
+                older
+            }
+            Err(error) if verified.is_some() => return Err(error),
+            Err(_) => VerifiedExportTail::default().mark_unstable(),
         },
-        Err(_) => (Vec::new(), true),
+        Err(error) if verified.is_some() => return Err(error),
+        Err(_) => VerifiedExportTail::default().mark_unstable(),
     };
-    lines.extend(parse_lines(&newest.body, now));
+    previous.tail.lines.extend(newest.tail.lines);
+    previous.tail.truncated |= newest.tail.truncated;
+    previous.unstable |= newest.unstable;
     hook(ReadStage::BeforeStability);
-    Ok(stability(
-        path,
-        current_identity,
-        FindingsTail { lines, truncated },
-    ))
+    Ok(stability(path, current_identity, previous))
+}
+
+fn parse_capture(tail: &TailBytes, now: OffsetDateTime, verified: bool) -> VerifiedExportTail {
+    if !verified {
+        return VerifiedExportTail {
+            tail: FindingsTail {
+                lines: parse_lines(&tail.body, now),
+                truncated: tail.started_mid_file,
+            },
+            unstable: false,
+        };
+    }
+    let sealed_len = tail
+        .body
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let sealed = &tail.body[..sealed_len];
+    let lines = parse_lines(sealed, now);
+    let record_count = sealed
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .count();
+    let unstable = tail.short_read || sealed_len != tail.body.len() || lines.len() != record_count;
+    VerifiedExportTail {
+        tail: FindingsTail {
+            truncated: tail.started_mid_file || unstable,
+            lines,
+        },
+        unstable,
+    }
 }
 
 /// [`ReadOnce::Stable`] when `<path>` still names the file read as current,
 /// [`ReadOnce::Rotated`] otherwise (a rotation after the `<path>.1` open, or
 /// the export vanished).
-fn stability(path: &Path, identity: (u64, u64), tail: FindingsTail) -> ReadOnce {
-    use std::os::unix::fs::MetadataExt as _;
+fn stability(path: &Path, identity: (u64, u64), tail: VerifiedExportTail) -> ReadOnce {
     let unchanged = fs::symlink_metadata(path)
         .is_ok_and(|meta| meta.file_type().is_file() && (meta.dev(), meta.ino()) == identity);
     if unchanged {
@@ -782,6 +1048,7 @@ struct TailBytes {
     body: Vec<u8>,
     /// `true` when bytes before the window exist in this file.
     started_mid_file: bool,
+    short_read: bool,
 }
 
 /// Reads the last `limit` bytes of `opened` and drops a line cut by the
@@ -799,6 +1066,7 @@ fn read_tail(path: &Path, opened: OpenedFile, limit: u64) -> Result<TailBytes, D
     file.take(size - start + extra)
         .read_to_end(&mut buf)
         .map_err(|error| DodClientError::io(path, error))?;
+    let short_read = u64::try_from(buf.len()).map_or(true, |len| len != size - start + extra);
     let skip = if start == 0 {
         0
     } else if buf.first() == Some(&b'\n') {
@@ -812,6 +1080,7 @@ fn read_tail(path: &Path, opened: OpenedFile, limit: u64) -> Result<TailBytes, D
     Ok(TailBytes {
         body: buf,
         started_mid_file: start > 0,
+        short_read,
     })
 }
 
@@ -995,7 +1264,10 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::fs;
+    use std::fs::File;
     use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1642,6 +1914,42 @@ mod tests {
     }
 
     #[test]
+    fn v4_dispatch_origin_is_explicit_and_bounded() -> TestResult {
+        let old = with(
+            v3_value(),
+            "dispatch",
+            json!({"sensor":"probe-bpf-0","uid":1000,"loopback":true}),
+        );
+        assert!(
+            parse_finding_line(&old.to_string())
+                .ok_or("v3")?
+                .dispatch
+                .is_none()
+        );
+        let v4 = with(old, "schema_version", json!(4));
+        let origin = parse_finding_line(&v4.to_string())
+            .ok_or("v4")?
+            .dispatch
+            .ok_or("origin")?;
+        assert_eq!(origin.sensor, "probe-bpf-0");
+        assert_eq!(origin.uid, Some(1000));
+        assert!(origin.loopback);
+        for bad in [
+            json!({"sensor":"bad sensor","uid":1000,"loopback":true}),
+            json!({"sensor":"x","loopback":true,"extra":1}),
+        ] {
+            let line = with(v4.clone(), "dispatch", bad);
+            assert!(
+                parse_finding_line(&line.to_string())
+                    .ok_or("finding remains visible")?
+                    .dispatch
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn accepts_a_complete_v3_line_and_round_trips_it() -> TestResult {
         let line = parse_finding_line(&v3_value().to_string()).ok_or("v3 line must parse")?;
         assert_eq!(line.schema_version, Some(3));
@@ -1799,7 +2107,7 @@ mod tests {
     #[test]
     fn newer_writers_may_add_fields_and_enum_values() -> TestResult {
         let future = [
-            ("schema_version", json!(4)),
+            ("schema_version", json!(5)),
             ("kind", json!("verdict")),
             ("hardness", json!("sensed")),
             ("future_field", json!({"x": 1})),
@@ -1807,7 +2115,7 @@ mod tests {
         ]
         .into_iter()
         .fold(v3_value(), |value, (key, field)| with(value, key, field));
-        let line = parse_finding_line(&future.to_string()).ok_or("v4 line must parse")?;
+        let line = parse_finding_line(&future.to_string()).ok_or("v5 line must parse")?;
         assert_eq!(line.kind, None);
         assert_eq!(line.hardness, None);
         assert_eq!(line.evidence_card.and_then(|card| card.uid), Some(5));

@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 
 use harw_extension_api::approval_mode::ApprovalMode;
 use harw_extension_api::contributors::ApprovalHandlerKind;
+use harw_job_runtime::detached::detach_command;
 use harw_install::{
     Platform, RenderPaths, ServiceKind, ServiceManager, ServiceSpec, UninstallScope,
     detect_service_manager,
@@ -393,7 +394,10 @@ impl GatewayOp {
             #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
             GatewayAction::OwnerCreationReceipt { .. } => None,
             #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-            GatewayAction::OwnerPlacementHub { .. } | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. } => None,
+            GatewayAction::OwnerPlacementHub { .. } | GatewayAction::OwnerHubPrepareSession { .. }
+            | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. } => None,
+            #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+            GatewayAction::OwnerHubOnionIdentity { .. } => None,
         }
     }
 }
@@ -488,8 +492,13 @@ pub fn gateway_service(
     action: GatewayAction,
 ) -> Result<(), String> {
     #[cfg(all(target_os = "linux", feature = "owner-placement-hub"))]
-    if matches!(&action, GatewayAction::OwnerPlacementHub { .. } | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. }) {
+    if matches!(&action, GatewayAction::OwnerPlacementHub { .. } | GatewayAction::OwnerHubPrepareSession { .. }
+        | GatewayAction::VerifyOwnerCreationReceipt { .. } | GatewayAction::VerifyOwnerCreationReadiness { .. }) {
         return Err("Owner placement and verification are not local service actions".into());
+    }
+    #[cfg(all(target_os = "linux", feature = "owner-placement-hub-onion"))]
+    if matches!(&action, GatewayAction::OwnerHubOnionIdentity { .. }) {
+        return Err("Owner Hub Onion identity is not a local service action".into());
     }
     #[cfg(all(target_os = "linux", feature = "direct-owner-placement"))]
     if matches!(&action, GatewayAction::OwnerCreationReceipt { .. }) {
@@ -1091,28 +1100,6 @@ fn spawn_detached(spec: &ServiceSpec, log_path: &Path) -> Result<std::process::C
         .map_err(|error| format!("Gateway-Prozess {program} nicht startbar: {error}"))
 }
 
-/// Löst den Kindprozess von Terminal und Prozessgruppe des Aufrufers, damit
-/// Ctrl-C bzw. das Schließen der Shell ihn nicht mitbeendet.
-#[cfg(unix)]
-fn detach_command(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.process_group(0);
-}
-
-/// Löst den Kindprozess von Terminal und Prozessgruppe des Aufrufers, damit
-/// Ctrl-C bzw. das Schließen der Konsole ihn nicht mitbeendet.
-#[cfg(windows)]
-fn detach_command(command: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt as _;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-}
-
-/// Ohne Unix/Windows gibt es keine Loslösung; der Prozess erbt die Gruppe.
-#[cfg(not(any(unix, windows)))]
-fn detach_command(_command: &mut std::process::Command) {}
-
 /// Stoppt den losgelösten Gateway: geordnet, nach [`DETACHED_STOP_GRACE`] hart.
 fn detached_stop(pid_path: &Path) -> Result<(), String> {
     let Some(pid) = detached_running_pid(pid_path)? else {
@@ -1612,7 +1599,9 @@ pub fn uninstall(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::BTreeSet;
+
+    use harw_registry_defaults::capability_catalog::{self, CapabilityClass};
 
     use super::*;
     use crate::test_support::{TestError, TestResult, ctx};
@@ -1692,12 +1681,10 @@ mod tests {
         // `JobStore::cancel`-Transition wie `/stop`, nur über die
         // Genehmigungs-Befehlsgruppe erreichbar), `approve`/`deny`/`review`/
         // `retry` bleiben bewusst reine Commands ohne `ModelTool` und tauchen
-        // hier deshalb nicht auf. Sie gehören deshalb zur Grundausstattung,
-        // nicht nur zu einer optionalen Erweiterung wie `browser.*`.
-        // `rights_snapshot().tools` liefert sortiert und dublettenfrei
-        // (harw-runtime/src/assembly.rs `rights_snapshot`), deshalb wird hier
-        // als Menge statt per `starts_with`-Präfix verglichen.
-        let base: HashSet<&str> = [
+        // hier deshalb nicht auf. Auch ein Build mit Browser-Unterstützung
+        // braucht eine explizite Freigabe für die Rolle `root`. Die obige
+        // Konfiguration erteilt sie nicht.
+        let expected: BTreeSet<&str> = [
             "fs.read",
             // Native Bilddaten und explizite Vision-Delegation (PR #158).
             // `image.inspect` bleibt trotz lesender Oberfläche freigabepflichtig.
@@ -1788,9 +1775,12 @@ mod tests {
             "dod.status",
             "dod.findings",
             "dod.sensors",
-            // PL-97 B2: der lesende Werkzeug-Index (`harw-ops/src/tool_index_op.rs`),
-            // ebenfalls über `harw_ops::register_all`.
+            // Doctor erfasst die registrierten Werkzeuge vor der begrenzten
+            // Auswahl der Modellschemata. Alle drei Katalogoperationen sind
+            // über `harw_ops::register_all` verfügbar.
             "tool.index",
+            "tool.describe",
+            "tool.discover",
             // `work.result` (harw-ops/src/work_result.rs): liest das Ergebnis
             // eines eigenen, abgeschlossenen Jobs der gebundenen Workspace.
             "work.result",
@@ -1823,29 +1813,36 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let browser: HashSet<&str> = [
-            "browser.open",
-            "browser.observe",
-            "browser.find",
-            "browser.act",
-            "browser.wait",
-            "browser.events",
-            "browser.close",
-        ]
-        .into_iter()
-        .collect();
-        // Workspace --all-features unifies the registry's optional browser
-        // feature into this binary, even though the CLI has no such feature.
-        let with_browser: HashSet<&str> = base.union(&browser).copied().collect();
 
         let advertised = evidence
             .advertised_tools
             .ok_or(TestError::Missing("advertised tool evidence"))?;
-        let advertised: HashSet<&str> = advertised.iter().map(String::as_str).collect();
+        let actual: BTreeSet<&str> = advertised.iter().map(String::as_str).collect();
         assert!(
-            advertised == base || advertised == with_browser,
-            "unexpected tool surface: {advertised:?}"
+            actual == expected,
+            "missing tools: {:?}, unexpected tools: {:?}",
+            expected.difference(&actual).collect::<Vec<_>>(),
+            actual.difference(&expected).collect::<Vec<_>>(),
         );
+        assert!(
+            advertised
+                .iter()
+                .map(String::as_str)
+                .eq(actual.iter().copied()),
+            "doctor must report each registered tool once in sorted order"
+        );
+        for name in ["tool.index", "tool.describe", "tool.discover"] {
+            assert_eq!(
+                capability_catalog::lookup(name).map(|entry| entry.class),
+                Some(CapabilityClass::Meta),
+                "{name}"
+            );
+            assert_eq!(
+                harw_registry_defaults::tool_permission(name),
+                None,
+                "{name}"
+            );
+        }
         assert_eq!(evidence.has_trusted_spawn_context, Some(true));
         assert_eq!(evidence.has_approval_boundary, Some(true));
         Ok(())

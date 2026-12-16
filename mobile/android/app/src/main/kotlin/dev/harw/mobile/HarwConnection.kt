@@ -9,15 +9,22 @@ import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -25,6 +32,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.ApprovalDecision
+import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
+import uniffi.harw_mobile_ffi.MobilePersonalUiaChoice
+import uniffi.harw_mobile_ffi.MobilePersonalUiaReceipt
+import uniffi.harw_mobile_ffi.MobilePersonalUiaReceiptStatus
+import uniffi.harw_mobile_ffi.MobileApproval
+import uniffi.harw_mobile_ffi.MobileApprovalAuthorization
 import uniffi.harw_mobile_ffi.ApprovalOutcome
 import uniffi.harw_mobile_ffi.CloudCatalog
 import uniffi.harw_mobile_ffi.MobileCloudAssistantSharedCommand
@@ -44,8 +57,10 @@ import uniffi.harw_mobile_ffi.ManageRunResult
 import uniffi.harw_mobile_ffi.ManageStepUp
 import uniffi.harw_mobile_ffi.ManageSupport
 import uniffi.harw_mobile_ffi.MobileCore
+import uniffi.harw_mobile_ffi.MobileUiaModelAccess
 import uniffi.harw_mobile_ffi.MobileException
 import uniffi.harw_mobile_ffi.MobileHolder
+import uniffi.harw_mobile_ffi.MobileFleetHubWorker
 import uniffi.harw_mobile_ffi.MobileOwnerStatus
 import uniffi.harw_mobile_ffi.MobileProject
 import uniffi.harw_mobile_ffi.MobileSession
@@ -53,6 +68,7 @@ import uniffi.harw_mobile_ffi.MobileSessionRow
 import uniffi.harw_mobile_ffi.MobileShareInfo
 import uniffi.harw_mobile_ffi.RoutePreference
 import uniffi.harw_mobile_ffi.ScannedProfile
+import uniffi.harw_mobile_ffi.MobileStagedChatFile
 import uniffi.harw_mobile_ffi.ServerProfile
 import uniffi.harw_mobile_ffi.SessionCursor
 import uniffi.harw_mobile_ffi.SessionSnapshot
@@ -61,8 +77,19 @@ import uniffi.harw_mobile_ffi.TorBootstrap
 import uniffi.harw_mobile_ffi.generateIdentity
 import uniffi.harw_mobile_ffi.signAdminEnrollment
 import uniffi.harw_mobile_ffi.parseServerProfile
+import uniffi.harw_mobile_ffi.validateFleetWorkerSessionProfile
 
 internal enum class NetworkSignal { None, Nudge, Restart }
+
+internal class DefaultNetworkTracker<T : Any> {
+    private var current: T? = null
+
+    fun changed(network: T): Boolean {
+        val previous = current
+        current = network
+        return previous != null && previous != network
+    }
+}
 
 internal fun networkSignal(phase: ConnectionPhase, stopping: Boolean, forgetting: Boolean, hasProfile: Boolean): NetworkSignal {
     if (stopping || forgetting || !hasProfile) return NetworkSignal.None
@@ -92,6 +119,10 @@ internal data class ManageState(
     val catalog: CloudCatalog? = null,
     val catalogSessionId: String? = null,
     val catalogError: String? = null,
+    val catalogSource: CloudModelSource? = null,
+    val uiaModelAccess: MobileUiaModelAccess? = null,
+    val uiaModelReview: UiaModelReview? = null,
+    val modelError: String? = null,
     val known: List<ManageKnownProvider> = emptyList(),
     val knownError: String? = null,
     val config: List<ManageConfigEntry> = emptyList(),
@@ -103,9 +134,29 @@ internal data class ManageState(
     val stepUpError: String? = null,
 )
 
+internal class UiaModelReview(
+    val source: CloudModelSource,
+    val access: MobileUiaModelAccess,
+    val sessionId: String?,
+    val line: String,
+)
+
+internal fun ManageState.canConfirm(stepUp: ManageStepUp, now: Long): Boolean =
+    this.stepUp === stepUp && running == null &&
+        stepUpRemainingMs(stepUp.validForMs.toLong(), stepUpReceivedAt, now) > 0L
+
+internal const val UIA_MODEL_UNCONFIRMED =
+    "Die Bestätigung des UIA-Modellwechsels fehlt. Bitte nach dem Verbinden die Auswahl im Katalog prüfen."
+
+internal fun ManageState.disconnected(): ManageState {
+    val interrupted = uiaModelReview != null && running == STEPUP_CONFIRM_RUNNING
+    return ManageState(stepUpError = UIA_MODEL_UNCONFIRMED.takeIf { interrupted || stepUpError == it })
+}
+
 internal const val STEPUP_OPEN_TEXT = "Erst den offenen Step-up abschließen."
 internal const val STEPUP_EXPIRED_TEXT = "Bestätigung abgelaufen."
 internal const val STEPUP_CONFIRM_RUNNING = "stepup.confirm"
+private const val UIA_CANCEL_RUNNING = "uia.stepup.cancel"
 
 /** Wendet das Ergebnis einer Zeile an: Herausforderung oeffnet den Dialog, alles andere wird Karte. */
 internal fun applyManageResult(manage: ManageState, line: String, result: ManageRunResult, now: Long): ManageState {
@@ -124,8 +175,20 @@ internal fun applyManageResult(manage: ManageState, line: String, result: Manage
     }
 }
 
+internal fun WorkspaceState.currentApproval(sessionId: String, generation: Long, approvalId: String): MobileApproval? {
+    val view = windows[sessionId] ?: return null
+    val snapshot = view.snapshot ?: return null
+    if (!online || stopping || this.generation != generation || view.generation != generation ||
+        view.answerReloadPending || snapshot.sessionId != sessionId || !snapshot.online || !snapshot.canApprove ||
+        snapshot.detail == ApprovalReplayIncompleteNotice
+    ) return null
+    return snapshot.approvals.firstOrNull { it.id == approvalId }
+}
+
 internal data class WorkspaceState(
     val profile: ServerProfile? = null,
+    val profileCatalog: SessionProfileCatalog = SessionProfileCatalog(),
+    val workerProfileReviewed: Boolean = false,
     val deviceNodeId: String? = null,
     val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED,
     val detail: String? = null,
@@ -140,6 +203,8 @@ internal data class WorkspaceState(
     val listError: String? = null,
     val creating: Boolean = false,
     val generation: Long? = null,
+    val dodLinkGeneration: ULong? = null,
+    val ownerStatusHubVerification: OwnerStatusHubVerification? = null,
     val windows: Map<String, WindowState> = emptyMap(),
     val pendingActions: Set<SessionAction> = emptySet(),
     val sessionResetEpoch: Long = 0L,
@@ -170,12 +235,28 @@ internal data class WorkspaceState(
     val online: Boolean get() = phase == ConnectionPhase.CONNECTED && !stopping
     val canSetUp: Boolean get() = !setupPending && !forgetRequired && cleanupError == null
     val canForget: Boolean get() = canSetUp && !hasConnection && !stopping && hasSavedSetup
+    val workerProfile: Boolean get() = profileCatalog.active?.worker != null
+    val profileReady: Boolean get() = profile != null && (!workerProfile || workerProfileReviewed)
+    fun selectedProfileVisit(): SessionProfileVisit? =
+        profileCatalog.activeId?.let { SessionProfileVisit(it, sessionResetEpoch) }
+    fun profileVisit(): SessionProfileVisit? = selectedProfileVisit().takeIf { profileReady }
     val hasConnection: Boolean
         get() = !stopping && phase in setOf(
             ConnectionPhase.CONNECTING, ConnectionPhase.CONNECTED, ConnectionPhase.RECONNECTING,
         )
 
-    private fun clearSessions() = copy(
+    fun canStopFailedCloud() =
+        !local && phase == ConnectionPhase.FAILED && profileReady && canSetUp && !forgetting &&
+            !stopping && generation == null && pendingActions.isEmpty()
+
+    fun failedCloudStopped(nativePhase: ConnectionPhase): WorkspaceState {
+        if (!stopping || phase != ConnectionPhase.FAILED || nativePhase != ConnectionPhase.DISCONNECTED) return this
+        return connectionStatus(ConnectionPhase.DISCONNECTED, null, false, null)
+            .routeStatus(null, null)
+            .copy(creating = false, attempt = 0u, nextRetryAtMs = null, dodLinkGeneration = null)
+    }
+
+    fun clearSessions() = copy(
         canCreate = false,
         stopping = false,
         sessions = emptyList(),
@@ -194,6 +275,8 @@ internal data class WorkspaceState(
         manage = ManageState(),
         creating = false,
         generation = null,
+        dodLinkGeneration = null,
+        ownerStatusHubVerification = null,
         activeRoute = null,
         windows = emptyMap(),
         pendingActions = emptySet(),
@@ -205,7 +288,10 @@ internal data class WorkspaceState(
 
     fun invalidated() = if (phase == ConnectionPhase.REVOKED) this else clearSessions().copy(
         phase = ConnectionPhase.REVOKED,
-        detail = "The server stopped authorizing this connection. Check the server policy and connect again.",
+        detail = if (workerProfile) {
+            "The selected Worker did not authorize this phone. Check its client enrollment and session policy on that Worker."
+        } else "The server stopped authorizing this connection. Check the server policy and connect again.",
+        workerProfileReviewed = false,
         attempt = 0u,
         nextRetryAtMs = null,
     )
@@ -214,6 +300,8 @@ internal data class WorkspaceState(
         val cleared = if (forgetRequired) this else clearSessions()
         return cleared.copy(
             profile = null,
+            profileCatalog = SessionProfileCatalog(),
+            workerProfileReviewed = false,
             routePreference = DefaultProfileRoutePreference,
             deviceNodeId = null,
             phase = ConnectionPhase.DISCONNECTED,
@@ -229,13 +317,35 @@ internal data class WorkspaceState(
     }
 
     fun connectionStatus(phase: ConnectionPhase, detail: String?, canCreate: Boolean, generation: Long?) =
-        copy(phase = phase, detail = detail, canCreate = canCreate, generation = generation)
+        copy(
+            phase = phase, detail = detail, canCreate = canCreate, generation = generation,
+            ownerStatusHubVerification = ownerStatusHubVerification?.takeIf {
+                phase == ConnectionPhase.CONNECTED && it.generation == generation
+            },
+        )
 
-    fun routeStatus(route: ConnectionRoute?, tor: TorBootstrap?) = copy(activeRoute = route, tor = tor)
+    fun routeStatus(route: ConnectionRoute?, tor: TorBootstrap?) = copy(
+        activeRoute = route, tor = tor,
+        ownerStatusHubVerification = ownerStatusHubVerification.takeIf { route == ConnectionRoute.ONION },
+    )
 
     fun cleanupCheckFailed() = copy(
         setupPending = false,
         cleanupError = "Android could not check for a pending phone setup reset.",
+    )
+}
+
+internal data class SessionProfileReview(
+    val catalog: SessionProfileCatalog,
+    val row: SavedSessionProfile,
+    val profile: ServerProfile,
+    val fleet: FleetWorkerReview? = null,
+)
+
+internal fun parseRememberedProfile(row: SavedSessionProfile): ServerProfile {
+    val worker = row.worker ?: return parseServerProfile(row.document)
+    return validateFleetWorkerSessionProfile(
+        row.document, MobileFleetHubWorker(worker.node, worker.pin, worker.controlOnion, false, null),
     )
 }
 
@@ -248,6 +358,32 @@ internal data class WindowState(
     val answerReloadPending: Boolean = false,
     val preserveAnswerWhileReloading: Boolean = false,
 )
+
+internal fun WindowState.withCurrentAttachment(
+    fresh: SessionSnapshot,
+    generation: Long,
+    holder: MobileHolder?,
+): WindowState {
+    // Keep the previous answer read-only until replay replaces it. Never append
+    // deltas from a new attachment to text from its predecessor.
+    val prior = snapshot
+    val keepStale = !fresh.online && prior?.sessionId == fresh.sessionId &&
+        (preserveAnswerWhileReloading ||
+            (!prior?.liveText.isNullOrBlank() && fresh.detail?.let(::isAnswerReplayPending) == true))
+    val shown = if (keepStale) {
+        prior?.copy(
+            online = false, canSubmit = false, canInterrupt = false, canApprove = false,
+            detail = fresh.detail,
+        ) ?: fresh
+    } else fresh
+    return copy(
+        snapshot = shown, generation = generation.takeIf { fresh.online }, holder = holder,
+        // Detach may have finished while the retained window had no observer.
+        // A current read cannot be accepted until that detach has finished.
+        answerReloadPending = false,
+        preserveAnswerWhileReloading = keepStale,
+    )
+}
 
 /** Main-thread tickets for native attachment reads; reload invalidates only its own session. */
 internal class AttachmentReadEpochs {
@@ -368,9 +504,53 @@ internal class HarwConnection(private val context: Context, private val localBac
     private val commands = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutableState = MutableStateFlow(WorkspaceState())
     val state = mutableState.asStateFlow()
+    private val mutablePersonalUiaSelections = MutableStateFlow(PersonalUiaSelections())
+    val personalUiaSelections = mutablePersonalUiaSelections.asStateFlow()
+    private val mutablePersonalUiaReceipts = MutableStateFlow<Map<Any, PersonalUiaReceiptEntry>>(emptyMap())
+    val personalUiaReceipts = mutablePersonalUiaReceipts.asStateFlow()
 
     private val store by lazy { DeviceStore(context) }
+    private val onionRollover by lazy { AndroidOnionRollover(context) }
+    private val cloudFilePins by lazy { CloudFilePins(store) }
+
+    fun pinnedOnionAccess(): PinnedOnionAccess? {
+        val anchor = PinnedOnionAnchor.of(state.value) ?: return null
+        val native = core ?: return null
+        return PinnedOnionAccess(
+            anchor, state, cloudFilePins, context.noBackupFilesDir.path, native,
+            { readyCore, profile ->
+                onionRollover.mount(readyCore, profile)
+            },
+        ) { core === native }
+    }
+
+    fun cloudFilesSources(): CloudFilesSources {
+        val owner = state.value
+        val profile = checkNotNull(owner.profile)
+        val device = checkNotNull(owner.deviceNodeId)
+        return AndroidCloudFilesSources(profile, device, cloudFilePins, { target ->
+            val native = loadCore()
+            withContext(Dispatchers.IO) {
+                try {
+                    onionRollover.mount(native, target)
+                } catch (_: Exception) {
+                    throw uniffi.harw_mobile_ffi.CloudBrowseException.IdentityChanged()
+                }
+            }
+            native
+        }) {
+            val now = state.value
+            !localBackend && !now.forgetting && !now.forgetRequired && !now.setupPending && !now.stopping &&
+                now.profile == profile && now.deviceNodeId == device && now.sessionResetEpoch == owner.sessionResetEpoch &&
+                now.generation == owner.generation && now.phase != ConnectionPhase.REVOKED
+        }
+    }
+
     private val storageLock = SharedStorageLock
+    private val personalUiaRecovery by lazy { PersonalUiaRecoveryStore(store, storageLock) }
+    val dodAnswers by lazy {
+        DodAnswerStore(store, storageLock, scope, { dodAlertScope(state.value) }, ::answerDod)
+    }
     private val coreLock = Mutex()
     private val ownerStatusRead = Mutex()
     private var core: MobileCore? = null
@@ -402,6 +582,9 @@ internal class HarwConnection(private val context: Context, private val localBac
             change { it.copy(local = true, setupPending = false) }
         } else {
             loadSavedSetup()
+            scope.launch {
+                state.map(::dodAlertScope).distinctUntilChanged().collectLatest { dodAnswers.activate(it) }
+            }
         }
     }
 
@@ -421,19 +604,24 @@ internal class HarwConnection(private val context: Context, private val localBac
                 return@launch
             }
             try {
-                val (hasSavedSetup, profile, preference) = withContext(Dispatchers.IO) {
+                val (hasSavedSetup, catalog, profile) = withContext(Dispatchers.IO) {
                     storageLock.withLock {
-                        val profile = store.readProfile()?.let(::parseServerProfile)
-                        Triple(store.hasSavedSetup(), profile, loadRoutePreference(profile))
+                        val catalog = store.readSessionProfiles()
+                        Triple(store.hasSavedSetup(), catalog, catalog.active?.let(::parseRememberedProfile))
                     }
                 }
-                change {
-                    it.copy(profile = profile, routePreference = preference, hasSavedSetup = hasSavedSetup, setupPending = false, cleanupError = null)
-                }
+                publishProfileCatalog(
+                    catalog, profile, hasSavedSetup = hasSavedSetup,
+                    resetVisit = state.value.profile != null || state.value.profileCatalog.activeId != null,
+                )
+                change { it.copy(setupPending = false, cleanupError = null) }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 change {
                     it.copy(
+                        profile = null,
+                        profileCatalog = SessionProfileCatalog(),
+                        workerProfileReviewed = false,
                         setupError = "Saved profile: ${error.displayMessage()}",
                         hasSavedSetup = true,
                         setupPending = false,
@@ -459,6 +647,178 @@ internal class HarwConnection(private val context: Context, private val localBac
         checkNotNull(context.contentResolver.openInputStream(uri)) {
             "The selected document is unavailable."
         }.use(::readProfileDocument)
+    }
+
+    // Called with storageLock held. The sealed recovery record authenticates
+    // the whole old profile, including absence of a Hub. Never discard it here.
+    private fun requireNoHubCheckpoint(ticket: Long) {
+        if (ticket != personalUiaRecovery.current() || personalUiaSelections.value.entries.isNotEmpty() ||
+            personalUiaReceipts.value.isNotEmpty() || store.hasPersonalUiaRecovery()
+        ) throw StatusHubCheckpointPresent()
+    }
+
+    suspend fun reviewStatusHub(source: WorkspaceState, document: () -> String): StatusHubLink {
+        check(!localBackend && state.value === source && source.canLinkStatusHub() && gate.generation == null)
+        val ticket = personalUiaRecovery.current()
+        val review = withContext(Dispatchers.IO) {
+            storageLock.withLock {
+                requireNoHubCheckpoint(ticket)
+                check(!store.hasPendingReset())
+                source.checkStatusHubStorage(store.readSessionProfiles(), store.hasSavedIdentity())
+            }
+            StatusHubLink.review(source, ticket, document(), ::parseServerProfile)
+        }
+        check(review.current(state.value, personalUiaRecovery.current(), personalUiaReceipts.value.isNotEmpty()))
+        return review
+    }
+
+    fun confirmStatusHub(review: StatusHubLink) {
+        val failed = context.getString(R.string.harw_link_hub_invalid)
+        if (localBackend || gate.generation != null ||
+            !review.current(state.value, personalUiaRecovery.current(), personalUiaReceipts.value.isNotEmpty())
+        ) {
+            change { it.copy(setupError = failed) }
+            return
+        }
+        setup(context.getString(R.string.harw_link_hub_review)) {
+            try {
+                val native = loadCore(requireSavedIdentity = true)
+                val device = withContext(Dispatchers.IO) { native.enrollment() }
+                val before = review.source
+                val writing = state.value
+                check(before.deviceNodeId == null || before.deviceNodeId == device.nodeId)
+                check(review.distinctFrom(device.nodeId, device.publicKeyHex))
+                check(writing == before.copy(
+                    setupPending = true, setupError = null, setupNotice = null, deviceNodeId = device.nodeId,
+                ))
+                val saved = persistProfileCatalog(before.profileCatalog, review.next) {
+                    requireNoHubCheckpoint(review.recoveryTicket)
+                    if (state.value !== writing || !store.hasSavedIdentity()) throw StatusHubLinkChanged()
+                }
+                check(saved.catalog == review.next && saved.profile == review.profile)
+                // No session source change. Retain the active row, visit, drafts,
+                // attachment owners and existing transport policy.
+                change { current ->
+                    check(current.profileCatalog == before.profileCatalog && current.profile == before.profile)
+                    current.copy(
+                        profileCatalog = saved.catalog, profile = saved.profile, ownerStatusHubVerification = null,
+                        setupNotice = if (saved.error == null) context.getString(R.string.harw_route_status_hub_unverified) else null,
+                    )
+                }
+                check(saved.error == null)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: StatusHubCheckpointPresent) {
+                error(context.getString(R.string.harw_link_hub_checkpoint))
+            } catch (_: Exception) {
+                error(failed)
+            }
+        }
+    }
+
+    private fun onionRolloverVisit(): OnionRolloverProfileVisit? {
+        val selected = state.value
+        val profile = selected.profile?.takeIf { it.onion != null } ?: return null
+        val device = selected.deviceNodeId ?: return null
+        val source = selected.profileVisit() ?: return null
+        if (localBackend || selected.workerProfile || selected.hasConnection || selected.stopping || !selected.canSetUp) return null
+        return OnionRolloverProfileVisit(profile, device, source, lifecycle)
+    }
+
+    private fun matchesOnionRolloverVisit(visit: OnionRolloverProfileVisit): Boolean {
+        val selected = state.value
+        return !localBackend && !selected.hasConnection && !selected.stopping &&
+            selected.profile == visit.profile && selected.deviceNodeId == visit.deviceNodeId &&
+            selected.profileVisit() == visit.source && !selected.workerProfile && lifecycle == visit.lifecycle
+    }
+
+    private fun requireOnionRolloverProfile(visit: OnionRolloverProfileVisit) {
+        val active = store.readSessionProfiles().active
+        check(matchesOnionRolloverVisit(visit) && active?.id == visit.source.id &&
+            active?.let(::parseRememberedProfile) == visit.profile) {
+            context.getString(R.string.harw_route_profile_changed)
+        }
+    }
+
+    fun reviewOnionRollover(uri: Uri, onReviewed: (ReviewedOnionRollover) -> Unit) {
+        val visit = onionRolloverVisit() ?: return
+        setup("Onion rollover") {
+            val native = loadCore(requireSavedIdentity = true)
+            val reviewed = withContext(Dispatchers.IO) {
+                val role = requireNotNull(context.contentResolver.openInputStream(uri)).use(::readOnionRolloverRole)
+                storageLock.withLock {
+                    requireOnionRolloverProfile(visit)
+                    ReviewedOnionRollover(visit, role, native.reviewOnionRollover(visit.profile, role))
+                }
+            }
+            if (matchesOnionRolloverVisit(visit)) onReviewed(reviewed)
+        }
+    }
+
+    fun installOnionRollover(reviewed: ReviewedOnionRollover) {
+        val visit = reviewed.visit
+        if (onionRolloverVisit() != visit) return
+        setup("Onion rollover") {
+            val native = loadCore(requireSavedIdentity = true)
+            withContext(Dispatchers.IO) {
+                storageLock.withLock {
+                    requireOnionRolloverProfile(visit)
+                    onionRollover.install(native, visit.profile, reviewed)
+                }
+            }
+            if (matchesOnionRolloverVisit(visit)) change {
+                it.copy(routePreference = RoutePreference.ONION, setupNotice = "Onion rollover role enrolled.")
+            }
+        }
+    }
+
+    fun prepareOnionRolloverRecovery(onReady: (OnionRolloverRecoveryTarget) -> Unit) {
+        val visit = onionRolloverVisit() ?: return
+        setup(context.getString(R.string.harw_onion_recovery_action)) {
+            val native = loadCore(requireSavedIdentity = true)
+            val role = withContext(Dispatchers.IO) {
+                storageLock.withLock {
+                    requireOnionRolloverProfile(visit)
+                    checkNotNull(onionRollover.mountRoleKey(native, visit.profile)) {
+                        context.getString(R.string.harw_onion_recovery_enrollment_required)
+                    }
+                }
+            }
+            if (matchesOnionRolloverVisit(visit)) onReady(OnionRolloverRecoveryTarget(visit, visit.profile, role))
+        }
+    }
+
+    fun recoverOnionRollover(target: OnionRolloverRecoveryTarget, uri: Uri) {
+        val visit = target.visit
+        if (onionRolloverVisit() != visit || target.profile != visit.profile) return
+        setup(context.getString(R.string.harw_onion_recovery_action)) {
+            check(matchesOnionRolloverVisit(visit)) {
+                context.getString(R.string.harw_route_profile_changed)
+            }
+            // A failed visible dial can still own an automatic retry. Stop it
+            // before the explicit, independent recovery operation takes over.
+            stopRetainedCloudDial()
+            val recoveryVisit = visit.copy(lifecycle = lifecycle)
+            val native = loadCore(requireSavedIdentity = true)
+            val generation = withContext(Dispatchers.IO) {
+                val invalid = context.getString(R.string.harw_onion_recovery_invalid_file)
+                val bundle = requireNotNull(context.contentResolver.openInputStream(uri)) { invalid }
+                    .use { readOnionRolloverRecovery(it, invalid) }
+                storageLock.withLock {
+                    requireOnionRolloverProfile(recoveryVisit)
+                    check(onionRollover.mountRoleKey(native, visit.profile) == target.roleKey) {
+                        context.getString(R.string.harw_onion_recovery_enrollment_required)
+                    }
+                }
+                native.recoverOnionRollover(visit.profile, target.roleKey, bundle)
+            }
+            if (matchesOnionRolloverVisit(recoveryVisit)) change {
+                it.copy(
+                    routePreference = RoutePreference.ONION,
+                    setupNotice = context.getString(R.string.harw_onion_recovery_done, generation.toString()),
+                )
+            }
+        }
     }
 
     fun importScannedProfile(scanned: ScannedProfile) {
@@ -499,31 +859,200 @@ internal class HarwConnection(private val context: Context, private val localBac
         require(allowOwnerStatusHub || profile.ownerStatusHub == null) {
             context.getString(R.string.chat_owner_status_import_required)
         }
-        if (profile.routePreferenceKey() != state.value.profile?.routePreferenceKey()) stopRetainedCloudDial()
-        val preference = withContext(Dispatchers.IO) {
-            storageLock.withLock {
-                store.saveProfile(document)
-                loadRoutePreference(profile)
+        val catalog = state.value.profileCatalog
+        val row = catalog.rows.firstOrNull { it.worker == null && it.document == document }
+            ?: SavedSessionProfile(UUID.randomUUID().toString(), document)
+        val next = catalog.remember(row).select(catalog.activeId, row)
+        val switching = catalog.active != row
+        val retarget = switching || HarwVpnService.needsChatRoute(state.value.profileVisit())
+        val vpn = if (retarget) HarwVpnService.captureChatRoute(state.value.selectedProfileVisit(), profile) else null
+        if (switching) fenceSessionProfile()
+        val saved = persistProfileCatalog(catalog, next)
+        publishChangedSource(saved, retarget, vpn)
+        change { it.copy(setupNotice = notice) }
+    }
+
+    fun selectSessionProfile(review: SessionProfileReview, onSelected: (SessionProfileVisit) -> Unit): Boolean {
+        val current = state.value
+        if (localBackend || !current.canSetUp || current.stopping || current.profileCatalog != review.catalog) return false
+        setup("Select session source", onSuccess = {
+            state.value.profileVisit()?.let(onSelected)
+        }) {
+            val before = review.catalog
+            val row = review.row
+            val profile = withContext(Dispatchers.IO) { parseRememberedProfile(row) }
+            check(profile == review.profile) { "The session profile changed. Review it again." }
+            suspend fun verifyWorker() {
+                val expected = review.fleet
+                check(row.worker == expected?.binding) { "The reviewed Fleet binding changed." }
+                if (expected != null) {
+                    check(FleetRoleSession.reviewWorker(expected.proof.worker, profile) == expected) {
+                        "The coordinator or Worker adoption changed. Review it again."
+                    }
+                }
+            }
+            verifyWorker()
+            val next = before.remember(row).select(before.activeId, row)
+            val switching = before.active != row
+            val retarget = switching || !state.value.profileReady || HarwVpnService.needsChatRoute(state.value.profileVisit())
+            val vpn = if (retarget) HarwVpnService.captureChatRoute(state.value.selectedProfileVisit(), profile) else null
+            if (switching) fenceSessionProfile()
+            verifyWorker()
+            val saved = persistProfileCatalog(before, next)
+            var failure = saved.error
+            if (failure == null) {
+                try {
+                    verifyWorker()
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    failure = error
+                }
+            }
+            publishChangedSource(saved, retarget, vpn, workerReviewed = row.worker != null, error = failure)
+            change { it.copy(setupNotice = "Session source selected.") }
+        }
+        return true
+    }
+
+    fun forgetSessionProfile(expected: SessionProfileCatalog, row: SavedSessionProfile) {
+        val current = state.value
+        if (localBackend || !current.canSetUp || current.stopping || current.profileCatalog != expected) return
+        setup("Forget session profile") {
+            val next = expected.forget(expected.activeId, row)
+            val switching = expected.active == row
+            val vpn = if (switching) HarwVpnService.captureChatRoute(state.value.selectedProfileVisit(), null) else null
+            if (switching) fenceSessionProfile()
+            val saved = persistProfileCatalog(expected, next)
+            val retainedReview = saved.catalog.active == expected.active && state.value.workerProfileReviewed
+            publishChangedSource(saved, switching, vpn, workerReviewed = retainedReview)
+            change { it.copy(setupNotice = "Saved session profile removed.") }
+        }
+    }
+
+    private data class ProfileWrite(val catalog: SessionProfileCatalog, val profile: ServerProfile?, val error: Exception?)
+
+    private suspend fun persistProfileCatalog(
+        expected: SessionProfileCatalog,
+        next: SessionProfileCatalog,
+        beforeWrite: () -> Unit = {},
+    ): ProfileWrite {
+        return try {
+            withContext(Dispatchers.IO) {
+                storageLock.withLock {
+                    check(!store.hasPendingReset()) { "Phone setup removal is pending." }
+                    check(store.readSessionProfiles() == expected) { "The selected session profile changed. Review it again." }
+                    beforeWrite()
+                    val failure = try {
+                        if (expected != next) store.saveSessionProfiles(expected, next)
+                        null
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        error
+                    }
+                    // A directory sync failure can leave either selector visible. Reconcile
+                    // from the same authoritative file before publishing or attempting a dial.
+                    val actual = store.readSessionProfiles()
+                    check(actual == next || (failure != null && actual == expected)) {
+                        "Android could not confirm the selected session profile."
+                    }
+                    ProfileWrite(actual, actual.active?.let(::parseRememberedProfile), failure)
+                }
+            }
+        } catch (error: Exception) {
+            if (error is CancellationException || error is StatusHubCheckpointPresent || error is StatusHubLinkChanged) throw error
+            change { it.copy(cleanupError = "Android could not verify the saved session source. Reload setup before connecting.") }
+            throw error
+        }.also { saved ->
+            if (saved.error != null) {
+                change { it.copy(cleanupError = "Android could not confirm a durable session source change. Reload setup before connecting.") }
             }
         }
-        val replaced = profile.windowKey() != state.value.profile?.windowKey()
-        if (replaced) opened.clear()
+    }
+
+    private fun publishProfileCatalog(
+        catalog: SessionProfileCatalog,
+        profile: ServerProfile?,
+        workerReviewed: Boolean = false,
+        hasSavedSetup: Boolean = state.value.hasSavedSetup || catalog.rows.isNotEmpty(),
+        resetVisit: Boolean = true,
+    ) {
+        change { it.withProfileCatalog(catalog, profile, workerReviewed, hasSavedSetup, resetVisit) }
+    }
+
+    private fun WorkspaceState.withProfileCatalog(
+        catalog: SessionProfileCatalog,
+        profile: ServerProfile?,
+        workerReviewed: Boolean,
+        hasSavedSetup: Boolean,
+        resetVisit: Boolean,
+    ): WorkspaceState {
+        val replaced = profileCatalog.active != catalog.active || this.profile != profile
+        val base = if (replaced && resetVisit) {
+            clearSessions().copy(phase = ConnectionPhase.DISCONNECTED, detail = null, tor = null)
+        } else this
+        return base.copy(
+            profile = profile,
+            profileCatalog = catalog,
+            workerProfileReviewed = workerReviewed,
+            routePreference = if (catalog.active?.worker != null) RoutePreference.ONION else loadRoutePreference(profile),
+            hasSavedSetup = hasSavedSetup,
+        )
+    }
+
+    private fun publishChangedSource(
+        saved: ProfileWrite,
+        retarget: Boolean,
+        vpn: HarwVpnService.ChatRouteChange?,
+        workerReviewed: Boolean = false,
+        error: Exception? = saved.error,
+    ) {
+        val current = state.value
+        val next = current.withProfileCatalog(
+            saved.catalog, saved.profile, workerReviewed,
+            current.hasSavedSetup || saved.catalog.rows.isNotEmpty(), resetVisit = true,
+        )
+        val routeChanged = if (error == null && retarget) {
+            if (vpn == null) HarwVpnService.ownsHub()
+            else !vpn.commit(next.selectedProfileVisit(), next.profile)
+        } else false
+        val failure = error ?: if (routeChanged) IllegalStateException(
+            "The protected VPN route changed. Review the saved session source again.",
+        ) else null
         change {
-            it.copy(
-                profile = profile,
-                routePreference = preference,
-                activeRoute = null,
-                tor = null,
-                hasSavedSetup = true,
-                setupNotice = notice,
-                phase = ConnectionPhase.DISCONNECTED,
-                detail = null,
-                sessions = if (replaced) emptyList() else it.sessions,
-                sessionsLoaded = !replaced && it.sessionsLoaded,
-                windows = if (replaced) emptyMap() else it.windows,
-                listError = null,
+            next.copy(
+                workerProfileReviewed = workerReviewed && failure == null,
+                cleanupError = if (routeChanged && !next.workerProfile) failure?.message else next.cleanupError,
             )
         }
+        failure?.let { throw it }
+    }
+
+    private suspend fun fenceSessionProfile() {
+        if (state.value.hasConnection) {
+            disconnect()
+            state.first { !it.stopping }
+        }
+        clearSessionActions()
+        stopRetainedCloudDial()
+        unwatchNetwork()
+        listLoop?.cancelAndJoin()
+        refreshJob?.cancelAndJoin()
+        projectsJob?.cancelAndJoin()
+        projectSessionsJob?.cancelAndJoin()
+        commands.coroutineContext[Job]?.children?.toList()?.also { jobs ->
+            jobs.forEach(Job::cancel)
+            jobs.joinAll()
+        }
+        observers.clear()
+        detaching.clear()
+        projectCursor = null
+        clearArchiveAccess()
+        CloudFileHandoff.withdrawAll(context)
+        // A callback that already captured the old core can only reach that
+        // disconnected source. The Fleet role may still hold it during JNI
+        // startup, so let its last reference close it after native cleanup.
+        val retired = coreLock.withLock { core.also { core = null } }
+        withContext(Dispatchers.IO) { retired?.clearListener() }
     }
 
     private val adminPrefs by lazy { context.getSharedPreferences(AdminPrefsName, Context.MODE_PRIVATE) }
@@ -620,20 +1149,30 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     fun selectRoute(expectedProfile: ServerProfile, preference: RoutePreference) {
         val current = state.value
-        if (localBackend || !current.canSetUp || current.hasConnection || current.stopping ||
+        if (localBackend || current.workerProfile || !current.canSetUp || current.hasConnection || current.stopping ||
             current.profile != expectedProfile || current.routePreference == preference ||
             !routeChoiceEnabled(preference, expectedProfile)
         ) return
 
         setup(context.getString(R.string.harw_route_settings_title)) {
+            if (preference != RoutePreference.ONION) {
+                val native = loadCore(requireSavedIdentity = true)
+                check(!withContext(Dispatchers.IO) { onionRollover.mount(native, expectedProfile) }) {
+                    "This profile uses managed Onion rollover."
+                }
+            }
             // Remove any retryable native intent carrying the previously consented
             // mode before recording the new one. A network callback may not revive it.
             stopRetainedCloudDial()
+            val native = if (preference == RoutePreference.ONION) null else loadCore()
             withContext(Dispatchers.IO) {
                 storageLock.withLock {
-                    val saved = store.readProfile()?.let(::parseServerProfile)
+                    val saved = store.readSessionProfiles().active?.let(::parseRememberedProfile)
                     check(saved?.routePreferenceKey() == expectedProfile.routePreferenceKey()) {
                         context.getString(R.string.harw_route_profile_changed)
+                    }
+                    check(native == null || !onionRollover.mount(native, expectedProfile)) {
+                        context.getString(R.string.harw_onion_role_requires_onion)
                     }
                     val key = expectedProfile.routePreferenceKey()
                     val previous = routePrefs.all[key] as? String
@@ -666,7 +1205,6 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private suspend fun stopRetainedCloudDial() {
-        unwatchNetwork()
         ++lifecycle
         withContext(Dispatchers.IO) { core?.disconnect() }
         connectJob?.cancelAndJoin()
@@ -683,12 +1221,18 @@ internal class HarwConnection(private val context: Context, private val localBac
         change { it.copy(setupError = "Start connection: ${error.displayMessage()}") }
     }
 
-    fun connect(force: Boolean = false): Boolean {
+    fun connect(force: Boolean = false, expected: SessionProfileVisit? = null): Boolean {
         val start = state.value
+        if (expected != null && start.profileVisit() != expected) return false
         val profile = start.profile ?: return false
         if (start.stopping || !start.canSetUp) return start.hasConnection
+        if (!start.profileReady) {
+            change { it.copy(setupError = "Review current Fleet Worker authority before connecting to this saved profile.") }
+            return false
+        }
         if (start.hasConnection && !force) return true
-        if (!routeChoiceEnabled(start.routePreference, profile)) {
+        val route = if (HarwVpnService.ownsHub()) RoutePreference.ONION else start.routePreference
+        if (!routeChoiceEnabled(route, profile)) {
             change { it.copy(setupError = context.getString(R.string.harw_route_unavailable)) }
             return false
         }
@@ -702,7 +1246,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
         connectJob = scope.launch {
             try {
-                val native = loadCore()
+                val native = loadCore(requireSavedIdentity = start.workerProfile)
                 if (request != lifecycle) return@launch
                 val routePoller = scope.launch {
                     while (isActive && request == lifecycle) {
@@ -718,7 +1262,19 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
                 val status = try {
                     withContext(Dispatchers.IO) {
-                        native.setProfileRoutePreference(profile, start.routePreference)
+                        val managed = storageLock.withLock {
+                            check(request == lifecycle && store.readSessionProfiles().active == start.profileCatalog.active &&
+                                store.readSessionProfiles().active?.let(::parseRememberedProfile) == profile) {
+                                context.getString(R.string.harw_route_profile_changed)
+                            }
+                            onionRollover.mount(native, profile)
+                        }
+                        if (managed) withContext(Dispatchers.Main.immediate) {
+                            if (request == lifecycle) change { it.copy(routePreference = RoutePreference.ONION) }
+                        }
+                        native.setProfileRoutePreference(
+                            profile, if (managed) RoutePreference.ONION else start.routePreference,
+                        )
                         native.connect(profile)
                         native.status()
                     }
@@ -740,7 +1296,6 @@ internal class HarwConnection(private val context: Context, private val localBac
                 }
             }
         }
-        watchNetwork()
         return true
     }
 
@@ -785,6 +1340,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         model: String? = null,
         opened: (String, String?) -> Unit,
         notice: (String) -> Unit,
+        uiaId: String? = null,
     ) {
         val generation = gate.generation ?: return
         val native = core ?: return
@@ -796,7 +1352,14 @@ internal class HarwConnection(private val context: Context, private val localBac
                 val existing = projectKey?.takeIf { it.isNotEmpty() }
                 var assigned: String? = null
                 var note: String? = null
+                var configured = true
                 val session = withContext(Dispatchers.IO) {
+                    val providers = if (current.local) uniffi.harw_mobile_ffi.ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)) else null
+                    val uias = if (current.local) uniffi.harw_mobile_ffi.UiaStore(context.filesDir.path) else null
+                    if (model != null) providers?.validateChatModel(model)
+                    if (uiaId != null && uias?.listUias()?.none { it.id == uiaId } != false) {
+                        error("Dieses UIA-Profil ist nicht verfügbar.")
+                    }
                     val supported = native.projectsSupported()
                     val created = if (existing != null && supported) {
                         assigned = existing
@@ -805,19 +1368,27 @@ internal class HarwConnection(private val context: Context, private val localBac
                         native.createSession(null)
                     }
                     if (existing != null && !supported) note = NoProjectsSupportText
-                    if (model != null) {
-                        try {
-                            native.setSessionModel(created.sessionId, model)
-                        } catch (error: Exception) {
-                            if (error is CancellationException) throw error
-                            note = "Modell „$model“ konnte nicht gesetzt werden: ${error.displayMessage()}"
+                    try {
+                        if (model != null) {
+                            if (providers != null) providers.setChatModel(created.sessionId, model)
+                            else native.setSessionModel(created.sessionId, model)
                         }
+                        if (uias != null) {
+                            val selected = uiaId ?: assigned?.let { uias.projectDefaultUia(it)?.id }
+                            if (selected != null) uias.setSessionUia(created.sessionId, selected)
+                        }
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        configured = false
+                        note = "Chat-Konfiguration konnte nicht gesetzt werden. Nachricht nicht gesendet: ${error.displayMessage()}"
                     }
                     created
                 }
                 if (generation == gate.generation) {
                     change { it.copy(sessions = listOf(session) + it.sessions.filterNot { s -> s.sessionId == session.sessionId }) }
-                    opened(session.sessionId, assigned)
+                    // On failure keep the original unsent draft and its route. The new
+                    // session may still inherit a different model or project UIA.
+                    if (configured) opened(session.sessionId, assigned)
                     note?.let(notice)
                     refreshSessions()
                     refreshProjectsQuietly()
@@ -867,8 +1438,31 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
+    fun stopFailedCloud(expected: WorkspaceState): Boolean {
+        if (localBackend || state.value !== expected || !expected.canStopFailedCloud() || gate.generation != null) {
+            return false
+        }
+        // A network restart can still be in IO after FAILED. Cancel its publication
+        // before the first suspension and drain it between the two native closes.
+        networkJob?.cancel()
+        change { it.copy(stopping = true) }
+        setup(context.getString(R.string.harw_route_stop_failed)) {
+            try {
+                stopRetainedCloudDial()
+                commands.coroutineContext[Job]?.children?.toList()?.joinAll()
+                val phase = withContext(Dispatchers.IO) { core?.status()?.phase ?: ConnectionPhase.DISCONNECTED }
+                if (phase == ConnectionPhase.REVOKED) invalidate()
+                else change { it.failedCloudStopped(phase) }
+            } catch (_: MobileException.Revoked) {
+                invalidate()
+            } finally {
+                change { it.copy(stopping = false) }
+            }
+        }
+        return true
+    }
+
     fun disconnect() {
-        unwatchNetwork()
         if (!state.value.hasConnection) return
         ++lifecycle
         closeGate()
@@ -1085,12 +1679,14 @@ internal class HarwConnection(private val context: Context, private val localBac
         change { it.copy(chatgpt = transform(it.chatgpt)) }
     }
 
-    fun retainSession(sessionId: String) {
+    fun retainSession(sessionId: String, epoch: Long) {
+        if (state.value.sessionResetEpoch != epoch) return
         detachJobs.remove(sessionId)?.cancel()
         observers[sessionId] = (observers[sessionId] ?: 0) + 1
     }
 
-    fun releaseSession(sessionId: String) {
+    fun releaseSession(sessionId: String, epoch: Long) {
+        if (state.value.sessionResetEpoch != epoch) return
         val count = observers[sessionId] ?: return
         if (count > 1) {
             observers[sessionId] = count - 1
@@ -1100,6 +1696,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         detachJobs[sessionId] = scope.launch {
             // Configuration changes briefly dispose and rebuild the same Activity.
             delay(5_000)
+            if (state.value.sessionResetEpoch != epoch) return@launch
             detachJobs.remove(sessionId)
             detachSession(sessionId)
             change { it.copy(windows = it.windows - sessionId) }
@@ -1240,6 +1837,51 @@ internal class HarwConnection(private val context: Context, private val localBac
         return if (current()) list else emptyList()
     }
 
+    /** Read only from this exact enrolled Cloud connection and current native link. */
+    suspend fun readDod(expected: DodAlertScope, query: uniffi.harw_mobile_ffi.MobileDodQuery): DodReadResult {
+        val native = core ?: return DodReadResult.Unavailable
+        fun current() = core === native && dodAlertScope(state.value) == expected
+        if (!current()) return DodReadResult.Unavailable
+        val result = try {
+            withContext(Dispatchers.IO) {
+                if (!current()) DodReadResult.Unavailable
+                else DodReadResult.Ready(native.dodSnapshot(expected.link, query), query.receiptRequestId)
+            }
+        } catch (_: MobileException.Denied) {
+            DodReadResult.Unsupported
+        } catch (_: MobileException.Busy) {
+            DodReadResult.Busy
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            if (error is MobileException.Denied) DodReadResult.Unsupported
+            else DodReadResult.Unavailable
+        }
+        return if (current()) result else DodReadResult.Unavailable
+    }
+
+    /** Scoped exactly to the current authenticated device and connection.
+     * A lost response is ambiguous; never silently resend a mutation.
+     */
+    private suspend fun answerDod(expectedScope: DodAlertScope, actorScope: String, binding: Any, request: uniffi.harw_mobile_ffi.MobileDodAnswerRequest): DodAnswerResult {
+        val native = core ?: return DodAnswerResult.Unavailable
+        fun current() = core === native && dodAnswers.recipientCurrent(expectedScope, actorScope, binding)
+        if (!current()) return DodAnswerResult.Unavailable
+        val result = try {
+            withContext(Dispatchers.IO) {
+                if (!current()) DodAnswerResult.Unavailable
+                else {
+                    val receipt = native.dodAnswer(expectedScope.link, actorScope, request)
+                    if (receipt.request == request) DodAnswerResult.Accepted(receipt)
+                    else DodAnswerResult.Unknown
+                }
+            }
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            DodAnswerResult.Unknown
+        }
+        return if (current()) result else DodAnswerResult.Unknown
+    }
+
     /** Fuehrt eine Zeile aus; `onDone(null)` bei Fehler oder wenn ein Step-up offen ist. */
     fun runCommand(
         sessionId: String?,
@@ -1299,19 +1941,64 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
+    private var catalogRequest = 0L
+
     fun refreshCatalog(sessionId: String?) {
         val generation = gate.generation ?: return
         val native = core ?: return
+        val source = cloudModelSource(state.value)
+        val request = ++catalogRequest
+        fun current() = generation == gate.generation && core === native && request == catalogRequest &&
+            source == cloudModelSource(state.value)
         scope.launch {
             try {
-                val catalog = withContext(Dispatchers.IO) { native.catalog(sessionId) }
-                if (generation == gate.generation) changeManage {
-                    it.copy(catalog = catalog, catalogSessionId = sessionId, catalogError = null)
+                val (catalog, access) = withContext(Dispatchers.IO) {
+                    val access = source?.let { native.uiaModelAccess(it.profile) }
+                    native.catalog(sessionId) to access
+                }
+                if (current()) changeManage {
+                    it.copy(
+                        catalog = catalog, catalogSessionId = sessionId, catalogSource = source, catalogError = null,
+                        uiaModelAccess = access, modelError = null,
+                    )
                 }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation) {
-                    changeManage { it.copy(catalogError = "Katalog laden: ${error.displayMessage()}") }
+                if (current()) changeManage {
+                    it.copy(catalogError = "Katalog laden: ${error.displayMessage()}", uiaModelAccess = null)
+                }
+            }
+        }
+    }
+
+    /** Stage only the exact UIA model from this cloud catalog. The device prompt confirms it separately. */
+    fun reviewUiaModel(source: CloudModelSource, catalog: CloudCatalog, provider: String, model: String) {
+        val native = core ?: return
+        val workspace = state.value
+        val manage = workspace.manage
+        if (!workspace.currentCloudCatalog(source, catalog) || gate.generation != source.generation ||
+            manage.running != null || manage.stepUp != null
+        ) return
+        val access = manage.uiaModelAccess ?: return
+        val line = uiaModelLine(catalog, provider, model) ?: return
+        if (uiaModelWriteBlock(manage.support, true) != null) return
+        val review = UiaModelReview(source, access, manage.catalogSessionId, line)
+        changeManage { it.copy(running = line, card = null, modelError = null) }
+        fun current() = core === native && gate.generation == source.generation &&
+            cloudModelSource(state.value) == source && state.value.manage.running == line
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { native.reviewUiaModel(access, provider, model, newMsgId()) }
+                if (!current()) return@launch
+                changeManage {
+                    applyManageResult(it, line, result, SystemClock.elapsedRealtime())
+                        .copy(uiaModelReview = review.takeIf { result.stepup != null })
+                }
+                if (result.reasonCode == "stale") refreshCatalog(review.sessionId)
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                if (current()) changeManage {
+                    it.copy(running = null, modelError = "Prüfung der UIA-Auswahl fehlgeschlagen. ${error.displayMessage()}")
                 }
             }
         }
@@ -1421,29 +2108,51 @@ internal class HarwConnection(private val context: Context, private val localBac
     fun confirmStepUp(stepUp: ManageStepUp) {
         val generation = gate.generation ?: return
         val native = core ?: return
-        if (state.value.manage.running == STEPUP_CONFIRM_RUNNING) return
+        val manage = state.value.manage
+        if (!manage.canConfirm(stepUp, SystemClock.elapsedRealtime())) return
+        val review = manage.uiaModelReview
+        if (review != null && review.source != cloudModelSource(state.value)) return
+        fun current() = generation == gate.generation && core === native && state.value.manage.stepUp === stepUp &&
+            (review == null || review.source == cloudModelSource(state.value))
         changeManage { it.copy(running = STEPUP_CONFIRM_RUNNING, stepUpError = null) }
         scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { native.stepupConfirm(stepUp) }
-                if (generation == gate.generation) {
-                    changeManage {
-                        it.copy(stepUp = null, running = null, stepUpError = null, card = ManageCard(stepUp.action, result))
-                    }
-                    val action = stepUp.action
-                    if (action.startsWith("models.") || action.startsWith("provider.")) refreshCatalog(null)
-                    if (action.startsWith("config.") || action.startsWith("mode.")) refreshConfig()
+                val result = withContext(Dispatchers.IO) {
+                    if (review != null) native.confirmUiaModel(review.access, stepUp)
+                    else native.stepupConfirm(stepUp)
                 }
+                if (!current()) return@launch
+                val saved = review != null && uiaModelSaved(result)
+                changeManage {
+                    val done = it.copy(
+                        stepUp = null, running = null, stepUpError = null, uiaModelReview = null,
+                        card = ManageCard(review?.line ?: stepUp.action, result),
+                    )
+                    if (saved) done.copy(catalog = null, uiaModelAccess = null) else done
+                }
+                val action = stepUp.action
+                if (review != null && (saved || result.reasonCode == "stale")) refreshCatalog(review.sessionId)
+                if (review == null && (action.startsWith("models.") || action.startsWith("provider."))) refreshCatalog(null)
+                if (action.startsWith("config.") || action.startsWith("mode.")) refreshConfig()
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (generation == gate.generation) {
-                    changeManage { it.copy(stepUp = null, running = null, stepUpError = error.displayMessage()) }
+                if (current()) changeManage {
+                    val message = when {
+                        review == null -> error.displayMessage()
+                        error is MobileException.Transport || error is MobileException.Disconnected ||
+                            error is MobileException.Ambiguous -> UIA_MODEL_UNCONFIRMED
+                        else -> "UIA-Modellwechsel nicht bestätigt. ${error.displayMessage()}"
+                    }
+                    it.copy(stepUp = null, running = null, uiaModelReview = null, stepUpError = message)
                 }
             }
         }
     }
 
     fun cancelStepUp(stepUp: ManageStepUp, reason: String? = null) {
+        val manage = state.value.manage
+        if (manage.stepUp !== stepUp || manage.running == STEPUP_CONFIRM_RUNNING) return
+        val review = manage.uiaModelReview
         val generation = gate.generation
         val native = core
         val shown = when (reason) {
@@ -1451,15 +2160,25 @@ internal class HarwConnection(private val context: Context, private val localBac
             "expired" -> STEPUP_EXPIRED_TEXT
             else -> reason
         }
-        changeManage { it.copy(stepUp = null, stepUpError = shown) }
+        changeManage {
+            val running = if (review != null && generation != null && native != null) UIA_CANCEL_RUNNING else it.running
+            it.copy(stepUp = null, uiaModelReview = null, stepUpError = shown, running = running)
+        }
         if (generation == null || native == null) return
         scope.launch {
             try {
-                withContext(Dispatchers.IO) { native.stepupCancel(stepUp.stepupId) }
+                withContext(Dispatchers.IO) {
+                    if (review != null) native.cancelUiaModel(review.access, stepUp)
+                    else native.stepupCancel(stepUp.stepupId)
+                }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (reason == null && generation == gate.generation) {
+                if (reason == null && generation == gate.generation && state.value.manage.stepUp == null) {
                     changeManage { it.copy(stepUpError = error.displayMessage()) }
+                }
+            } finally {
+                if (review != null && generation == gate.generation && state.value.manage.running == UIA_CANCEL_RUNNING) {
+                    changeManage { it.copy(running = null) }
                 }
             }
         }
@@ -1467,7 +2186,7 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     fun noteStepUpError(stepUp: ManageStepUp, text: String) {
         changeManage {
-            if (it.stepUp?.stepupId == stepUp.stepupId) it.copy(stepUpError = text) else it
+            if (it.stepUp === stepUp) it.copy(stepUpError = text) else it
         }
     }
 
@@ -1686,6 +2405,473 @@ internal class HarwConnection(private val context: Context, private val localBac
             current.profile == profile && current.generation == generation && gate.generation == generation
     }
 
+    fun personalUiaSourceCurrent(expected: PersonalUiaSource): Boolean =
+        !localBackend && gate.generation == expected.generation && personalUiaSource(state.value) == expected
+
+    suspend fun rememberPersonalUiaVisit(expected: PersonalUiaSource, access: PersonalUiaAccess): Boolean {
+        if (!personalUiaSourceCurrent(expected)) return false
+        val scope = state.value.personalUiaReceiptScope() ?: return false
+        val reference = access.reference() ?: return false
+        val name = access.presentation()?.displayName ?: return false
+        val selections = personalUiaSelections.value
+        val previous = selections.entries.firstOrNull { it.reference.sameInstance(reference) }
+        if (previous == null && selections.entries.size >= MaxPersonalUiaSelections) return false
+        val exact = previous?.takeIf { it.reference.sameReference(reference) }
+        val receipts = personalUiaReceipts.value
+        val restored = access.recoveredReceipt?.takeIf { it.isRecoverable() }
+        if (receipts.keys.any { pending ->
+                !personalUiaSelectionKeepsReceipt(pending, previous?.slot, exact != null, restored != null)
+            } || access.recoveryTicket?.let { it != personalUiaRecovery.current() } == true
+        ) {
+            restored?.purge()
+            return false
+        }
+        val sameConfiguration = previous?.takeIf { it.reference.sameConfiguration(reference) }
+        val entry = PersonalUiaEntry(
+            scope, reference, exact?.slot ?: Any(), expected, name,
+            access.recoveredCycle?.reference ?: sameConfiguration?.activity, exact?.completedReceipt,
+            access.recoveredCycle?.document ?: sameConfiguration?.cycleDocument,
+        )
+        val entries = if (previous == null) selections.entries + entry else selections.entries.map {
+            if (it === previous) entry else it
+        }
+        val existing = exact?.slot?.let(receipts::get)
+        val durable = personalUiaRecovery.next()
+        val written = savePersonalUiaRecovery(
+            expected, entry, existing?.handle ?: restored, durable,
+            protectUnopened = selections.entries.isEmpty() && access.recoveryTicket == null,
+        )
+        if (written == PersonalUiaRecoveryWrite.Unchanged || durable != personalUiaRecovery.current() ||
+            !personalUiaSourceCurrent(expected) || personalUiaReceipts.value !== receipts
+        ) {
+            restored?.purge()
+            return false
+        }
+        // A newer configuration or coordinator epoch requires a fresh slot. Bind only
+        // this verified visit after the receipt and recovery checks have succeeded.
+        val reopened = access.reopenedSlot
+        if (reopened != null && (personalUiaSelections.value !== selections || !reopened.bind(previous?.slot, entry.slot))) {
+            restored?.purge()
+            return false
+        }
+        if (previous != null && exact == null) {
+            receipts[previous.slot]?.let { forgetPersonalUiaReceipt(it, persistSelection = false) }
+            previous.completedReceipt?.handle?.purge()
+        }
+        mutablePersonalUiaSelections.value = PersonalUiaSelections(entries, entry.slot)
+        if (restored != null && existing == null) {
+            val receipt = PersonalUiaReceiptEntry(scope, entry.slot, restored)
+            mutablePersonalUiaReceipts.value = personalUiaReceipts.value + (entry.slot to receipt)
+        } else {
+            restored?.purge()
+        }
+        return true
+    }
+
+    suspend fun personalUiaRecoveryAvailable(): Boolean = personalUiaRecovery.available()
+
+    suspend fun canSelectPersonalUia(expected: PersonalUiaSource): Boolean {
+        val native = core ?: return false
+        val ticket = personalUiaRecovery.current()
+        fun current() = core === native && personalUiaSourceCurrent(expected) &&
+            ticket == personalUiaRecovery.current() && personalUiaReceipts.value.isEmpty()
+        if (!current()) return false
+        if (personalUiaSelections.value.entries.isNotEmpty()) return true
+        val owner = state.value.personalUiaReceiptScope()?.recoveryOwner() ?: return false
+        val allowed = personalUiaRecovery.canReplaceUnopened(owner, ticket) { document ->
+            native.personalUiaRecoveryIsSelectionOnly(expected.profile, document)
+        }
+        return allowed && current()
+    }
+
+    suspend fun discardUnopenedPersonalUiaRecovery(expected: PersonalUiaSource): Boolean {
+        if (!personalUiaSourceCurrent(expected) || personalUiaSelections.value.entries.isNotEmpty()) return false
+        val ticket = personalUiaRecovery.next()
+        return personalUiaRecovery.clear(ticket) && ticket == personalUiaRecovery.current()
+    }
+
+    suspend fun restorePersonalUiaVisit(
+        expected: PersonalUiaSource,
+        reauthorizeSelectionOnly: Boolean = false,
+    ): PersonalUiaAccess? {
+        val native = core ?: return null
+        val owner = state.value.personalUiaReceiptScope()?.recoveryOwner() ?: return null
+        val ticket = personalUiaRecovery.current()
+        fun current() = core === native && ticket == personalUiaRecovery.current() &&
+            personalUiaSourceCurrent(expected) && personalUiaSelections.value.entries.isEmpty()
+        if (!current()) return null
+        val saved = personalUiaRecovery.read(owner, ticket) ?: return null
+        try {
+            if (!current()) return null
+            val restored = if (reauthorizeSelectionOnly) {
+                native.reauthorizePersonalUiaRecovery(expected.profile, saved.native)
+            } else {
+                native.restorePersonalUiaRecovery(expected.profile, saved.native)
+            }
+            var accepted = false
+            try {
+                if (!current()) return null
+                val cycle = saved.cycle?.let {
+                    PersonalUiaSavedCycle(restored.visit.restoreCycleActivity(it), it.copyOf())
+                }
+                if (!current()) return null
+                return PersonalUiaAccess(
+                    restored.visit, { core === native && personalUiaSourceCurrent(expected) },
+                    restored.pending, ticket, recoveredCycle = cycle,
+                ).also { accepted = true }
+            } finally {
+                if (!accepted) {
+                    restored.pending?.purge()
+                    restored.visit.retire()
+                }
+            }
+        } finally {
+            saved.clear()
+        }
+    }
+
+    private suspend fun savePersonalUiaRecovery(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        pending: MobilePersonalUiaReceipt?,
+        ticket: Long,
+        protectUnopened: Boolean = false,
+        preserveOnFailure: Boolean = pending != null,
+    ): PersonalUiaRecoveryWrite {
+        if (!personalUiaSourceCurrent(expected) || state.value.personalUiaReceiptScope() != entry.scope) {
+            return PersonalUiaRecoveryWrite.Unchanged
+        }
+        val native = core
+        val document = try {
+            native?.encodePersonalUiaRecovery(expected.profile, entry.reference, pending)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        if ((pending != null || entry.cycleDocument != null) && document == null) return PersonalUiaRecoveryWrite.Unchanged
+        return personalUiaRecovery.replace(
+            entry.scope.recoveryOwner(), document, ticket, protectUnopened, preserveOnFailure, cycle = entry.cycleDocument,
+        ) { previous -> native?.personalUiaRecoveryIsSelectionOnly(expected.profile, previous) == true }
+    }
+
+    suspend fun persistPendingPersonalUiaReceipt(expected: PersonalUiaSource, receipt: PersonalUiaReceiptEntry): Boolean {
+        val selected = personalUiaSelections.value.selected ?: return false
+        if (!personalUiaReceiptCurrent(expected, receipt)) return false
+        val ticket = personalUiaRecovery.next()
+        val recorded = savePersonalUiaRecovery(expected, selected, receipt.handle, ticket, preserveOnFailure = false)
+        return recorded != PersonalUiaRecoveryWrite.Unchanged && ticket == personalUiaRecovery.current() &&
+            personalUiaReceiptCurrent(expected, receipt)
+    }
+
+    private fun clearPersonalUiaRecovery() {
+        val ticket = personalUiaRecovery.next()
+        scope.launch { personalUiaRecovery.clear(ticket) }
+    }
+
+    private fun persistPersonalUiaSelectionOnly(entry: PersonalUiaEntry) {
+        val expected = personalUiaSource(state.value)
+        if (expected == null) {
+            // A send may be cancelled during disconnect. Keep its sealed cycle
+            // until the same selection can be verified again.
+            if (entry.cycleDocument == null) clearPersonalUiaRecovery()
+            return
+        }
+        val ticket = personalUiaRecovery.next()
+        scope.launch { savePersonalUiaRecovery(expected, entry, null, ticket) }
+    }
+
+    suspend fun removePersonalUiaSelection(entry: PersonalUiaEntry): Boolean {
+        val current = personalUiaSelections.value
+        if (current.entries.none { it.slot === entry.slot } || entry.slot in personalUiaReceipts.value) return false
+        if (current.selectedSlot === entry.slot) {
+            val ticket = personalUiaRecovery.next()
+            if (!personalUiaRecovery.clear(ticket) || ticket != personalUiaRecovery.current()) return false
+        }
+        val latest = personalUiaSelections.value
+        if (latest.entries.none { it.slot === entry.slot }) return false
+        personalUiaReceipts.value[entry.slot]?.let { forgetPersonalUiaReceipt(it, persistSelection = false) }
+        latest.entries.firstOrNull { it.slot === entry.slot }?.completedReceipt?.handle?.purge()
+        mutablePersonalUiaSelections.value = PersonalUiaSelections(
+            latest.entries.filterNot { it.slot === entry.slot }, latest.selectedSlot.takeUnless { it === entry.slot },
+        )
+        return true
+    }
+
+    suspend fun discardPersonalUiaReceipt(entry: PersonalUiaReceiptEntry): Boolean {
+        val selected = personalUiaSelections.value.selected ?: return false
+        val keepCycle = selected.cycleDocument != null
+        val source = personalUiaSource(state.value)
+        fun current() = selected.slot === entry.selection && personalUiaSelections.value.selectedSlot === entry.selection &&
+            personalUiaReceipts.value[entry.selection] === entry &&
+            (!keepCycle || source != null && personalUiaSelections.value.selected === selected &&
+                personalUiaReceiptCurrent(source, entry))
+        if (!current()) return false
+        val committed = personalUiaRecovery.discardReceipt(keepCycle) { ticket ->
+            savePersonalUiaRecovery(checkNotNull(source), selected, null, ticket, preserveOnFailure = true)
+        }
+        if (!committed || !current()) return false
+        forgetPersonalUiaReceipt(entry, persistSelection = !keepCycle)
+        return true
+    }
+
+    fun clearPersonalUiaNames() {
+        val current = personalUiaSelections.value
+        mutablePersonalUiaSelections.value = current.copy(entries = current.entries.map { it.withoutPresentation() })
+    }
+
+    fun personalUiaActivityCurrent(expected: PersonalUiaSource, entry: PersonalUiaEntry): Boolean =
+        personalUiaSourceCurrent(expected) && state.value.personalUiaReceiptScope() == entry.scope &&
+            personalUiaSelections.value.selectedSlot === entry.slot
+
+    fun personalUiaActivityReferenceCurrent(expected: PersonalUiaSource, entry: PersonalUiaEntry): Boolean =
+        personalUiaActivityCurrent(expected, entry) &&
+            entry.activityAnchor(expected).matches(personalUiaSelections.value.selected?.activityAnchor(expected))
+
+    /** Commit the read selector before the first and only admission attempt. */
+    suspend fun savePersonalUiaCycle(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        activity: MobilePersonalUiaActivityReference,
+        document: ByteArray,
+    ): Boolean {
+        fun current() = personalUiaSelections.value.selected === entry && personalUiaReceipts.value.isEmpty() &&
+            personalUiaWorkExportCurrent(expected, entry)
+        if (!current()) return false
+        val next = entry.withActivity(activity, document.copyOf())
+        val ticket = personalUiaRecovery.next()
+        val written = savePersonalUiaRecovery(expected, next, null, ticket, preserveOnFailure = true)
+        currentCoroutineContext().ensureActive()
+        if (written != PersonalUiaRecoveryWrite.Recorded || ticket != personalUiaRecovery.current() || !current()) return false
+        return replacePersonalUiaActivity(expected, entry, activity, next.cycleDocument)
+    }
+
+    fun replacePersonalUiaActivity(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        activity: MobilePersonalUiaActivityReference,
+        cycle: ByteArray? = null,
+    ): Boolean {
+        if (!personalUiaActivityCurrent(expected, entry)) return false
+        val current = personalUiaSelections.value
+        val selected = current.selected ?: return false
+        if (!entry.activityAnchor(expected).matches(selected.activityAnchor(expected))) return false
+        val next = current.copy(entries = current.entries.map {
+            if (it === selected) selected.withActivity(activity, cycle) else it
+        })
+        return mutablePersonalUiaSelections.compareAndSet(current, next)
+    }
+
+    suspend fun readSavedPersonalUiaActivity(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        reauthorize: Boolean,
+        stillReading: () -> Boolean,
+    ): PersonalUiaActivityObservation<MobilePersonalUiaActivityReference>? {
+        val native = core ?: return null
+        val activity = entry.activity ?: return null
+        fun current() = stillReading() && core === native && personalUiaActivityReferenceCurrent(expected, entry)
+        if (!current()) return null
+        if (!reauthorize) {
+            val status = native.readPersonalUiaActivity(expected.profile, activity)
+            return if (current()) PersonalUiaActivityObservation(entry.activityAnchor(expected), status) else null
+        }
+        val refreshed = native.refreshPersonalUiaActivity(expected.profile, activity)
+        if (!current() || !replacePersonalUiaActivity(expected, entry, refreshed.reference, entry.cycleDocument)) return null
+        return PersonalUiaActivityObservation(entry.activityAnchor(expected, refreshed.reference), refreshed.status)
+    }
+
+    /** Local read marker only. No job operation, acceptance, network request or grant change. */
+    suspend fun personalUiaCompletionSeen(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        observation: PersonalUiaActivityObservation<MobilePersonalUiaActivityReference>,
+        acknowledge: Boolean,
+    ): Boolean? {
+        fun current() = personalUiaActivityReferenceCurrent(expected, entry)
+        if (entry.activity == null) return null
+        val event = observation.visible(current(), entry.activityAnchor(expected))?.completionNotice() ?: return null
+        val profile = state.value.profileCatalog.active?.takeIf { it.id == expected.profileVisit.id } ?: return null
+        return try {
+            withContext(Dispatchers.IO) {
+                storageLock.withLock {
+                    if (!current() || store.hasPendingReset() || store.readSessionProfiles().active != profile) {
+                        return@withLock null
+                    }
+                    val seen = store.readPersonalUiaNotices()
+                    if (seen.contains(profile.id, event)) return@withLock true
+                    if (!acknowledge) return@withLock false
+                    currentCoroutineContext().ensureActive()
+                    if (!current()) return@withLock null
+                    store.writePersonalUiaNotices(seen.acknowledge(profile.id, event))
+                    true
+                }
+            }.takeIf { current() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun completePersonalUiaReceipt(expected: PersonalUiaSource, entry: PersonalUiaReceiptEntry) {
+        val selected = personalUiaSelections.value
+        val owner = selected.selected ?: return
+        if (!personalUiaActivityCurrent(expected, owner) || owner.slot !== entry.selection || owner.scope != entry.scope) return
+        val receipts = personalUiaReceipts.value
+        if (receipts[entry.selection] !== entry) return
+        val hasReference = entry.handle.hasOwnerWorkReference()
+        if (!mutablePersonalUiaReceipts.compareAndSet(receipts, receipts - entry.selection)) return
+        val latest = replacePersonalUiaWorkReceipt(owner.completedReceipt, entry, hasReference) { it.handle.purge() }
+        mutablePersonalUiaSelections.value = selected.copy(entries = selected.entries.map {
+            if (it.slot === owner.slot) it.withCompletedReceipt(latest) else it
+        })
+        persistPersonalUiaSelectionOnly(owner)
+    }
+
+    fun personalUiaWorkExportCurrent(expected: PersonalUiaSource, entry: PersonalUiaEntry): Boolean {
+        val current = state.value
+        val selected = personalUiaSelections.value.selected
+        return personalUiaSourceCurrent(expected) && current.personalUiaReceiptScope() == entry.scope &&
+            selected?.slot === entry.slot &&
+            personalUiaWorkReceiptCurrent(
+                entry.completedReceipt, selected?.completedReceipt, pending = personalUiaReceipts.value.isNotEmpty(),
+            ) &&
+            entry.completedReceipt?.handle?.hasOwnerWorkReference() == true
+    }
+
+    suspend fun exportPersonalUiaWorkReference(expected: PersonalUiaSource, entry: PersonalUiaEntry): ByteArray? {
+        val native = core ?: return null
+        val receipt = entry.completedReceipt ?: return null
+        if (!personalUiaWorkExportCurrent(expected, entry)) return null
+        val document = native.exportPersonalUiaWorkReference(expected.profile, receipt.handle)
+        if (core !== native || !personalUiaWorkExportCurrent(expected, entry)) {
+            document.fill(0)
+            return null
+        }
+        return document
+    }
+
+    fun retainPersonalUiaReceipt(expected: PersonalUiaSource, entry: PersonalUiaReceiptEntry): Boolean {
+        if (!personalUiaSourceCurrent(expected) || state.value.personalUiaReceiptScope() != entry.scope ||
+            personalUiaSelections.value.selectedSlot !== entry.selection
+        ) return false
+        val receipts = personalUiaReceipts.value
+        if (receipts.isNotEmpty() || !mutablePersonalUiaReceipts.compareAndSet(receipts, mapOf(entry.selection to entry))) return false
+        personalUiaRecovery.next()
+        return true
+    }
+
+    fun forgetPersonalUiaReceipt(entry: PersonalUiaReceiptEntry, persistSelection: Boolean = true) {
+        val receipts = personalUiaReceipts.value
+        if (receipts[entry.selection] === entry && mutablePersonalUiaReceipts.compareAndSet(receipts, receipts - entry.selection)) {
+            entry.handle.purge()
+            if (persistSelection) {
+                personalUiaSelections.value.selected?.takeIf { it.slot === entry.selection }?.let(::persistPersonalUiaSelectionOnly)
+            }
+        }
+    }
+
+    fun personalUiaReceiptCurrent(expected: PersonalUiaSource, entry: PersonalUiaReceiptEntry): Boolean =
+        personalUiaSourceCurrent(expected) && state.value.personalUiaReceiptScope() == entry.scope &&
+            personalUiaSelections.value.selectedSlot === entry.selection && personalUiaReceipts.value[entry.selection] === entry
+
+    suspend fun readPersonalUiaReceipt(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaReceiptEntry,
+    ): MobilePersonalUiaReceiptStatus? {
+        val native = core ?: return null
+        fun current() = core === native && personalUiaReceiptCurrent(expected, entry)
+        if (!current()) return null
+        return native.readPersonalUiaReceipt(expected.profile, entry.handle).takeIf { current() }
+    }
+
+    suspend fun localPersonalUias(): List<LocalPersonalUiaChoice>? {
+        if (!localBackend) return null
+        val source = state.value.localPersonalUiaSource() ?: return null
+        val choices = try {
+            withContext(Dispatchers.IO) {
+                uniffi.harw_mobile_ffi.UiaStore(context.filesDir.path).use { store ->
+                    localPersonalUiaChoices(store.listUias())
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return null
+        }
+        return choices.takeIf { state.value.localPersonalUiaSource() == source }
+    }
+
+    suspend fun discoverPersonalUias(expected: PersonalUiaSource): List<MobilePersonalUiaChoice>? {
+        val native = core ?: return null
+        fun current() = core === native && personalUiaSourceCurrent(expected)
+        if (!current()) return null
+        currentCoroutineContext().ensureActive()
+        val choices = native.discoverPersonalUias(expected.profile)
+        var delivered = false
+        try {
+            currentCoroutineContext().ensureActive()
+            if (!current()) return null
+            delivered = true
+            return choices
+        } finally {
+            if (!delivered) choices.forEach { it.selection.close() }
+        }
+    }
+
+    suspend fun openPersonalUiaVisit(
+        expected: PersonalUiaSource,
+        choice: MobilePersonalUiaChoice,
+    ): PersonalUiaAccess? {
+        val native = core ?: return null
+        fun current() = core === native && personalUiaSourceCurrent(expected)
+        fun canSelect() = current() && personalUiaReceipts.value.isEmpty()
+        if (!canSelect()) return null
+        currentCoroutineContext().ensureActive()
+        val visit = native.openDiscoveredPersonalUiaVisit(expected.profile, choice.selection)
+        var delivered = false
+        try {
+            currentCoroutineContext().ensureActive()
+            // Saved visits may be reauthorized after a change. A fresh picker
+            // choice must still match its exact configuration and owner.
+            if (!canSelect() || visit.selection()?.use { it.sameReference(choice.selection) } != true) return null
+            return PersonalUiaAccess(visit, ::current).also { delivered = true }
+        } finally {
+            if (!delivered) visit.retire()
+        }
+    }
+
+    suspend fun reopenPersonalUiaVisit(
+        expected: PersonalUiaSource,
+        entry: PersonalUiaEntry,
+        activityOnly: Boolean = false,
+    ): PersonalUiaAccess? {
+        val native = core ?: return null
+        val slot = PersonalUiaReopenSlot(entry.slot)
+        fun current() = core === native && personalUiaSourceCurrent(expected) &&
+            state.value.personalUiaReceiptScope() == entry.scope &&
+            personalUiaSelections.value.entries.any { slot.matches(it.slot) }
+        if (!current()) return null
+        val visit = if (activityOnly) native.reopenPersonalUiaActivityVisit(expected.profile, entry.reference)
+        else native.reopenPersonalUiaVisit(expected.profile, entry.reference)
+        if (!current()) {
+            visit.retire()
+            return null
+        }
+        val original = personalUiaReceipts.value[entry.slot]
+        val historical = if (!activityOnly && original != null) {
+            runCatching { native.reauthorizePersonalUiaReceipt(expected.profile, visit, original.handle) }
+                .getOrNull()
+        } else null
+        if (!current() || (historical != null && personalUiaReceipts.value[entry.slot] !== original)) {
+            historical?.purge()
+            visit.retire()
+            return null
+        }
+        return PersonalUiaAccess(visit, ::current, historical, reopenedSlot = slot.takeUnless { activityOnly })
+    }
+
     /** Snapshot one explicit status read without changing the ordinary route or profile identity. */
     fun ownerStatusTarget(sessionId: String): OwnerStatusTarget? {
         val before = state.value
@@ -1695,30 +2881,34 @@ internal class HarwConnection(private val context: Context, private val localBac
         val device = before.deviceNodeId ?: return null
         val target = OwnerStatusTarget(
             profile.copy(ownerStatusHub = hub.copy()), generation, before.sessionResetEpoch, device, sessionId,
+            before.windows[sessionId]?.snapshot?.approvalVisit,
         )
         return target.takeIf(::ownerStatusTargetCurrent)
     }
 
     fun ownerStatusTargetCurrent(target: OwnerStatusTarget): Boolean {
-        val now = state.value
-        val chat = now.windows[target.sessionId]
-        return !localBackend && !now.local && now.online &&
-            now.activeRoute == ConnectionRoute.ONION && target.profile.onion != null &&
-            target.profile.ownerStatusHub != null && now.profile == target.profile &&
-            now.deviceNodeId == target.deviceNodeId && now.generation == target.generation &&
-            gate.generation == target.generation && now.sessionResetEpoch == target.resetEpoch &&
-            chat?.generation == target.generation && chat?.snapshot?.online == true
+        return !localBackend && target.currentFor(state.value) &&
+            gate.generation == target.generation &&
+            core?.canReadFencedOwnerStatus(target.profile, target.sessionId) == true
     }
 
     /** An explicit specialist read, with no local, direct IP or V1 fallback. */
-    suspend fun fencedOwnerStatus(target: OwnerStatusTarget): MobileOwnerStatus? {
+    suspend fun fencedOwnerStatus(target: OwnerStatusTarget, stillSelected: () -> Boolean): MobileOwnerStatus? {
         val native = core ?: return null
-        if (!ownerStatusTargetCurrent(target) || !ownerStatusRead.tryLock()) return null
+        if (!stillSelected() || !ownerStatusTargetCurrent(target) || !ownerStatusRead.tryLock()) return null
         return try {
+            change { it.copy(ownerStatusHubVerification = null) }
             val observed = withContext(Dispatchers.IO) {
                 native.fencedOwnerStatus(target.profile, target.sessionId)
             }
-            observed.takeIf { core === native && ownerStatusTargetCurrent(target) }
+            if (core !== native || !ownerStatusTargetCurrent(target)) return null
+            var published = false
+            change { current ->
+                val verification = target.verificationFor(current, stillSelected()) ?: return@change current
+                published = true
+                current.copy(ownerStatusHubVerification = verification)
+            }
+            observed.takeIf { published }
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             // Do not surface transport details, profile pins or session IDs.
@@ -1738,6 +2928,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             CloudAssistantTarget(
                 profile, generation, access,
                 recallSupported = native.cloudAssistantRecallSupported(access),
+                modelsSupported = native.cloudAssistantModelsSupported(access),
                 sharedSupported = shared,
                 sharedDeviceFingerprint = if (shared) native.cloudAssistantSharedDeviceFingerprint(access) else null,
             )
@@ -1757,6 +2948,14 @@ internal class HarwConnection(private val context: Context, private val localBac
         return current && core === native && cloudAssistantSelected(target.profile, target.generation)
     }
 
+    suspend fun cloudAssistantModels(target: CloudAssistantTarget): List<String> {
+        val native = core ?: throw MobileException.Disconnected()
+        if (!target.modelsSupported || !cloudAssistantSelected(target.profile, target.generation)) throw MobileException.Disconnected()
+        val models = withContext(Dispatchers.IO) { native.cloudAssistantModels(target.access) }
+        if (core !== native || !cloudAssistantTargetCurrent(target)) throw MobileException.Disconnected()
+        return models
+    }
+
     /** Explicit specialist RPC only. Never falls through to the normal session composer. */
     suspend fun cloudAssistantCall(
         target: CloudAssistantTarget,
@@ -1771,7 +2970,10 @@ internal class HarwConnection(private val context: Context, private val localBac
                 CloudAssistantCommand.Provision -> native.cloudAssistantProvision(access)
                 CloudAssistantCommand.Revoke -> native.cloudAssistantRevoke(access)
                 is CloudAssistantCommand.Submit -> {
-                    if (operation.recallMessageIds.isEmpty()) {
+                    if (operation.model != null) {
+                        if (!target.modelsSupported) throw MobileException.Denied("Cloud Assistant models not negotiated")
+                        native.cloudAssistantSubmitModel(access, operation.id, operation.text, operation.model, operation.recallMessageIds)
+                    } else if (operation.recallMessageIds.isEmpty()) {
                         native.cloudAssistantSubmit(access, operation.id, operation.text)
                     } else {
                         if (!target.recallSupported) throw MobileException.Denied("Cloud Assistant recall was not negotiated")
@@ -2200,6 +3402,19 @@ internal class HarwConnection(private val context: Context, private val localBac
         return native.cloudLibraryCaptionAccess(scope, revision, assetId)
     }
 
+    suspend fun libraryVisionChoices(): List<uniffi.harw_mobile_ffi.LocalVisionChoice> {
+        val native = core ?: throw MobileException.Disconnected()
+        if (!localBackend || !state.value.online) throw MobileException.Disconnected()
+        return withContext(Dispatchers.IO) {
+            // Importing a model does not necessarily activate it. Register
+            // the configured directory independently of the active route.
+            uniffi.harw_mobile_ffi.configureLocalModelsDir(
+                context.filesDir.path, ModelStore(context.applicationContext).modelsDir().path,
+            )
+            native.libraryVisionChoices()
+        }
+    }
+
     suspend fun cloudLibraryCaptionLocal(
         access: uniffi.harw_mobile_ffi.CloudLibraryCaptionAccess,
         device: HarwConnection,
@@ -2337,31 +3552,88 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
-    fun exactRewindAvailable(sessionId: String, generation: Long): Boolean {
+    fun exactRewindAvailable(sessionId: String, generation: Long, requireReceipt: Boolean = true): Boolean {
         val native = core ?: return false
         val current = state.value
         val window = current.windows[sessionId] ?: return false
         val snapshot = window.snapshot ?: return false
         return current.online && current.generation == generation && gate.generation == generation &&
             window.generation == generation && snapshot.online && snapshot.canSubmit &&
-            snapshot.runningTurnId == null && native.supportsExactRewriteReceipts()
+            snapshot.runningTurnId == null && if (requireReceipt) {
+                native.supportsExactRewriteReceipts()
+            } else {
+                native.supportsExactRewind()
+            }
+    }
+
+    suspend fun supportsChatFiles(): Boolean {
+        val native = core ?: return false
+        return withContext(Dispatchers.IO) { native.supportsChatFiles() }
+    }
+
+    suspend fun saveChatFile(slot: ChatFileSlot, generation: Long, row: ChatFileDownload, destination: java.io.File) {
+        val native = core ?: error("Nicht verbunden.")
+        val current = state.value
+        check(!slot.newChat && gate.generation == generation && ChatFileOwner.of(current) == slot.owner)
+        val pinned = native.chatFileScope(current.profile.takeUnless { localBackend }, slot.id)
+        try {
+            withContext(Dispatchers.IO) {
+                native.saveChatFile(pinned, row.itemId, row.index, row.file, destination.absolutePath)
+            }
+        } finally {
+            pinned.destroy()
+        }
     }
 
     fun submit(
         sessionId: String, generation: Long, attempt: DraftAttempt,
         cloudLibraryScope: uniffi.harw_mobile_ffi.MobileCloudLibraryScope? = null,
+        files: List<DraftChatFile> = emptyList(),
+        fileSlot: ChatFileSlot? = null,
+        fileProgress: (String, ChatFilePhase, String?) -> Unit = { _, _, _ -> },
         result: (DraftResult) -> Unit,
     ): Boolean =
         runAction(sessionId, generation, SessionActionKind.Send, failure = { error ->
             result(DraftResult.Rejected(error.displayMessage(), error is MobileException.Ambiguous))
-        }) {
-            val receipt = withContext(Dispatchers.IO) {
+        }) { native ->
+            val receipt = if (files.isNotEmpty()) {
+                val slot = requireNotNull(fileSlot)
+                val current = state.value
+                check(!slot.newChat && slot.id == sessionId && gate.generation == generation &&
+                    ChatFileOwner.of(current) == slot.owner && files.readyFor(generation) && attempt.rewindBefore == null)
+                val pinned = native.chatFileScope(current.profile.takeUnless { localBackend }, sessionId)
+                val staged = mutableListOf<MobileStagedChatFile>()
+                try {
+                    for (file in files) {
+                        fileProgress(file.id, ChatFilePhase.Uploading, null)
+                        try {
+                            val source = requireNotNull(file.localCopy)
+                            staged += withContext(Dispatchers.IO) {
+                                native.stageChatFile(pinned, source.absolutePath, file.name, file.mime)
+                            }
+                            fileProgress(file.id, ChatFilePhase.Uploaded, null)
+                        } catch (error: Exception) {
+                            if (error is CancellationException) throw error
+                            val detail = error.displayMessage()
+                            fileProgress(file.id, ChatFilePhase.Failed, detail)
+                            // Only submit can leave the delivery of a message uncertain.
+                            throw IllegalStateException(detail, error)
+                        }
+                    }
+                    withContext(Dispatchers.IO) {
+                        native.submitChatFiles(pinned, attempt.text, attempt.head, attempt.id, attempt.images, staged, cloudLibraryScope)
+                    }
+                } finally {
+                    staged.forEach { it.destroy() }
+                    pinned.destroy()
+                }
+            } else withContext(Dispatchers.IO) {
                 if (cloudLibraryScope != null) {
-                    it.submitCloudLibraryImages(cloudLibraryScope, sessionId, attempt.text, attempt.head, attempt.id, attempt.images)
+                    native.submitCloudLibraryImages(cloudLibraryScope, sessionId, attempt.text, attempt.head, attempt.id, attempt.images)
                 } else if (attempt.images.isEmpty() && attempt.rewindBefore == null) {
-                    it.submit(sessionId, attempt.text, attempt.head, attempt.id)
+                    native.submit(sessionId, attempt.text, attempt.head, attempt.id)
                 } else {
-                    it.submitEdit(sessionId, attempt.text, attempt.head, attempt.id, attempt.images, attempt.rewindBefore)
+                    native.submitEdit(sessionId, attempt.text, attempt.head, attempt.id, attempt.images, attempt.rewindBefore)
                 }
             }
             val outcome = when (receipt.outcome) {
@@ -2670,17 +3942,84 @@ internal class HarwConnection(private val context: Context, private val localBac
         }
     }
 
-    fun decide(sessionId: String, generation: Long, approvalId: String, decision: ApprovalDecision): Boolean {
-        val approval = state.value.windows[sessionId]?.snapshot?.approvals?.firstOrNull { it.id == approvalId }
-        if (approval == null || decision !in approval.decisions) return false
-        return runAction(sessionId, generation, SessionActionKind.Decide) {
-            val receipt = withContext(Dispatchers.IO) { it.decide(sessionId, approvalId, decision) }
+    fun decide(
+        sessionId: String,
+        generation: Long,
+        approvalId: String,
+        decision: ApprovalDecision,
+        reviewed: MobileApproval? = null,
+    ): Boolean {
+        val approval = state.value.currentApproval(sessionId, generation, approvalId) ?: return false
+        if (decision !in approval.decisions || reviewed != null && reviewed != approval) return false
+        return runAction(sessionId, generation, SessionActionKind.Decide) { native ->
+            val receipt = withContext(Dispatchers.IO) {
+                if (state.value.currentApproval(sessionId, generation, approvalId) != approval) {
+                    return@withContext null
+                }
+                native.decide(sessionId, approvalId, decision)
+            }
+            if (receipt == null) {
+                approvalFailure(sessionId, generation, "This approval is no longer available.")
+                return@runAction
+            }
             if (gate.generation != generation || receipt.outcome == ApprovalOutcome.RESOLVED) return@runAction
             val detail = receipt.detail ?: when (receipt.outcome) {
                 ApprovalOutcome.ALREADY_RESOLVED -> "This approval was already decided."
                 ApprovalOutcome.EXPIRED -> "This approval expired."
                 ApprovalOutcome.DENIED -> "The server refused this decision."
                 ApprovalOutcome.RESOLVED -> error("Successful decisions are handled above")
+            }
+            windowError(sessionId, detail)
+        }
+    }
+
+    private fun currentChatApproval(sessionId: String, generation: Long, response: ChatApprovalResponse): Boolean {
+        val current = state.value
+        return current.currentApproval(sessionId, generation, response.request.id) == response.request &&
+            current.windows[sessionId]?.snapshot?.approvalVisit == response.visit &&
+            response.decision in response.request.decisions
+    }
+
+    fun pinChatApproval(
+        sessionId: String,
+        generation: Long,
+        response: ChatApprovalResponse,
+    ): MobileApprovalAuthorization? {
+        val native = core ?: return null
+        if (!currentChatApproval(sessionId, generation, response) ||
+            SessionAction(sessionId, SessionActionKind.Decide) in state.value.pendingActions
+        ) return null
+        return try {
+            native.pinApprovalAuthorizationForVisit(
+                sessionId, response.request.id, response.decision, response.reply, response.visit,
+            )
+        } catch (error: Exception) {
+            approvalFailure(sessionId, generation, error.displayMessage())
+            null
+        }
+    }
+
+    fun respondToChatApproval(
+        sessionId: String,
+        generation: Long,
+        response: ChatApprovalResponse,
+        authorization: MobileApprovalAuthorization,
+    ): Boolean {
+        if (!currentChatApproval(sessionId, generation, response)) return false
+        return runAction(
+            sessionId, generation, SessionActionKind.Decide,
+            finished = authorization::destroy,
+        ) { native ->
+            val receipt = withContext(Dispatchers.IO) {
+                if (!currentChatApproval(sessionId, generation, response)) return@withContext null
+                native.respondPinnedApproval(authorization)
+            }
+            if (gate.generation != generation || receipt?.outcome == ApprovalOutcome.RESOLVED) return@runAction
+            val detail = receipt?.detail ?: when (receipt?.outcome) {
+                ApprovalOutcome.ALREADY_RESOLVED -> "This approval was already decided."
+                ApprovalOutcome.EXPIRED -> "This approval expired."
+                ApprovalOutcome.DENIED -> "The server refused this decision."
+                else -> "This approval is no longer available."
             }
             windowError(sessionId, detail)
         }
@@ -2697,6 +4036,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         generation: Long,
         kind: SessionActionKind,
         failure: ((Exception) -> Unit)? = null,
+        finished: (() -> Unit)? = null,
         action: suspend (MobileCore) -> Unit,
     ): Boolean {
         val native = core ?: return false
@@ -2713,7 +4053,7 @@ internal class HarwConnection(private val context: Context, private val localBac
         val ticket = gate.begin(generation, key) ?: return false
         windowError(sessionId, null)
         change { it.copy(pendingActions = it.pendingActions + key) }
-        commands.launch {
+        val job = commands.launch {
             try {
                 action(native)
             } catch (error: Exception) {
@@ -2727,6 +4067,7 @@ internal class HarwConnection(private val context: Context, private val localBac
                 if (gate.finish(ticket)) change { it.copy(pendingActions = it.pendingActions - key) }
             }
         }
+        if (finished != null) job.invokeOnCompletion { finished() }
         return true
     }
 
@@ -2734,8 +4075,15 @@ internal class HarwConnection(private val context: Context, private val localBac
         if (networkCallback != null) return
         val manager = connectivity ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
+            private val networks = DefaultNetworkTracker<Network>()
+
             override fun onAvailable(network: Network) {
-                scope.launch { networkAvailable() }
+                val owner = this
+                scope.launch {
+                    if (networkCallback !== owner) return@launch
+                    if (networks.changed(network)) core?.networkRouteChanged()
+                    networkAvailable()
+                }
             }
         }
         try {
@@ -2757,7 +4105,7 @@ internal class HarwConnection(private val context: Context, private val localBac
 
     internal fun networkAvailable() {
         val s = state.value
-        if (!s.canSetUp || (!localBackend && !routeChoiceEnabled(s.routePreference, s.profile))) return
+        if (!s.canSetUp || (!localBackend && (!s.profileReady || !routeChoiceEnabled(s.routePreference, s.profile)))) return
         when (networkSignal(s.phase, s.stopping, s.forgetting, s.profile != null)) {
             NetworkSignal.None -> return
             NetworkSignal.Nudge -> {
@@ -2773,6 +4121,9 @@ internal class HarwConnection(private val context: Context, private val localBac
                     val native = core ?: return@launch
                     val status = try {
                         withContext(Dispatchers.IO) {
+                            if (!localBackend && s.profile != null && onionRollover.mount(native, s.profile)) {
+                                native.setProfileRoutePreference(s.profile, RoutePreference.ONION)
+                            }
                             native.networkAvailable()
                             native.status()
                         }
@@ -2855,26 +4206,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             }
             val previous = updates[id] ?: WindowState()
             updates[id] = if (snapshot != null) {
-                // Native replay rebuilds from an authoritative snapshot. Hold the prior
-                // visible text (read-only) while that same observed session catches up;
-                // never concatenate its stale deltas with the replacement stream.
-                val prior = previous.snapshot
-                val keepStale = !snapshot.online && prior?.sessionId == snapshot.sessionId &&
-                    (previous.preserveAnswerWhileReloading ||
-                        (!prior?.liveText.isNullOrBlank() && snapshot.detail in setOf(
-                            "Attaching to session", "Reconnecting to the session stream",
-                            "Catching up with the server", "Synchronizing the session transcript",
-                        )))
-                val shown = if (keepStale) {
-                    previous.snapshot?.copy(
-                        online = false, canSubmit = false, canInterrupt = false, canApprove = false,
-                        detail = snapshot.detail,
-                    ) ?: snapshot
-                } else snapshot
-                previous.copy(
-                    snapshot = shown, generation = generation.takeIf { snapshot.online }, holder = holder,
-                    preserveAnswerWhileReloading = keepStale,
-                )
+                previous.withCurrentAttachment(snapshot, generation, holder)
             } else {
                 previous.copy(generation = null, error = result.exceptionOrNull()?.displayMessage())
             }
@@ -2898,13 +4230,18 @@ internal class HarwConnection(private val context: Context, private val localBac
         change {
             it.connectionStatus(status.phase, status.detail, status.canCreate, gate.generation)
                 .routeStatus(status.route, status.tor)
-                .copy(attempt = status.attempt, nextRetryAtMs = status.nextRetryAtMs)
+                .copy(attempt = status.attempt, nextRetryAtMs = status.nextRetryAtMs,
+                    dodLinkGeneration = status.dodLinkGeneration)
         }
     }
 
     private fun invalidate() {
         unwatchNetwork()
         if (state.value.phase == ConnectionPhase.REVOKED) return
+        if (!localBackend) {
+            HarwVpnService.withdrawChatRoute(state.value.profileVisit())
+            CloudFileHandoff.withdrawAll(context)
+        }
         clearSessionActions()
         clearArchiveAccess()
         change { it.invalidated() }
@@ -2913,6 +4250,10 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun beginForgetSetup() {
         unwatchNetwork()
         if (state.value.forgetting) return
+        if (!localBackend) {
+            CloudFileHandoff.withdrawAll(context)
+            FleetRoleSession.stop()
+        }
         clearSessionActions()
         clearArchiveAccess()
         setupJob?.cancel()
@@ -2941,6 +4282,7 @@ internal class HarwConnection(private val context: Context, private val localBac
             val storageFailed = setupRemovalFailed {
                 withContext(Dispatchers.IO) {
                     storageLock.withLock {
+                        cloudFilePins.clearCache()
                         store.purgeSetup()
                         if (!routePrefs.edit().clear().commit()) error("route preference not cleared")
                     }
@@ -2994,12 +4336,33 @@ internal class HarwConnection(private val context: Context, private val localBac
     private fun closeGate() {
         gate.close()
         accountJob?.cancel()
-        change { it.copy(generation = null, pendingActions = emptySet(), chatgpt = ChatgptAccountState()) }
+        // Capabilities, drafts and pending device approvals belong to the closed link.
+        change {
+            it.copy(
+                generation = null, pendingActions = emptySet(), chatgpt = ChatgptAccountState(),
+                manage = it.manage.disconnected(),
+            )
+        }
     }
 
-    private suspend fun loadCore(): MobileCore = coreLock.withLock {
-        core ?: withContext(Dispatchers.IO) {
+    internal suspend fun fleetCore(): MobileCore {
+        check(!localBackend && !state.value.forgetting && !state.value.forgetRequired) {
+            "The phone's Fleet Owner identity is unavailable."
+        }
+        return loadCore(requireSavedIdentity = true)
+    }
+
+    private suspend fun loadCore(requireSavedIdentity: Boolean = false): MobileCore = coreLock.withLock {
+        if (requireSavedIdentity) withContext(Dispatchers.IO) {
+            storageLock.withLock {
+                check(store.hasSavedIdentity() && !store.hasPendingReset()) {
+                    "Enroll this phone through Connection settings before using Fleet."
+                }
+            }
+        }
+        val nativeCore = core ?: withContext(Dispatchers.IO) {
             val privateKey = storageLock.withLock {
+                if (requireSavedIdentity) check(store.hasSavedIdentity() && !store.hasPendingReset())
                 store.loadOrGenerateIdentity { generateIdentity(DeviceLabel).privateKey }
             }
             try {
@@ -3020,20 +4383,29 @@ internal class HarwConnection(private val context: Context, private val localBac
             change { it.copy(deviceNodeId = nodeId, hasSavedSetup = true) }
             native
         }
+        // Files can keep the shared core and active Onion tickets with no
+        // main session. Watch for network changes for the core's lifetime.
+        if (!localBackend && !state.value.forgetting && state.value.phase != ConnectionPhase.REVOKED) {
+            watchNetwork()
+        }
+        nativeCore
     }
 
-    private fun setup(label: String, action: suspend () -> Unit) {
+    private fun setup(label: String, onSuccess: (() -> Unit)? = null, action: suspend () -> Unit) {
         if (!state.value.canSetUp) return
         change { it.copy(setupError = null, setupNotice = null, setupPending = true) }
         setupJob = scope.launch {
+            var succeeded = false
             try {
                 action()
+                succeeded = true
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 change { it.copy(setupError = "$label: ${error.displayMessage()}") }
             } finally {
                 change { it.copy(setupPending = false) }
             }
+            if (succeeded) onSuccess?.invoke()
         }
     }
 
@@ -3042,7 +4414,19 @@ internal class HarwConnection(private val context: Context, private val localBac
     }
 
     private inline fun change(transform: (WorkspaceState) -> WorkspaceState) {
-        mutableState.value = transform(mutableState.value)
+        val before = mutableState.value
+        val next = transform(before)
+        val selected = personalUiaSelections.value
+        if (!localBackend && before.invalidatesPersonalUiaRecovery(next)) clearPersonalUiaRecovery()
+        val nextScope = next.personalUiaReceiptScope()
+        if (selected.entries.any { it.scope != nextScope }) {
+            personalUiaReceipts.value.values.forEach { forgetPersonalUiaReceipt(it, persistSelection = false) }
+            selected.entries.forEach { it.completedReceipt?.handle?.purge() }
+            mutablePersonalUiaSelections.value = PersonalUiaSelections()
+        } else if (selected.entries.any { it.source != null && it.source != personalUiaSource(next) }) {
+            clearPersonalUiaNames()
+        }
+        mutableState.value = next
     }
 
     private companion object {

@@ -6,7 +6,7 @@
 // `ProposalSummary` mit `id`/`status: null` — nie eine erfundene Id.
 import type { ProposalSummary } from "../../_lib/types";
 
-const LINE_PATTERN = /^·\s*(\S+)\s*\[(\w+)]/u;
+const LINE_PATTERN = /^·\s*(\S+)\s*\[(\w+)\]/u;
 
 /**
  * Zerlegt den Text einer `list`-Antwort in einzelne [`ProposalSummary`].

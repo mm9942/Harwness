@@ -165,6 +165,9 @@ pub enum TurnEvent {
         threshold_tokens: Option<u64>,
         #[serde(default)]
         reserve_tokens: Option<u64>,
+        /// Redacted diagnostics of the completed round. Older senders omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostics: Option<harw_types::RequestDiagnostics>,
     },
     /// Eine (Auto-)Kompaktierung wurde angewendet. `tokens_before` /
     /// `tokens_after` sind die geschätzten Verlaufs-Tokens vor und nach der
@@ -507,6 +510,47 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn context_diagnostics_round_trip_without_prompt_contents() -> TestResult {
+        let diagnostics = harw_types::RequestDiagnostics {
+            size: harw_types::RequestSizeBreakdown {
+                system_bytes: 123,
+                tool_schema_bytes: 456,
+                ..Default::default()
+            },
+            estimated_prompt_tokens: 193,
+            offered_tools: 2,
+            included_fragments: 1,
+            omitted_fragments: 3,
+            history_items_dropped: 0,
+            observed_usage: Some(TokenUsage {
+                input_tokens: 200,
+                cached_tokens: Some(50),
+                ..Default::default()
+            }),
+        };
+        let event = TurnEvent::ContextUpdated {
+            turn_id: TurnId::new(),
+            used_tokens: 200,
+            window_tokens: 1000,
+            history_items_dropped: 0,
+            estimated_next_tokens: Some(193),
+            threshold_tokens: None,
+            reserve_tokens: None,
+            diagnostics: Some(diagnostics.clone()),
+        };
+        let wire = serde_json::to_value(event).map_err(ctx("encode diagnostics"))?;
+        match serde_json::from_value::<TurnEvent>(wire).map_err(ctx("decode diagnostics"))? {
+            TurnEvent::ContextUpdated { diagnostics: actual, .. } => {
+                assert_eq!(actual, Some(diagnostics));
+            }
+            other => return Err(crate::test_support::TestError::Unexpected(format!(
+                "unexpected event: {other:?}"
+            ))),
+        }
+        Ok(())
+    }
+
     /// Ältere Sender ohne die Welle-3-Felder bleiben lesbar: fehlende
     /// Felder fallen auf ihre `serde(default)`-Werte zurück.
     #[test]
@@ -525,11 +569,13 @@ mod tests {
                 estimated_next_tokens,
                 threshold_tokens,
                 reserve_tokens,
+                diagnostics,
                 ..
             } => {
                 assert_eq!(estimated_next_tokens, None);
                 assert_eq!(threshold_tokens, None);
                 assert_eq!(reserve_tokens, None);
+                assert!(diagnostics.is_none());
             }
             other => {
                 return Err(crate::test_support::TestError::Unexpected(format!(

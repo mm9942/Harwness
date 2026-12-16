@@ -137,6 +137,22 @@ pub(crate) fn check_batch_target<'a>(
 /// `Send + Sync` — alle Methoden nehmen `&self` und sichern intern via `RwLock`
 /// oder vergleichbare Mechanismen.
 pub trait PlanStore: Send + Sync {
+    /// Read a durably committed, digest-pinned revision for review, even after archival.
+    /// Ephemeral stores must leave this unsupported.
+    /// A historical snapshot cannot authorize work or reconcile later progress.
+    /// Callers must separately authorize access to the originating job.
+    ///
+    /// # Errors
+    /// Fails closed for unsupported, incomplete, oversized or inconsistent history.
+    fn admission_snapshot(
+        &self,
+        _admission: &crate::parent_progress::ParentAdmission,
+    ) -> PlanResult<Plan> {
+        Err(PlanError::CatalogUnsupported {
+            operation: "admission_snapshot",
+        })
+    }
+
     /// Atomically reconstructs admission and verifies every subsequent transition.
     fn reconcile_parent_progress(
         &self,

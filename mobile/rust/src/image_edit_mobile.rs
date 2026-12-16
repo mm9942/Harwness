@@ -75,7 +75,7 @@ fn session(detail: &'static str) -> MobileError {
 pub(crate) mod binding {
     use std::sync::{Arc, Mutex, Weak};
 
-    use harw_config::{ProviderToml, ResolvedConfig, SecretRef};
+    use harw_config::{ProviderToml, ResolvedConfig};
     use secrecy::{ExposeSecret, SecretString};
 
     use super::{ApiImageEditAsset, ApiImageEditChoice, ApiImageEditDraft, session, unavailable};
@@ -87,7 +87,7 @@ pub(crate) mod binding {
         },
         home::AppHome,
         local::SwitchingModel,
-        secrets::{KeystoreSecretResolver, route_slot},
+        secrets::{KeystoreSecretResolver, route_secret_slot},
     };
 
     static EDIT_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -155,14 +155,13 @@ pub(crate) mod binding {
     }
 
     fn api_slot(id: &str, provider: &ProviderToml) -> Option<String> {
-        let slot = route_slot(id);
-        (provider.auth.as_ref() == Some(&SecretRef::Secrets(slot.clone()))
-            && matches!(provider.auth_header.as_deref(), None | Some("bearer"))
+        let slot = route_secret_slot(id, provider)?;
+        (matches!(provider.auth_header.as_deref(), None | Some("bearer"))
             && provider.api_key.as_ref().is_none_or(|value| value.is_empty())
             // This standalone endpoint does not interpret or forward custom headers.
             // Reject their presence rather than silently changing project or org scope.
             && provider.headers.is_empty())
-        .then_some(slot)
+        .then(|| slot.to_owned())
     }
 
     fn choice_for(

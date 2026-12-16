@@ -18,6 +18,59 @@ MANIFEST = Path(__file__).resolve().parents[1] / "release-manifest.sh"
 
 
 class SourceInstallTests(unittest.TestCase):
+    def test_source_install_selects_only_requested_linux_onion_launchers(self):
+        terminal = "harw-terminal-launcher"
+        command = "harw-operator-command-launcher"
+        cases = (
+            ("Linux", "GNU/Linux", "onion", ()),
+            ("Linux", "GNU/Linux", "onion-terminal", (terminal,)),
+            ("Linux", "GNU/Linux", "onion-operator-command", (command,)),
+            ("Linux", "GNU/Linux", "onion-terminal onion-operator-command", (terminal, command)),
+            ("Linux", "GNU/Linux", "onion-terminal,onion-operator-command", (terminal, command)),
+            ("Linux", "Android", "onion-terminal onion-operator-command", ()),
+            ("Darwin", "Darwin", "onion-terminal onion-operator-command", ()),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.executable(root / "uname", """#!/bin/sh
+case "$1" in
+  -s) printf '%s\\n' "$HARW_TEST_SYSTEM" ;;
+  -o) printf '%s\\n' "$HARW_TEST_OS" ;;
+  *) exit 1 ;;
+esac
+""")
+            for system, os_name, features, expected in cases:
+                with self.subTest(system=system, os_name=os_name, features=features):
+                    result = subprocess.run(
+                        [
+                            "make", "--dry-run", "install", "CARGO=false",
+                            f"HARW_FEATURES={features}", "HARW_HOST_TARGET=fixture-target",
+                            "HARW_VERSION=0.0.0", f"BINDIR={root}/bin",
+                        ],
+                        cwd=INSTALLER.parent.parent,
+                        env=dict(os.environ, PATH=f"{root}:/usr/bin:/bin",
+                                 HARW_TEST_SYSTEM=system, HARW_TEST_OS=os_name),
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    for binary in (terminal, command):
+                        self.assertEqual(f"--bin {binary}" in result.stdout, binary in expected)
+                        self.assertEqual(f"target/release/{binary}" in result.stdout, binary in expected)
+                    if expected:
+                        launchers = " ".join(f"target/release/{binary}" for binary in expected)
+                        self.assertIn(f'install -m 755 {launchers} "{root}/bin/"', result.stdout)
+                    self.assertNotIn("systemctl", result.stdout)
+
+            uninstall = subprocess.run(
+                ["make", "--dry-run", "uninstall", f"BINDIR={root}/bin"],
+                cwd=INSTALLER.parent.parent,
+                env=dict(os.environ, PATH=f"{root}:/usr/bin:/bin",
+                         HARW_TEST_SYSTEM="Linux", HARW_TEST_OS="GNU/Linux"),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+            self.assertIn(f'rm -f "{root}/bin/{terminal}" "{root}/bin/{command}"', uninstall.stdout)
+
     def test_make_install_uses_native_cargo_only_on_termux(self):
         installer = INSTALLER.read_text()
         self.assertIn(
@@ -135,10 +188,11 @@ esac
 
 
 class MirrorBinaryInstallTests(unittest.TestCase):
-    TAG = "v9.9.9"
-    # Release layout of scripts/package-release.sh; harw-job-exec (PL-97 E3)
-    # is last so older releases (without it) are BINARIES[:3].
-    BINARIES = ("harw", "killer", "harw-agent-runner", "harw-job-exec")
+    TAG = "v0.10.0"
+    # Release layout of scripts/package-release.sh; the first three entries
+    # also model older releases without either optional Linux helper.
+    BINARIES = ("harw", "killer", "harw-agent-runner", "harw-job-exec", "harw-cloud-files")
+    LAUNCHERS = ("harw-terminal-launcher", "harw-operator-command-launcher")
 
     def test_binary_flag_installs_mirror_release_on_x86_64(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -164,6 +218,58 @@ class MirrorBinaryInstallTests(unittest.TestCase):
             self.assertFalse((root / "home/.local/bin/harw-job-exec").exists())
             self.assertIn("has no harw-job-exec", result.stdout + result.stderr)
 
+    def test_binary_flag_accepts_older_release_without_cloud_files_helper(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.publish(root, ["x86_64-unknown-linux-gnu"], with_cloud_files=False)
+            result, _ = self.run_installer(root, "x86_64", "--binary")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / "home/.local/bin/harw-job-exec").is_file())
+            self.assertFalse((root / "home/.local/bin/harw-cloud-files").exists())
+            self.assertIn("has no harw-cloud-files", result.stdout + result.stderr)
+
+    def test_product_installs_both_launchers(self):
+        self.TAG = "v0.11.0"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.publish(root, ["x86_64-unknown-linux-gnu"], layout="1 linux-product")
+            result, _ = self.run_installer(root, "x86_64", "--binary")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in self.LAUNCHERS:
+                self.assertEqual((root / "home/.local/bin" / name).stat().st_mode & 0o7777, 0o755)
+
+    def test_cutover_does_not_accept_missing_or_damaged_product_layout(self):
+        self.TAG = "v0.11.0"
+        for layout, missing in [
+            (None, None),
+            ("2 linux-product", None),
+            ("1 linux-product", self.LAUNCHERS[0]),
+            ("1 linux-product", self.LAUNCHERS[1]),
+            ("1 linux-minimal", "harw-cloud-files"),
+        ]:
+            with self.subTest(layout=layout, missing=missing), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                self.publish(root, ["x86_64-unknown-linux-gnu"], layout=layout, missing=missing)
+                dest = root / "home/.local/bin"
+                dest.mkdir(parents=True)
+                (dest / "harw").write_bytes(b"previous")
+                result, _ = self.run_installer(root, "x86_64", "--binary")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(missing or "release-layout", result.stderr)
+                self.assertEqual((dest / "harw").read_bytes(), b"previous")
+                self.assertEqual({p.name for p in dest.iterdir()}, {"harw"})
+
+    def test_new_minimal_layout_and_existing_0_10_layout(self):
+        for tag, layout in [("v0.11.0", "1 linux-minimal"), ("v0.10.0", None)]:
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as temp:
+                self.TAG = tag
+                root = Path(temp)
+                self.publish(root, ["x86_64-unknown-linux-gnu"], layout=layout)
+                result, _ = self.run_installer(root, "x86_64", "--binary")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for name in self.LAUNCHERS:
+                    self.assertFalse((root / "home/.local/bin" / name).exists())
+
     def test_binary_flag_selects_the_aarch64_tarball(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -180,7 +286,7 @@ class MirrorBinaryInstallTests(unittest.TestCase):
             self.publish(root, ["x86_64-unknown-linux-gnu"], source=True)
             result, urls = self.run_installer(root, "x86_64")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"{self.TAG}/harwness-9.9.9-source.tar.gz", urls)
+            self.assertIn(f"{self.TAG}/harwness-0.10.0-source.tar.gz", urls)
             self.assertNotIn("x86_64-unknown-linux-gnu.tar.gz", urls)
             self.assertTrue((root / "make").exists())
             self.assertIn("harw-test source", result.stdout)
@@ -238,7 +344,7 @@ class MirrorBinaryInstallTests(unittest.TestCase):
             (root / "mirror/Harwness-main.zip").write_bytes(b"not used")
             result, urls = self.run_installer(root, "aarch64")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"{self.TAG}/harwness-9.9.9-source.tar.gz", urls)
+            self.assertIn(f"{self.TAG}/harwness-0.10.0-source.tar.gz", urls)
             self.assertNotIn("Harwness-main.zip", urls)
             source, args = (root / "make").read_text().strip().split("|")
             self.assertEqual(args, f"install BINDIR={root / 'home/.local/bin'}")
@@ -249,11 +355,11 @@ class MirrorBinaryInstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             self.publish(root, ["x86_64-unknown-linux-gnu"], source=True)
-            tarball = root / "mirror" / self.TAG / "harwness-9.9.9-source.tar.gz"
+            tarball = root / "mirror" / self.TAG / "harwness-0.10.0-source.tar.gz"
             tarball.write_bytes(tarball.read_bytes() + b"tampered")
             result, _ = self.run_installer(root, "aarch64")
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("checksum of harwness-9.9.9-source.tar.gz", result.stderr)
+            self.assertIn("checksum of harwness-0.10.0-source.tar.gz", result.stderr)
             self.assertFalse((root / "make").exists())
 
     def test_mirror_version_json_names_the_tag_without_latest(self):
@@ -262,12 +368,12 @@ class MirrorBinaryInstallTests(unittest.TestCase):
             self.publish(root, ["x86_64-unknown-linux-gnu"], source=True, manifest=True)
             manifest = json.loads((root / "mirror/version.json").read_text())
             self.assertEqual(manifest["tag"], self.TAG)
-            self.assertEqual(manifest["version"], "9.9.9")
+            self.assertEqual(manifest["version"], "0.10.0")
             self.assertEqual(
                 manifest["targets"]["x86_64-unknown-linux-gnu"]["file"],
                 f"{self.TAG}/harw-{self.TAG}-x86_64-unknown-linux-gnu.tar.gz",
             )
-            self.assertEqual(manifest["source"]["file"], f"{self.TAG}/harwness-9.9.9-source.tar.gz")
+            self.assertEqual(manifest["source"]["file"], f"{self.TAG}/harwness-0.10.0-source.tar.gz")
             result, urls = self.run_installer(root, "x86_64", "--binary")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("mirror.example/harw/version.json", urls)
@@ -282,14 +388,14 @@ class MirrorBinaryInstallTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             record = root / "home/.harw/version.json"
             info = json.loads(record.read_text())
-            self.assertEqual(info["latest_version"], "9.9.9")
+            self.assertEqual(info["latest_version"], "0.10.0")
             self.assertIsNone(info["dismissed_version"])
             self.assertRegex(info["last_checked_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
             # A later install keeps an existing record (it may hold a dismissal).
-            record.write_text('{"latest_version":"9.9.9","last_checked_at":"2026-01-01T00:00:00Z","dismissed_version":"9.9.9"}\n')
+            record.write_text('{"latest_version":"0.10.0","last_checked_at":"2026-01-01T00:00:00Z","dismissed_version":"0.10.0"}\n')
             result, _ = self.run_installer(root, "x86_64", "--binary")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(record.read_text())["dismissed_version"], "9.9.9")
+            self.assertEqual(json.loads(record.read_text())["dismissed_version"], "0.10.0")
 
     def test_binary_flag_without_latest_fails_clearly(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -311,7 +417,7 @@ class MirrorBinaryInstallTests(unittest.TestCase):
             self.assertFalse((root / "home/.local/bin/harw").exists())
 
     def publish(self, root, targets, source=False, manifest=False, runnable=True,
-                with_trampoline=True):
+                with_trampoline=True, with_cloud_files=True, layout=None, missing=None):
         """Writes the release.yml `mirror` layout for self.TAG below root/mirror.
 
         With manifest, the mirror names the tag only in version.json (written by
@@ -329,7 +435,17 @@ class MirrorBinaryInstallTests(unittest.TestCase):
                 directory = tarfile.TarInfo(name)
                 directory.type, directory.mode = tarfile.DIRTYPE, 0o755
                 tar.addfile(directory)
-                for binary in self.BINARIES if with_trampoline else self.BINARIES[:3]:
+                binaries = self.BINARIES if with_trampoline else self.BINARIES[:3]
+                if layout == "1 linux-product":
+                    binaries += self.LAUNCHERS
+                if layout is not None:
+                    body = f"{layout}\n".encode()
+                    info = tarfile.TarInfo(f"{name}/release-layout")
+                    info.size, info.mode = len(body), 0o644
+                    tar.addfile(info, io.BytesIO(body))
+                for binary in binaries:
+                    if binary == missing or (binary == 'harw-cloud-files' and not with_cloud_files):
+                        continue
                     body = (
                         '#!/bin/sh\n'
                         f'[ "$1" = --version ] && echo "harw-test {target}"\n'
@@ -344,7 +460,7 @@ class MirrorBinaryInstallTests(unittest.TestCase):
             (release / f"{name}.tar.gz").write_bytes(data.getvalue())
             sums.append(f"{hashlib.sha256(data.getvalue()).hexdigest()}  {name}.tar.gz\n")
         if source:
-            name = "harwness-9.9.9"
+            name = "harwness-0.10.0"
             data = io.BytesIO()
             with tarfile.open(fileobj=data, mode="w:gz") as tar:
                 directory = tarfile.TarInfo(name)

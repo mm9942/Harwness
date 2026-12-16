@@ -776,8 +776,9 @@ fn health_summary_view(snapshot: &DodSnapshot) -> Value {
             "stale": report.is_stale(snapshot.as_of, HEALTH_MAX_AGE),
             "profile": report.profile.as_deref().map(bounded),
             "sensors": report.sensors.len(),
+            "sensors_truncated": report.sensors_truncated,
             "degraded": report.degraded_sensors(),
-            "ipc_decode_errors_total": report.ipc.as_ref().map(|ipc| ipc.decode_errors_total),
+            "ipc_decode_errors_total": report.ipc.as_ref().and_then(|ipc| ipc.decode_errors_total),
             "landlock": report.landlock,
             "warnings": sentinel_health_warnings(report),
         }),
@@ -785,6 +786,9 @@ fn health_summary_view(snapshot: &DodSnapshot) -> Value {
     };
     if let Some(object) = view.as_object_mut() {
         object.insert("verified".to_owned(), json!(source.is_verified()));
+        if let Some(version) = snapshot.status.health_schema_version() {
+            object.insert("schema_version".to_owned(), json!(version));
+        }
     }
     view
 }
@@ -981,6 +985,9 @@ fn health_summary_text(snapshot: &DodSnapshot) -> String {
                 report.degraded_sensors(),
                 rfc3339(report.written_at)
             );
+            if report.sensors_truncated {
+                summary.push_str("; sensor list incomplete");
+            }
             for warning in sentinel_health_warnings(report) {
                 summary.push_str("; ");
                 summary.push_str(&warning);
@@ -2328,7 +2335,9 @@ fn health_view(report: &HealthReport, now: OffsetDateTime) -> Value {
         "stale": report.is_stale(now, HEALTH_MAX_AGE),
         "profile": report.profile.as_deref().map(bounded),
         "landlock": report.landlock,
+        "coverage": report.coverage,
         "warnings": sentinel_health_warnings(report),
+        "sensors_truncated": report.sensors_truncated,
         "sensors": report
             .sensors
             .iter()
@@ -2356,10 +2365,10 @@ fn health_view(report: &HealthReport, now: OffsetDateTime) -> Value {
 
 fn sentinel_health_warnings(report: &HealthReport) -> Vec<String> {
     let mut warnings = Vec::new();
-    if let Some(ipc) = &report.ipc
-        && ipc.decode_errors_total > 0
+    if let Some(errors) = report.ipc.and_then(|ipc| ipc.decode_errors_total)
+        && errors > 0
     {
-        warnings.push(format!("{} IPC decode errors", ipc.decode_errors_total));
+        warnings.push(format!("{errors} IPC decode errors"));
     }
     if let Some(landlock) = report.landlock {
         use harw_dod_client::LandlockOutcome;
@@ -2367,6 +2376,34 @@ fn sentinel_health_warnings(report: &HealthReport) -> Vec<String> {
             LandlockOutcome::NotEnforced => warnings.push("Landlock not enforced".to_owned()),
             LandlockOutcome::Failed => warnings.push("Landlock setup failed".to_owned()),
             _ => {}
+        }
+    }
+    if let Some(coverage) = report.coverage {
+        use harw_dod_client::CoverageState;
+        if coverage.filesystem == CoverageState::Unsupported {
+            warnings.push("Filesystem observation unavailable".to_owned());
+        }
+        match coverage.advisory_db {
+            CoverageState::Missing => {
+                warnings.push("Advisory database update witness missing".to_owned())
+            }
+            CoverageState::Degraded => {
+                warnings.push("Advisory database update witness invalid".to_owned())
+            }
+            CoverageState::Stale => warnings.push("Advisory database stale".to_owned()),
+            _ => {}
+        }
+        match coverage.docker_cgroupfs {
+            CoverageState::Unsupported => {
+                warnings.push("Docker cgroupfs layout unsupported".to_owned())
+            }
+            CoverageState::Degraded => {
+                warnings.push("Docker cgroupfs layout check unavailable".to_owned())
+            }
+            _ => {}
+        }
+        if coverage.ipc_listener == CoverageState::Missing {
+            warnings.push("Sentinel IPC listener unavailable".to_owned());
         }
     }
     warnings
@@ -2383,6 +2420,9 @@ pub fn sensors_view(snapshot: &DodSnapshot) -> Value {
     };
     if let Some(object) = view.as_object_mut() {
         object.insert("path".to_owned(), Value::String(path));
+        if let Some(version) = snapshot.status.health_schema_version() {
+            object.insert("schema_version".to_owned(), json!(version));
+        }
     }
     with_source_fields(view, source)
 }
@@ -2409,7 +2449,7 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
         );
     };
     let stale = if report.is_stale(snapshot.as_of, HEALTH_MAX_AGE) {
-        " — stale, the sentinel stopped writing it"
+        " — stale, outside the observation window"
     } else {
         ""
     };
@@ -2417,18 +2457,22 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
         "Sentinel health written {}{stale}",
         rfc3339(report.written_at)
     )];
+    if report.sensors_truncated {
+        lines.push("Sensor list incomplete; some rows were omitted.".to_owned());
+    }
     lines.extend(sentinel_health_warnings(report));
     lines.push(format!(
         "{:<20} {:<9} {:>10} {:>8}  {:<20}  reason",
         "sensor", "health", "readings", "errors", "last ok"
     ));
+    let count = |value: Option<u64>| value.map_or_else(|| "unknown".to_owned(), |value| value.to_string());
     for sensor in &report.sensors {
         lines.push(format!(
             "{:<20} {:<9} {:>10} {:>8}  {:<20}  {}",
             bounded(&sensor.id),
             sensor_state_label(sensor.health),
-            sensor.readings_total,
-            sensor.errors_total,
+            count(sensor.readings_total),
+            count(sensor.errors_total),
             sensor
                 .last_ok_at
                 .map(rfc3339)
@@ -2443,7 +2487,7 @@ fn sensors_body_text(snapshot: &DodSnapshot) -> String {
     if let Some(ipc) = &report.ipc {
         lines.push(format!(
             "ipc: {} probes connected, {} events, {} dropped",
-            ipc.probes_connected, ipc.events_total, ipc.dropped_total
+            count(ipc.probes_connected), count(ipc.events_total), count(ipc.dropped_total)
         ));
     }
     lines.join("\n")
@@ -2742,7 +2786,7 @@ pub fn doctor(env: &DoctorEnv, snapshot: &DodSnapshot) -> DoctorReport {
             "health-export",
             CheckLevel::Warn,
             format!(
-                "{unverified}stale: written {}, the sentinel stopped writing it",
+                "{unverified}stale: written {}, outside the observation window",
                 rfc3339(report.written_at)
             ),
         ),
@@ -2753,6 +2797,9 @@ pub fn doctor(env: &DoctorEnv, snapshot: &DodSnapshot) -> DoctorReport {
                 report.sensors.len(),
                 report.degraded_sensors()
             );
+            if report.sensors_truncated {
+                detail.push_str("; sensor list incomplete");
+            }
             let level = if warnings.is_empty() {
                 readable_level
             } else {
@@ -3584,7 +3631,7 @@ impl harw_operations::FromRawArgs for DodSensorsArgs {
 /// Read-only sentinel sensor health for the model.
 #[operation(
     name = "dod.sensors",
-    summary = "Read-only Harw-DoD sentinel health as compact JSON: per-sensor state, readings, errors, last success and the probe IPC counters; `stale: true` means the sentinel stopped writing it, `verified: false` (see `hint`) that it is not the sentinel's own export.",
+    summary = "Read-only Harw-DoD sentinel health as compact JSON: per-sensor state, readings, errors, last success and the probe IPC counters; `stale: true` means its timestamp falls outside the observation window, `verified: false` (see `hint`) that it is not the sentinel's own export.",
     domain = "security",
     permission = "observer",
     model_tool(readonly, approval = "none")
@@ -3833,6 +3880,7 @@ mod tests {
 
     fn fixture_status(lines: &[FindingLine]) -> DodStatus {
         DodStatus {
+            unsupported_health_schema_version: None,
             install: InstallState::Installed {
                 libexec_dir: PathBuf::from("/usr/local/libexec/harw-dod"),
             },
@@ -3869,26 +3917,28 @@ mod tests {
                         health: SensorHealthState::Bound,
                         degrade_reason: None,
                         last_ok_at: Some(now()),
-                        readings_total: 42,
-                        errors_total: 0,
+                        readings_total: Some(42),
+                        errors_total: Some(0),
                     },
                     SensorHealthEntry {
                         id: "tcp-connect".to_owned(),
                         health: SensorHealthState::Degraded,
                         degrade_reason: Some("probe gone".to_owned()),
                         last_ok_at: None,
-                        readings_total: 3,
-                        errors_total: 7,
+                        readings_total: Some(3),
+                        errors_total: Some(7),
                     },
                 ],
+                sensors_truncated: false,
                 ipc: Some(IpcCounters {
-                    probes_connected: 1,
-                    events_total: 45,
-                    dropped_total: 0,
-                    peers_rejected_total: 0,
-                    decode_errors_total: 0,
+                    probes_connected: Some(1),
+                    events_total: Some(45),
+                    dropped_total: Some(0),
+                    peers_rejected_total: Some(0),
+                    decode_errors_total: Some(0),
                 }),
                 landlock: None,
+                coverage: None,
             }),
             health_export: ExportState::Readable,
             findings: summarize(lines, Duration::from_secs(24 * 3600), now()),
@@ -3911,6 +3961,30 @@ mod tests {
             as_of: now(),
             notes: Vec::new(),
         })
+    }
+
+    #[test]
+    fn dod_health_views_preserve_truncated_sensor_rows() -> TestResult {
+        let mut snapshot = fixture_snapshot()?;
+        assert_eq!(
+            status_view(&snapshot)["health"]["sensors_truncated"],
+            json!(false)
+        );
+        let report = snapshot
+            .status
+            .health
+            .as_mut()
+            .ok_or(TestError::Missing("fixture health"))?;
+        report.sensors_truncated = true;
+
+        assert_eq!(
+            status_view(&snapshot)["health"]["sensors_truncated"],
+            json!(true)
+        );
+        assert_eq!(sensors_view(&snapshot)["sensors_truncated"], json!(true));
+        assert!(status_text(&snapshot).contains("sensor list incomplete"));
+        assert!(sensors_text(&snapshot).contains("some rows were omitted"));
+        Ok(())
     }
 
     /// Fake backend: serves a fixed snapshot and counts the reads.
@@ -4431,7 +4505,7 @@ mod tests {
             .ipc
             .as_mut()
             .ok_or(TestError::Missing("IPC counters"))?
-            .decode_errors_total = 1;
+            .decode_errors_total = Some(1);
         health.landlock = Some(harw_dod_client::LandlockHealth {
             outcome: harw_dod_client::LandlockOutcome::NotEnforced,
             requested_abi: Some(1),

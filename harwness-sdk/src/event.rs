@@ -29,7 +29,7 @@ use crate::ids::SessionId;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Usage {
-    /// Eingabe-Tokens (Provider-Semantik).
+    /// Eingabe-Tokens in Provider-Semantik, bei gemischten Zählern inklusive Cache.
     pub input_tokens: u64,
     /// Ausgabe-Tokens.
     pub output_tokens: u64,
@@ -39,13 +39,29 @@ pub struct Usage {
     pub cached_tokens: Option<u64>,
     /// Beim Schreiben eines Prompt-Cache-Eintrags angefallene Tokens.
     pub cache_write_tokens: Option<u64>,
+    /// Bei `true` meldet der Provider Cache-Reads und -Writes zusätzlich zu
+    /// `input_tokens`. Für Vergleiche über Provider hinweg dient [`Self::prompt_tokens`].
+    pub cache_separate: bool,
 }
 
 impl Usage {
-    /// Summe aus Eingabe- und Ausgabe-Tokens.
+    /// Gesamter Prompt einschließlich der gemeldeten Cache-Anteile.
+    #[must_use]
+    pub fn prompt_tokens(&self) -> u64 {
+        harw_types::TokenUsage {
+            input_tokens: self.input_tokens,
+            cached_tokens: self.cached_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            cache_separate: self.cache_separate,
+            ..Default::default()
+        }
+        .prompt_tokens()
+    }
+
+    /// Summe aus vollständigem Prompt und Ausgabe wie in der TUI.
     #[must_use]
     pub fn total(&self) -> u64 {
-        self.input_tokens.saturating_add(self.output_tokens)
+        self.prompt_tokens().saturating_add(self.output_tokens)
     }
 
     /// Übernimmt die interne Nutzung.
@@ -56,20 +72,35 @@ impl Usage {
             reasoning_tokens: usage.reasoning_tokens,
             cached_tokens: usage.cached_tokens,
             cache_write_tokens: usage.cache_write_tokens,
+            cache_separate: usage.cache_separate,
         }
     }
 
     /// Differenz `after - before` zweier kumulierter Stände (gesättigt).
     pub(crate) fn delta(before: &harw_types::TokenUsage, after: &harw_types::TokenUsage) -> Self {
         fn optional(before: Option<u64>, after: Option<u64>) -> Option<u64> {
-            after.map(|after| after.saturating_sub(before.unwrap_or(0)))
+            // Ohne Abschlussereignis belegt ein unveränderter Sitzungszähler
+            // keine gemeldete Null. Der Übergang von None zu Some(0) dagegen schon.
+            after
+                .filter(|value| Some(*value) != before)
+                .map(|value| value.saturating_sub(before.unwrap_or(0)))
         }
+        // Beim ersten Providerwechsel können die bisherigen Cache-Anteile
+        // in die Eingabesumme wechseln. Beide Stände auf derselben Basis lesen.
+        let same_basis = before.cache_separate == after.cache_separate
+            || *before == harw_types::TokenUsage::default();
+        let input_tokens = if same_basis {
+            after.input_tokens.saturating_sub(before.input_tokens)
+        } else {
+            after.prompt_tokens().saturating_sub(before.prompt_tokens())
+        };
         Self {
-            input_tokens: after.input_tokens.saturating_sub(before.input_tokens),
+            input_tokens,
             output_tokens: after.output_tokens.saturating_sub(before.output_tokens),
             reasoning_tokens: optional(before.reasoning_tokens, after.reasoning_tokens),
             cached_tokens: optional(before.cached_tokens, after.cached_tokens),
             cache_write_tokens: optional(before.cache_write_tokens, after.cache_write_tokens),
+            cache_separate: same_basis && after.cache_separate,
         }
     }
 }
@@ -84,9 +115,18 @@ pub struct EventSource {
     pub parent: Option<SessionId>,
     /// Anzeigename der Rolle (z. B. `assistant`, `explorer`).
     pub role: String,
+    #[cfg(feature = "remote")]
+    pub(crate) remote_source: Option<crate::RemoteSource>,
 }
 
 impl EventSource {
+    /// Source scope of the connection that delivered the event, if remote.
+    #[cfg(feature = "remote")]
+    #[must_use]
+    pub fn remote_source(&self) -> Option<&crate::RemoteSource> {
+        self.remote_source.as_ref()
+    }
+
     /// `true` für die Wurzelsitzung (kein Elternteil).
     #[must_use]
     pub fn is_root(&self) -> bool {
@@ -128,6 +168,36 @@ pub enum FinishStatus {
     Aborted,
 }
 
+/// Origin of a background result delivered by the session owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackgroundResultOrigin {
+    /// An admitted child completed.
+    ChildCompletion {
+        /// Producing child session.
+        child: SessionId,
+    },
+    /// A message from an admitted child.
+    ChildMessage {
+        /// Producing child session.
+        child: SessionId,
+        /// Whether the original question was still pending at delivery.
+        question: bool,
+    },
+    /// An existing managed job reported progress or completion.
+    Job {
+        /// Session that started the job.
+        owner: SessionId,
+        /// Identity of the managed job.
+        job_id: String,
+    },
+    /// Output from a local operator command.
+    OperatorShell {
+        /// Identity of the operator request.
+        request: String,
+    },
+}
+
 /// Ein stabiles Live-Ereignis.
 ///
 /// # Stabilität
@@ -164,6 +234,21 @@ pub enum SdkEvent {
         text: String,
         /// `true`, wenn dies die abschließende Antwort des Turns ist.
         final_answer: bool,
+    },
+    /// Background result recorded in this session's transcript.
+    BackgroundResult {
+        /// Session that received the record.
+        source: EventSource,
+        /// Turn in which this result was committed.
+        turn_id: String,
+        /// Stable transcript item ID.
+        item_id: String,
+        /// Digest of the immutable result and its source binding.
+        digest: String,
+        /// Original result producer.
+        origin: BackgroundResultOrigin,
+        /// Untrusted result body.
+        text: String,
     },
     /// Das Modell fordert einen Werkzeugaufruf an.
     ToolCall {
@@ -263,6 +348,7 @@ impl SdkEvent {
             | Self::TextDelta { source, .. }
             | Self::ReasoningDelta { source, .. }
             | Self::Message { source, .. }
+            | Self::BackgroundResult { source, .. }
             | Self::ToolCall { source, .. }
             | Self::ToolResult { source, .. }
             | Self::ChildSpawned { source, .. }
@@ -301,6 +387,8 @@ pub(crate) fn map_agent_event(event: AgentEvent) -> Option<SdkEvent> {
         session_id: SessionId::from_core(&agent),
         parent: parent.as_ref().map(SessionId::from_core),
         role,
+        #[cfg(feature = "remote")]
+        remote_source: None,
     };
     match kind {
         AgentEventKind::Turn(turn) => map_turn_event(source, turn),
@@ -325,6 +413,45 @@ pub(crate) fn map_turn_event(source: EventSource, event: TurnEvent) -> Option<Sd
             text: assistant_text(&message),
             final_answer: matches!(message.phase, Some(harw_types::MessagePhase::FinalAnswer)),
         }),
+        TurnEvent::ItemAdded {
+            turn_id,
+            item: TurnItem::BackgroundResult(item),
+        } if item.turn == turn_id
+            && item.result.recipient().as_str() == source.session_id.as_str()
+            && item.result.is_valid() =>
+        {
+            use harw_types::background_result::BackgroundSource;
+            let origin = match item.result.source() {
+                BackgroundSource::ChildCompletion { child, .. } => {
+                    BackgroundResultOrigin::ChildCompletion {
+                        child: SessionId::from_core(child),
+                    }
+                }
+                BackgroundSource::ChildMessage { child, question } => {
+                    BackgroundResultOrigin::ChildMessage {
+                        child: SessionId::from_core(child),
+                        question: *question,
+                    }
+                }
+                BackgroundSource::Job { owner, job_id } => BackgroundResultOrigin::Job {
+                    owner: SessionId::from_core(owner),
+                    job_id: job_id.clone(),
+                },
+                BackgroundSource::OperatorShell { request } => {
+                    BackgroundResultOrigin::OperatorShell {
+                        request: request.as_str().to_owned(),
+                    }
+                },
+            };
+            Some(SdkEvent::BackgroundResult {
+                source,
+                turn_id: item.turn.as_str().to_owned(),
+                item_id: item.result.id().as_str().to_owned(),
+                digest: item.result.digest().to_string(),
+                origin,
+                text: item.result.body().to_owned(),
+            })
+        }
         TurnEvent::ToolCallRequested {
             call_id,
             tool_name,
@@ -492,6 +619,8 @@ mod tests {
             session_id: SessionId::from_core(&harw_types::SessionId::from_str("root")),
             parent: None,
             role: "assistant".into(),
+            #[cfg(feature = "remote")]
+            remote_source: None,
         }
     }
 
@@ -812,6 +941,87 @@ mod tests {
     }
 
     #[test]
+    fn sdk_round_and_turn_usage_match_the_request_inspector() -> TestResult {
+        let separate = TokenUsage {
+            input_tokens: 10,
+            output_tokens: 7,
+            cached_tokens: Some(90),
+            cache_write_tokens: Some(5),
+            reasoning_tokens: Some(0),
+            cache_separate: true,
+        };
+        let inclusive = TokenUsage {
+            input_tokens: 100,
+            output_tokens: 3,
+            cached_tokens: Some(90),
+            ..TokenUsage::default()
+        };
+        for (first, last) in [(&inclusive, &separate), (&separate, &inclusive)] {
+            let mut mixed = first.clone();
+            mixed.add(last);
+            let Some(SdkEvent::Usage {
+                round, turn_total, ..
+            }) = map_turn_event(
+                root(),
+                TurnEvent::UsageUpdated {
+                    turn_id: TurnId::new(),
+                    round: last.clone(),
+                    turn_total: mixed.clone(),
+                    final_round: true,
+                },
+            )
+            else {
+                return Err("UsageUpdated must map to Usage".into());
+            };
+            assert_eq!(round.input_tokens, last.input_tokens);
+            assert_eq!(round.cache_separate, last.cache_separate);
+            assert_eq!(round.prompt_tokens(), last.prompt_tokens());
+            assert_eq!(round.reasoning_tokens, last.reasoning_tokens);
+            assert_eq!(round.cache_write_tokens, last.cache_write_tokens);
+            assert_eq!(turn_total.prompt_tokens(), 205);
+            assert_eq!(turn_total.total(), 215);
+            assert_eq!(Usage::from_core(first).total() + round.total(), 215);
+            assert_eq!(Usage::delta(first, &mixed).total(), round.total());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn usage_delta_excludes_prior_cache_when_aggregation_changes_basis() {
+        let separate = TokenUsage {
+            input_tokens: 10,
+            cached_tokens: Some(90),
+            cache_write_tokens: Some(5),
+            cache_separate: true,
+            ..TokenUsage::default()
+        };
+        let inclusive = TokenUsage {
+            input_tokens: 100,
+            cached_tokens: Some(90),
+            ..TokenUsage::default()
+        };
+        let mut mixed = separate.clone();
+        mixed.add(&inclusive);
+        assert_eq!(Usage::delta(&separate, &mixed).input_tokens, 100);
+        assert_eq!(Usage::delta(&inclusive, &mixed).input_tokens, 105);
+        let first = Usage::delta(&TokenUsage::default(), &separate);
+        assert_eq!(first.input_tokens, 10);
+        assert_eq!(first.prompt_tokens(), 105);
+        let mut repeated = separate.clone();
+        repeated.add(&separate);
+        assert_eq!(Usage::delta(&separate, &repeated), first);
+
+        // On overflow the core keeps cache components separate. The delta
+        // already spans two normalized prompts and must not add them again.
+        let almost_full = usage(u64::MAX - 1, 0);
+        let mut full = almost_full.clone();
+        full.add(&separate);
+        assert!(full.cache_separate);
+        assert_eq!(Usage::from_core(&full).total(), u64::MAX);
+        assert_eq!(Usage::delta(&almost_full, &full).prompt_tokens(), 1);
+    }
+
+    #[test]
     fn usage_delta_saturates_and_keeps_optional_fields() {
         let before = TokenUsage {
             input_tokens: 10,
@@ -832,6 +1042,15 @@ mod tests {
         assert_eq!(delta.cached_tokens, Some(5));
         assert_eq!(delta.reasoning_tokens, Some(3));
         assert_eq!(delta.cache_write_tokens, None);
+        assert_eq!(Usage::delta(&before, &before).cached_tokens, None);
+        let reported_zero = TokenUsage {
+            cached_tokens: Some(0),
+            ..TokenUsage::default()
+        };
+        assert_eq!(
+            Usage::delta(&TokenUsage::default(), &reported_zero).cached_tokens,
+            Some(0)
+        );
     }
 
     #[tokio::test]

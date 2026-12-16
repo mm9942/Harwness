@@ -2732,6 +2732,7 @@ mod tests {
             "immediate",
             "install=deferred,activate=deferred,uninstall=deferred",
         ),
+        ("proactive", "immediate", ""),
         ("provider", "immediate", "test=deferred"),
         ("provider-concurrency", "immediate", ""),
         ("ps", "immediate", ""),

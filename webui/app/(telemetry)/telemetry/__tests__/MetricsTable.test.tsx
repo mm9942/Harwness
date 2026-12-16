@@ -47,7 +47,7 @@ describe("MetricsTable", () => {
         entries={[{ name: "warden.ceiling_total", kind: "Counter", unit: "Count", value: "1" }]}
       />,
     );
-    expect(container.textContent).toContain("gesperrten Namensraum");
+    expect(container.textContent).toContain("gesperrter Namensraum");
     expect(container.textContent).toContain("warden.ceiling_total");
     act(() => root.unmount());
     container.remove();

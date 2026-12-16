@@ -18,7 +18,7 @@
 //! reproducible.
 
 use harw_agent_artifact::{AgentInput, Artifact, Bundle, BundleBuilder, ChildLink};
-use harw_agent_dsl::ir_v2::{AgentIr, Trace};
+use harw_agent_dsl::ir_v2::{AGENT_IR_SCHEMA, AgentIr, Trace};
 
 use crate::error::CompileError;
 use crate::unit::CompileUnit;
@@ -31,6 +31,14 @@ pub const INSTRUCTIONS_PAYLOAD_PATH: &str = "instructions/system.md";
 /// # Errors
 /// [`CompileError::Other`] if the IR cannot be serialized (not expected).
 pub fn header_value(ir: &AgentIr) -> Result<serde_json::Value, CompileError> {
+    if ir.schema != AGENT_IR_SCHEMA {
+        return Err(CompileError::Other("unsupported agent IR schema".into()));
+    }
+    if !ir.has_valid_persona_role() {
+        return Err(CompileError::Other(
+            "non-UIA IR cannot carry persona metadata".into(),
+        ));
+    }
     let mut header = ir.clone();
     header.trace = Trace::default();
     serde_json::to_value(&header)
@@ -82,6 +90,9 @@ pub fn agent_input(unit: &CompileUnit) -> Result<AgentInput, CompileError> {
 /// [`CompileError::Artifact`] for a limit or path violation.
 pub fn build_artifact(unit: &CompileUnit) -> Result<Artifact, CompileError> {
     let mut builder = BundleBuilder::new(agent_input(unit)?);
+    if let Some(manifest) = unit.transport {
+        builder = builder.transport(manifest);
+    }
     for agent in &unit.agents {
         builder = builder.add_agent(agent.clone());
     }
@@ -96,6 +107,14 @@ pub fn bundle_of(artifact: &Artifact) -> Result<Bundle, CompileError> {
     Bundle::from_artifact(artifact).map_err(CompileError::Bundle)
 }
 
+/// A runner must understand Persona on every bundled entry, including ones
+/// that are not selected as the root of this invocation.
+pub(crate) fn requires_persona_ir(bundle: &Bundle) -> bool {
+    std::iter::once(&bundle.header.ir)
+        .chain(bundle.agents.values().map(|entry| &entry.ir))
+        .any(|ir| ir.get("persona").is_some_and(|metadata| !metadata.is_null()))
+}
+
 /// Reads the root IR back from an artifact.
 ///
 /// # Errors
@@ -103,9 +122,7 @@ pub fn bundle_of(artifact: &Artifact) -> Result<Bundle, CompileError> {
 /// no `AgentIr` v2.
 pub fn ir_from_artifact(artifact: &Artifact) -> Result<AgentIr, CompileError> {
     let bundle = bundle_of(artifact)?;
-    serde_json::from_value(bundle.header.ir).map_err(|error| {
-        CompileError::Other(format!("artifact header holds no AgentIr v2: {error}"))
-    })
+    decode_ir(bundle.header.ir, "artifact header")
 }
 
 /// The IR of one agent entry of a bundle.
@@ -117,6 +134,19 @@ pub fn entry_ir(bundle: &Bundle, id: &str) -> Result<AgentIr, CompileError> {
         .agents
         .get(id)
         .ok_or_else(|| CompileError::Other(format!("no agent entry {id}")))?;
-    serde_json::from_value(entry.ir.clone())
-        .map_err(|error| CompileError::Other(format!("agent entry {id}: {error}")))
+    decode_ir(entry.ir.clone(), &format!("agent entry {id}"))
+}
+
+fn decode_ir(value: serde_json::Value, context: &str) -> Result<AgentIr, CompileError> {
+    let ir: AgentIr = serde_json::from_value(value)
+        .map_err(|error| CompileError::Other(format!("{context} holds no AgentIr v2: {error}")))?;
+    if ir.schema != AGENT_IR_SCHEMA {
+        return Err(CompileError::Other(format!("{context} uses an unsupported agent IR schema")));
+    }
+    if !ir.has_valid_persona_role() {
+        return Err(CompileError::Other(format!(
+            "{context} contains persona metadata on a non-UIA role"
+        )));
+    }
+    Ok(ir)
 }

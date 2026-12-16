@@ -7,7 +7,6 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -15,6 +14,7 @@ use std::{
 };
 
 use harw_channel::{ChannelId, InboundEvent};
+use harw_types::cancel::{CancelReason, CancelToken};
 
 use crate::{
     BotInfo, DedupWindow, TelegramClient, TelegramOffsetStore, TransportResult,
@@ -32,25 +32,36 @@ const CALLBACK_ALLOWED_UPDATES: [&str; 3] = ["message", "edited_message", "callb
 const POLL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 /// Obergrenze der exponentiellen Wartezeit nach transienten Fehlern.
 const POLL_BACKOFF_MAX: Duration = Duration::from_secs(30);
-/// Granularität, mit der eine Backoff-Pause das Stopp-Signal prüft.
-const SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(250);
 
 /// Cooperative shutdown signal for a long-poll runner.
 ///
-/// Shutdown is observed before each request and each update in a returned
-/// batch. A request already in flight is allowed to complete so its response
-/// can remain subject to the normal durable-offset policy.
+/// Shutdown interrupts a pending getUpdates or retry. A discarded response
+/// never advances the durable offset. Updates already handed off retain the
+/// normal offset policy.
 #[derive(Clone, Default)]
-pub struct LongPollShutdown(Arc<AtomicBool>);
+pub struct LongPollShutdown(CancelToken);
 
 impl LongPollShutdown {
     /// Requests that the runner stop before its next unit of work.
     pub fn request_shutdown(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancel(CancelReason::Shutdown);
     }
 
     fn is_requested(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.is_cancelled()
+    }
+
+    /// Wait for this runner's stop request, including an earlier request.
+    pub async fn cancelled(&self) {
+        self.0.cancelled().await;
+    }
+
+    async fn while_running<F: std::future::Future>(&self, work: F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => None,
+            result = work => Some(result),
+        }
     }
 }
 
@@ -174,10 +185,12 @@ async fn run_long_poll(config: LongPollConfig) -> TransportResult<()> {
     let mut backoff = PollBackoff::new();
 
     'poll: while !shutdown.is_requested() {
-        let updates = match client
-            .get_updates(persisted_offset, timeout_secs, allowed_updates)
-            .await
-        {
+        // A single call can retry internally on a Telegram retry_after.
+        let request = client.get_updates(persisted_offset, timeout_secs, allowed_updates);
+        let Some(response) = shutdown.while_running(request).await else {
+            break;
+        };
+        let updates = match response {
             Ok(updates) => {
                 backoff.reset();
                 updates
@@ -320,21 +333,12 @@ impl PollBackoff {
     }
 }
 
-/// Schläft `delay`, prüft dabei aber regelmäßig das Stopp-Signal.
-///
-/// Liefert `false`, sobald ein Shutdown angefordert wurde (vor oder während
-/// der Pause), sonst `true` nach Ablauf der vollen Wartezeit.
+/// Liefert `false`, falls vor oder während der Pause ein Stopp angefordert wurde.
 async fn sleep_unless_shutdown(delay: Duration, shutdown: &LongPollShutdown) -> bool {
-    let mut remaining = delay;
-    while !remaining.is_zero() {
-        if shutdown.is_requested() {
-            return false;
-        }
-        let slice = remaining.min(SHUTDOWN_POLL_SLICE);
-        tokio::time::sleep(slice).await;
-        remaining = remaining.saturating_sub(slice);
-    }
-    !shutdown.is_requested()
+    shutdown
+        .while_running(tokio::time::sleep(delay))
+        .await
+        .is_some()
 }
 
 /// Liefert die bei `getUpdates` angeforderten Update-Arten: `callback_query`
@@ -474,7 +478,9 @@ async fn send_event_with_backoff(
                     backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
                     "Telegram long-poll ingress sink is full, backing off"
                 );
-                tokio::time::sleep(backoff).await;
+                if !sleep_unless_shutdown(backoff, shutdown).await {
+                    return Ok(SendOutcome::ShutdownRequested);
+                }
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
         }
@@ -684,6 +690,22 @@ mod tests {
             ));
         };
         assert!(error.to_string().contains("local I/O failure"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_an_in_flight_poll_and_prevents_another() -> TestResult {
+        let shutdown = LongPollShutdown::default();
+        let stop = shutdown.clone();
+        let request = async {
+            stop.request_shutdown();
+            std::future::pending::<()>().await
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(2), shutdown.while_running(request))
+            .await
+            .map_err(ctx("pending poll did not wake for shutdown"))?;
+        assert_eq!(outcome, None);
+        assert_eq!(shutdown.while_running(std::future::ready(())).await, None);
         Ok(())
     }
 

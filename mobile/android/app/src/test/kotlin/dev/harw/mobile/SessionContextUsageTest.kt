@@ -1,0 +1,214 @@
+package dev.harw.mobile
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
+import org.junit.Test
+import uniffi.harw_mobile_ffi.ApprovalDecision
+import uniffi.harw_mobile_ffi.ApprovalRisk
+import uniffi.harw_mobile_ffi.MobileApproval
+import uniffi.harw_mobile_ffi.MobileApprovalQuestion
+import uniffi.harw_mobile_ffi.MobileApprovalQuestionOption
+import uniffi.harw_mobile_ffi.ConnectionPhase
+import uniffi.harw_mobile_ffi.MobileContextRound
+import uniffi.harw_mobile_ffi.MobileTurnContext
+import uniffi.harw_mobile_ffi.SessionSnapshot
+
+class SessionContextUsageTest {
+    private val context = MobileTurnContext(
+        turnId = "turn-a",
+        round = MobileContextRound(
+            usedTokens = null, windowTokens = 4096uL, estimatedNextTokens = null,
+            thresholdTokens = null, reserveTokens = 128uL, historyItemsDropped = 0u,
+            diagnostics = null,
+        ),
+        compaction = null,
+    )
+
+    private val snapshot = SessionSnapshot(
+            approvalVisit = "attachment-1",
+        sessionId = "session-a", head = null, online = true, canSubmit = true,
+        canApprove = false, canInterrupt = false, runningTurnId = "turn-a",
+        lastTurnInterrupted = false, turnContext = context, transcript = emptyList(),
+        liveText = null, liveReasoning = null, approvals = emptyList(), lastFailure = null,
+        lastSyncMillis = null, detail = null, agents = emptyList(), jobs = emptyList(),
+        reasoning = emptyList(), finished = emptyList(),
+    )
+    private val window = WindowState(snapshot = snapshot, generation = 5L)
+    private val state = WorkspaceState(
+        phase = ConnectionPhase.CONNECTED,
+        generation = 5L,
+        windows = mapOf("session-a" to window),
+    )
+
+    private fun withWindow(replacement: WindowState) =
+        state.copy(windows = mapOf("session-a" to replacement))
+
+    @Test
+    fun rejectsOldSourceWrongSessionAndPreviousTurn() {
+        assertEquals(context, currentTurnContext(state, "session-a"))
+        assertNull(currentTurnContext(state.copy(generation = 6L), "session-a"))
+        assertNull(currentTurnContext(state.invalidated(), "session-a"))
+        assertNull(currentTurnContext(state, "other"))
+        assertNull(currentTurnContext(withWindow(window.copy(snapshot = snapshot.copy(sessionId = "other"))), "session-a"))
+        assertNull(currentTurnContext(withWindow(window.copy(snapshot = snapshot.copy(runningTurnId = "turn-b"))), "session-a"))
+    }
+
+    @Test
+    fun neverShowsStaleAnswerSnapshotDuringReloadAndSupportsIdleCurrentTurn() {
+        assertNull(currentTurnContext(withWindow(window.copy(answerReloadPending = true)), "session-a"))
+        assertNull(currentTurnContext(withWindow(window.copy(snapshot = snapshot.copy(online = false))), "session-a"))
+        assertEquals(context, currentTurnContext(withWindow(window.copy(snapshot = snapshot.copy(runningTurnId = null))), "session-a"))
+    }
+
+    @Test
+    fun approvalControlsUseExactLocalizedNoticesAndOnlyTheRefreshPreservesLiveText() {
+        assertEquals(R.string.chat_approval_unbound, chatApprovalNotice(UnboundApprovalNotice)?.message)
+        assertEquals(R.string.chat_approval_replay_incomplete, chatApprovalNotice(ApprovalReplayIncompleteNotice)?.message)
+        assertEquals(R.string.chat_approval_reloading, chatApprovalNotice(ApprovalReplayReloadingNotice)?.message)
+        assertNull(chatApprovalNotice(null))
+        assertNull(chatApprovalNotice("Failure: $UnboundApprovalNotice"))
+        assertNull(chatApprovalNotice("$ApprovalReplayIncompleteNotice More details"))
+        assertTrue(isAnswerReplayPending(ApprovalReplayReloadingNotice))
+        assertFalse(isAnswerReplayPending(ApprovalReplayIncompleteNotice))
+        assertFalse(isAnswerReplayPending(UnboundApprovalNotice))
+    }
+
+    @Test
+    fun onlyAnIncompleteActiveReviewDirectsTheUserBackToReloadInChat() {
+        assertNull(approvalReviewStatus(null, active = true))
+        assertNull(approvalReviewStatus(ChatApprovalNotice.Unbound, active = true))
+        assertEquals(R.string.chat_approval_reload_in_chat, approvalReviewStatus(ChatApprovalNotice.Incomplete, true))
+        assertEquals(R.string.chat_approval_action_checking, approvalReviewStatus(ChatApprovalNotice.Incomplete, false))
+        assertEquals(R.string.chat_approval_reloading, approvalReviewStatus(ChatApprovalNotice.Reloading, false))
+    }
+
+    @Test
+    fun approvalRosterRetryRequiresTheCurrentIdleAttachment() {
+        val incomplete = withWindow(window.copy(snapshot = snapshot.copy(detail = ApprovalReplayIncompleteNotice)))
+        assertTrue(incomplete.canRetryApprovalReplay("session-a", 5L))
+        assertFalse(incomplete.canRetryApprovalReplay("session-a", 4L))
+        assertFalse(incomplete.canRetryApprovalReplay("other", 5L))
+        val action = SessionAction("session-a", SessionActionKind.Decide)
+        assertFalse(incomplete.copy(pendingActions = setOf(action)).canRetryApprovalReplay("session-a", 5L))
+        assertFalse(state.canRetryApprovalReplay("session-a", 5L))
+    }
+
+    @Test
+    fun currentApprovalRequiresTheExactReadyRequestAndCompleteRoster() {
+        val request = MobileApproval(
+            id = "approval-a", summary = "Reviewed request", risk = ApprovalRisk.LOW,
+            requestedAt = "2026-01-01T00:00:00Z", timeoutAt = "2027-01-01T00:00:00Z",
+            decisions = listOf(ApprovalDecision.APPROVED_ONCE),
+            isQuestion = false, questions = emptyList(), details = null,
+        )
+        val ready = snapshot.copy(canApprove = true, approvals = listOf(request))
+        val source = withWindow(window.copy(snapshot = ready))
+        assertEquals(request, source.currentApproval("session-a", 5L, request.id))
+        assertNull(source.currentApproval("session-a", 4L, request.id))
+        val incomplete = withWindow(window.copy(snapshot = ready.copy(detail = ApprovalReplayIncompleteNotice)))
+        assertNull(incomplete.currentApproval("session-a", 5L, request.id))
+
+        val legacy = withWindow(window.copy(snapshot = ready.copy(detail = UnboundApprovalNotice)))
+        assertEquals(request, legacy.currentApproval("session-a", 5L, request.id))
+        assertFalse(legacy.canRetryApprovalReplay("session-a", 5L))
+        val denied = withWindow(window.copy(snapshot = ready.copy(detail = UnboundApprovalNotice, canApprove = false)))
+        assertNull(denied.currentApproval("session-a", 5L, request.id))
+        val refreshing = withWindow(window.copy(snapshot = ready.copy(detail = ApprovalReplayReloadingNotice, online = false)))
+        assertNull(refreshing.currentApproval("session-a", 5L, request.id))
+        assertFalse(refreshing.canRetryApprovalReplay("session-a", 5L))
+    }
+
+    @Test
+    fun returningToChatAfterDetachFinishedWithoutAnObserverRestoresApprovalActions() {
+        val question = MobileApproval(
+            id = "question", summary = "Choose", risk = ApprovalRisk.LOW,
+            requestedAt = "2026-01-01T00:00:00Z", timeoutAt = "2027-01-01T00:00:00Z",
+            decisions = listOf(ApprovalDecision.APPROVED_ONCE, ApprovalDecision.REJECTED),
+            isQuestion = true, questions = listOf(MobileApprovalQuestion(
+                question = "Which report?", header = null, multiSelect = false,
+                options = listOf(MobileApprovalQuestionOption(label = "Daily", description = null)),
+            )), details = null,
+        )
+        val ready = snapshot.copy(canApprove = true, approvals = listOf(question), approvalVisit = "attachment-2")
+        // The last observer left during reload. Its window survived the configuration change.
+        val retained = window.copy(
+            snapshot = snapshot.copy(detail = ApprovalReplayIncompleteNotice, liveText = "Prior answer"),
+            generation = null, answerReloadPending = true, preserveAnswerWhileReloading = true,
+        )
+        val replay = retained.withCurrentAttachment(
+            ready.copy(online = false, detail = ApprovalReplayReloadingNotice), 5L, null,
+        )
+        assertEquals("Prior answer", replay.snapshot?.liveText)
+        assertNull(replay.generation)
+        assertEquals(false, replay.snapshot?.canApprove)
+        assertNull(withWindow(replay).currentApproval("session-a", 5L, question.id))
+        assertFalse(withWindow(replay).canRetryApprovalReplay("session-a", 5L))
+
+        val incomplete = withWindow(retained.withCurrentAttachment(
+            ready.copy(detail = ApprovalReplayIncompleteNotice), 5L, null,
+        ))
+        assertTrue(incomplete.canRetryApprovalReplay("session-a", 5L))
+        assertNull(incomplete.currentApproval("session-a", 5L, question.id))
+        val denied = withWindow(retained.withCurrentAttachment(ready.copy(canApprove = false), 5L, null))
+        assertNull(denied.currentApproval("session-a", 5L, question.id))
+
+        val restored = withWindow(replay.withCurrentAttachment(ready, 5L, null))
+        assertEquals("attachment-2", restored.windows["session-a"]?.snapshot?.approvalVisit)
+        assertEquals(question, restored.currentApproval("session-a", 5L, question.id))
+        assertNull(restored.currentApproval("session-a", 4L, question.id))
+        assertFalse(restored.canRetryApprovalReplay("session-a", 5L))
+    }
+
+    @Test
+    fun onlyOffersAReplyForAnAvailableQuestionFormOnTheCurrentAttachment() {
+        val skip = MobileApproval(
+            id = "question", summary = "Choose", risk = ApprovalRisk.LOW,
+            requestedAt = "2026-01-01T00:00:00Z", timeoutAt = "2027-01-01T00:00:00Z",
+            decisions = listOf(ApprovalDecision.REJECTED),
+            isQuestion = true, questions = emptyList(), details = null,
+        )
+        val options = listOf("Daily", "Weekly").map { MobileApprovalQuestionOption(label = it, description = null) }
+        val form = skip.copy(questions = listOf(MobileApprovalQuestion(
+            question = "Which report?", header = null, multiSelect = false, options = options,
+        )))
+        val reply = form.copy(decisions = listOf(ApprovalDecision.APPROVED_ONCE, ApprovalDecision.REJECTED))
+        fun action(request: MobileApproval, allowed: Boolean = true) = approvalStripAction(listOf(request), allowed)
+        assertEquals(R.string.chat_approval_action_skip_only, action(skip))
+        assertEquals(R.string.chat_approval_action_skip_only, action(form))
+        assertEquals(R.string.chat_approval_action_view, action(skip.copy(decisions = emptyList())))
+        assertEquals(R.string.chat_approval_action_view, action(reply, allowed = false))
+        assertEquals(R.string.chat_question_reply, action(reply))
+        assertEquals(R.string.chat_approval_open_list, approvalStripAction(listOf(skip, reply.copy(id = "other")), false))
+    }
+
+    @Test
+    fun questionDraftUsesReviewedOptionsAndBindsSubmissionToItsVisit() {
+        val form = listOf(MobileApprovalQuestion(
+            question = "Which file?", header = null, multiSelect = false,
+            options = listOf(MobileApprovalQuestionOption(label = "Report", description = null)),
+        ))
+        val draft = QuestionDraft()
+        assertNull(draft.answersFor(form))
+        draft.selectOption(0, "Unlisted", multiSelect = false)
+        assertNull(draft.answersFor(form))
+        draft.selectOption(0, "Report", multiSelect = false)
+        val answers = draft.answersFor(form)
+        assertEquals(listOf(BoundQuestionAnswer("Which file?", listOf("Report"), null)), answers)
+
+        val review = ApprovalReview<List<BoundQuestionAnswer>>()
+        review.recordDrawn("attachment-1", answers)
+        assertNull(review.confirm("attachment-2", answers))
+        draft.editOther(0, "Another file", multiSelect = false)
+        assertNull(review.confirm("attachment-1", draft.answersFor(form)))
+        assertEquals(answers, review.confirm("attachment-1", answers))
+        assertNull(review.confirm("attachment-1", answers))
+    }
+
+    @Test
+    fun nullAndObservedZeroHaveDifferentLabels() {
+        assertEquals("unbekannt", contextCounter(null, "unbekannt"))
+        assertEquals("0", contextCounter(0uL, "unbekannt"))
+    }
+}

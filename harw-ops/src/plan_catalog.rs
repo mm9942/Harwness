@@ -464,7 +464,7 @@ pub(crate) fn bind_goal(
     // Lesefehler (I/O, Format) bricht die Bindung ab, statt ein bestehendes,
     // nur gerade unlesbares Goal mit `goal-<plan-id>` zu überschreiben.
     let existing = match goals.current() {
-        Ok(goal) => Some(goal).filter(|goal| !is_terminal(goal.status)),
+        Ok(goal) => Some(goal),
         Err(PlanError::GoalNotFound) => None,
         Err(error) => {
             tracing::warn!(plan = %plan.id, %error, "Goal-Store nicht lesbar; keine Goal-Bindung");
@@ -474,6 +474,8 @@ pub(crate) fn bind_goal(
             );
         }
     };
+    let mut expected = existing.as_ref().map(|goal| goal.revision);
+    let existing = existing.filter(|goal| !is_terminal(goal.status));
     let fits = |goal: &Goal| {
         goal.plan_id.as_ref().is_none_or(|bound| bound == &plan.id)
             || plan.goal_id.as_deref() == Some(goal.id.as_str())
@@ -483,24 +485,29 @@ pub(crate) fn bind_goal(
         other => {
             if let Some(previous) = other {
                 let reason = format!("abgelöst durch den bestätigten Plan '{}'", plan.id);
-                if let Err(error) = goals.apply(
+                match goals.apply_at_revision(
+                    expected,
                     GoalAction::SetStatus {
                         status: GoalStatus::Superseded,
                         reason: Some(reason),
                     },
                     actor,
                 ) {
-                    return format!(
-                        "Goal-Bindung übersprungen: das laufende Goal '{}' ließ sich nicht \
-                         ablösen ({error}).",
-                        previous.id
-                    );
+                    Ok(event) => expected = Some(event.revision),
+                    Err(error) => {
+                        return format!(
+                            "Goal-Bindung übersprungen: das laufende Goal '{}' ließ sich nicht \
+                             ablösen ({error}).",
+                            previous.id
+                        );
+                    }
                 }
             }
             let goal = new_goal(plan);
             let id = goal.id.clone();
-            if let Err(error) = goals.apply(GoalAction::Set { goal }, actor) {
-                return format!("Goal-Bindung übersprungen: {error}");
+            match goals.apply_at_revision(expected, GoalAction::Set { goal }, actor) {
+                Ok(event) => expected = Some(event.revision),
+                Err(error) => return format!("Goal-Bindung übersprungen: {error}"),
             }
             (id, false)
         }
@@ -515,7 +522,8 @@ pub(crate) fn bind_goal(
     {
         return format!("Goal-Bindung unvollständig (Plan → Goal): {error}");
     }
-    if let Err(error) = goals.apply(
+    if let Err(error) = goals.apply_at_revision(
+        expected,
         GoalAction::BindPlan {
             plan_id: plan.id.clone(),
             revision: store.revision(),

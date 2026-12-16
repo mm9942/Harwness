@@ -13,6 +13,7 @@ rust-version.workspace = true
 fs4 = { workspace = true }
 harw-authority = { path = "../harw-authority" }
 harw-plan = { path = "../harw-plan" }
+harw-protocol = { path = "../harw-protocol" }
 harw-research = { path = "../harw-research" }
 harw-operations = { path = "../harw-operations" }
 harw-extension-api = { path = "../harw-extension-api" }

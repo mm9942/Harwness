@@ -50,6 +50,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -72,6 +73,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -88,7 +90,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -99,6 +103,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -113,9 +119,13 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import androidx.compose.ui.draw.drawWithContent
+import org.json.JSONArray
+import org.json.JSONObject
 import uniffi.harw_mobile_ffi.ApprovalDecision
 import uniffi.harw_mobile_ffi.ApprovalRisk
 import uniffi.harw_mobile_ffi.MobileApproval
+import uniffi.harw_mobile_ffi.MobileApprovalQuestion
 import uniffi.harw_mobile_ffi.MobileHolder
 import uniffi.harw_mobile_ffi.MobileHolderKind
 import uniffi.harw_mobile_ffi.MobileSessionState
@@ -131,6 +141,11 @@ import uniffi.harw_mobile_ffi.ProviderKind
 import uniffi.harw_mobile_ffi.ProviderStore
 import uniffi.harw_mobile_ffi.TranscriptEntry
 import uniffi.harw_mobile_ffi.TranscriptKind
+
+// A draft has no session. A catalog fetched for another conversation can list
+// available models, but its live route belongs only to that conversation.
+internal fun ManageState.modelCatalogFor(sessionId: String?) =
+    catalog?.takeIf { catalogSessionId == sessionId }
 
 internal fun modelChipLabel(sessionModel: String?, liveModel: String?, liveProvider: String? = null): String =
     when {
@@ -205,12 +220,14 @@ internal fun SessionConversation(
     session: MobileSession?,
     connection: HarwConnection,
     authorizingApproval: Boolean,
-    onDecide: (String, Long, String, ApprovalDecision) -> Unit,
+    onDecide: ((String, Long, String, ApprovalDecision) -> Unit)? = null,
+    onRespond: ((String, Long, ChatApprovalResponse) -> Unit)? = null,
     archiveMenu: ChatArchiveMenuEntry,
     modifier: Modifier = Modifier,
     agentVersion: Int = 0,
     showQuickPickers: Boolean = true,
 ) {
+    val fileSlot = ChatFileSlot(ChatFileOwner.of(state), sessionId)
     val view = state.windows[sessionId]
     val snapshot = view?.snapshot
     val generation = view?.generation?.takeIf { state.online && it == state.generation }
@@ -219,18 +236,32 @@ internal fun SessionConversation(
     val snapshotCanApprove = snapshot?.canApprove == true
     val snapshotCanInterrupt = snapshot?.canInterrupt == true
     var approvalId by rememberSaveable(sessionId) { mutableStateOf<String?>(null) }
+    var approvalListOpen by rememberSaveable(sessionId) { mutableStateOf(false) }
     var transcriptJump by remember(sessionId) { mutableIntStateOf(0) }
     val approval = approvals.firstOrNull { it.id == approvalId }
     val turnId = snapshot?.runningTurnId
-    val replyRunning = turnId != null || session?.state?.let(ReplyRunningSessionStates::contains) == true
+    val currentFailure = latestReplyError(snapshot?.transcript.orEmpty())
+    val localReplyFailed = state.local && active && (currentFailure != null || snapshot?.lastFailure != null)
+    val replyRunning = conversationReplyRunning(turnId, session?.state, localReplyFailed)
     val preservingReply = view?.preserveAnswerWhileReloading == true
     val attachDetail = snapshot?.detail
+    val approvalNotice = chatApprovalNotice(attachDetail)
+    val approvalReplayIncomplete = approvalNotice == ChatApprovalNotice.Incomplete
+    val reviewStatus = approvalReviewStatus(approvalNotice, active)
+    // A replay control is never a reply failure, even while retaining an older answer.
+    val ordinaryDetail = attachDetail?.takeIf { approvalNotice == null }
     val replayPending = isAnswerReplayPending(attachDetail)
     val reloading = view?.answerReloadPending == true || preservingReply && replayPending
-    val replyStatus = if (state.local && (!active || reloading)) null else chatReplyStatus(
-        attached = active, running = replyRunning, hasReplyText = !snapshot?.liveText.isNullOrBlank(),
-        reloading = reloading, approval = approvals.isNotEmpty() || session?.state == MobileSessionState.WAITING_FOR_APPROVAL,
-    )
+    val replyStatus = when {
+        state.local && (!active || reloading) -> null
+        // An incomplete list alone does not mean the agent is waiting for a decision.
+        approvalReplayIncomplete || approvalNotice == ChatApprovalNotice.Reloading -> null
+        else -> chatReplyStatus(
+            attached = active, running = replyRunning, hasReplyText = !snapshot?.liveText.isNullOrBlank(),
+            reloading = reloading, approval = approvals.isNotEmpty() ||
+                session?.state == MobileSessionState.WAITING_FOR_APPROVAL,
+        )
+    }
     val approvalPending = SessionAction(sessionId, SessionActionKind.Decide) in state.pendingActions
     val interruptPending = SessionAction(sessionId, SessionActionKind.Interrupt) in state.pendingActions
     val sendPending = SessionAction(sessionId, SessionActionKind.Send) in state.pendingActions
@@ -247,7 +278,7 @@ internal fun SessionConversation(
     val manageSupport = state.manage.support
     val manageOn = manageSupport?.manage == true
     var commandsOpen by rememberSaveable(sessionId) { mutableStateOf(false) }
-    var managedRead by remember(connection, sessionId, state.generation) { mutableStateOf<ComposerManagedRequest?>(null) }
+    var managedRead by remember(connection, sessionId, state.generation, state.sessionResetEpoch) { mutableStateOf<ComposerManagedRequest?>(null) }
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val titleFallback = rememberAutomaticChatTitle(
         context = ctx, connection = connection, profile = state.profile, deviceNodeId = state.deviceNodeId,
@@ -255,7 +286,7 @@ internal fun SessionConversation(
         committedCursor = snapshot?.head?.durable?.takeIf { active && !reloading && !replyRunning },
         hasTitle = session?.title?.isNotBlank() == true,
     )
-    val draftText = window.draft(sessionId).text
+    val draftText = window.draft(fileSlot).text
     LaunchedEffect(sessionId, state.online, state.generation) {
         connection.refreshManageSupport()
         if (!state.local) connection.refreshCatalog(sessionId)
@@ -267,9 +298,9 @@ internal fun SessionConversation(
         if (card != null && card !== seenCard) {
             val effect = card.result.effect
             if (commandsOpen && effect != ManageEffect.REFUSED && effect != ManageEffect.STEPUP_REQUIRED &&
-                window.draft(sessionId).text.startsWith("/")
+                window.draft(fileSlot).text.startsWith("/")
             ) {
-                window.edit(sessionId, "")
+                window.edit(fileSlot, "")
             }
         }
         seenCard = card
@@ -278,19 +309,28 @@ internal fun SessionConversation(
     if (requestedRead != null && generation != null) {
         val expectedProfile = state.profile
         val expectedNode = state.deviceNodeId
+        val expectedReset = state.sessionResetEpoch
+        DisposableEffect(requestedRead) {
+            onDispose { requestedRead.dispose() }
+        }
         val currentSession = {
             val now = connection.state.value
-            managedRead === requestedRead && window.sessionId == sessionId && now.online &&
+            requestedRead.active && managedRead === requestedRead && window.sessionId == sessionId && now.online &&
                 now.generation == generation && now.profile == expectedProfile && now.deviceNodeId == expectedNode &&
-                now.windows[sessionId]?.generation == generation
+                now.sessionResetEpoch == expectedReset && now.windows[sessionId]?.let {
+                    it.generation == generation && it.snapshot?.online == true && !it.answerReloadPending
+                } == true
         }
-        val closeRead = { managedRead = null }
+        val closeRead = {
+            requestedRead.dispose()
+            managedRead = null
+        }
         ModalBottomSheet(
             onDismissRequest = closeRead,
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
             ComposerManagedCommandSheet(requestedRead, connection, state, sessionId, generation, currentSession, closeRead) {
-                if (currentSession() && window.draft(sessionId).text == requestedRead.draft) window.edit(sessionId, "")
+                if (currentSession() && window.draft(fileSlot).text == requestedRead.draft) window.edit(fileSlot, "")
             }
         }
     } else if (commandsOpen && manageOn) {
@@ -304,21 +344,75 @@ internal fun SessionConversation(
                 sessionId = sessionId,
                 initialQuery = slashQuery(draftText) ?: "",
                 onBack = { commandsOpen = false },
-                onInsert = { line -> window.edit(sessionId, line) },
+                onInsert = { line -> window.edit(fileSlot, line) },
             )
         }
     }
-    if (approval != null) {
-        ApprovalScreen(
-            approval = approval,
-            allowed = active && snapshotCanApprove,
-            busy = authorizingApproval || approvalPending,
-            failure = view?.error,
-            onClose = { approvalId = null },
-            onDecide = { decision ->
-                if (generation != null) onDecide(sessionId, generation, approval.id, decision)
+    if (approvalListOpen && approvals.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { approvalListOpen = false },
+            title = { Text(stringResource(R.string.chat_requests_pending_count, approvals.size)) },
+            text = {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
+                    items(approvals, key = { it.id }) { request ->
+                        TextButton(onClick = {
+                            approvalListOpen = false
+                            approvalId = request.id
+                        }) {
+                            Column {
+                                Text(stringResource(
+                                    if (request.isQuestion) R.string.chat_question_title else R.string.chat_approval_title,
+                                ))
+                                Text(request.summary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
             },
+            confirmButton = {},
         )
+    }
+    if (approval != null) {
+        val approvalVisit = snapshot?.approvalVisit
+        val canRespond = active && snapshotCanApprove && !approvalReplayIncomplete
+        fun respond(decision: ApprovalDecision, reply: String?) {
+            val current = connection.state.value
+            if (generation == null || !canRespond ||
+                current.currentApproval(sessionId, generation, approval.id) != approval ||
+                current.windows[sessionId]?.snapshot?.approvalVisit != approvalVisit
+            ) return
+            if (onRespond != null && approvalVisit != null) {
+                onRespond(sessionId, generation, ChatApprovalResponse(approval, approvalVisit, decision, reply))
+            } else if (reply == null) {
+                onDecide?.invoke(sessionId, generation, approval.id, decision)
+            }
+        }
+        if (approval.isQuestion) {
+            QuestionScreen(
+                approval = approval,
+                approvalVisit = approvalVisit,
+                draft = remember(sessionId, approval, approvalVisit) { QuestionDraft() },
+                allowed = canRespond && onRespond != null,
+                reviewStatus = reviewStatus,
+                busy = authorizingApproval || approvalPending,
+                failure = view?.error,
+                onClose = { approvalId = null },
+                onReply = ::respond,
+                onSkip = { respond(ApprovalDecision.REJECTED, null) },
+            )
+        } else {
+            ApprovalScreen(
+                approval = approval,
+                approvalVisit = approvalVisit,
+                allowed = canRespond && (onRespond == null || approvalVisit != null),
+                reviewStatus = reviewStatus,
+                busy = authorizingApproval || approvalPending,
+                failure = view?.error,
+                allowRejectionReason = onRespond != null,
+                onClose = { approvalId = null },
+                onDecide = ::respond,
+            )
+        }
     }
     LaunchedEffect(approvalId, approval, snapshot) {
         if (approval == null && snapshot != null) approvalId = null
@@ -341,15 +435,15 @@ internal fun SessionConversation(
     val historicalTimeline = restoredTimeline?.takeIf { active && archiveAttachment == it.attachment }
     val reloadProject = window.projectKey
     val canReloadAnswer = active && !state.stopping && !reloading && !replyRunning &&
-        historicalTimeline == null && approvals.isEmpty() &&
-        state.pendingActions.none { it.sessionId == sessionId } && !window.draft(sessionId).sending
+        historicalTimeline == null && approvals.isEmpty() && !approvalReplayIncomplete &&
+        state.pendingActions.none { it.sessionId == sessionId } && !window.draft(fileSlot).sending
 
     // Reload reattaches the reader. Reserve exact Stop, Send and approval
     // controls by never manually detaching their live attachment mid-action.
     fun reloadCurrentAnswer() {
         val expectedGeneration = generation ?: return
         if (!canReloadAnswer || restoredTimeline != null || window.sessionId != sessionId ||
-            window.projectKey != reloadProject || window.draft(sessionId).sending
+            window.projectKey != reloadProject || window.draft(fileSlot).sending
         ) return
         val latest = connection.state.value
         if (!latest.online || latest.stopping || latest.generation != expectedGeneration ||
@@ -363,7 +457,11 @@ internal fun SessionConversation(
             ?.takeIf { latest.sessionSummariesGeneration == expectedGeneration }
         if (latestWindow.generation != expectedGeneration || !latestSnapshot.online ||
             latestSnapshot.runningTurnId != null || latestSnapshot.approvals.isNotEmpty() ||
-            latestSummary?.state?.let(ReplyRunningSessionStates::contains) == true ||
+            latestSnapshot.detail == ApprovalReplayIncompleteNotice ||
+            conversationReplyRunning(
+                latestSnapshot.runningTurnId, latestSummary?.state,
+                latest.local && (latestReplyError(latestSnapshot.transcript) != null || latestSnapshot.lastFailure != null),
+            ) ||
             latestWindow.answerReloadPending ||
             latestWindow.preserveAnswerWhileReloading && isAnswerReplayPending(latestSnapshot.detail)
         ) return
@@ -597,23 +695,61 @@ internal fun SessionConversation(
             )
             if (approvals.isNotEmpty()) {
                 ApprovalStrip(
-                    approvals.size,
-                    canDecide = active && snapshotCanApprove,
-                    onClick = { approvalId = approvals.first().id },
+                    approvals,
+                    canDecide = active && snapshotCanApprove && !approvalReplayIncomplete &&
+                        (if (onRespond != null) snapshot?.approvalVisit != null
+                        else onDecide != null && approvals.singleOrNull()?.isQuestion == false),
+                    onClick = {
+                        if (approvals.size == 1) approvalId = approvals.first().id
+                        else approvalListOpen = true
+                    },
                     modifier = Modifier.padding(horizontal = 15.dp, vertical = 5.dp),
                 )
             }
-            // Failure records remain in the source journal for diagnosis. Only
-            // the failure of the latest run is surfaced, as a dismissible notice.
-            val currentFailure = snapshot?.transcript.orEmpty().asReversed()
-                .takeWhile { it.kind != TranscriptKind.USER }
-                .firstOrNull { it.kind == TranscriptKind.ERROR }
+            // Only the latest failure gets a dismissible notice. A retained partial
+            // reply keeps a generic label without exposing older failure details.
             titleFallback?.let { ChatTitleFallbackButton(it, Modifier.padding(horizontal = 15.dp)) }
             val detailedFailure = currentFailure?.text?.takeIf { !replyRunning && isIncompleteResponseNotice(it) }
-            val failure = view?.error ?: detailedFailure ?: snapshot?.lastFailure
-                ?: attachDetail?.takeIf { preservingReply && !reloading }
+            val localNotice = if (state.local && !replyRunning) {
+                localFailureLabel(currentFailure?.text, snapshot?.lastFailure)
+            } else null
+            val failure = view?.error ?: detailedFailure ?: localNotice?.let { stringResource(it) }
+                ?: snapshot?.lastFailure
+                ?: ordinaryDetail?.takeIf { preservingReply && !reloading }
                 ?: currentFailure?.text
-            snapshot?.detail?.takeUnless { it == failure || reloading || replayPending }?.let {
+            var dismissed by remember(sessionId, generation, snapshot?.approvalVisit, approvalNotice) {
+                mutableStateOf(false)
+            }
+            if (approvalNotice != null && !dismissed) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StatusMessage(stringResource(approvalNotice.message), Modifier.weight(1f))
+                    if (approvalNotice == ChatApprovalNotice.Unbound) {
+                        IconButton(onClick = { dismissed = true }) {
+                            Icon(Icons.Outlined.Close, stringResource(R.string.chat_approval_dismiss_notice))
+                        }
+                    } else if (approvalReplayIncomplete && generation != null) {
+                        TextButton(
+                            onClick = {
+                                val latest = connection.state.value
+                                if (window.sessionId == sessionId && !authorizingApproval &&
+                                    !window.draft(fileSlot).sending && latest.local == state.local &&
+                                    latest.profile == state.profile && latest.deviceNodeId == state.deviceNodeId &&
+                                    latest.sessionResetEpoch == state.sessionResetEpoch &&
+                                    latest.canRetryApprovalReplay(sessionId, generation)
+                                ) {
+                                    connection.reloadAnswer(sessionId)
+                                }
+                            },
+                            enabled = !authorizingApproval && !window.draft(fileSlot).sending &&
+                                state.canRetryApprovalReplay(sessionId, generation),
+                        ) { Text(stringResource(R.string.chat_approval_reload)) }
+                    }
+                }
+            }
+            ordinaryDetail?.takeUnless { it == failure || reloading || replayPending }?.let {
                 StatusMessage(it, Modifier.padding(horizontal = 15.dp, vertical = 4.dp))
             }
         if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT && snapshot != null) {
@@ -693,7 +829,9 @@ internal fun SessionConversation(
             val canManageRewrite = generation != null && active && !replyRunning && !reloading && !sendPending
             val canResolveRewrite = generation != null && canManageRewrite &&
                 connection.exactRewindAvailable(sessionId, generation)
-            val rewindAvailable = canResolveRewrite && journalLoaded && !journalUnreadable && !journalBusy &&
+            val canStartRewrite = generation != null && canManageRewrite &&
+                connection.exactRewindAvailable(sessionId, generation, requireReceipt = false)
+            val rewindAvailable = canStartRewrite && journalLoaded && !journalUnreadable && !journalBusy &&
                 !uncertainRewrite && awaitingRewrite == null
             val reportRewrite: (DraftResult, RewriteVersionCandidate) -> Unit = report@{ outcome, candidate ->
                 val current = connection.state.value
@@ -882,7 +1020,14 @@ internal fun SessionConversation(
                 val retry: (() -> Unit)? = if (interruptedReply && rewindAvailable && retryPrompt != null) {
                     { resend(retryPrompt.id, null) }
                 } else null
-                ChatErrorNotice(window.chatNotices, listOf(connection, state.profile, sessionId, failureId, it), it, retry)
+                val pickers = archiveMenu.quickPickers
+                val chooseModel = localReplyFailed && !replyRunning && !sendPending && view?.error == null &&
+                    showQuickPickers && pickers.model.enabled
+                ChatErrorNotice(
+                    window.chatNotices, listOf(connection, state.profile, sessionId, failureId, it),
+                    message = it, onRetry = retry, persistent = state.local,
+                    onChooseModel = if (chooseModel) pickers::openModel else null,
+                )
             }
             val versionsUi = VersionsUi(
                 if (active && versionsLoaded) versions else emptyMap(), viewing,
@@ -890,6 +1035,12 @@ internal fun SessionConversation(
                 onEdit = { entry, _, text -> resend(entry.id, text) },
             )
             val displayedEntries = remember(snapshot?.transcript) { dedupeUserRuns(snapshot?.transcript.orEmpty()) }
+            fun currentChatVisible() = versionsUi.canSendNewMessage(displayedEntries, viewing)
+            val viewingHistory = remember(displayedEntries, versionsUi.versions, viewing) { !currentChatVisible() }
+            val showCurrentChat: () -> Unit = {
+                viewing = emptyMap()
+                transcriptJump++
+            }
             val exportDocument = rememberChatTranscriptExporter()
             val exportTranscript: () -> Unit = export@{
                 fun notice(message: Int) = android.widget.Toast.makeText(ctx, message, android.widget.Toast.LENGTH_LONG).show()
@@ -928,7 +1079,7 @@ internal fun SessionConversation(
                     { count -> ctx.getString(R.string.chat_slash_export_images, count) },
                 )) {
                     is ChatTranscriptText.Ready -> {
-                        if (exportDocument(transcript.text, authorized)) window.edit(sessionId, "")
+                        if (exportDocument(transcript.text, authorized)) window.edit(fileSlot, "")
                         else notice(R.string.chat_slash_export_failed)
                     }
                     ChatTranscriptText.Empty -> notice(R.string.chat_slash_export_empty)
@@ -936,6 +1087,7 @@ internal fun SessionConversation(
                 }
             }
             val mediaProject = window.projectKey
+            val saveFile = rememberChatFileSaver(window, connection, fileSlot, generation, snapshot?.head?.generation)
             ConversationFeed(
                 agentName = agentName,
                 entries = displayedEntries,
@@ -943,6 +1095,7 @@ internal fun SessionConversation(
                     connection, state.profile, state.deviceNodeId, generation, sessionId, mediaProject,
                     snapshot?.head?.generation,
                 ),
+                onSaveFile = saveFile.takeIf { active && snapshot?.head != null },
                 fetchMedia = { itemId, index, media, mode ->
                     connection.sessionMediaPreview(
                         state.profile, state.deviceNodeId, generation, snapshot?.head?.generation,
@@ -1077,18 +1230,17 @@ internal fun SessionConversation(
                 access == ConversationAccess.Writable && turnId == null && !sendPending && !interruptPending
             }
             val sendEnabled = sendHead != null
-            val queuedFirst = window.firstMessage(sessionId)
-            LaunchedEffect(sessionId, queuedFirst, sendEnabled, generation) {
-                if (queuedFirst != null && generation != null && sendHead != null) {
-                    window.takeFirstMessage(sessionId)
-                    window.edit(sessionId, queuedFirst)
-                    window.submit(connection, sessionId, generation, sendHead)
+            val queuedFirst = window.firstMessage(fileSlot)
+            LaunchedEffect(fileSlot, queuedFirst, sendEnabled, generation) {
+                if (queuedFirst != null && generation != null && sendHead != null && currentChatVisible()) {
+                    window.takeFirstMessage(fileSlot) ?: return@LaunchedEffect
+                    window.submit(connection, fileSlot, generation, sendHead)
                 }
             }
             val imagesSupported by produceState(false, state.online, state.generation) {
                 value = state.online && connection.supportsImages()
             }
-            val draft = window.draft(sessionId)
+            val draft = window.draft(fileSlot)
             val libraryProfile = state.profile
             val lifecycle = LocalLifecycleOwner.current.lifecycle
             var foreground by remember(lifecycle) { mutableStateOf(lifecycle.currentState == Lifecycle.State.RESUMED) }
@@ -1149,10 +1301,10 @@ internal fun SessionConversation(
                     queuedFirst == null && draft.rewindBefore == null
             }?.let { target ->
                 {
-                    val latest = window.draft(sessionId)
+                    val latest = window.draft(fileSlot)
                     if (libraryTargetCurrent(target, target.scope) && !resolvingLibrarySend &&
                         !latest.sending && !latest.uncertain && latest.rewindBefore == null &&
-                        window.firstMessage(sessionId) == null
+                        window.firstMessage(fileSlot) == null
                     ) cloudLibraryPicker = target
                 }
             }
@@ -1163,7 +1315,7 @@ internal fun SessionConversation(
                 val latest = connection.state.value
                 val currentWindow = latest.windows[sessionId]
                 val currentSnapshot = currentWindow?.snapshot
-                val currentDraft = window.draft(sessionId)
+                val currentDraft = window.draft(fileSlot)
                 generation != null && window.sessionId == sessionId && window.projectKey == attachmentProject &&
                     latest.profile == state.profile && latest.deviceNodeId == state.deviceNodeId &&
                     latest.local == state.local && latest.online && !latest.stopping &&
@@ -1218,36 +1370,48 @@ internal fun SessionConversation(
                 }
                 action
             } else null
+            val fileComposer = chatFileComposer(window, connection, state, fileSlot) {
+                galleryCurrent() && !resolvingLibrarySend
+            }
             PromptComposer(
+                files = fileComposer,
                 draft = draft,
-                beforeInput = { if (showQuickPickers) ChatQuickPickerRow(archiveMenu.quickPickers) },
+                beforeInput = {
+                    if (showQuickPickers) ChatQuickPickerRow(archiveMenu.quickPickers, state.local)
+                    if (viewingHistory && !draft.uncertain) {
+                        TextButton(onClick = showCurrentChat) {
+                            Text(stringResource(R.string.chat_history_return_current))
+                        }
+                    }
+                },
                 showStop = active && (turnId != null || sendPending || draft.sending || interruptPending),
                 onInterrupt = interrupt,
                 onAttachImage = if (imagesSupported) ({ image ->
-                    if (galleryCurrent()) window.attachImage(sessionId, image)
+                    if (galleryCurrent()) window.attachImage(fileSlot, image)
                 }) else null,
                 attachmentIdentity = attachmentIdentity,
                 galleryOwnerCurrent = galleryCurrent,
                 onChooseCloudLibrary = pickCloudLibrary,
-                onDetachImage = { index -> window.detachImage(sessionId, index) },
-                onImageError = { message -> window.failImage(sessionId, message) },
+                onDetachImage = { index -> window.detachImage(fileSlot, index) },
+                onImageError = { message -> window.failImage(fileSlot, message) },
                 enabled = composerEnabled,
-                canSend = sendEnabled && !resolvingLibrarySend &&
+                canSend = sendEnabled && !viewingHistory && !resolvingLibrarySend &&
                     (selectedCloudImage == null || selectedCloudImage.target == cloudLibraryReady),
                 busy = sendPending || resolvingLibrarySend,
                 hasDeferredAttachment = selectedCloudImage != null,
-                onEdit = { window.edit(sessionId, it) },
-                onReview = { transcriptJump++ },
-                onDiscard = { window.discardUncertainDraft(sessionId) },
+                onEdit = { window.edit(fileSlot, it) },
+                onReview = showCurrentChat,
+                onDiscard = { window.discardUncertainDraft(fileSlot) },
                 onSend = {
-                    if (generation != null && head != null) {
+                    if (generation != null && head != null && currentChatVisible()) {
                         val picked = cloudLibraryItem
                         if (picked == null) {
-                            if (!resolvingLibrarySend) window.submit(connection, sessionId, generation, head)
+                            if (!resolvingLibrarySend) window.submit(connection, fileSlot, generation, head)
                         } else if (!resolvingLibrarySend && picked.target == cloudLibraryReady &&
                             libraryTargetCurrent(picked.target, picked.target.scope)
                         ) {
-                            val originalDraft = window.draft(sessionId)
+                            val originalDraft = window.draft(fileSlot)
+                            val originalFiles = fileComposer.files
                             resolvingLibrarySend = true
                             scope.launch {
                                 try {
@@ -1262,13 +1426,14 @@ internal fun SessionConversation(
                                         currentCoroutineContext().ensureActive()
                                         val finalScope = connection.cloudLibraryScope()
                                         val current = connection.state.value.windows[sessionId]?.snapshot?.head
-                                        if (payload.assetId != picked.assetId ||
+                                        if (!currentChatVisible() || fileComposer.files != originalFiles ||
+                                            payload.assetId != picked.assetId ||
                                             !libraryTargetCurrent(picked.target, finalScope) ||
-                                            !sameCloudLibrarySend(picked, cloudLibraryItem, originalDraft, window.draft(sessionId), head, current) ||
+                                            !sameCloudLibrarySend(picked, cloudLibraryItem, originalDraft, window.draft(fileSlot), head, current) ||
                                             !window.submitCloudLibraryImage(connection, picked.target, finalScope, originalDraft, head, payload.jpeg)
                                         ) {
                                             if (libraryTargetCurrent(picked.target, finalScope)) {
-                                                window.failImage(sessionId, "Chat oder Entwurf hat sich geändert. Es wurde nichts gesendet.")
+                                                window.failImage(fileSlot, "Chat oder Entwurf hat sich geändert. Es wurde nichts gesendet.")
                                             }
                                             return@launch
                                         }
@@ -1279,7 +1444,7 @@ internal fun SessionConversation(
                                 } catch (_: Exception) {
                                     if (libraryTargetCurrent(picked.target, picked.target.scope)) {
                                         cloudLibraryItem = null
-                                        window.failImage(sessionId, "Das Cloud-Bild ist nicht mehr verfügbar. Es wurde nichts gesendet; wähle es erneut.")
+                                        window.failImage(fileSlot, "Das Cloud-Bild ist nicht mehr verfügbar. Es wurde nichts gesendet; wähle es erneut.")
                                     }
                                 } finally { resolvingLibrarySend = false }
                             }
@@ -1361,9 +1526,28 @@ private val ReplyRunningSessionStates = setOf(
     MobileSessionState.WAITING_FOR_APPROVAL, MobileSessionState.WAITING_FOR_CHILD,
 )
 
-private fun isAnswerReplayPending(detail: String?): Boolean = detail == null || detail in setOf(
+internal fun latestReplyError(transcript: List<TranscriptEntry>): TranscriptEntry? =
+    transcript.asReversed().takeWhile { it.kind != TranscriptKind.USER }
+        .firstOrNull { it.kind == TranscriptKind.ERROR }
+
+/** Local transcript notices contain only fixed categories. Never match fragments of provider text. */
+internal fun localFailureLabel(notice: String?, liveDiagnostic: String?): Int? = when (notice) {
+    "The model returned no visible answer." -> R.string.chat_model_empty
+    "The provider rejected the credentials for this request." -> R.string.chat_model_credentials
+    "The provider reported that the quota is exhausted." -> R.string.chat_model_quota
+    "The provider temporarily limited requests." -> R.string.chat_model_limited
+    "The model request timed out." -> R.string.chat_model_timeout
+    "The model request failed before a complete reply was available." ->
+        if (liveDiagnostic.isNullOrBlank()) R.string.chat_model_failure else null
+    else -> null
+}
+
+internal fun conversationReplyRunning(turnId: String?, summary: MobileSessionState?, failedLocally: Boolean): Boolean =
+    turnId != null || !failedLocally && summary?.let(ReplyRunningSessionStates::contains) == true
+
+internal fun isAnswerReplayPending(detail: String?): Boolean = detail == null || detail in setOf(
     "Attaching to session", "Reconnecting to the session stream", "Catching up with the server",
-    "Synchronizing the session transcript",
+    "Synchronizing the session transcript", ApprovalReplayReloadingNotice,
 )
 
 /** Only report observable turn/transport status; never infer or copy reasoning text. */
@@ -1385,6 +1569,34 @@ internal fun chatReplyStatus(
 internal fun isIncompleteResponseNotice(text: String): Boolean =
     text.startsWith("Antwort unvollständig:") || text.equals("model output was truncated", ignoreCase = true)
 
+/** Only a durable stop immediately after this answer can mark it as incomplete. */
+internal fun incompleteReplyLabel(entries: List<TranscriptEntry>, index: Int): Int? {
+    if (entries.getOrNull(index)?.kind != TranscriptKind.ASSISTANT) return null
+    val next = entries.getOrNull(index + 1) ?: return null
+    return if (next.kind == TranscriptKind.ERROR && isIncompleteResponseNotice(next.text)) {
+        R.string.chat_reply_incomplete
+    } else null
+}
+
+// Both LiveRing and mobile projection keep the last 1 MiB on a UTF-8 boundary.
+// A snapshot cannot distinguish exactly-full text from a clipped tail. Explain
+// the window without claiming that the provider stopped or the answer was cut.
+internal fun liveReplyPreviewLabel(text: String): Int? {
+    val shortestTail = 1024 * 1024 - 3
+    if (text.length < (shortestTail + 2) / 3) return null
+    var bytes = text.length
+    if (bytes >= shortestTail) return R.string.chat_reply_live_window
+    for (unit in text) {
+        bytes += when {
+            unit.code < 0x80 -> 0
+            unit.code < 0x800 || unit.isSurrogate() -> 1
+            else -> 2
+        }
+        if (bytes >= shortestTail) return R.string.chat_reply_live_window
+    }
+    return null
+}
+
 private fun isInterruptedResponseNotice(text: String): Boolean =
     text.startsWith("Antwort unvollständig: Der Antwortstream endete vor der Abschlussmeldung") ||
         text.startsWith("Antwort unvollständig: Die Übertragung der Anbieterantwort wurde unterbrochen")
@@ -1395,11 +1607,14 @@ private fun ChatErrorNotice(
     key: Any,
     message: String,
     onRetry: (() -> Unit)? = null,
+    persistent: Boolean = false,
+    onChooseModel: (() -> Unit)? = null,
 ) {
-    LaunchedEffect(ledger, key) {
-        val deadline = ledger.show(key)
-        delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
-        ledger.dismiss(key)
+    LaunchedEffect(ledger, key, persistent) {
+        ledger.show(key, persistent)?.let { deadline ->
+            delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            ledger.dismiss(key)
+        }
     }
     if (ledger.isDismissed(key)) return
     Row(
@@ -1416,6 +1631,11 @@ private fun ChatErrorNotice(
             Icon(Icons.Outlined.Close, contentDescription = "Fehlermeldung schließen", Modifier.size(18.dp))
         }
     }
+    if (onChooseModel != null) {
+        TextButton(onClick = onChooseModel, modifier = Modifier.padding(horizontal = 10.dp)) {
+            Text(stringResource(R.string.chat_reply_choose_model))
+        }
+    }
 }
 
 @Composable
@@ -1423,6 +1643,7 @@ private fun ConversationFeed(
     agentName: String,
     entries: List<TranscriptEntry>,
     mediaScope: Any,
+    onSaveFile: ((ChatFileDownload) -> Unit)?,
     fetchMedia: suspend (String, UInt, String, uniffi.harw_mobile_ffi.MobileMediaPreviewMode) ->
         uniffi.harw_mobile_ffi.MobileMediaPreview,
     resolveHistoricalMedia: suspend (HistoricalForkSelection, ULong, Int) -> VerifiedHistoricalMedia?,
@@ -1494,7 +1715,10 @@ private fun ConversationFeed(
         verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         if (visibleReply != null) {
-            item(key = "live-reply") { MessageBlock("$agentName · Streaming", visibleReply, TranscriptKind.ASSISTANT) }
+            item(key = "live-reply") {
+                val preview = remember(visibleReply) { liveReplyPreviewLabel(visibleReply) }
+                MessageBlock("$agentName · Streaming", visibleReply, TranscriptKind.ASSISTANT, replyLabel = preview)
+            }
         }
         if (visibleStatus != null) {
             item(key = "live-reply-status") { InlineReplyMetadata(visibleStatus) }
@@ -1515,10 +1739,11 @@ private fun ConversationFeed(
                 TranscriptKind.TOOL -> entry.toolState?.let { "Werkzeug · ${it.displayName()}" } ?: "Werkzeug"
                 TranscriptKind.ERROR -> "Fehler"
                 TranscriptKind.REASONING -> "Denkprozess"
+                TranscriptKind.NOTICE -> "Hintergrundmeldung"
             }
             val exactRow = entry.id.isNotBlank() && entry.id !in ambiguousIds
             val fork = when {
-                !exactRow -> null
+                !exactRow || entry.kind == TranscriptKind.NOTICE -> null
                 index in 0 until readOnlyFrom && onFork != null -> {
                     { onFork(displayedForkPrefix(shown, index)) }
                 }
@@ -1546,6 +1771,11 @@ private fun ConversationFeed(
                 val forkSelection = selectedForkRow(shown, index, readOnlyFrom).takeIf { exactRow }
                 MessageBlock(
                     label, shownText, entry.kind, imageCount = count,
+                    fileStrip = if (entry.files.isEmpty()) null else ({
+                        ChatFileLinks(entry.files, if (onSaveFile != null && canAct && exactRow && isDurableRewriteItemId(entry.id)) {
+                            { ordinal, file -> onSaveFile(ChatFileDownload(entry.id, ordinal.toUInt(), file)) }
+                        } else null)
+                    }),
                     mediaStrip = {
                         if (canAct && exactRow) {
                             SessionMediaPreviewStrip(
@@ -1576,8 +1806,11 @@ private fun ConversationFeed(
                 )
                 return@items
             }
-            MessageBlock(label, entry.text, entry.kind,
-                onFork = fork.takeIf { entry.kind == TranscriptKind.ASSISTANT })
+            MessageBlock(
+                label, entry.text, entry.kind,
+                onFork = fork.takeIf { entry.kind == TranscriptKind.ASSISTANT },
+                replyLabel = incompleteReplyLabel(shown, index),
+            )
         }
     }
 }
@@ -1620,18 +1853,21 @@ private fun MessageBlock(
     kind: TranscriptKind,
     imageCount: Int = 0,
     mediaStrip: (@Composable () -> Unit)? = null,
+    fileStrip: (@Composable () -> Unit)? = null,
     onRegenerate: (() -> Unit)? = null,
     onFork: (() -> Unit)? = null,
     onEdit: ((String) -> Unit)? = null,
     nav: VersionNav? = null,
     oldVersion: Boolean = false,
+    replyLabel: Int? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val user = kind == TranscriptKind.USER
     val (background, foreground) = when (kind) {
         TranscriptKind.USER -> colors.primaryContainer to colors.onPrimaryContainer
         TranscriptKind.ASSISTANT -> colors.surfaceContainerLowest to colors.onSurface
-        TranscriptKind.TOOL, TranscriptKind.REASONING -> colors.surfaceContainer to colors.onSurfaceVariant
+        TranscriptKind.TOOL, TranscriptKind.REASONING, TranscriptKind.NOTICE ->
+            colors.surfaceContainer to colors.onSurfaceVariant
         TranscriptKind.ERROR -> colors.errorContainer to colors.onErrorContainer
     }
     Box(Modifier.fillMaxWidth(), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
@@ -1645,7 +1881,8 @@ private fun MessageBlock(
             Column(Modifier.padding(horizontal = 13.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 if (imageCount > 0) mediaStrip?.invoke()
-                if (imageCount == 0 || text.isNotBlank()) SelectionContainer {
+                fileStrip?.invoke()
+                if (text.isNotBlank() || (fileStrip == null && imageCount == 0)) SelectionContainer {
                     if (rendersMarkdown(kind)) {
                         // MarkdownText (A8) behandelt Code-Blöcke, Listen, Links und Kopieren selbst.
                         MarkdownText(text = text, modifier = Modifier.fillMaxWidth())
@@ -1656,6 +1893,9 @@ private fun MessageBlock(
                             fontFamily = if (kind == TranscriptKind.TOOL) FontFamily.Monospace else null,
                         )
                     }
+                }
+                if (replyLabel != null) {
+                    Text(stringResource(replyLabel), style = MaterialTheme.typography.labelMedium)
                 }
                 if (!user && onFork != null) {
                     IconButton(onClick = onFork, modifier = Modifier.align(Alignment.End).size(36.dp)) {
@@ -1849,6 +2089,7 @@ internal fun PromptComposer(
     onDetachImage: (Int) -> Unit = {},
     onImageError: (String) -> Unit = {},
     hasDeferredAttachment: Boolean = false,
+    files: ChatFileComposer? = null,
     showStop: Boolean = false,
     onInterrupt: (() -> Unit)? = null,
     onExportTranscript: (() -> Unit)? = null,
@@ -1962,6 +2203,7 @@ internal fun PromptComposer(
         if (preparingImages > 0) {
             Text("Bilder vorbereiten: ${preparedImages}/${preparingImages}", style = MaterialTheme.typography.labelSmall)
         }
+        if (files != null) ChatFileDraftRows(files, enabled && !busy && !draft.sending && !draft.uncertain)
         if (draft.images.isNotEmpty()) {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1977,6 +2219,7 @@ internal fun PromptComposer(
             if (onCommands != null) {
                 IconButton(onClick = onCommands) { Icon(Icons.Outlined.Terminal, "Befehle") }
             }
+            if (files != null) ChatFilePicker(files, enabled && !busy && !draft.sending && !draft.uncertain)
             if (onAttachImage != null) {
                 IconButton(
                     enabled = preparingImages == 0 && galleryRequest == null && galleryAllowed &&
@@ -2026,8 +2269,8 @@ internal fun PromptComposer(
                         }
                     },
                     enabled = preparingImages == 0 && enabled && !draft.uncertain &&
-                        (if (slashCommand != null) !busy else canSend &&
-                            (draft.text.isNotBlank() || draft.images.isNotEmpty() || hasDeferredAttachment)),
+                        (if (slashCommand != null) !busy else canSend && files?.canSend != false &&
+                            (draft.text.isNotBlank() || draft.images.isNotEmpty() || hasDeferredAttachment || files?.files?.isNotEmpty() == true)),
                 ) {
                     if (busy) {
                         CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
@@ -2040,8 +2283,57 @@ internal fun PromptComposer(
     }
 }
 
+// Exact SessionSnapshot.detail values from the native projection. Never match translated UI text.
+internal const val ApprovalReplayIncompleteNotice =
+    "Some questions or approval requests could not be loaded. Reopen this chat to try again."
+internal const val UnboundApprovalNotice =
+    "An earlier approval record has no request details. It remains unchanged and cannot be answered here."
+internal const val ApprovalReplayReloadingNotice = "Reloading pending approvals"
+
+internal enum class ChatApprovalNotice(val message: Int) {
+    Incomplete(R.string.chat_approval_replay_incomplete),
+    Unbound(R.string.chat_approval_unbound),
+    Reloading(R.string.chat_approval_reloading),
+}
+
+internal fun chatApprovalNotice(detail: String?): ChatApprovalNotice? = when (detail) {
+    ApprovalReplayIncompleteNotice -> ChatApprovalNotice.Incomplete
+    UnboundApprovalNotice -> ChatApprovalNotice.Unbound
+    ApprovalReplayReloadingNotice -> ChatApprovalNotice.Reloading
+    else -> null
+}
+
+internal fun approvalReviewStatus(notice: ChatApprovalNotice?, active: Boolean): Int? = when {
+    notice == ChatApprovalNotice.Reloading -> R.string.chat_approval_reloading
+    !active -> R.string.chat_approval_action_checking
+    notice == ChatApprovalNotice.Incomplete -> R.string.chat_approval_reload_in_chat
+    else -> null
+}
+
+internal fun WorkspaceState.canRetryApprovalReplay(sessionId: String, generation: Long): Boolean {
+    val view = windows[sessionId] ?: return false
+    val snapshot = view.snapshot ?: return false
+    return online && !stopping && this.generation == generation && view.generation == generation &&
+        snapshot.sessionId == sessionId && snapshot.online && !view.answerReloadPending &&
+        snapshot.detail == ApprovalReplayIncompleteNotice &&
+        pendingActions.none { it.sessionId == sessionId }
+}
+
+internal fun approvalStripAction(approvals: List<MobileApproval>, canDecide: Boolean): Int {
+    val request = approvals.singleOrNull() ?: return R.string.chat_approval_open_list
+    return when {
+        !canDecide || request.decisions.isEmpty() -> R.string.chat_approval_action_view
+        !request.isQuestion -> R.string.chat_approval_action_review
+        request.questionFormReplyDecision() != null -> R.string.chat_question_reply
+        ApprovalDecision.REJECTED in request.decisions -> R.string.chat_approval_action_skip_only
+        else -> R.string.chat_approval_action_view
+    }
+}
+
 @Composable
-private fun ApprovalStrip(count: Int, canDecide: Boolean, onClick: () -> Unit, modifier: Modifier) {
+private fun ApprovalStrip(approvals: List<MobileApproval>, canDecide: Boolean, onClick: () -> Unit, modifier: Modifier) {
+    val count = approvals.size
+    val question = approvals.singleOrNull()?.isQuestion == true
     val colors = MaterialTheme.colorScheme
     Surface(
         onClick = onClick,
@@ -2057,32 +2349,302 @@ private fun ApprovalStrip(count: Int, canDecide: Boolean, onClick: () -> Unit, m
         ) {
             Icon(Icons.Outlined.Security, contentDescription = null, Modifier.size(18.dp))
             Text(
-                if (count == 1) "Freigabe angefragt" else "$count Freigaben angefragt",
+                when {
+                    question -> stringResource(R.string.chat_question_title)
+                    count == 1 -> stringResource(R.string.chat_approval_title)
+                    else -> stringResource(R.string.chat_requests_pending_count, count)
+                },
                 modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
             )
-            Text(if (canDecide) "Prüfen" else "Ansehen", style = MaterialTheme.typography.labelMedium)
+            val action = approvalStripAction(approvals, canDecide)
+            Text(stringResource(action), style = MaterialTheme.typography.labelMedium)
         }
     }
 }
 
+internal data class ChatApprovalResponse(
+    val request: MobileApproval,
+    val visit: String,
+    val decision: ApprovalDecision,
+    val reply: String?,
+)
+
+/** Hold the last drawn response for this enabled button and ready visit. */
+internal class ApprovalReview<T : Any> {
+    private data class Drawn<T>(val visit: String, val response: T)
+    private var drawn: Drawn<T>? = null
+
+    fun recordDrawn(visit: String?, response: T?) {
+        drawn = if (visit != null && response != null) Drawn(visit, response) else null
+    }
+
+    fun confirm(visit: String?, current: T?): T? {
+        val reviewed = drawn ?: return null
+        val confirmed = current?.takeIf { reviewed.visit == visit && reviewed.response == it } ?: return null
+        drawn = null
+        return confirmed
+    }
+}
+
+private const val MaxQuestionOtherChars = 1_000
+
+// Match the hosted ask_user parser's trim and character rules for the text sent in `other`.
+private fun String.trimQuestionOther(): String = trim { it in '\t'..'\r' || it == '\u0085' || Character.isSpaceChar(it) }
+
+private fun String.isInvalidQuestionOther(): Boolean = codePointCount(0, length) > MaxQuestionOtherChars || any { char ->
+    (char != '\n' && char.isISOControl()) || char in '\u200B'..'\u200F' || char in '\u202A'..'\u202E' ||
+        char in '\u2060'..'\u2064' || char in '\u2066'..'\u2069' || char == '\uFEFF' || char == '\u00AD'
+}
+
+internal class QuestionDraft {
+    val choices = mutableStateMapOf<Int, Set<String>>()
+    val other = mutableStateMapOf<Int, String>()
+    private val otherSelection = mutableStateMapOf<Int, Boolean>()
+
+    fun selectOption(index: Int, label: String, multiSelect: Boolean) {
+        if (multiSelect) {
+            val chosen = choices[index].orEmpty()
+            choices[index] = if (label in chosen) chosen - label else chosen + label
+        } else {
+            choices[index] = setOf(label)
+            otherSelection[index] = false
+        }
+    }
+
+    fun selectOther(index: Int) {
+        otherSelection[index] = true
+        choices.remove(index)
+    }
+
+    fun isOtherSelected(index: Int): Boolean =
+        otherSelection[index] ?: (other[index]?.trimQuestionOther()?.isNotEmpty() == true)
+
+    fun editOther(index: Int, text: String, multiSelect: Boolean) {
+        if (text.codePointCount(0, text.length) > MaxQuestionOtherChars) return
+        other[index] = text
+        if (!multiSelect && text.trimQuestionOther().isNotEmpty()) selectOther(index)
+    }
+
+    fun answersFor(form: List<MobileApprovalQuestion>): List<BoundQuestionAnswer>? {
+        if (form.isEmpty()) return null
+        return form.mapIndexed { index, question ->
+            val chosen = choices[index].orEmpty()
+            val selected = question.options.map { it.label }.filter { it in chosen }
+            if (selected.size != chosen.size || selected.toSet() != chosen) return null
+            val freeText = other[index]?.trimQuestionOther()?.takeIf {
+                it.isNotEmpty() && (question.multiSelect || isOtherSelected(index))
+            }
+            if (freeText?.isInvalidQuestionOther() == true) return null
+            val count = selected.size + if (freeText == null) 0 else 1
+            if (count == 0 || !question.multiSelect && count != 1) return null
+            BoundQuestionAnswer(question.question, selected, freeText)
+        }
+    }
+}
+
+internal data class BoundQuestionAnswer(val question: String, val selected: List<String>, val other: String?)
+
+private fun List<BoundQuestionAnswer>.toQuestionReply(): String {
+    val answers = JSONArray()
+    for (answer in this) {
+        val wire = JSONObject()
+            .put("question", answer.question)
+            .put("selected", JSONArray(answer.selected))
+        answer.other?.let { wire.put("other", it) }
+        answers.put(wire)
+    }
+    return JSONObject().put("answers", answers).toString()
+}
+
 @Composable
-private fun ApprovalScreen(
+private fun QuestionScreen(
     approval: MobileApproval,
+    approvalVisit: String?,
+    draft: QuestionDraft,
     allowed: Boolean,
+    reviewStatus: Int?,
     busy: Boolean,
     failure: String?,
     onClose: () -> Unit,
-    onDecide: (ApprovalDecision) -> Unit,
+    onReply: (ApprovalDecision, String) -> Unit,
+    onSkip: () -> Unit,
 ) {
-    var selection by rememberSaveable(approval.id) { mutableStateOf<String?>(null) }
-    val choice = approval.decisions.firstOrNull { it.name == selection }
+    val questions = approval.questions
+    val choices = draft.choices
+    val other = draft.other
+    val now by rememberTicker(true)
+    val expired = approvalRemainingMs(approval.timeoutAt, now)?.let { it <= 0L } == true
+    val canRespond = allowed && !busy && !expired && approvalVisit != null
+    val canSkip = ApprovalDecision.REJECTED in approval.decisions
+    val replyDecision = approval.questionFormReplyDecision()
+    val editable = canRespond && replyDecision != null
+    val candidate = draft.answersFor(questions).takeIf { canRespond }
+    val review = remember(approval, draft) { ApprovalReview<List<BoundQuestionAnswer>>() }
+    val skipReview = remember(approval, draft) { ApprovalReview<ApprovalDecision>() }
+
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                HarwHeader("Freigabe", onBack = onClose) {}
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
+                HarwHeader(stringResource(R.string.chat_question_title), onBack = onClose) {}
+                LazyColumn(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 17.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (expired) item { StatusMessage(stringResource(R.string.chat_question_expired)) }
+                    if (reviewStatus != null) {
+                        item { StatusMessage(stringResource(reviewStatus)) }
+                    } else if (!allowed || (questions.isNotEmpty() && replyDecision == null && !canSkip)) {
+                        item { StatusMessage(stringResource(R.string.chat_question_read_only)) }
+                    }
+                    if (allowed && replyDecision == null && canSkip) {
+                        item { StatusMessage(stringResource(R.string.chat_approval_action_skip_only)) }
+                    }
+                    if (questions.isEmpty()) item { StatusMessage(stringResource(R.string.chat_question_unavailable)) }
+                    failure?.let { item { StatusMessage(it, error = true) } }
+                    questions.forEachIndexed { index, question ->
+                        item {
+                            val selectionGroup = if (question.multiSelect) Modifier else Modifier.selectableGroup()
+                            Column(selectionGroup, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                question.header?.let { Text(it, style = MaterialTheme.typography.labelLarge) }
+                                Text(question.question, style = MaterialTheme.typography.titleMedium)
+                                for (option in question.options) {
+                                    val selected = option.label in choices[index].orEmpty()
+                                    val change = { draft.selectOption(index, option.label, question.multiSelect) }
+                                    val selection = if (question.multiSelect) {
+                                        Modifier.toggleable(selected, enabled = editable, role = Role.Checkbox) { change() }
+                                    } else {
+                                        Modifier.selectable(selected, enabled = editable, role = Role.RadioButton, onClick = change)
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(13.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                    ) {
+                                        Row(
+                                            Modifier.fillMaxWidth().then(selection).padding(horizontal = 12.dp, vertical = 9.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            if (question.multiSelect) Checkbox(selected, null, enabled = editable)
+                                            else RadioButton(selected, null, enabled = editable)
+                                            Column {
+                                                Text(option.label)
+                                                option.description?.let {
+                                                    Text(it, style = MaterialTheme.typography.bodySmall)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                val freeText = other[index].orEmpty()
+                                val otherSelected = draft.isOtherSelected(index)
+                                val invalidFreeText = (question.multiSelect || otherSelected) &&
+                                    freeText.trimQuestionOther().isInvalidQuestionOther()
+                                val otherLabel = stringResource(R.string.chat_question_other)
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    if (!question.multiSelect) {
+                                        RadioButton(
+                                            selected = otherSelected,
+                                            onClick = { draft.selectOther(index) },
+                                            modifier = Modifier.semantics { contentDescription = otherLabel },
+                                            enabled = editable,
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = freeText,
+                                        onValueChange = { text -> draft.editOther(index, text, question.multiSelect) },
+                                        modifier = Modifier.weight(1f),
+                                        enabled = editable,
+                                        label = { Text(otherLabel) },
+                                        isError = invalidFreeText,
+                                        supportingText = if (invalidFreeText) ({
+                                            Text(stringResource(R.string.chat_question_other_invalid, MaxQuestionOtherChars))
+                                        }) else null,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                ) {
+                    if (canSkip) {
+                        TextButton(
+                            enabled = canRespond,
+                            modifier = Modifier.drawWithContent {
+                                drawContent()
+                                skipReview.recordDrawn(approvalVisit, ApprovalDecision.REJECTED.takeIf { canRespond })
+                            },
+                            onClick = {
+                                if (skipReview.confirm(approvalVisit, ApprovalDecision.REJECTED) != null) onSkip()
+                            },
+                        ) {
+                            Text(stringResource(R.string.chat_question_skip))
+                        }
+                    }
+                    if (replyDecision != null) {
+                        Button(
+                            enabled = candidate != null,
+                            modifier = Modifier.drawWithContent {
+                                drawContent()
+                                review.recordDrawn(approvalVisit, candidate)
+                            },
+                            onClick = {
+                                review.confirm(approvalVisit, draft.answersFor(questions))?.let { answers ->
+                                    onReply(replyDecision, answers.toQuestionReply())
+                                }
+                            },
+                        ) { Text(stringResource(R.string.chat_question_send)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun questionReplyDecision(decisions: List<ApprovalDecision>): ApprovalDecision? = when {
+    ApprovalDecision.APPROVED_ONCE in decisions -> ApprovalDecision.APPROVED_ONCE
+    ApprovalDecision.APPROVED in decisions -> ApprovalDecision.APPROVED
+    else -> null
+}
+
+internal fun MobileApproval.questionFormReplyDecision(): ApprovalDecision? =
+    questionReplyDecision(decisions).takeIf { questions.isNotEmpty() }
+
+@Composable
+private fun ApprovalScreen(
+    approval: MobileApproval,
+    approvalVisit: String?,
+    allowed: Boolean,
+    reviewStatus: Int?,
+    busy: Boolean,
+    failure: String?,
+    allowRejectionReason: Boolean,
+    onClose: () -> Unit,
+    onDecide: (ApprovalDecision, String?) -> Unit,
+) {
+    var selection by remember(approval, approvalVisit) { mutableStateOf<String?>(null) }
+    var rejectionReason by remember(approval, approvalVisit) { mutableStateOf("") }
+    val review = remember(approval, approvalVisit) { ApprovalReview<Pair<ApprovalDecision, String?>>() }
+    val choice = approval.decisions.firstOrNull { it.name == selection }
+    val response = choice?.let { decision ->
+        val reason = rejectionReason.trim().takeIf {
+            allowRejectionReason && decision == ApprovalDecision.REJECTED && it.isNotEmpty()
+        }
+        decision to reason
+    }
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
+                HarwHeader(stringResource(R.string.chat_approval_title), onBack = onClose) {}
                 val now by rememberTicker(true)
                 val remainingMs = approvalRemainingMs(approval.timeoutAt, now)
                 val expired = remainingMs != null && remainingMs <= 0L
@@ -2098,7 +2660,12 @@ private fun ApprovalScreen(
                         Text("Risiko: ${approval.risk.displayName()}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
                     }
                     item {
-                        SelectionContainer { Text(approval.summary, style = MaterialTheme.typography.bodyLarge) }
+                        SelectionContainer {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(approval.summary, style = MaterialTheme.typography.bodyLarge)
+                                approval.details?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                            }
+                        }
                     }
                     remainingMs?.let { ms ->
                         item {
@@ -2109,7 +2676,11 @@ private fun ApprovalScreen(
                             }
                         }
                     }
-                    if (!allowed) item { StatusMessage("Dieses Gerät kann diese Freigabe in der aktuellen Verbindung nicht entscheiden.") }
+                    if (reviewStatus != null) {
+                        item { StatusMessage(stringResource(reviewStatus)) }
+                    } else if (!allowed || approval.decisions.isEmpty()) {
+                        item { StatusMessage(stringResource(R.string.chat_approval_read_only)) }
+                    }
                     failure?.let { failureText -> item { StatusMessage(failureText, error = true) } }
                     item {
                         Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -2134,6 +2705,15 @@ private fun ApprovalScreen(
                             }
                         }
                     }
+                    if (allowRejectionReason && choice == ApprovalDecision.REJECTED) item {
+                        OutlinedTextField(
+                            value = rejectionReason,
+                            onValueChange = { rejectionReason = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = allowed && !busy && !expired,
+                            label = { Text(stringResource(R.string.chat_approval_rejection_reason)) },
+                        )
+                    }
                 }
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 9.dp),
@@ -2142,8 +2722,15 @@ private fun ApprovalScreen(
                 ) {
                     TextButton(onClick = onClose) { Text("Schließen") }
                     Button(
-                        enabled = allowed && !busy && !expired && choice != null,
-                        onClick = { if (choice != null) onDecide(choice) },
+                        enabled = allowed && !busy && !expired && response != null,
+                        modifier = Modifier.drawWithContent {
+                            drawContent()
+                            review.recordDrawn(approvalVisit, response.takeIf { allowed && !busy && !expired })
+                        },
+                        onClick = {
+                            val confirmed = if (allowRejectionReason) review.confirm(approvalVisit, response) else response
+                            confirmed?.let { (decision, reply) -> onDecide(decision, reply) }
+                        },
                     ) { Text(if (busy) "Wird bestätigt …" else "Entscheidung bestätigen") }
                 }
             }
@@ -2152,7 +2739,8 @@ private fun ApprovalScreen(
 }
 
 @Composable
-internal fun SessionActivityPanel(state: WorkspaceState, session: MobileSession?, view: WindowState?, modifier: Modifier) {
+internal fun SessionActivityPanel(state: WorkspaceState, sessionId: String, session: MobileSession?, modifier: Modifier) {
+    val view = state.windows[sessionId]
     val snapshot = view?.snapshot
     val tools = snapshot?.transcript.orEmpty().filter { it.kind == TranscriptKind.TOOL }.takeLast(8).asReversed()
     LazyColumn(
@@ -2161,6 +2749,9 @@ internal fun SessionActivityPanel(state: WorkspaceState, session: MobileSession?
     ) {
         item { Text("Aktivität", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
         sessionStatus(state, session, view)?.let { status -> item { StatusMessage(status) } }
+        currentTurnContext(state, sessionId)?.let { context ->
+            item { SessionContextUsage(context) }
+        }
         snapshot?.lastSyncMillis?.let { millis ->
             item {
                 val time = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(ShortTime)
@@ -2222,7 +2813,7 @@ internal fun ModelSwitchSheet(
 ) {
     val manage = state.manage
     val catalog = manage.catalog
-    val liveCatalog = catalog?.takeIf { sessionId.isEmpty() || manage.catalogSessionId == sessionId }
+    val liveCatalog = manage.modelCatalogFor(sessionId.takeIf { it.isNotEmpty() })
     val models = switchableModels(catalog?.models.orEmpty()) { it.lifecycle }
     val allowed = modelChipBlock(manage.support, active) == null
     var provider by remember { mutableStateOf<String?>(null) }
@@ -2250,7 +2841,7 @@ internal fun ModelSwitchSheet(
         } else if (provider == null) {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
                 items(providers.keys.toList(), key = { it }) { name ->
-                    val live = liveCatalog?.liveProvider == name
+                    val live = (pending?.substringBefore('/') ?: liveCatalog?.liveProvider) == name
                     Row(
                         Modifier.fillMaxWidth()
                             .selectable(selected = live, enabled = allowed && !busy, role = Role.Button) { provider = name }
@@ -2336,15 +2927,38 @@ internal fun LocalModelChip(hasImages: Boolean = false) {
     }
 }
 
+/** Explicit local chat choice, or the inherited profile default. Split only
+ * once because provider model names can contain slashes. */
+internal fun effectiveLocalModel(
+    store: ProviderStore,
+    sessionId: String? = null,
+    pendingSelection: String? = null,
+): Pair<String?, String?> {
+    val selection = if (sessionId != null) store.chatModel(sessionId) else pendingSelection
+    if (selection != null) {
+        val slash = selection.indexOf('/')
+        require(slash > 0 && slash < selection.lastIndex) { "Ungültige Modellzuordnung" }
+        return selection.substring(0, slash) to selection.substring(slash + 1)
+    }
+    val info = store.homeInfo()
+    return info.activeProvider to info.activeModel
+}
+
 @Composable
-internal fun rememberLocalModelLabel(refresh: Int): androidx.compose.runtime.State<String> {
+internal fun rememberLocalModelLabel(
+    refresh: Int,
+    sessionId: String? = null,
+    pendingSelection: String? = null,
+): androidx.compose.runtime.State<String> {
     val context = LocalContext.current
-    return produceState("Modell", refresh) {
+    return produceState("Modell", refresh, sessionId, pendingSelection) {
         value = withContext(Dispatchers.IO) {
             try {
-                val info = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).homeInfo()
-                val base = localModelLabel(info.activeProvider, info.activeModel)
-                if (info.activeProvider == "local-gguf" && localVisionLoaded(info.activeModel)) {
+                val (provider, model) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
+                    effectiveLocalModel(it, sessionId, pendingSelection)
+                }
+                val base = localModelLabel(provider, model)
+                if (provider == "local-gguf" && localVisionLoaded(model)) {
                     "$base · Bilder"
                 } else {
                     base
@@ -2364,6 +2978,7 @@ private fun rememberImportedProjectorHint(
     modelId: String,
     hasImages: Boolean,
     onActivated: () -> Unit,
+    scoped: Boolean = false,
 ): @Composable () -> Unit {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2381,7 +2996,7 @@ private fun rememberImportedProjectorHint(
                 if (result.info == null) {
                     error = result.message
                 } else {
-                    ModelManager(ModelStore(context.applicationContext)).useLocal(context.filesDir.path, modelId)
+                    if (!scoped) ModelManager(ModelStore(context.applicationContext)).useLocal(context.filesDir.path, modelId)
                     onActivated()
                 }
             } catch (e: Exception) {
@@ -2418,6 +3033,7 @@ private fun rememberImportedProjectorHint(
 internal fun rememberLocalVisionHint(
     hasImages: Boolean,
     refresh: Int,
+    sessionId: String? = null,
     onActivated: () -> Unit,
 ): @Composable () -> Unit {
     val context = LocalContext.current
@@ -2426,12 +3042,13 @@ internal fun rememberLocalVisionHint(
     var error by remember { mutableStateOf<String?>(null) }
     val download by ModelDownloads.state.collectAsState()
     // Aktives Modell + Add-on; `null` = nichts anzubieten (kein Gerätemodell, kein Add-on, schon geladen).
-    val offer by produceState<VisionOffer?>(null, refresh, tick, download) {
+    val offer by produceState<VisionOffer?>(null, refresh, tick, download, sessionId) {
         value = withContext(Dispatchers.IO) {
             try {
-                val info = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).homeInfo()
-                val id = info.activeModel
-                if (info.activeProvider != "local-gguf" || id.isNullOrBlank() || localModelSeesImages(context, id)) {
+                val (provider, id) = ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use {
+                    effectiveLocalModel(it, sessionId)
+                }
+                if (provider != "local-gguf" || id.isNullOrBlank() || localModelSeesImages(context, id)) {
                     null
                 } else {
                     val catalogAddon = uniffi.harw_mobile_ffi.visionCatalog().firstOrNull { id in it.modelIds }
@@ -2445,7 +3062,7 @@ internal fun rememberLocalVisionHint(
     val offered = offer ?: return {}
     val current = offered.addon
     if (current == null) {
-        return rememberImportedProjectorHint(offered.modelId, hasImages, onActivated)
+        return rememberImportedProjectorHint(offered.modelId, hasImages, onActivated, scoped = sessionId != null)
     }
     val fileId = current.file.id
     var lastFinished by remember { mutableStateOf<ModelDownloadState?>(null) }
@@ -2457,10 +3074,10 @@ internal fun rememberLocalVisionHint(
                 is DownloadResult.Done -> try {
                     val modelId = current.modelIds.firstOrNull() ?: return@LaunchedEffect
                     val info = withContext(Dispatchers.IO) {
-                        ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).homeInfo()
+                        ProviderStore(context.filesDir.path, AndroidPlatformKeystore(context)).use { it.homeInfo() }
                     }
                     val active = info.activeModel?.takeIf { it in current.modelIds } ?: modelId
-                    ModelManager(ModelStore(context.applicationContext)).useLocal(context.filesDir.path, active)
+                    if (sessionId == null) ModelManager(ModelStore(context.applicationContext)).useLocal(context.filesDir.path, active)
                     error = null
                     onActivated()
                 } catch (e: Exception) {
@@ -2529,7 +3146,14 @@ internal fun rememberLocalVisionHint(
 
 /** Zweistufige Auswahl für den On-Device-Host: erst Provider, dann dessen Modelle; gilt ab der nächsten Antwort. */
 @Composable
-internal fun LocalModelSheet(onChanged: () -> Unit, canChange: () -> Boolean = { true }) {
+internal fun LocalModelSheet(
+    onChanged: () -> Unit,
+    canChange: () -> Boolean = { true },
+    sessionId: String? = null,
+    pendingSelection: String? = null,
+    onPick: ((String?) -> Unit)? = null,
+) {
+    val scoped = sessionId != null || onPick != null
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val files = context.filesDir.path
@@ -2540,49 +3164,65 @@ internal fun LocalModelSheet(onChanged: () -> Unit, canChange: () -> Boolean = {
     val localId = "local-gguf"
     class Provider(val id: String, val title: String, val defaultModel: String)
     class Option(val id: String, val title: String)
-    val overview by produceState<Triple<List<Provider>, String?, String?>?>(null, reload) {
+    val overview by produceState<Triple<List<Provider>, String?, String?>?>(null, reload, sessionId, pendingSelection) {
         value = withContext(Dispatchers.IO) {
             try {
-                val store = ProviderStore(files, AndroidPlatformKeystore(context))
-                val info = store.homeInfo()
+                val (selection, cloud) = ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
+                    effectiveLocalModel(store, sessionId, pendingSelection) to
+                        store.routes().filter { it.kind != ProviderKind.LOCAL_GGUF }
+                            .map { Provider(it.id, it.id, it.defaultModel) }
+                }
                 val localModels = ModelManager(ModelStore(context.applicationContext)).local()
                     .filter { it.state == ModelFileState.COMPLETE }
-                val cloud = store.routes().filter { it.kind != ProviderKind.LOCAL_GGUF }
-                    .map { Provider(it.id, it.id, it.defaultModel) }
                 val local = if (localModels.isNotEmpty()) listOf(Provider(localId, "Auf diesem Gerät", "")) else emptyList()
-                Triple(local + cloud, info.activeProvider, info.activeModel)
+                Triple(local + cloud, selection.first, selection.second)
             } catch (e: Exception) {
                 error = e.message ?: "Provider konnten nicht gelesen werden"
                 Triple(emptyList(), null, null)
             }
         }
     }
-    val options by produceState<List<Option>?>(null, provider, reload) {
-        val chosen = provider
-        value = if (chosen == null) null else withContext(Dispatchers.IO) {
-            try {
-                if (chosen == localId) {
-                    ModelManager(ModelStore(context.applicationContext)).local()
-                        .filter { it.state == ModelFileState.COMPLETE }
-                        .map { Option(it.id, it.label.ifBlank { it.id }) }
-                } else {
-                    val store = ProviderStore(files, AndroidPlatformKeystore(context))
-                    val default = store.routes().firstOrNull { it.id == chosen }?.defaultModel.orEmpty()
-                    val saved = try {
-                        store.routeModels(chosen)
-                    } catch (_: Exception) {
-                        emptyList()
+    val manager = remember(context) { ModelManager(ModelStore(context.applicationContext)) }
+    val activeLocal by produceState<uniffi.harw_mobile_ffi.LocalModel?>(null, overview, reload) {
+        val modelId = overview?.takeIf { it.second == localId }?.third
+        value = if (modelId == null) null else runCatching {
+            manager.local().firstOrNull { it.id == modelId && it.state == ModelFileState.COMPLETE }
+        }.getOrNull()
+    }
+    val projectorDownload by ModelDownloads.state.collectAsState()
+    val options by key(provider, reload) {
+        produceState<List<Option>?>(null) {
+            val chosen = provider
+            value = if (chosen == null) null else withContext(Dispatchers.IO) {
+                try {
+                    if (chosen == localId) {
+                        ModelManager(ModelStore(context.applicationContext)).local()
+                            .filter { it.state == ModelFileState.COMPLETE }
+                            .map { Option(it.id, it.label.ifBlank { it.id }) }
+                    } else {
+                        ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
+                            val default = store.routes().firstOrNull { it.id == chosen }?.defaultModel.orEmpty()
+                            (store.routeModels(chosen) + listOfNotNull(default.takeIf { it.isNotBlank() }))
+                                .distinct().map { Option(it, it) }
+                        }
                     }
-                    (saved + listOfNotNull(default.takeIf { it.isNotBlank() }))
-                        .distinct().map { Option(it, it) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = e.message ?: "Modelle konnten nicht gelesen werden"
+                    emptyList()
                 }
-            } catch (e: Exception) {
-                error = e.message ?: "Modelle konnten nicht gelesen werden"
-                emptyList()
             }
         }
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (provider == null || provider == localId) activeLocal?.let { model ->
+            ProjectorBlock(
+                model, manager, projectorDownload, busy || !canChange(),
+                requestDownload = { file -> if (canChange()) ModelDownloads.start(context, file) },
+            )
+        }
+
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (provider == null) "Provider wählen" else "Modell wählen",
@@ -2597,6 +3237,30 @@ internal fun LocalModelSheet(onChanged: () -> Unit, canChange: () -> Boolean = {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         error?.let { StatusMessage(it, error = true) }
+        if (scoped && provider == null) {
+            TextButton(enabled = !busy && canChange(), onClick = {
+                if (!canChange()) return@TextButton
+                scope.launch {
+                    busy = true
+                    try {
+                        if (sessionId != null) withContext(Dispatchers.IO) {
+                            ProviderStore(files, AndroidPlatformKeystore(context)).use { it.setChatModel(sessionId, null) }
+                        }
+                        if (canChange()) {
+                            onPick?.invoke(null)
+                            error = null
+                            reload++
+                            onChanged()
+                        }
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        error = e.message ?: "Standardmodell konnte nicht gewählt werden"
+                    } finally {
+                        busy = false
+                    }
+                }
+            }) { Text("Profil-Standardmodell verwenden") }
+        }
         val (providers, activeProvider, activeModel) = overview ?: Triple(emptyList(), null, null)
         if (provider == null) {
             if (overview == null) {
@@ -2630,7 +3294,17 @@ internal fun LocalModelSheet(onChanged: () -> Unit, canChange: () -> Boolean = {
             if (list == null || busy) {
                 CircularProgressIndicator()
             } else if (list.isEmpty()) {
-                StatusMessage("Keine Modelle hinterlegt. Trage sie unter Einstellungen > Provider > Modelle ein.")
+                val settings = stringResource(R.string.settings_hub_title)
+                if (provider == localId) {
+                    val models = stringResource(R.string.settings_hub_local_models)
+                    StatusMessage("Lade oder importiere ein Modell unter $settings → $models.")
+                } else {
+                    val routes = stringResource(R.string.settings_hub_device_providers)
+                    StatusMessage(
+                        "Keine Modelle hinterlegt. Öffne $settings → $routes → Lokal → API " +
+                            "und tippe beim Anbieter auf „Modelle“.",
+                    )
+                }
             } else {
                 val chosen = provider
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
@@ -2643,17 +3317,35 @@ internal fun LocalModelSheet(onChanged: () -> Unit, canChange: () -> Boolean = {
                                     scope.launch {
                                         busy = true
                                         try {
+                                            val selectedRoute = requireNotNull(chosen)
+                                            val selection = "$selectedRoute/${option.id}"
                                             withContext(Dispatchers.IO) {
-                                                if (chosen == localId) {
+                                                if (scoped) {
+                                                    if (selectedRoute == localId) {
+                                                        uniffi.harw_mobile_ffi.configureLocalModelsDir(
+                                                            files, ModelStore(context.applicationContext).modelsDir().path,
+                                                        )
+                                                    }
+                                                    ProviderStore(files, AndroidPlatformKeystore(context)).use { store ->
+                                                        if (sessionId != null) store.setChatModel(sessionId, selection)
+                                                        else store.validateChatModel(selection)
+                                                    }
+                                                } else if (selectedRoute == localId) {
                                                     ModelManager(ModelStore(context.applicationContext)).useLocal(files, option.id)
                                                 } else {
-                                                    ProviderStore(files, AndroidPlatformKeystore(context)).activateRoute(chosen!!, option.id)
+                                                    ProviderStore(files, AndroidPlatformKeystore(context)).use {
+                                                        it.activateRoute(selectedRoute, option.id)
+                                                    }
                                                 }
                                             }
-                                            error = null
-                                            reload++
-                                            onChanged()
+                                            if (canChange()) {
+                                                onPick?.invoke(selection)
+                                                error = null
+                                                reload++
+                                                onChanged()
+                                            }
                                         } catch (e: Exception) {
+                                            if (e is kotlinx.coroutines.CancellationException) throw e
                                             error = e.message ?: "Modell konnte nicht gewählt werden"
                                         } finally {
                                             busy = false

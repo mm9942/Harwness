@@ -527,6 +527,89 @@ fn a_stale_runner_cannot_mutate_after_its_lease_was_reclaimed() -> TestResult {
 }
 
 #[test]
+fn only_reconciliation_writes_the_exact_lease_expiry_reason() -> TestResult {
+    use crate::LEASE_EXPIRED_EXHAUSTED_REASON;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("jobs");
+    let store = FsJobRecordStore::create_ambient(&root)?;
+    let now = Timestamp::now();
+    for (id, reported) in [
+        ("quoted", Some(LEASE_EXPIRED_EXHAUSTED_REASON)),
+        ("ordinary", Some("worker lease expired")),
+        ("expired", None),
+    ] {
+        let mut job = stored_job(id, now)?;
+        job.job.retry.max_attempts = 1;
+        let work = job.job.id.clone();
+        store.create_job(job)?;
+        let claim = store.claim_job(&work, &runner("runner-a")?, terms(1, now))?;
+        let expected = if let Some(reason) = reported {
+            store.transition(
+                &claim,
+                JobTransition::Complete {
+                    completed_at: now,
+                    outcome: JobOutcome::Failed {
+                        reason: reason.into(),
+                    },
+                },
+            )?;
+            if reason == LEASE_EXPIRED_EXHAUSTED_REASON {
+                format!("[worker] {reason}")
+            } else {
+                reason.to_owned()
+            }
+        } else {
+            let page = store.reconcile_expired(claim.lease.expires_at, 10, None)?;
+            assert_eq!(page.expired.len(), 1);
+            LEASE_EXPIRED_EXHAUSTED_REASON.to_owned()
+        };
+        let persisted = FsJobRecordStore::create_ambient(&root)?.load(&work)?;
+        assert_eq!(persisted.job.state, JobState::Failed);
+        assert!(persisted.lease.is_none());
+        let completion = persisted
+            .completion
+            .ok_or(TestError::Missing("completion"))?;
+        assert_eq!(completion.outcome, JobOutcome::Failed { reason: expected });
+    }
+    Ok(())
+}
+
+#[test]
+fn a_serialized_retry_without_trace_can_still_finish_normally() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("jobs");
+    let now = Timestamp::now();
+    // Legacy Ready row after cancellation before the first claim and an
+    // immediate retry. Its timestamp and input remain unchanged.
+    let mut retry = stored_job("legacy-retry", now)?;
+    retry.job.attempts = 1;
+    retry.lease_epoch = 1;
+    retry.revision = 2;
+    let work = retry.job.id.clone();
+    let raw = serde_json::to_value(&retry)?;
+    assert!(raw.get("trace").is_none());
+    FsJobRecordStore::create_ambient(&root)?.create_job(serde_json::from_value(raw)?)?;
+    let store = FsJobRecordStore::create_ambient(&root)?;
+    assert_eq!(store.load(&work)?, retry);
+    let claim = store.claim_job(&work, &runner("runner-a")?, terms(60, now))?;
+    let done = store.transition(
+        &claim,
+        JobTransition::Complete {
+            completed_at: now,
+            outcome: succeeded(),
+        },
+    )?;
+    assert_eq!(done.job.state, JobState::Completed);
+    assert_eq!(done.job.attempts, 1);
+    assert_eq!(
+        done.completion.map(|value| value.outcome),
+        Some(succeeded())
+    );
+    Ok(())
+}
+
+#[test]
 fn an_expired_lease_can_neither_renew_nor_complete() -> TestResult {
     let temp = tempfile::tempdir()?;
     let store = FsJobRecordStore::create_ambient(&temp.path().join("jobs"))?;

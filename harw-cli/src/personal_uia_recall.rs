@@ -1,0 +1,556 @@
+//! Resolve one explicitly named Personal UIA fact for a sealed foreground turn.
+//! A memory grant never conveys transport or conversation authority.
+
+use std::{path::Path, sync::Arc};
+
+use harw_core::turn_loop::PersonalTurnPurpose;
+use harw_local_host::personal_uia::{PersonalForegroundMessage, PersonalForegroundRecall};
+use harw_memory::FactScope;
+use harw_protocol::PortError;
+use harw_runtime::{
+    EntryKind, PersonalTurnCheck, PersonalUiaComposer, RuntimeSpec,
+    personal_persona::{
+        PersonalPersonaApproval, PersonalPersonaCheck, PersonalPersonaDisclosureAuthority,
+    },
+    personal_recall::{
+        CurrentFactAccess, MemoryStorageScope, PersonalFactNamespace, PersonalRecallAuthority,
+        PersonalRecallCheck, PersonalRecallCommitGate, PersonalRecallSendCheck, ProcessorDestination,
+        RemoteProcessingAuthority, processor_route_for_config,
+    },
+};
+use harw_session_host::{
+    AssistantAdmission, AssistantTurnTarget, HostConnection, HostError,
+    canonical_persistent_uia_user_message_id, uia_catalog::PersonalUiaRecord,
+};
+use harw_session_store::SessionStoreError;
+use harw_types::{ContentDigest, IngressSurface, ItemId, PermissionTier, Principal, PrincipalKind};
+use jiff::Timestamp;
+
+use crate::personal_uia_memory::{
+    MemoryRecord, PERSONA_DISCLOSURE_SLOT, RecallDirectory, valid_fact_name,
+};
+
+/// The exact local profile and runtime layering that constructed the
+/// mounted one-shot model. No model or credential is opened for a recheck.
+pub(crate) struct ProcessorRoutePolicy {
+    spec: RuntimeSpec,
+    profile: String,
+}
+
+impl ProcessorRoutePolicy {
+    pub(crate) fn new(home: &Path, profile_dir: &Path) -> Result<Self, HostError> {
+        let profile = harw_home::active_profile_name(home);
+        let selected = harw_home::profile_dir(home, &profile).map_err(|_| HostError::Revoked)?;
+        if selected.as_path() != profile_dir {
+            return Err(HostError::Revoked);
+        }
+        let principal = Principal::trusted_ingress(
+            PrincipalKind::Operation,
+            "personal-uia-coordinator",
+            IngressSurface::Gateway,
+            PermissionTier::Observer,
+        );
+        let mut spec = crate::runtime_entry::runtime_spec(EntryKind::OneShot, home, profile_dir, principal);
+        spec.embedded = None;
+        Ok(Self { spec, profile })
+    }
+
+    pub(crate) fn spec(&self) -> &RuntimeSpec {
+        &self.spec
+    }
+
+    pub(crate) fn load(&self) -> Result<harw_config::ResolvedConfig, HostError> {
+        if harw_home::active_profile_name(&self.spec.home) != self.profile {
+            return Err(HostError::Revoked);
+        }
+        let (config, _) = harw_runtime::load_config_for_profile(&self.spec, &self.profile)
+            .map_err(|_| HostError::Revoked)?;
+        if harw_home::active_profile_name(&self.spec.home) != self.profile {
+            return Err(HostError::Revoked);
+        }
+        Ok(config)
+    }
+
+    fn matches(&self, request: &Request) -> bool {
+        let route = &request.target.model_route;
+        self.load().is_ok_and(|config| {
+            processor_route_for_config(
+                &config,
+                &route.provider,
+                &route.model,
+                request.target.config_revision,
+            )
+            .is_ok_and(|current| current == request.route)
+        })
+    }
+}
+
+fn persona_unavailable() -> PortError {
+    PortError::Denied("personal persona disclosure unavailable".into())
+}
+
+#[derive(Default)]
+struct Selection<'a> {
+    fact: Option<&'a str>,
+    persona: bool,
+}
+
+/// Only the leading token selects disclosures. A quoted directive in the
+/// question cannot opt into another source. Both requests bind the original
+/// message bytes and require their own current grant.
+fn selection(text: &str) -> Result<Selection<'_>, PortError> {
+    let (directive, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    match directive {
+        "/persona" if rest.trim().is_empty() => Err(persona_unavailable()),
+        "/persona" => Ok(Selection {
+            fact: None,
+            persona: true,
+        }),
+        "/recall" | "/recall+persona" => {
+            let Some((name, question)) = rest.trim_start().split_once(char::is_whitespace) else {
+                return Err(unavailable());
+            };
+            if !valid_fact_name(name) || question.trim().is_empty() {
+                return Err(unavailable());
+            }
+            Ok(Selection {
+                fact: Some(name),
+                persona: directive == "/recall+persona",
+            })
+        }
+        _ => Ok(Selection::default()),
+    }
+}
+
+fn unavailable() -> PortError {
+    // Do not distinguish a missing fact from a different owner or expired grant.
+    PortError::Denied("personal recall unavailable".into())
+}
+
+pub(crate) struct Request {
+    directory: RecallDirectory,
+    record: PersonalUiaRecord,
+    admission: AssistantAdmission,
+    connection: Arc<HostConnection>,
+    target: AssistantTurnTarget,
+    name: String,
+    message_id: ItemId,
+    digest: ContentDigest,
+    route: String,
+}
+
+pub(crate) fn for_message(
+    directory: &RecallDirectory,
+    record: &PersonalUiaRecord,
+    composer: &PersonalUiaComposer,
+    connection: &Arc<HostConnection>,
+    admission: &AssistantAdmission,
+    message: &PersonalForegroundMessage,
+) -> Result<Option<Request>, PortError> {
+    let Some(name) = selection(&message.text)?.fact else {
+        return Ok(None);
+    };
+    bind_request(
+        directory, record, composer, connection, admission, message, name,
+    )
+    .map(Some)
+    .map_err(|_| unavailable())
+}
+
+pub(crate) fn for_persona(
+    directory: &RecallDirectory,
+    record: &PersonalUiaRecord,
+    composer: &PersonalUiaComposer,
+    connection: &Arc<HostConnection>,
+    admission: &AssistantAdmission,
+    message: &PersonalForegroundMessage,
+) -> Result<Option<Request>, PortError> {
+    if !selection(&message.text)?.persona {
+        return Ok(None);
+    }
+    bind_request(
+        directory,
+        record,
+        composer,
+        connection,
+        admission,
+        message,
+        PERSONA_DISCLOSURE_SLOT,
+    )
+    .map(Some)
+    .map_err(|_| persona_unavailable())
+}
+
+fn bind_request(
+    directory: &RecallDirectory,
+    record: &PersonalUiaRecord,
+    composer: &PersonalUiaComposer,
+    connection: &Arc<HostConnection>,
+    admission: &AssistantAdmission,
+    message: &PersonalForegroundMessage,
+    name: &str,
+) -> Result<Request, PortError> {
+    let binding = composer.binding();
+    if message.purpose != PersonalTurnPurpose::Converse
+        || &binding.instance != admission.instance()
+        || binding.instance.key != record.instance
+        || binding.config_revision != record.config_revision
+        || binding.definition != record.definition
+        || binding.canonical_session != record.canonical_session
+        || binding.instance.coordinator.node != record.coordinator_node
+        || binding.instance.coordinator.key_fingerprint != record.coordinator_key
+    {
+        return Err(unavailable());
+    }
+    let target = AssistantTurnTarget {
+        instance: binding.instance.clone(),
+        canonical_session: binding.canonical_session.clone(),
+        definition: binding.definition.clone(),
+        config_revision: binding.config_revision,
+        model_route: record.model_route.clone().ok_or_else(unavailable)?,
+        expected_head: message.expected_head,
+    };
+    let message_id = canonical_persistent_uia_user_message_id(
+        &binding.instance.key,
+        connection.identity(),
+        &message.client_message_id,
+    )
+    .map_err(|_| unavailable())?;
+    Ok(Request {
+        directory: directory.clone(),
+        record: record.clone(),
+        admission: admission.clone(),
+        connection: Arc::clone(connection),
+        target,
+        name: name.to_owned(),
+        message_id,
+        digest: ContentDigest::of(message.text.as_bytes()),
+        route: composer
+            .recall_processor_route()
+            .ok_or_else(unavailable)?
+            .to_owned(),
+    })
+}
+
+impl Request {
+    fn current(&self) -> Option<MemoryRecord> {
+        self.with_current_sender(|| {
+            self.directory.with_current_disclosure(&self.admission.member().device, &self.name, |grant| {
+                self.revalidate_grant(grant)
+            })
+        }).ok()
+    }
+
+    fn with_current_sender<T>(&self, effect: impl FnOnce() -> Result<T, HostError>) -> Result<T, HostError> {
+        self.connection.with_current_persistent_uia_send_target(&self.admission, &self.target, effect)
+    }
+
+    // The caller acquires current sender authority before the disclosure lock.
+    fn revalidate_grant(&self, grant: &MemoryRecord) -> Result<(), HostError> {
+        if !grant.permits(
+            &self.record,
+            self.admission.member(),
+            self.admission.grant_revision(),
+            self.admission.expires_at(),
+            &self.route,
+            Timestamp::now(),
+        ) {
+            return Err(HostError::Revoked);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open(
+        self,
+        processor: Arc<ProcessorRoutePolicy>,
+    ) -> Result<PersonalForegroundRecall, PortError> {
+        if self.name == PERSONA_DISCLOSURE_SLOT {
+            return Err(unavailable());
+        }
+        let grant = self.current().ok_or_else(unavailable)?;
+        let store = self
+            .directory
+            .open_facts(&grant)
+            .map_err(|_| unavailable())?;
+        let fact_name = self.name.clone();
+        let authority = Arc::new(RecallGrant(Arc::new(BoundGrant {
+            request: self,
+            grant,
+            processor,
+        })));
+        Ok(PersonalForegroundRecall {
+            fact_name,
+            store,
+            authority,
+        })
+    }
+
+    pub(crate) fn open_persona(
+        self,
+        processor: Arc<ProcessorRoutePolicy>,
+    ) -> Result<Arc<dyn PersonalPersonaDisclosureAuthority>, PortError> {
+        if self.name != PERSONA_DISCLOSURE_SLOT {
+            return Err(persona_unavailable());
+        }
+        let grant = self.current().ok_or_else(persona_unavailable)?;
+        let persona = self
+            .directory
+            .current_persona(&self.record)
+            .map_err(|_| persona_unavailable())?;
+        Ok(Arc::new(PersonaGrant {
+            bound: Arc::new(BoundGrant {
+                request: self,
+                grant,
+                processor,
+            }),
+            persona,
+        }))
+    }
+
+    fn matches_turn(&self, turn: &PersonalTurnCheck<'_>) -> bool {
+        let binding = turn.binding;
+        let target = &self.target;
+        binding.instance == target.instance
+            && binding.canonical_session == target.canonical_session
+            && binding.config_revision == target.config_revision
+            && binding.definition == target.definition
+            && turn.expected_head == target.expected_head
+            && turn.message_id == &self.message_id
+            && turn.message_digest == self.digest
+            && turn.purpose == PersonalTurnPurpose::Converse
+            && turn.provider == &target.model_route.provider
+            && turn.model == &target.model_route.model
+    }
+
+    fn matches(&self, check: &PersonalRecallCheck<'_>) -> bool {
+        let turn = check.turn;
+        let target = &self.target;
+        let namespace = PersonalFactNamespace::from_instance(&target.instance.key);
+        check.name == self.name
+            && self.matches_turn(turn)
+            && check.source.owner == namespace.owner
+            && check.source.space == namespace.space
+            && check.source.scope == MemoryStorageScope::LegacyFacts(FactScope::Project)
+            && check.source.storage_node == target.instance.coordinator.node.as_str()
+            && check.route.provider == turn.provider
+            && check.route.model == turn.model
+            && check.route.route == self.route
+            && matches!(check.route.destination, ProcessorDestination::RemoteInference(p)
+                if p.route == self.route && p.provider == turn.provider && p.model == turn.model)
+    }
+}
+
+struct BoundGrant {
+    request: Request,
+    grant: MemoryRecord,
+    processor: Arc<ProcessorRoutePolicy>,
+}
+
+impl BoundGrant {
+    fn is_current(&self) -> bool {
+        self.request.current().as_ref() == Some(&self.grant)
+    }
+
+    fn commit_gate(
+        self: &Arc<Self>,
+        persona: Option<crate::personal_uia_persona::Snapshot>,
+    ) -> (PersonalRecallCommitGate, Timestamp) {
+        let bound = Arc::clone(self);
+        let gate: PersonalRecallCommitGate = Arc::new(move |append| {
+            let request = &bound.request;
+            // The writer holds sender admission. Do not enter the host again.
+            let mut append_result = Ok(());
+            let publish = |current: &MemoryRecord| {
+                request.revalidate_grant(current)?;
+                if !bound.processor.matches(request) {
+                    return Err(HostError::Revoked);
+                }
+                append_result = append();
+                Ok(())
+            };
+            let held = match &persona {
+                Some(snapshot) => request.directory.revalidate_persona_disclosure(
+                    &request.record,
+                    snapshot,
+                    &bound.grant,
+                    publish,
+                ),
+                None => request
+                    .directory
+                    .with_exact_recall_disclosure(&bound.grant, publish),
+            };
+            held.map_err(|_| {
+                SessionStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "personal reply disclosure unavailable",
+                ))
+            })?;
+            append_result
+        });
+        (gate, self.grant.expires_at)
+    }
+}
+
+struct RecallGrant(Arc<BoundGrant>);
+
+impl PersonalRecallAuthority for RecallGrant {
+    fn current_access<'a>(&self, check: &PersonalRecallCheck<'a>) -> Option<CurrentFactAccess<'a>> {
+        let ProcessorDestination::RemoteInference(processor) = check.route.destination else {
+            return None;
+        };
+        if !self.0.request.matches(check) || !self.0.is_current() {
+            return None;
+        }
+        Some(CurrentFactAccess {
+            processor: Some(RemoteProcessingAuthority::from_verified_route(
+                check.source,
+                check.source.storage_node,
+                processor,
+            )),
+        })
+    }
+
+    fn provider_pre_send(
+        &self,
+        check: &PersonalRecallCheck<'_>,
+        fact_digest: ContentDigest,
+    ) -> Option<PersonalRecallSendCheck> {
+        // The configured backend asks the bound recall input to prepare
+        // this check again at the actual HTTP dispatch boundary.
+        if self.0.grant.fact_digest != fact_digest
+            || !self.0.request.matches(check)
+            || !self.0.processor.matches(&self.0.request)
+        {
+            return None;
+        }
+        let bound = Arc::clone(&self.0);
+        Some(Arc::new(move || {
+            // This callback runs again after queueing at HTTP dispatch and
+            // when the response arrives. Configuration can change while the
+            // mounted model and its disclosure row still match each other.
+            bound.processor.matches(&bound.request) && bound.is_current()
+        }))
+    }
+
+    fn commit_gate(
+        &self,
+        check: &PersonalRecallCheck<'_>,
+        fact_digest: ContentDigest,
+    ) -> Option<(PersonalRecallCommitGate, Timestamp)> {
+        if self.0.grant.fact_digest != fact_digest || !self.0.request.matches(check) {
+            return None;
+        }
+        Some(self.0.commit_gate(None))
+    }
+}
+
+struct PersonaGrant {
+    bound: Arc<BoundGrant>,
+    persona: crate::personal_uia_persona::Snapshot,
+}
+
+impl PersonaGrant {
+    fn matches(&self, check: &PersonalPersonaCheck<'_>) -> bool {
+        self.bound.request.matches_turn(&check.turn)
+            && self.bound.request.route == check.processor_route
+            && self.bound.grant.fact_digest
+                == crate::personal_uia_persona::disclosure_digest(
+                    self.persona.revision,
+                    check.projection_digest,
+                )
+    }
+}
+
+impl PersonalPersonaDisclosureAuthority for PersonaGrant {
+    fn commit_gate(
+        &self,
+        check: &PersonalPersonaCheck<'_>,
+    ) -> Option<(PersonalRecallCommitGate, Timestamp)> {
+        self.matches(check)
+            .then(|| self.bound.commit_gate(Some(self.persona.clone())))
+    }
+
+    fn owner_overrides(&self) -> Option<&harw_runtime::personal_persona::PersonalPersonaOverrides> {
+        Some(&self.persona.fields)
+    }
+
+    fn current_disclosure(
+        &self,
+        check: &PersonalPersonaCheck<'_>,
+    ) -> Option<PersonalPersonaApproval> {
+        if !self.matches(check) {
+            return None;
+        }
+        let bound = Arc::clone(&self.bound);
+        let expected = self.persona.clone();
+        let revalidate = Arc::new(move || {
+            let request = &bound.request;
+            bound.processor.matches(request)
+                && request.with_current_sender(|| {
+                    request.directory.revalidate_persona_disclosure(&request.record, &expected, &bound.grant,
+                        |grant| request.revalidate_grant(grant))
+                }).is_ok()
+        });
+        if !revalidate() {
+            return None;
+        }
+        Some(PersonalPersonaApproval {
+            allow_canonical_readership: true,
+            revalidate,
+        })
+    }
+}
+
+#[cfg(test)]
+mod isolated_stores;
+
+#[cfg(test)]
+mod tests {
+    use super::selection;
+
+    #[test]
+    fn recall_only_selects_one_exact_foreground_directive() {
+        for (text, fact, persona) in [
+            (
+                "/recall coffee-1\nWhat should I order?",
+                Some("coffee-1"),
+                false,
+            ),
+            ("/recall tea /persona is quoted", Some("tea"), false),
+            ("/persona /recall tea is quoted", None, true),
+            (
+                "/recall+persona tea What should I order?",
+                Some("tea"),
+                true,
+            ),
+        ] {
+            assert!(selection(text).is_ok_and(|s| s.fact == fact && s.persona == persona));
+        }
+        for ordinary in [
+            "tell me more",
+            "quoting /recall tea here",
+            "/recalling coffee",
+            " /recall coffee hi",
+            "quoting /recall+persona tea here",
+            "/recall+personality tea here",
+            " /recall+persona tea here",
+        ] {
+            assert!(selection(ordinary).is_ok_and(|s| s.fact.is_none() && !s.persona));
+        }
+        for invalid in [
+            "/recall",
+            "/recall tea \n",
+            "/recall ../other secret",
+            "/recall A question",
+            "/recall /recall coffee hi",
+            "/recall a.b what",
+            "/persona",
+            "/recall+persona",
+            "/recall+persona tea \n",
+            "/recall+persona ../other secret",
+            "/recall+persona persona/definition secret",
+        ] {
+            assert!(selection(invalid).is_err());
+        }
+    }
+}

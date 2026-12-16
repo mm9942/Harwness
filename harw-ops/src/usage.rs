@@ -61,7 +61,7 @@ use harw_operations::session_control::SharedSessionController;
 use harw_operations::{OpContext, OpError, OpOutput};
 use harw_session_store::meta::SessionMeta;
 
-use crate::status::format_context_line;
+use crate::status::{format_context_line, format_request_diagnostics};
 
 /// Argumente der `/usage`-Operation (keine).
 #[derive(Default, serde::Deserialize, harw_macros::FromRawArgs)]
@@ -102,21 +102,23 @@ const NO_SNAPSHOT_MESSAGE: &str = "Für diese Sitzung wurde noch kein Sitzungszu
 /// eine falsche Zahl anzuzeigen. Mit `meta` zeigt „Runden" die echte
 /// `usage_rounds`-Zahl, und eine zusätzliche Zeile listet
 /// `meta.drift_events` je Art (sortiert nach Art, da `BTreeMap`), oder
-/// „keine", wenn die Session bisher kein Wächter-Ereignis hatte. Die
-/// Cache-Trefferquote ist `Cache-Treffer / Input` in Prozent, gerundet auf
-/// eine Nachkommastelle; bei `Input == 0` wird `n/v` ausgegeben.
+/// „keine", wenn die Session bisher kein Wächter-Ereignis hatte. Eingabe und
+/// Trefferquote beziehen sich auf die gesamte Prompt-Länge inklusive Cache.
+/// Fehlende Cache-Zähler bleiben unbekannt.
 #[must_use]
 fn format_usage(snapshot: &SessionStateSnapshot, meta: Option<&SessionMeta>) -> String {
     let usage = &snapshot.total_usage;
-    let cache_hits = usage.cached_tokens.unwrap_or(0);
-    let cache_writes = usage.cache_write_tokens.unwrap_or(0);
-    let hit_rate = if usage.input_tokens > 0 {
-        format!(
-            "{:.1}%",
-            (cache_hits as f64 / usage.input_tokens as f64) * 100.0
-        )
-    } else {
-        "n/v".to_owned()
+    let opt = |value: Option<u64>| {
+        value.map_or_else(|| "n/v".to_owned(), |v| v.to_string())
+    };
+    let cache_hits = opt(usage.cached_tokens);
+    let cache_writes = opt(usage.cache_write_tokens);
+    let prompt_tokens = usage.prompt_tokens();
+    let hit_rate = match usage.cached_tokens {
+        Some(hits) if prompt_tokens > 0 && hits <= prompt_tokens => {
+            format!("{:.1}%", (hits as f64 / prompt_tokens as f64) * 100.0)
+        }
+        _ => "n/v".to_owned(),
     };
     let rounds_line = match meta {
         Some(meta) => format!("Runden: {}", meta.usage_rounds),
@@ -143,7 +145,7 @@ fn format_usage(snapshot: &SessionStateSnapshot, meta: Option<&SessionMeta>) -> 
          Cache-Treffer: {cache_hits}\n\
          Cache-Schreibvorgänge: {cache_writes}\n\
          Cache-Trefferquote: {hit_rate}{drift_line}",
-        input = usage.input_tokens,
+        input = prompt_tokens,
         output = usage.output_tokens,
     )
 }
@@ -197,10 +199,17 @@ async fn usage(ctx: &OpContext, _args: UsageArgs) -> Result<OpOutput, OpError> {
         .service::<SharedSessionController>()
         .and_then(|controller| controller.context_usage())
         .map(|usage| format_context_line(&usage));
-    let text = match context_line {
+    let mut text = match context_line {
         Some(line) => format!("{report}\n{line}"),
         None => report,
     };
+    if let Some(diagnostics) = ctx
+        .service::<SharedSessionController>()
+        .and_then(|controller| controller.request_diagnostics())
+    {
+        text.push('\n');
+        text.push_str(&format_request_diagnostics(&diagnostics));
+    }
     Ok(OpOutput::from(text))
 }
 
@@ -334,6 +343,27 @@ mod tests {
     }
 
     #[test]
+    fn format_usage_counts_separate_cache_tokens_once_in_input_and_hit_rate() {
+        let snapshot = SessionStateSnapshot {
+            version: 1,
+            mode: harw_core::InteractionMode::default(),
+            total_usage: TokenUsage {
+                input_tokens: 10,
+                cached_tokens: Some(80),
+                cache_write_tokens: Some(10),
+                cache_separate: true,
+                ..TokenUsage::default()
+            },
+            executable_snapshot_id: None,
+            base_activation: empty_activation(),
+            activation: empty_activation(),
+        };
+        let report = format_usage(&snapshot, None);
+        assert!(report.contains("Input: 100\n"));
+        assert!(report.contains("Cache-Trefferquote: 80.0%"));
+    }
+
+    #[test]
     fn format_usage_reports_unknown_hit_rate_without_input_tokens() {
         let snapshot = SessionStateSnapshot {
             version: 1,
@@ -347,6 +377,8 @@ mod tests {
         let report = format_usage(&snapshot, None);
 
         assert!(report.contains("Cache-Trefferquote: n/v"));
+        assert!(report.contains("Cache-Treffer: n/v"));
+        assert!(report.contains("Cache-Schreibvorgänge: n/v"));
     }
 
     // Leitet ein frisches `SessionMeta` über den echten Produktionspfad ab

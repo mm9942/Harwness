@@ -126,6 +126,7 @@ pub enum AnthropicCredential {
 /// `Send + Sync`; hinter einem `Arc` von mehreren Threads nutzbar.
 pub struct AnthropicMessagesProvider {
     client: reqwest::Client,
+    exact_admission: Option<crate::ExactRequestAdmission>,
     /// Vollständige Endpoint-URL, z. B. `https://api.anthropic.com/v1/messages`
     /// oder `https://<res>.services.ai.azure.com/anthropic/v1/messages`.
     messages_url: String,
@@ -174,8 +175,12 @@ pub struct AnthropicMessagesProvider {
 }
 
 impl AnthropicMessagesProvider {
-    pub(crate) fn force_single_dispatch(&mut self) -> crate::HttpProviderResult<()> {
-        self.client = super::one_shot_http_client()?;
+    pub(crate) fn force_single_dispatch(
+        &mut self,
+        admission: Option<crate::ExactRequestAdmission>,
+    ) -> crate::HttpProviderResult<()> {
+        self.client = super::one_shot_http_client(&self.messages_url)?;
+        self.exact_admission = admission;
         self.credential_pool = None;
         Ok(())
     }
@@ -201,6 +206,7 @@ impl AnthropicMessagesProvider {
     ) -> super::HttpProviderResult<Self> {
         Ok(Self {
             client: super::http_client()?,
+            exact_admission: None,
             messages_url: messages_url.into(),
             provider_id: "anthropic".to_owned(),
             model: model.into(),
@@ -533,6 +539,7 @@ fn push_content_block(messages: &mut Vec<Value>, role: &str, block: Value) {
 /// System-Prompt + Instruction-Fragmente werden zum `system`-Feld
 /// zusammengefasst; der Verlauf wird auf `messages[]` projiziert:
 /// - `User` → `user` mit reinem Text-Content.
+/// - `BackgroundData` → eigener Eingabeblock mit bereits geschütztem Dateninhalt.
 /// - `Assistant` → `assistant` mit reinem Text-Content.
 /// - `ToolCall` → `assistant`-Message mit einem `tool_use`-Content-Block
 ///   (`{"type":"tool_use","id":<call_id>,"name":<tool_name>,"input":<args>}`).
@@ -610,6 +617,9 @@ pub fn build_messages_body(model: &str, max_tokens: u32, request: &ModelRequest)
                     "role": "user",
                     "content": crate::images::anthropic_user_content(text, &images),
                 }));
+            }
+            harw_core::ModelMessage::BackgroundData { text } => {
+                messages.push(serde_json::json!({ "role": "user", "content": text }));
             }
             harw_core::ModelMessage::Assistant { text } => {
                 messages.push(serde_json::json!({ "role": "assistant", "content": text }));
@@ -1247,6 +1257,7 @@ impl AnthropicMessagesProvider {
             builder.json(&wire),
             self.request_timeout,
             stream_sink.is_some(),
+            self.exact_admission.as_ref(),
         )
         .await?;
 

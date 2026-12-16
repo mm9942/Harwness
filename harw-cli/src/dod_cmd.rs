@@ -71,7 +71,7 @@
 //! | action | steps |
 //! |---|---|
 //! | `enable` | config check (present, valid, `active_profile`), `systemctl daemon-reload`, `systemctl enable --now harw-dod.target` |
-//! | `disable` | `systemctl disable --now harw-dod.target harw-sentinel.service harw-probe-bpf.service harw-probe-fs.service`, then `systemctl disable --now harw-warden.socket harw-warden.service` (failure ignored) |
+//! | `disable` | disable and stop the observation units, stop the Escalator socket and service, then disable and stop the Warden socket and service (both optional steps tolerate failure) |
 //! | `restart` | config check, `systemctl daemon-reload`, `systemctl restart harw-dod.target` |
 //! | `warden enable` | `install -d -m 0750 /etc/harw-dod` (only when missing), create `/etc/harw-dod/warden.enable`, `systemctl daemon-reload`, `systemctl enable --now harw-warden.socket` |
 //! | `warden disable` | `systemctl disable --now harw-warden.socket harw-warden.service`, remove the flag file |
@@ -148,7 +148,9 @@ const OBSERVATION_UNITS: [&str; 4] = [
     "harw-probe-bpf.service",
     "harw-probe-fs.service",
 ];
-/// The Warden units (`service.sh disable`, second call).
+/// Static Escalator units stopped independently of the observation target.
+const ESCALATOR_UNITS: [&str; 2] = ["harw-escalator.socket", "harw-escalator.service"];
+/// Warden units with optional independent activation.
 const WARDEN_UNITS: [&str; 2] = ["harw-warden.socket", "harw-warden.service"];
 /// Longest kept `systemctl` error text, in characters.
 const MAX_ERROR_CHARS: usize = 400;
@@ -169,7 +171,7 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    fn new(code: i32, text: impl Into<String>, json: Value) -> Self {
+    pub(crate) fn new(code: i32, text: impl Into<String>, json: Value) -> Self {
         Self {
             code,
             text: text.into(),
@@ -272,13 +274,47 @@ pub(crate) type ChainCollector = Box<dyn Fn(Result<ChainRoot, String>) -> ChainI
 /// on stdout with its exit code (1 failure, 2 usage, 3 refused).
 pub fn run(global: &GlobalArgs, action: DodAction) -> Result<(), String> {
     let printer = Printer::new(global.output());
-    let env = host_env(global.home.clone());
-    let outcome = execute(action, &env, &mut HostSystem);
+    let outcome = match action {
+        DodAction::Inbox(args) => crate::dod_operator_cmd::inbox(global, args),
+        DodAction::Answer(args) => crate::dod_operator_cmd::answer(global, args),
+        other => {
+            let env = host_env(global.home.clone());
+            execute(other, &env, &mut HostSystem)
+        }
+    };
     printer.value(&outcome.text, outcome.json)?;
     if outcome.code != EXIT_OK {
         std::process::exit(outcome.code);
     }
     Ok(())
+}
+
+fn verdicts(env: &DodEnv, limit: usize, show_rationale: bool) -> Outcome {
+    #[cfg(target_os = "linux")]
+    let store = {
+        let _ = env;
+        harw_runtime::dod_watch::DodWatch::system_verdict_store()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let store = harw_session_store::dod_verdict::VerdictStore::new(&env.client.harw_home);
+    let Ok((summary, rows)) = store.recent_records(limit) else {
+        return Outcome::new(EXIT_FAILURE, "DoD-Verdicts nicht lesbar".to_owned(),
+            serde_json::json!({"state":"unreadable"}));
+    };
+    let mut text = vec![format!("DoD · {} gespeicherte modellverfasste Verdicts", summary.records)];
+    let views = rows.iter().rev().map(|record| {
+        text.push(format!("{} {} {} {} {} {}", record.seq(), record.finding_id(), record.record_digest(),
+            record.record_hash(), record.classification().as_str(), record.severity().as_str()));
+        let rationale = show_rationale.then(|| record.rationale());
+        if let Some(reason) = rationale { text.push(format!("  Vom Modell verfasst · {reason}")); }
+        serde_json::json!({
+            "sequence": record.seq(), "finding_id": record.finding_id(),
+            "record_digest": record.record_digest(), "verdict_digest": record.record_hash(),
+            "classification": record.classification().as_str(), "severity": record.severity().as_str(),
+            "model_authored": true, "rationale": rationale,
+        })
+    }).collect::<Vec<_>>();
+    Outcome::new(EXIT_OK, text.join("\n"), serde_json::json!({"retained_total": summary.records, "rows": views}))
 }
 
 /// The environment of the running host: production paths, the harw home's
@@ -378,6 +414,11 @@ fn service_root_candidates(uid: u32) -> Vec<PathBuf> {
 /// Executes one action against `env` and `system`.
 pub(crate) fn execute(action: DodAction, env: &DodEnv, system: &mut dyn System) -> Outcome {
     match action {
+        DodAction::Inbox(_) | DodAction::Answer(_) => Outcome::new(
+            EXIT_REFUSED,
+            "Operator-Inbox und Antworten benötigen den authentifizierten Gateway-Port.",
+            json!({"state": "authenticated_port_required"}),
+        ),
         DodAction::Status => {
             let snapshot = snapshot(env);
             Outcome::new(
@@ -440,6 +481,7 @@ pub(crate) fn execute(action: DodAction, env: &DodEnv, system: &mut dyn System) 
             Outcome::new(code, text, view)
         }
         DodAction::Findings(args) => findings(env, &args),
+        DodAction::Verdicts { limit, rationale } => verdicts(env, limit as usize, rationale),
         DodAction::Sensors => {
             let snapshot = snapshot(env);
             let code = if matches!(
@@ -1436,27 +1478,31 @@ fn disable(system: &mut dyn System) -> Outcome {
         "disable",
         system,
         &[stop.as_slice()],
-        "Observation stopped and disabled; any Warden activation removed.",
+        "Observation stopped and disabled. Escalator and Warden cleanup attempted.",
     );
     if outcome.code != EXIT_OK {
         return outcome;
     }
-    // Wie `service.sh disable`: eine versehentliche Warden-Aktivierung
-    // entfernen, ohne ihn zu starten; ein Fehler hier ist kein Abbruch.
-    let mut warden: Vec<&str> = vec!["disable", "--now"];
-    warden.extend(WARDEN_UNITS);
-    let warden_result = system.systemctl(&warden);
+    // Stop the optional approval endpoint before withdrawing its Warden
+    // dependency. Packages without either endpoint can still disable DoD.
     let mut json = outcome.json;
-    if let Some(object) = json.as_object_mut() {
-        object.insert(
-            "warden".to_owned(),
-            match warden_result {
-                Ok(()) => json!({ "ran": systemctl_line(&warden) }),
-                Err(error) => {
-                    json!({ "ran": systemctl_line(&warden), "ignored_error": truncate(&error) })
-                }
-            },
-        );
+    for (component, mut args, units) in [
+        ("escalator", vec!["stop"], ESCALATOR_UNITS),
+        ("warden", vec!["disable", "--now"], WARDEN_UNITS),
+    ] {
+        args.extend(units);
+        let result = system.systemctl(&args);
+        if let Some(object) = json.as_object_mut() {
+            object.insert(
+                component.to_owned(),
+                match result {
+                    Ok(()) => json!({ "ran": systemctl_line(&args) }),
+                    Err(error) => {
+                        json!({ "ran": systemctl_line(&args), "ignored_error": truncate(&error) })
+                    }
+                },
+            );
+        }
     }
     Outcome::new(EXIT_OK, outcome.text, json)
 }
@@ -2066,6 +2112,7 @@ mod tests {
                     "harw-probe-bpf.service",
                     "harw-probe-fs.service",
                 ],
+                &["stop", "harw-escalator.socket", "harw-escalator.service"],
                 &[
                     "disable",
                     "--now",
@@ -2074,7 +2121,15 @@ mod tests {
                 ],
             ])
         );
+        assert!(outcome.json["escalator"]["ran"].is_string());
         assert!(outcome.json["warden"]["ignored_error"].is_string());
+
+        let mut system = FakeSystem::new(0);
+        system.fail_when = Some("harw-escalator.socket");
+        let outcome = execute(DodAction::Disable, &env, &mut system);
+        assert_eq!(outcome.code, EXIT_OK, "{}", outcome.text);
+        assert!(outcome.json["escalator"]["ignored_error"].is_string());
+        assert!(outcome.json["warden"]["ran"].is_string());
 
         let mut system = FakeSystem::new(0);
         system.fail_when = Some("harw-dod.target");
@@ -2090,7 +2145,7 @@ mod tests {
         system.fail_when = Some("harw-probe-netlink.service");
         let outcome = execute(DodAction::Disable, &env, &mut system);
         assert_eq!(outcome.code, EXIT_OK, "{}", outcome.text);
-        assert_eq!(system.calls.len(), 2, "{:?}", system.calls);
+        assert_eq!(system.calls.len(), 3, "{:?}", system.calls);
         let warden = calls(&[&[
             "disable",
             "--now",
@@ -2113,13 +2168,21 @@ mod tests {
             .iter()
             .filter_map(|path| path.strip_prefix("deploy/systemd/"))
             .collect();
-        for unit in OBSERVATION_UNITS.iter().chain(WARDEN_UNITS.iter()) {
+        for unit in OBSERVATION_UNITS
+            .iter()
+            .chain(ESCALATOR_UNITS.iter())
+            .chain(WARDEN_UNITS.iter())
+        {
             assert!(shipped.contains(unit), "{unit} is disabled but not shipped");
         }
         let unnamed: Vec<&str> = shipped
             .iter()
             .copied()
-            .filter(|unit| !OBSERVATION_UNITS.contains(unit) && !WARDEN_UNITS.contains(unit))
+            .filter(|unit| {
+                !OBSERVATION_UNITS.contains(unit)
+                    && !ESCALATOR_UNITS.contains(unit)
+                    && !WARDEN_UNITS.contains(unit)
+            })
             .collect();
         assert_eq!(
             unnamed,
@@ -2203,8 +2266,8 @@ mod tests {
 
     /// `harw dod enable|restart|disable` run exactly the `systemctl` calls of
     /// `make -C harw-dod enable|restart|disable` (`service.sh`), in order;
-    /// in particular the units of both `disable` calls are
-    /// [`OBSERVATION_UNITS`] and [`WARDEN_UNITS`].
+    /// in particular `disable` handles [`OBSERVATION_UNITS`],
+    /// [`ESCALATOR_UNITS`] and [`WARDEN_UNITS`] in that order.
     #[test]
     fn dod_service_control_matches_service_sh() -> TestResult {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../harw-dod/scripts/service.sh");
@@ -2228,11 +2291,13 @@ mod tests {
         }
         let mut stop: Vec<&str> = vec!["disable", "--now"];
         stop.extend(OBSERVATION_UNITS);
+        let mut escalator: Vec<&str> = vec!["stop"];
+        escalator.extend(ESCALATOR_UNITS);
         let mut warden: Vec<&str> = vec!["disable", "--now"];
         warden.extend(WARDEN_UNITS);
         assert_eq!(
             service_sh_calls(&script, "disable")?,
-            calls(&[stop.as_slice(), warden.as_slice()])
+            calls(&[stop.as_slice(), escalator.as_slice(), warden.as_slice()])
         );
         Ok(())
     }

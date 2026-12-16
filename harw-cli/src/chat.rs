@@ -166,6 +166,7 @@ pub(crate) struct ChatOptions {
     /// Arbeitsverzeichnis-Wurzeln, registriert über
     /// `harw_sandbox::ExtraRootsCell` ([`apply_extra_dirs`]).
     pub(crate) add_dirs: Vec<PathBuf>,
+    pub(crate) remote_workspace: Option<PathBuf>,
 }
 
 /// Installs the process-wide command port (PL-93): `!`/`!!` and, as they
@@ -233,6 +234,7 @@ pub fn run_chat(
         all_projects,
         verbose,
         add_dirs,
+        remote_workspace,
     } = options;
 
     let (entry, surface) = if initial_prompt.is_some() {
@@ -255,10 +257,7 @@ pub fn run_chat(
     // führt der Wizard durch die Einrichtung. „Einsatzbereit" heißt: die
     // `onboarding.seen`-Flags sind vollständig ODER es sind bereits ein
     // Default-Provider bzw. Provider gesetzt (robust gegen driftende Flags).
-    let workspace_ready = config.harness.onboarding.seen.is_complete()
-        || config.harness.default_provider.is_some()
-        || !config.providers.is_empty();
-    if !workspace_ready {
+    if !crate::onboarding::workspace_setup_seen(&config) {
         crate::onboarding::run_wizard(&home)?;
         (config, agents) = load_chat_config(&spec)?;
     }
@@ -276,7 +275,7 @@ pub fn run_chat(
             // One-shot path: reads the real `default_provider`/`default_model`
             // unmodified — the UIA model pin never applies here.
             let inputs = ChatRuntimeInputs::new(spec, &config, &agents, startup, verbose)?;
-            run_one_shot(&inputs, &prompt, &add_dirs)
+            run_one_shot(&inputs, &prompt, &add_dirs, remote_workspace.as_deref())
         }
         None => {
             // The interactive root receives its UIA provider/model selection
@@ -301,37 +300,108 @@ pub fn run_chat(
             let open_picker_at_start = bare_resume && existing_session_id.is_none();
             let factory = ChatTuiFactory::new(inputs, configured_model_source, add_dirs);
             let (assembly, wiring) = factory.assemble(existing_session_id)?;
-            harw_tui::run_tui(
-                assembly,
-                TuiRunOptions {
-                    wiring,
-                    keybindings_path: harw_home::profile_dir(
-                        &home,
-                        &harw_home::active_profile_name(&home),
+            let options = TuiRunOptions {
+                wiring,
+                keybindings_path: harw_home::profile_dir(
+                    &home,
+                    &harw_home::active_profile_name(&home),
+                )
+                .ok()
+                .map(|dir| dir.join(&config.harness.tui.keybindings_file)),
+                verbose_tools: factory.verbose_tools(),
+                resume: Some(TuiResume {
+                    selector: Box::new(ProfileResumeSelector::new(
+                        sessions_root.clone(),
+                        cwd.clone(),
+                        all_projects,
+                    )),
+                    // Wurzel der Transcript-/Meta-Sidecars für den Picker
+                    // (Nachbar-Slice, `harw-tui/src/runtime_root.rs`); dieselbe
+                    // Wurzel, die `ProfileResumeSelector`/`discover_sessions`
+                    // schon für dieses Profil verwenden.
+                    session_store_root: sessions_root,
+                    open_picker_at_start,
+                    factory: Box::new(factory),
+                }),
+                fixed_agent: None,
+            };
+            // The profile ledger is shared by projects. Bind LIVE to the
+            // same canonical workspace used by the detached launcher below.
+            let activity_workspace = assembly
+                .sandbox()
+                .workspace()
+                .canonical_root()
+                .to_path_buf();
+            let sources = harw_tui::TuiClientSources::default().with_work_driver_activity_filter(
+                Arc::new(move |jobs, id| {
+                    crate::chat_work_driver::ordinary_activity_matches(
+                        jobs,
+                        &activity_workspace,
+                        id,
                     )
-                    .ok()
-                    .map(|dir| dir.join(&config.harness.tui.keybindings_file)),
-                    verbose_tools: factory.verbose_tools(),
-                    resume: Some(TuiResume {
-                        selector: Box::new(ProfileResumeSelector::new(
-                            sessions_root.clone(),
-                            cwd.clone(),
-                            all_projects,
-                        )),
-                        // Wurzel der Transcript-/Meta-Sidecars für den Picker
-                        // (Nachbar-Slice, `harw-tui/src/runtime_root.rs`); dieselbe
-                        // Wurzel, die `ProfileResumeSelector`/`discover_sessions`
-                        // schon für dieses Profil verwenden.
-                        session_store_root: sessions_root,
-                        open_picker_at_start,
-                        factory: Box::new(factory),
-                    }),
-                    fixed_agent: None,
-                },
-            )
-            .map_err(|error| error.to_string())
+                }),
+            );
+            #[cfg(all(unix, feature = "onion-terminal-client"))]
+            let sources = sources.with_terminals(Arc::new(
+                crate::terminal_cmd::WorkspaceSources::new(home.clone()),
+            ));
+            #[cfg(all(unix, feature = "onion-operator-command-client"))]
+            let sources = sources.with_operator_commands(Arc::new(
+                crate::operator_command_cmd::WorkspaceSources::new(home.clone()),
+            ));
+            let sources = if config.harness.tools.plan.enabled
+                && config.harness.tools.plan.persist
+                && assembly.sandbox().permissions().contains(harw_authority::Permission::ExecuteProcess)
+            {
+                let launcher = crate::chat_work_driver::launcher(
+                    &home,
+                    harw_home::active_profile_name(&home),
+                    assembly.sandbox().workspace().canonical_root(),
+                );
+                sources.with_work_driver(launcher)
+            } else {
+                sources
+            };
+            harw_tui::run_tui_with_sources(assembly, options, sources)
+                .map_err(|error| error.to_string())
         }
     }
+}
+
+/// Assembles a fresh scoped work lane through the standard interactive CLI
+/// factory. The caller has independently selected and authorized the binding.
+#[cfg(all(target_os = "linux", feature = "onion"))]
+pub(crate) fn assemble_personal_uia_work(
+    spec: RuntimeSpec,
+    startup: ChatStartup,
+    root_id: SessionId,
+    definition: harw_protocol::uia::DefinitionRef,
+    route: harw_session_host::uia_catalog::PersonalUiaModelRoute,
+    admission: harw_runtime::model::PersonalWorkAdmission,
+) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
+    let (mut config, agents) = load_chat_config(&spec)?;
+    config.harness.active_agent_definition = None;
+    install_command_port(&spec.home, &config.harness.jobs);
+    let inputs = ChatRuntimeInputs::new_resolving(
+        spec,
+        &config,
+        &agents,
+        startup,
+        false,
+        |home, config| {
+            crate::secret_store::open_personal_uia_secret_resolver(home, config, &route.provider)
+                .map(|resolver| {
+                    resolver.map(|resolver| {
+                        Arc::new(resolver)
+                            as Arc<dyn harw_provider_http::SecretResolver + Send + Sync>
+                    })
+                })
+        },
+    )?;
+    let factory = ChatTuiFactory::new(inputs, configured_model_source, Vec::new());
+    factory.assemble_with(Some(root_id), |builder| {
+        builder.personal_work(definition, route.provider, route.model, admission)
+    })
 }
 
 // Lädt die Konfiguration mit Vertrauensbericht samt gesenkten
@@ -415,11 +485,35 @@ impl ChatRuntimeInputs {
     // profilgebundenen Speicher genau einmal und hält `verbose` sowie die
     // Projekt-/Global-Fakten-Wurzeln für die Montage bereit.
     fn new(
+        spec: RuntimeSpec,
+        config: &ResolvedConfig,
+        agents: &ConfigAgents,
+        startup: ChatStartup,
+        verbose: bool,
+    ) -> Result<Self, String> {
+        Self::new_resolving(
+            spec,
+            config,
+            agents,
+            startup,
+            verbose,
+            configured_secret_resolver,
+        )
+    }
+
+    fn new_resolving(
         mut spec: RuntimeSpec,
         config: &ResolvedConfig,
         agents: &ConfigAgents,
         startup: ChatStartup,
         verbose: bool,
+        resolve: impl FnOnce(
+            &Path,
+            &ResolvedConfig,
+        ) -> Result<
+            Option<Arc<dyn harw_provider_http::SecretResolver + Send + Sync>>,
+            String,
+        >,
     ) -> Result<Self, String> {
         spec.mode_override = Some(startup.mode);
         spec.approval_override = startup.approval;
@@ -445,7 +539,7 @@ impl ChatRuntimeInputs {
         let state_store: Arc<dyn StateStore> = turn_guard.clone();
         let job_store = Arc::new(JobStore::new(&active_profile_job_store_root(&home)?));
         let memory = build_memory(&home, config, agents);
-        let secret_resolver = configured_secret_resolver(&home, config)?;
+        let secret_resolver = resolve(&home, config)?;
         let (project_facts, global_facts) = open_fact_stores(&home, &spec.cwd);
 
         Ok(Self {
@@ -605,15 +699,19 @@ impl ChatTuiFactory {
             add_dirs,
         }
     }
-}
 
-impl TuiAssemblyFactory for ChatTuiFactory {
-    fn assemble(
+
+    fn assemble_with(
         &self,
         root_session_id: Option<SessionId>,
+        configure: impl FnOnce(RuntimeAssemblyBuilder) -> RuntimeAssemblyBuilder,
     ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
         let wiring = TuiSessionWiring::new();
-        let mut builder = wiring.install(chat_builder(&self.inputs, (self.model)()));
+        #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+        let wiring = wiring.with_remote_workspace(crate::tool_cmd::remote::tui_runner(
+            self.inputs.spec.home.clone(),
+        ));
+        let mut builder = configure(wiring.install(chat_builder(&self.inputs, (self.model)())));
         if let Some(id) = root_session_id {
             builder = builder.root_session_id(id);
         }
@@ -634,6 +732,15 @@ impl TuiAssemblyFactory for ChatTuiFactory {
             "chat.tui.assembled"
         );
         Ok((Arc::new(assembly), wiring))
+    }
+}
+
+impl TuiAssemblyFactory for ChatTuiFactory {
+    fn assemble(
+        &self,
+        root_session_id: Option<SessionId>,
+    ) -> Result<(Arc<RuntimeAssembly>, TuiSessionWiring), String> {
+        self.assemble_with(root_session_id, |builder| builder)
     }
 }
 
@@ -1334,8 +1441,16 @@ fn run_one_shot(
     inputs: &ChatRuntimeInputs,
     prompt: &str,
     add_dirs: &[PathBuf],
+    remote_workspace: Option<&Path>,
 ) -> Result<(), String> {
-    let runtime = Builder::new_current_thread()
+    let mut builder = if remote_workspace.is_some() {
+        let mut builder = Builder::new_multi_thread();
+        builder.worker_threads(2);
+        builder
+    } else {
+        Builder::new_current_thread()
+    };
+    let runtime = builder
         .enable_all()
         .build()
         .map_err(|error| format!("could not start local runtime: {error}"))?;
@@ -1345,6 +1460,29 @@ fn run_one_shot(
     let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
     let (turn_tx, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
 
+    #[cfg(all(unix, feature = "onion-agent-tools-client"))]
+    let assembly = if let Some(path) = remote_workspace {
+        let remote = runtime.block_on(async {
+            let cancellation = harw_session_remote::ConnectCancellation::new();
+            tokio::select! {
+                biased;
+                signal = tokio::signal::ctrl_c() => {
+                    cancellation.cancel();
+                    signal.map_err(|error| error.to_string())?;
+                    Err("Remote-Workspace-Auswahl abgebrochen".to_owned())
+                },
+                remote = crate::tool_cmd::remote::connect_catalog(&inputs.spec.home, path, &cancellation) => remote,
+            }
+        })?;
+        chat_builder(inputs, ModelSource::Configured)
+            .session_events(event_tx.clone())
+            .mixed_workspace(remote)
+            .build()
+            .map_err(|error| assembly_error(inputs, error))?
+    } else {
+        one_shot_assembly(inputs, ModelSource::Configured, event_tx.clone())?
+    };
+    #[cfg(not(all(unix, feature = "onion-agent-tools-client")))]
     let assembly = one_shot_assembly(inputs, ModelSource::Configured, event_tx.clone())?;
     apply_extra_dirs(&assembly, add_dirs);
     let root_id = assembly.root_session_id().clone();
@@ -1580,13 +1718,9 @@ mod tests {
     /// back to `harw_runtime::assembly::UNKNOWN_MODEL_CONTEXT_WINDOW_TOKENS`
     /// (32,768 tokens, warning `runtime.context_window.no_model`), which
     /// leaves 27,853 tokens for a request after the 4,915-token answer
-    /// reserve. Since PL-97 the Full root sends about 31,500 estimated tokens
-    /// of tool specs alone (see [`FULL_ROOT_TOOL_SPEC_BUDGET_BYTES`]), so the
-    /// pre-flight guard refuses the very first round there. Tests that check
-    /// something other than the window therefore name a window the size of a
-    /// catalogued cloud model, through the same `[models.<id>].context_window`
-    /// a user sets. The tool-spec growth itself is pinned by
-    /// `test_full_root_tool_specs_stay_within_the_pinned_budget`.
+    /// reserve. The explicit window keeps the schema budget and policy
+    /// tests independent of that fallback. A separate test checks that the
+    /// first request with progressive discovery fits the fallback window.
     const FIXTURE_MODEL_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
 
     /// Makes [`FIXTURE_MODEL_ID`] with [`FIXTURE_MODEL_CONTEXT_WINDOW_TOKENS`]
@@ -2368,18 +2502,24 @@ mod tests {
     /// (Muster aus `harw-core/tests/turn_loop.rs::ScriptedModel`).
     struct ScriptedModel {
         responses: std::sync::Mutex<std::collections::VecDeque<ModelResponse>>,
+        requests: std::sync::Mutex<Vec<Vec<harw_tools::ToolSpec>>>,
     }
 
     impl ScriptedModel {
         fn new(responses: Vec<ModelResponse>) -> Self {
             Self {
                 responses: std::sync::Mutex::new(responses.into_iter().collect()),
+                requests: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
 
     impl ModelProvider for ScriptedModel {
-        fn respond<'a>(&'a self, _request: ModelRequest) -> ModelFuture<'a> {
+        fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
+            self.requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(request.tools);
             // Test-Double: ein vergifteter Mutex kann hier nur entstehen, wenn
             // ein früherer Aufruf paniken würde — das gibt es in diesem
             // Modul nicht mehr (Bible R087/R165). `into_inner` gewinnt den
@@ -2403,10 +2543,6 @@ mod tests {
     #[test]
     fn test_one_shot_policy_gated_tool_call_is_denied_without_pausing() -> TestResult {
         let fixture = chat_fixture()?;
-        // Explizites Modellfenster: das 32k-Rückfallfenster ohne Modell trägt
-        // die Full-Werkzeugfläche seit PL-97 nicht mehr (siehe
-        // `FIXTURE_MODEL_CONTEXT_WINDOW_TOKENS`); dieser Test prüft die
-        // Freigabekette, nicht das Fenster.
         configure_fixture_model(&fixture)?;
         let mut config_file = std::fs::OpenOptions::new()
             .append(true)
@@ -2510,72 +2646,11 @@ mod tests {
         Ok(())
     }
 
-    /// Upper bound (bytes of compact JSON) for the tool specs the Full root
-    /// of a one-shot run sends with every model request.
-    ///
-    /// # Description
-    /// Counted the way `harw_core::context_budget::estimate_request_bytes`
-    /// counts tools. As measured for PL-97 (zone G1, 2026-10-29) the root
-    /// sends 99 tool specs in 94,543 bytes, about 31,500 estimated tokens at
-    /// `harw_core::context_budget::DEFAULT_BYTES_PER_TOKEN`; before PL-97 it
-    /// sent 61 in about 50,800 bytes. PL-97 added `fsread.*` (16 tools,
-    /// 18,175 bytes), `sys.*` (12, 14,345) and `git.*` (6, 8,708) in B4,
-    /// `dod.*` (3, 1,852) in D3 and `tool.index` (668) in B2. The bound
-    /// leaves about 3.7 KB of headroom: a change that grows the surface
-    /// noticeably fails here and has to raise the bound on purpose, after
-    /// checking which model windows still carry the root. The 32,768-token
-    /// fallback window for unknown models does not carry it any more (see
-    /// [`FIXTURE_MODEL_CONTEXT_WINDOW_TOKENS`]).
-    ///
-    /// Raised from 96 KiB to 100 KiB on purpose (2026-11 consolidation): the
-    /// root now sends 101 tool specs in 98,635 bytes (about 32,900 estimated
-    /// tokens), i.e. +2 tools and +4,092 bytes over the PL-97 measurement
-    /// above (99 in 94,543). Measured per family, the counts of `fsread` (16),
-    /// `sys` (12), `git` (6) and `dod` (3) are unchanged; `sys.*` grew from
-    /// 14,345 to 15,971 bytes (+1,626) through larger specs, and
-    /// `agents.catalog` (481 bytes) is on the surface. `job.suspend` and
-    /// `job.resume` are NOT on the root surface (no `job.*` tools are sent),
-    /// and the other new tool was not individually attributed; the net +2 may
-    /// hide renames or removals, so re-measure by name when raising the bound
-    /// again. All of that surface is intended; the root already needs a window
-    /// well above the 32k fallback, so 100 KiB (102,400 bytes) keeps about
-    /// 3.7 KB (3,765 bytes) of headroom, the same margin the PL-97 baseline
-    /// had, without changing which model windows carry the root.
+    /// Compact JSON bytes per provider request, as counted by the preflight
+    /// estimator. The old eager Full root used 98,635 bytes for 101 schemas.
+    /// Keep its 100 KiB limit for both startup and discovery follow-up rounds.
     const FULL_ROOT_TOOL_SPEC_BUDGET_BYTES: u64 = 100 * 1024;
 
-    /// Records the name and serialized size of every tool spec of each
-    /// request and answers with plain text, so the turn ends after one round.
-    struct ToolSpecRecorder {
-        requests: std::sync::Mutex<Vec<Vec<(String, u64)>>>,
-    }
-
-    impl ModelProvider for ToolSpecRecorder {
-        fn respond<'a>(&'a self, request: ModelRequest) -> ModelFuture<'a> {
-            let tools = request
-                .tools
-                .iter()
-                .map(|tool| {
-                    let bytes = serde_json::to_vec(tool).map_or(0, |encoded| encoded.len());
-                    (
-                        tool.name().to_owned(),
-                        u64::try_from(bytes).unwrap_or(u64::MAX),
-                    )
-                })
-                .collect();
-            self.requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(tools);
-            Box::pin(async { Ok(ModelResponse::text("recorded")) })
-        }
-    }
-
-    // Pinnt das Werkzeugbudget je Anfrage der Full-Wurzel (Zone G1): misst
-    // die Werkzeugschemas der ersten echten Modellanfrage eines One-shot-
-    // Turns, so wie der Pre-flight-Wächter sie zählt. Wächst die Fläche über
-    // `FULL_ROOT_TOOL_SPEC_BUDGET_BYTES`, scheitert dieser Test mit den
-    // größten Familien, statt dass ein fremder Test am Kontextfenster
-    // zerbricht.
     #[test]
     fn test_full_root_tool_specs_stay_within_the_pinned_budget() -> TestResult {
         let fixture = chat_fixture()?;
@@ -2588,15 +2663,32 @@ mod tests {
         )?;
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
         let (turn_tx, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
-        let recorder = Arc::new(ToolSpecRecorder {
-            requests: std::sync::Mutex::new(Vec::new()),
-        });
+        let recorder = Arc::new(ScriptedModel::new(vec![
+            ModelResponse {
+                tool_calls: vec![ToolCall {
+                    id: ToolCallId::new(),
+                    name: ToolName::new(harw_tools::discovery::TOOL_DISCOVER_NAME),
+                    arguments: serde_json::json!({"query": "fs.write"}),
+                }],
+                stop: harw_core::model::StopReason::ToolUse,
+                ..Default::default()
+            },
+            ModelResponse::text("recorded"),
+        ]));
         let model: Arc<dyn ModelProvider> = recorder.clone();
         let assembly = one_shot_assembly(&inputs, ModelSource::Override(model), event_tx.clone())
             .map_err(ctx("assemble one-shot runtime with a recording model"))?;
         let mut root = assembly
             .new_root_session(assembly.root_session_id().clone(), event_tx, turn_tx, None)
             .map_err(ctx("create root session"))?;
+        // Chat admits the Full catalog. Progressive discovery controls which
+        // of those schemas are actually attached to a given model request.
+        let catalog = harw_core::turn_loop::collect_tools(&root.session)
+            .map_err(ctx("collect admitted one-shot tools"))?;
+        let harw_tools::ToolSpec::Function(admitted) = catalog
+            .iter()
+            .find(|tool| tool.name() == "fs.write")
+            .ok_or(TestError::Missing("fs.write in the Full Chat catalog"))?;
         let window = root
             .session
             .auto_compact()
@@ -2616,33 +2708,55 @@ mod tests {
                 &mut root.session,
                 assembly.model().as_ref(),
                 assembly.state_store().as_ref(),
-                TurnInput::user("list the project files"),
+                TurnInput::user("Look up the fs.write schema without writing a file."),
             ))
-            .map_err(ctx("a one-round turn completes"))?;
+            .map_err(ctx("complete one-shot discovery"))?;
         assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
 
-        let tools = recorder
+        let requests = recorder
             .requests
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .first()
-            .cloned()
-            .ok_or(TestError::Missing(
-                "the turn must have sent one model request",
-            ))?;
-        assert!(
-            tools.iter().any(|(name, _)| name == "fs.write"),
-            "the one-shot Chat root must carry the Full surface (fs.write)"
-        );
-        let total = tools.iter().map(|(_, bytes)| bytes).sum::<u64>();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let [first, selected] = requests.as_slice() else {
+            return Err(TestError::Unexpected(format!(
+                "expected discovery and one follow-up request, got {}",
+                requests.len()
+            )));
+        };
+        for name in [
+            harw_tools::discovery::TOOL_DISCOVER_NAME,
+            harw_tools::spec::TOOL_DESCRIBE_NAME,
+        ] {
+            assert!(
+                first.iter().any(|tool| tool.name() == name),
+                "missing {name}"
+            );
+        }
+        assert!(!first.iter().any(|tool| tool.name() == "fs.write"));
+        let harw_tools::ToolSpec::Function(revealed) = selected
+            .iter()
+            .find(|tool| tool.name() == "fs.write")
+            .ok_or(TestError::Missing("fs.write schema after discovery"))?;
+        assert_eq!(revealed.parameters, admitted.parameters);
+        assert_eq!(revealed.strict, admitted.strict);
+        assert_eq!(selected.len(), first.len() + 1);
+        assert!(first.iter().all(|tool| selected.contains(tool)));
+        assert_root_tool_spec_budget(first)?;
+        assert_root_tool_spec_budget(selected)
+    }
+
+    fn assert_root_tool_spec_budget(tools: &[harw_tools::ToolSpec]) -> TestResult {
+        let mut total = 0_u64;
         let mut families = std::collections::BTreeMap::<&str, (usize, u64)>::new();
-        for (name, bytes) in &tools {
-            let family = name
-                .split_once('.')
-                .map_or(name.as_str(), |(family, _)| family);
+        for tool in tools {
+            let name = tool.name();
+            let encoded = serde_json::to_vec(tool).map_err(ctx("serialize model tool spec"))?;
+            let bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+            total = total.saturating_add(bytes);
+            let family = name.split_once('.').map_or(name, |(family, _)| family);
             let entry = families.entry(family).or_default();
             entry.0 += 1;
-            entry.1 += bytes;
+            entry.1 = entry.1.saturating_add(bytes);
         }
         let mut largest = families.into_iter().collect::<Vec<_>>();
         largest.sort_by_key(|(_, (_, bytes))| std::cmp::Reverse(*bytes));
@@ -2663,17 +2777,9 @@ mod tests {
         Ok(())
     }
 
-    // Bekannte Regression (PL-97, Zone G1; Nachverfolgung im Plan-README
-    // unter B2 „Gate“): ohne Modellfenster fällt die Wurzel auf
-    // `UNKNOWN_MODEL_CONTEXT_WINDOW_TOKENS` = 32 768 Tokens zurück, und die
-    // erste Runde der Full-Wurzel (etwa 38,1k geschätzte Tokens gegen ein
-    // Budget von 27 853) wird mit „Kontext erschöpft“ abgelehnt. Fertige
-    // Reproduktion für den Fix: `cargo test -p harw-cli --lib
-    // chat::tests::test_full_root_first_round_fits_the_unknown_model_fallback_window
-    // -- --ignored`.
+    // With progressive discovery enabled, an unknown model must be able to
+    // start a Chat turn in its ordinary 32k window.
     #[test]
-    #[ignore = "known PL-97 regression: the Full root overruns the 32k fallback window \
-                (follow-up in the PL-97 plan README, B2 gate)"]
     fn test_full_root_first_round_fits_the_unknown_model_fallback_window() -> TestResult {
         let fixture = chat_fixture()?;
         let inputs = fixture_inputs(
@@ -2684,9 +2790,8 @@ mod tests {
         )?;
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEvent>();
         let (turn_tx, _turn_rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
-        let model: Arc<dyn ModelProvider> = Arc::new(ToolSpecRecorder {
-            requests: std::sync::Mutex::new(Vec::new()),
-        });
+        let model: Arc<dyn ModelProvider> =
+            Arc::new(ScriptedModel::new(vec![ModelResponse::text("recorded")]));
         let assembly = one_shot_assembly(&inputs, ModelSource::Override(model), event_tx.clone())
             .map_err(ctx("assemble one-shot runtime without a configured model"))?;
         let mut root = assembly

@@ -1,0 +1,1387 @@
+//! Local, explicitly confirmed Personal UIA device grants.
+
+use std::{
+    fs::File,
+    io,
+    num::NonZeroU64,
+    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use harw_fsutil::{ensure_owned_directory, open_dir_at};
+use harw_node_listener::DeviceRegistry;
+use harw_protocol::uia::{
+    AssistantCapability, AssistantInstanceId, AssistantInstanceRef, AssistantScope, CoordinatorRef,
+};
+use harw_session_host::membership::{UserMembershipResolver as _, VerifiedUserMembership};
+use harw_session_host::uia_catalog::{PersonalUiaCatalog, PersonalUiaRecord};
+pub(crate) use harw_session_host::uia_grants::permits_personal_cycle as exact_delegate_capabilities;
+use harw_session_host::uia_grants::{
+    AssistantMembershipGate, PersonalUiaGrantState, PersonalUiaGrantStore,
+};
+use harw_session_host::{AssistantGrantAuthority as _, HostError};
+use harw_types::{ContentDigest, DeviceId, PermissionTier};
+use jiff::{SignedDuration, Timestamp};
+use serde::Serialize;
+
+use crate::{
+    admin::membership::Registry,
+    cli::GlobalArgs,
+    output::Printer,
+    personal_uia_provision::{
+        INVALID_CONFIRMATION, STORAGE_ERROR, STORE, local_coordinator, lock_current_remote,
+        open_private,
+    },
+    session_serve::STATE_DIR_NAME,
+    session_serve_remote::personal_uia::{StoreSlot, load_profile},
+};
+
+const MAX_GRANT_TTL: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
+const DISCOVER: &[AssistantCapability] = &[AssistantCapability::Discover];
+const READ_CONVERSATION: &[AssistantCapability] = &[
+    AssistantCapability::Discover,
+    AssistantCapability::ReadConversation,
+];
+const SEND_MESSAGES: &[AssistantCapability] = &[
+    AssistantCapability::Discover,
+    AssistantCapability::ReadConversation,
+    AssistantCapability::SendMessage,
+];
+
+const DELEGATE_TASKS: &[AssistantCapability] = &[
+    AssistantCapability::Discover,
+    AssistantCapability::ReadConversation,
+    AssistantCapability::SendMessage,
+    AssistantCapability::ObserveActivity,
+    AssistantCapability::DelegateTasks,
+];
+const DELEGATION_SCOPE: &str =
+    "Start vorab freigegebener, rein lesender Intent Cycles (nur für Owner-Geräte mit approve)";
+
+#[derive(Clone, Copy)]
+enum Action<'a> {
+    Grant {
+        expires_at: Timestamp,
+        capabilities: &'a [AssistantCapability],
+    },
+    Revoke,
+}
+
+impl<'a> Action<'a> {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Grant { .. } => "grant",
+            Self::Revoke => "revoke",
+        }
+    }
+
+    fn expiry(self) -> Option<Timestamp> {
+        match self {
+            Self::Grant { expires_at, .. } => Some(expires_at),
+            Self::Revoke => None,
+        }
+    }
+
+    fn capabilities(self) -> &'a [AssistantCapability] {
+        match self {
+            Self::Grant { capabilities, .. } => capabilities,
+            Self::Revoke => &[],
+        }
+    }
+
+    fn delegation_scope(self) -> Option<&'static str> {
+        self.capabilities()
+            .contains(&AssistantCapability::DelegateTasks)
+            .then_some(DELEGATION_SCOPE)
+    }
+
+    fn requires_catalog_review(self) -> bool {
+        matches!(self, Self::Grant { capabilities, .. } if capabilities != DISCOVER)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GrantPermissions {
+    pub(crate) read_conversation: bool,
+    pub(crate) send_messages: bool,
+    pub(crate) observe_activity: bool,
+    pub(crate) delegate_tasks: bool,
+    pub(crate) read_persona_revision: bool,
+}
+
+impl GrantPermissions {
+    fn capabilities(self) -> Result<Vec<AssistantCapability>, String> {
+        // Keep the existing order in the confirmation digest. The new read is
+        // independent and appears last only when explicitly requested.
+        let mut capabilities = self.base_capabilities()?.to_vec();
+        if self.read_persona_revision {
+            capabilities.push(AssistantCapability::ReadPersonaRevision);
+        }
+        Ok(capabilities)
+    }
+
+    fn base_capabilities(self) -> Result<&'static [AssistantCapability], String> {
+        use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
+
+        if self.delegate_tasks {
+            if !self.read_conversation || !self.send_messages || !self.observe_activity {
+                return Err(
+                    "--delegate-tasks erfordert --read-conversation, --send-messages und --observe-activity."
+                        .into(),
+                );
+            }
+            return Ok(DELEGATE_TASKS);
+        }
+        Ok(match (self.read_conversation, self.send_messages, self.observe_activity) {
+            (true, true, false) => SEND_MESSAGES,
+            (true, false, false) => READ_CONVERSATION,
+            (false, false, false) => DISCOVER,
+            (true, true, true) => &[Discover, ReadConversation, SendMessage, ObserveActivity],
+            (true, false, true) => &[Discover, ReadConversation, ObserveActivity],
+            (false, false, true) => &[Discover, ObserveActivity],
+            (false, true, _) => {
+                return Err("Für Senden muss auch der Gesprächsverlauf freigegeben sein.".into());
+            }
+        })
+    }
+}
+
+/// Preview or confirm an explicit device grant ending within 24 hours.
+pub(crate) fn grant(
+    global: &GlobalArgs,
+    device: &str,
+    instance: Option<&str>,
+    expires_at: &str,
+    permissions: GrantPermissions,
+    confirm: Option<&str>,
+) -> Result<(), String> {
+    let expires_at = expires_at
+        .parse::<Timestamp>()
+        .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?;
+    let capabilities = permissions.capabilities()?;
+    run(
+        global,
+        device,
+        instance,
+        Action::Grant {
+            expires_at,
+            capabilities: &capabilities,
+        },
+        confirm,
+    )
+}
+
+/// Preview or confirm a revocation against the current exact device binding.
+pub(crate) fn revoke(
+    global: &GlobalArgs,
+    device: &str,
+    instance: Option<&str>,
+    confirm: Option<&str>,
+) -> Result<(), String> {
+    run(global, device, instance, Action::Revoke, confirm)
+}
+
+/// Export the current durable reference for one already granted device. The
+/// device must still authenticate the coordinator and prove its grant online.
+pub(crate) fn export_reference(
+    global: &GlobalArgs,
+    device: &str,
+    instance: Option<&str>,
+) -> Result<(), String> {
+    let home = crate::home::resolve_home(global.home.clone())?;
+    let device = DeviceId::try_from_str(device)
+        .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
+    let target = runtime.block_on(Target::open(&home, &device, instance))?;
+    let state = target
+        .store
+        .administrative_state(&device)
+        .map_err(|_| STORAGE_ERROR)?
+        .filter(|state| {
+            !state.revoked
+                && Timestamp::now() < state.expires_at
+                && state.node == target.member.node
+                && state.key_fingerprint == target.member.key_fingerprint
+                && state.membership_revision == target.member.issued_revision
+                && state.capabilities.contains(&AssistantCapability::Discover)
+        })
+        .ok_or("Für dieses Gerät ist keine aktuelle UIA-Ansicht freigegeben.")?;
+    let records = harw_session_host::record::RecordStore::new(&target.remote_dir.join("host"));
+    let epoch = records
+        .durable_epoch()
+        .map_err(|_| "Die dauerhafte Coordinator-Epoche ist nicht verfügbar.")?;
+    target.verify_layout().map_err(|_| STORAGE_ERROR)?;
+    if !target
+        .registry
+        .binding_is_current(&target.member)
+        .map_err(|_| STORAGE_ERROR)?
+    {
+        return Err("Die Mitgliedschaft hat sich während des Exports geändert.".into());
+    }
+    if target
+        .store
+        .administrative_state(&device)
+        .map_err(|_| STORAGE_ERROR)?
+        .as_ref()
+        != Some(&state)
+    {
+        return Err("Die Gerätefreigabe hat sich während des Exports geändert.".into());
+    }
+    let reference = AssistantInstanceRef {
+        key: target.record.instance,
+        coordinator: CoordinatorRef {
+            node: target.record.coordinator_node,
+            key_fingerprint: target.record.coordinator_key,
+            epoch,
+        },
+    };
+    reference.validate().map_err(|_| STORAGE_ERROR)?;
+    let json = serde_json::to_value(&reference).map_err(|_| STORAGE_ERROR)?;
+    let text = serde_json::to_string_pretty(&json).map_err(|_| STORAGE_ERROR)?;
+    Printer::new(global.output()).value(&text, json)
+}
+
+fn run(
+    global: &GlobalArgs,
+    device: &str,
+    instance: Option<&str>,
+    action: Action<'_>,
+    confirm: Option<&str>,
+) -> Result<(), String> {
+    if confirm.is_some_and(|token| {
+        token.len() != 64
+            || !token
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(INVALID_CONFIRMATION.into());
+    }
+    if let Some(expires_at) = action.expiry() {
+        check_expiry(Timestamp::now(), expires_at).map_err(|error| error.to_string())?;
+    }
+    let home = crate::home::resolve_home(global.home.clone())?;
+    let device = DeviceId::try_from_str(device)
+        .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "Lokale Laufzeit konnte nicht gestartet werden.")?;
+    let target = runtime.block_on(Target::open(&home, &device, instance))?;
+    let current = target
+        .store
+        .administrative_state(&device)
+        .map_err(|error| error.to_string())?;
+    let expected = current.as_ref().map(|state| state.revision);
+    if matches!(action, Action::Revoke) && expected.is_none() {
+        return Err("Für dieses Gerät gibt es keine Personal-UIA-Freigabe.".into());
+    }
+    let token = target.confirmation(action, current.as_ref())?;
+    let applied = match confirm {
+        Some(confirmed) if confirmed == token.as_str() => Some(
+            target
+                .apply(action, expected)
+                .map_err(|error| error.to_string())?,
+        ),
+        Some(_) => return Err(INVALID_CONFIRMATION.into()),
+        None => None,
+    };
+    let report = Report {
+        version: 1,
+        state: if applied.is_some() {
+            "applied"
+        } else {
+            "preview"
+        },
+        action: action.label(),
+        profile: &target.profile_name,
+        node: target.record.coordinator_node.as_str(),
+        instance_id: target.record.instance.instance_id.as_str(),
+        device: target.member.device.as_str(),
+        membership_revision: target.member.issued_revision,
+        expected_grant_revision: expected,
+        previous_grant_revoked: current.as_ref().map(|state| state.revoked),
+        previous_capabilities: current.as_ref().map(|state| state.capabilities.as_slice()),
+        reviewed_catalog: action.requires_catalog_review().then_some(&target.record),
+        grant_revision: applied,
+        expires_at: action.expiry(),
+        capabilities: action.capabilities(),
+        delegation_scope: action.delegation_scope(),
+        confirmation: confirm.is_none().then_some(token.as_str()),
+    };
+    let json = serde_json::to_value(&report)
+        .map_err(|_| "Die Gerätefreigabe konnte nicht ausgegeben werden.")?;
+    Printer::new(global.output()).value(&report.text(), json)
+}
+
+pub(crate) struct Target {
+    profile_name: String,
+    remote_dir: PathBuf,
+    remote: File,
+    state: File,
+    instance_state: File,
+    instance_dir: PathBuf,
+    slot: StoreSlot,
+    explicit_instance: bool,
+    grants: File,
+    record: PersonalUiaRecord,
+    registry: Arc<Registry>,
+    member: VerifiedUserMembership,
+    store: PersonalUiaGrantStore,
+}
+
+impl Target {
+    pub(crate) async fn open(
+        home: &Path,
+        device: &DeviceId,
+        requested: Option<&str>,
+    ) -> Result<Self, String> {
+        let profile_name = harw_home::active_profile_name(home);
+        let profile = harw_home::profile_dir(home, &profile_name)
+            .map_err(|_| "Aktives Profil nicht verfügbar.")?;
+        let remote_dir = profile.join(STATE_DIR_NAME).join("remote");
+        let remote = open_private(&remote_dir).map_err(|_| STORAGE_ERROR)?;
+        let registry = Arc::new(Registry::open(remote_dir.clone())?);
+        let member = registry.owner_provisioning_membership(device)?;
+        let host_config = harw_config::discover_config(&[home.to_path_buf(), profile])
+            .map_err(|_| "Lokale Harwness-Konfiguration nicht lesbar.")?;
+        let (node, fingerprint) = local_coordinator(&host_config).await?;
+        let owner = AssistantScope {
+            issuer: node.clone(),
+            issuer_key_fingerprint: fingerprint,
+            tenant: member.tenant.clone(),
+            user_id: member.user_id.clone(),
+        };
+        let instance = requested
+            .map(AssistantInstanceId::parse)
+            .transpose()
+            .map_err(|_| "Ungültige Personal-UIA-Instanz-ID.")?;
+        let index = load_profile(&remote).map_err(|_| STORAGE_ERROR)?;
+        let (key, slot) = index
+            .select(&owner, instance.as_ref())
+            .map_err(|error| match error {
+                HostError::NotFound => {
+                    "Keine passende Personal UIA für die exakte Mitgliedschaft.".to_owned()
+                }
+                other => other.to_string(),
+            })?;
+        let state = open_child(&remote, STORE).map_err(|_| STORAGE_ERROR)?;
+        let instance_state = slot.open_root(&state, key).map_err(|_| STORAGE_ERROR)?;
+        let instance_dir = remote_dir
+            .join(STORE)
+            .join(slot.relative_root(key).map_err(|_| STORAGE_ERROR)?);
+        let catalog = PersonalUiaCatalog::from_directory(
+            open_child(&state, "catalog").map_err(|_| STORAGE_ERROR)?,
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+        let record = catalog
+            .read(key)
+            .map_err(|_| STORAGE_ERROR)?
+            .ok_or("Personal-UIA-Katalogeintrag fehlt.")?;
+        if record.coordinator_node != node || record.coordinator_key != fingerprint {
+            return Err(
+                "Der lokale Coordinator stimmt mit dem Personal-UIA-Katalog nicht überein.".into(),
+            );
+        }
+        let grants = open_child(&instance_state, "grants").map_err(|_| STORAGE_ERROR)?;
+        let store = PersonalUiaGrantStore::from_maintenance_directory(
+            grants.try_clone().map_err(|_| STORAGE_ERROR)?,
+            key.clone(),
+            node,
+            fingerprint,
+            registry.clone(),
+        )
+        .map_err(|_| STORAGE_ERROR)?;
+        let target = Self {
+            profile_name,
+            remote_dir,
+            remote,
+            state,
+            instance_state,
+            instance_dir,
+            slot,
+            explicit_instance: instance.is_some(),
+            grants,
+            record,
+            registry,
+            member,
+            store,
+        };
+        target.verify_layout().map_err(|error| error.to_string())?;
+        Ok(target)
+    }
+
+    pub(crate) fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+
+    pub(crate) fn remote_dir(&self) -> &Path {
+        &self.remote_dir
+    }
+
+    pub(crate) fn instance_dir(&self) -> PathBuf {
+        self.instance_dir.clone()
+    }
+
+    pub(crate) fn member(&self) -> &VerifiedUserMembership {
+        &self.member
+    }
+
+    pub(crate) fn record(&self) -> &PersonalUiaRecord {
+        &self.record
+    }
+
+    pub(crate) fn directory_identity(&self) -> io::Result<(u64, u64)> {
+        directory_identity(&self.remote)
+    }
+
+    /// Execute against the exact published owner, definition and config revision
+    /// while the roster and its device/pin policy are held stable.
+    pub(crate) fn with_current_catalog<T>(
+        &self,
+        operation: impl FnOnce(&PersonalUiaCatalog, &PersonalUiaRecord) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let _policy =
+            lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
+        let catalog = self.verify_layout()?;
+        let mut operation = Some(operation);
+        let mut result = None;
+        self.registry.with_current_member(&self.member, &mut || {
+            let current = catalog
+                .read(&self.record.instance)?
+                .ok_or(HostError::Revoked)?;
+            if current != self.record {
+                return Err(HostError::Busy(INVALID_CONFIRMATION.into()));
+            }
+            let operation = operation.take().ok_or(HostError::Revoked)?;
+            result = Some(operation(&catalog, &current)?);
+            Ok(())
+        })?;
+        result.ok_or(HostError::Revoked)
+    }
+
+    pub(crate) fn with_current_work_directory<T>(
+        &self,
+        operation: impl FnOnce(&File, &PersonalUiaRecord) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.with_current_catalog(|catalog, record| {
+            catalog.with_exact_records(&[record], || operation(&self.instance_state, record))
+        })
+    }
+
+    /// Verify the local profile and pinned instance while holding the current
+    /// membership, coordinator epoch and catalog in their normal order.
+    pub(crate) fn with_current_work_directory_at_live_epoch<T>(
+        &self,
+        operation: impl FnOnce(&File, &PersonalUiaCatalog, &PersonalUiaRecord, NonZeroU64)
+            -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.with_current_catalog(|catalog, record| {
+            let records = harw_session_host::record::RecordStore::new(&self.remote_dir.join("host"));
+            let epoch = records.durable_epoch()?;
+            records.with_stable_epoch(epoch.get(), || {
+                catalog.with_exact_records(&[record], || operation(&self.instance_state, catalog, record, epoch))
+            }).ok_or(HostError::Revoked)?
+        })
+    }
+
+    pub(crate) fn with_current_team_pair<T>(
+        &self,
+        recipient: &Self,
+        operation: impl FnOnce(
+            &PersonalUiaCatalog,
+            &PersonalUiaRecord,
+            &PersonalUiaRecord,
+        ) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        if self.remote_dir != recipient.remote_dir
+            || self.directory_identity()? != recipient.directory_identity()?
+            || self.member != recipient.member
+            || self.record.instance.scope != recipient.record.instance.scope
+            || self.record.instance == recipient.record.instance
+        {
+            return Err(HostError::Revoked);
+        }
+        self.with_current_catalog(|catalog, origin| {
+            recipient.verify_layout()?;
+            let target = &recipient.record;
+            operation(catalog, origin, target)
+        })
+    }
+
+    /// Sample the exact device's current send grant while the caller holds
+    /// the enrollment and membership policy from an ordered Target callback.
+    pub(crate) fn current_send_grant(&self) -> Result<PersonalUiaGrantState, HostError> {
+        self.store
+            .administrative_state(&self.member.device)?
+            .filter(|grant| {
+                !grant.revoked
+                    && Timestamp::now() < grant.expires_at
+                    && grant.node == self.member.node
+                    && grant.key_fingerprint == self.member.key_fingerprint
+                    && grant.membership_revision == self.member.issued_revision
+                    && grant
+                        .capabilities
+                        .contains(&AssistantCapability::ReadConversation)
+                    && grant
+                        .capabilities
+                        .contains(&AssistantCapability::SendMessage)
+            })
+            .ok_or(HostError::Revoked)
+    }
+
+    /// Sample the exact grant inside an ordered Target callback, before the
+    /// short commit that independently checks its revision and expiry.
+    pub(crate) fn current_delegate_grant(&self) -> Result<PersonalUiaGrantState, HostError> {
+        if !self.registry.binding_is_current(&self.member)? {
+            return Err(HostError::Revoked);
+        }
+        require_delegate_owner(&self.remote_dir, &self.member)?;
+        let grant = self.current_send_grant()?;
+        if !exact_delegate_capabilities(&grant.capabilities) {
+            return Err(HostError::Revoked);
+        }
+        Ok(grant)
+    }
+
+    /// Called within the current owner membership and catalog operation.
+    pub(crate) fn with_current_recall_grant<T>(
+        &self,
+        grant: &PersonalUiaGrantState,
+        publish: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.store.with_current_maintenance_recall_grant(
+            &self.member,
+            grant.revision,
+            grant.expires_at,
+            publish,
+        )
+    }
+
+    fn store_at_epoch(
+        &self,
+        epoch: NonZeroU64,
+    ) -> Result<(AssistantInstanceRef, PersonalUiaGrantStore), HostError> {
+        let instance = AssistantInstanceRef {
+            key: self.record.instance.clone(),
+            coordinator: CoordinatorRef {
+                node: self.record.coordinator_node.clone(),
+                key_fingerprint: self.record.coordinator_key,
+                epoch,
+            },
+        };
+        let store = PersonalUiaGrantStore::from_directory(
+            self.grants.try_clone()?,
+            instance.clone(),
+            self.registry.clone(),
+        )?;
+        Ok((instance, store))
+    }
+
+    /// Hold the exact read/send grant while admitting one short local work effect.
+    /// The caller retains independent owner, epoch and catalog authority.
+    pub(crate) fn with_current_work_grant<T>(
+        &self,
+        epoch: NonZeroU64,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.with_current_effect_grant(
+            epoch,
+            revision,
+            expires_at,
+            AssistantCapability::SendMessage,
+            effect,
+        )
+    }
+
+    /// Called under the Target's policy, membership, epoch and catalog guards.
+    /// Keep the exact delegation grant locked through one admission.
+    pub(crate) fn with_current_delegate_grant<T>(
+        &self,
+        epoch: NonZeroU64,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        require_delegate_owner(&self.remote_dir, &self.member)?;
+        self.with_current_effect_grant(
+            epoch,
+            revision,
+            expires_at,
+            AssistantCapability::DelegateTasks,
+            effect,
+        )
+    }
+
+    fn with_current_effect_grant<T>(
+        &self,
+        epoch: NonZeroU64,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        capability: AssistantCapability,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let (instance, store) = self.store_at_epoch(epoch)?;
+        let mut effect = Some(effect);
+        let mut output = None;
+        store.with_current_delivery(
+            &instance,
+            &self.member,
+            revision,
+            expires_at,
+            capability,
+            &mut || {
+                output = Some(effect.take().ok_or(HostError::Revoked)?()?);
+                Ok(())
+            },
+        )?;
+        output.ok_or(HostError::Revoked)
+    }
+
+    /// Read a bounded set of known jobs under the live activity grant.
+    /// The caller already holds membership, catalog and coordinator guards.
+    pub(crate) fn with_current_activity_grant<T>(
+        &self,
+        epoch: NonZeroU64,
+        read: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let grant = self
+            .store
+            .administrative_state(&self.member.device)?
+            .ok_or(HostError::Revoked)?;
+        let (instance, store) = self.store_at_epoch(epoch)?;
+        let mut read = Some(read);
+        let mut output = None;
+        store.with_current_delivery(
+            &instance,
+            &self.member,
+            grant.revision,
+            grant.expires_at,
+            AssistantCapability::ObserveActivity,
+            &mut || {
+                let snapshot = read.take().ok_or(HostError::Revoked)?()?;
+                if Timestamp::now() >= grant.expires_at {
+                    return Err(HostError::Revoked);
+                }
+                output = Some(snapshot);
+                Ok(())
+            },
+        )?;
+        output.ok_or(HostError::Revoked)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_fixture_grant(
+        &self,
+        expires_at: Timestamp,
+        capabilities: &'static [AssistantCapability],
+    ) -> Result<NonZeroU64, HostError> {
+        self.apply(
+            Action::Grant {
+                expires_at,
+                capabilities,
+            },
+            None,
+        )
+    }
+
+    fn confirmation(
+        &self,
+        action: Action<'_>,
+        current: Option<&PersonalUiaGrantState>,
+    ) -> Result<String, String> {
+        if action.delegation_scope().is_some() {
+            self.with_current_catalog(|_, _| require_delegate_owner(&self.remote_dir, &self.member))
+                .map_err(|error| error.to_string())?;
+        }
+        let remote = directory_identity(&self.remote).map_err(|_| STORAGE_ERROR)?;
+        let grants = directory_identity(&self.grants).map_err(|_| STORAGE_ERROR)?;
+        let exact = serde_json::to_vec(&(
+            "harw.personal-uia.presentation-grant/v1",
+            &self.profile_name,
+            remote,
+            grants,
+            action.label(),
+            action.expiry(),
+            action.capabilities(),
+            &self.member.device,
+            &self.member.node,
+            self.member.key_fingerprint,
+            self.member.issued_revision,
+            &self.record.instance,
+            &self.record.coordinator_node,
+            self.record.coordinator_key,
+            &self.record.canonical_session,
+            current,
+        ))
+        .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+        review_token(&exact, action, &self.record).map(|token| token.to_string())
+    }
+
+    fn verify_layout(&self) -> Result<PersonalUiaCatalog, HostError> {
+        let key = &self.record.instance;
+        let configured = load_profile(&self.remote)?;
+        let requested = self.explicit_instance.then_some(&key.instance_id);
+        let (current_key, current_slot) = configured.select(&key.scope, requested)?;
+        if current_key != key || current_slot != self.slot {
+            return Err(HostError::Revoked);
+        }
+        let current_state = open_child(&self.remote, STORE)?;
+        let current_instance_state = self.slot.open_root(&current_state, key)?;
+        let current_grants = open_child(&current_instance_state, "grants")?;
+        if directory_identity(&current_state)? != directory_identity(&self.state)?
+            || directory_identity(&current_instance_state)?
+                != directory_identity(&self.instance_state)?
+            || directory_identity(&current_grants)? != directory_identity(&self.grants)?
+        {
+            return Err(HostError::Revoked);
+        }
+        let catalog = PersonalUiaCatalog::from_directory(open_child(&current_state, "catalog")?)?;
+        let current = catalog
+            .read(&self.record.instance)?
+            .ok_or(HostError::Revoked)?;
+        if current.coordinator_node != self.record.coordinator_node
+            || current.coordinator_key != self.record.coordinator_key
+            || current.canonical_session != self.record.canonical_session
+        {
+            return Err(HostError::Revoked);
+        }
+        Ok(catalog)
+    }
+
+    fn apply(
+        &self,
+        action: Action<'_>,
+        expected: Option<NonZeroU64>,
+    ) -> Result<NonZeroU64, HostError> {
+        let _policy =
+            lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
+        let catalog = self.verify_layout()?;
+        match action {
+            Action::Grant {
+                expires_at,
+                capabilities,
+            } => {
+                check_expiry(Timestamp::now(), expires_at)?;
+                if action.delegation_scope().is_some() {
+                    if !exact_delegate_capabilities(capabilities) {
+                        return Err(HostError::Revoked);
+                    }
+                    require_delegate_owner(&self.remote_dir, &self.member)?;
+                }
+                if !action.requires_catalog_review() {
+                    return self
+                        .store
+                        .grant(&self.member, expected, expires_at, capabilities);
+                }
+                crate::personal_uia_cycle::require_local_writer(self)?;
+                let records =
+                    harw_session_host::record::RecordStore::new(&self.remote_dir.join("host"));
+                let epoch = records.durable_epoch()?;
+                let (_, store) = self.store_at_epoch(epoch)?;
+                records
+                    .with_stable_epoch(epoch.get(), || {
+                        catalog.with_exact_records(&[&self.record], || {
+                            store.try_publish_coordinator_grant(
+                                &self.member,
+                                expected,
+                                expires_at,
+                                capabilities,
+                            )
+                        })
+                    })
+                    .ok_or(HostError::Revoked)?
+            }
+            Action::Revoke => {
+                let expected = expected.ok_or(HostError::NotFound)?;
+                let mut revision = None;
+                self.registry.with_current_member(&self.member, &mut || {
+                    revision = Some(self.store.revoke(&self.member.device, expected)?);
+                    Ok(())
+                })?;
+                revision.ok_or(HostError::Revoked)
+            }
+        }
+    }
+}
+
+/// The caller holds the remote policy guard. Membership and the pinned
+/// peer key are checked independently by the registry and grant store.
+pub(crate) fn require_delegate_owner(
+    remote: &Path,
+    member: &VerifiedUserMembership,
+) -> Result<(), HostError> {
+    let scan = DeviceRegistry::new(remote)
+        .scan_bounded(1024 * 1024)
+        .map_err(|_| HostError::Revoked)?;
+    let mut records = scan
+        .records
+        .iter()
+        .filter(|row| row.device == member.device || row.node_id == member.node);
+    let row = records.next().ok_or(HostError::Revoked)?;
+    if !scan.rejected.is_empty()
+        || records.next().is_some()
+        || row.revoked
+        || row.device != member.device
+        || row.node_id != member.node
+        || row.tenant != member.tenant
+    {
+        return Err(HostError::Revoked);
+    }
+    if row.tier != PermissionTier::Owner || !row.approve_optin {
+        return Err(HostError::Denied(
+            "Der Aufgabenstart erfordert ein aktives Owner-Gerät mit approve.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn review_token(
+    payload: &[u8],
+    action: Action<'_>,
+    catalog: &PersonalUiaRecord,
+) -> Result<ContentDigest, String> {
+    let review = ContentDigest::of(payload);
+    if !action.requires_catalog_review() {
+        return Ok(review);
+    }
+    let bound = if let Some(scope) = action.delegation_scope() {
+        serde_json::to_vec(&("harw.personal-uia.delegate-cycle-review/v1", review, catalog, scope))
+    } else {
+        serde_json::to_vec(&("harw.personal-uia.coordinator-grant-review/v1", review, catalog))
+    }
+    .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+    Ok(ContentDigest::of(&bound))
+}
+
+fn check_expiry(now: Timestamp, expires_at: Timestamp) -> Result<(), HostError> {
+    if expires_at <= now || expires_at.duration_since(now) > MAX_GRANT_TTL {
+        return Err(HostError::Denied(
+            "Die Freigabe muss in der Zukunft und spätestens in 24 Stunden ablaufen.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn open_child(parent: &File, name: &str) -> io::Result<File> {
+    let child = open_dir_at(parent.as_fd(), Path::new(name))?;
+    ensure_owned_directory(&child)?;
+    if child.metadata()?.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            STORAGE_ERROR,
+        ));
+    }
+    Ok(child)
+}
+
+fn directory_identity(directory: &File) -> io::Result<(u64, u64)> {
+    let metadata = directory.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    version: u8,
+    state: &'static str,
+    action: &'static str,
+    profile: &'a str,
+    node: &'a str,
+    instance_id: &'a str,
+    device: &'a str,
+    membership_revision: u64,
+    expected_grant_revision: Option<NonZeroU64>,
+    previous_grant_revoked: Option<bool>,
+    grant_revision: Option<NonZeroU64>,
+    expires_at: Option<Timestamp>,
+    capabilities: &'a [AssistantCapability],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delegation_scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmation: Option<&'a str>,
+    #[serde(skip)]
+    previous_capabilities: Option<&'a [AssistantCapability]>,
+    #[serde(skip)]
+    reviewed_catalog: Option<&'a PersonalUiaRecord>,
+}
+
+pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String {
+    use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
+
+    [
+        (Discover, "Ansicht"),
+        (ReadConversation, "Gesprächsverlauf"),
+        (SendMessage, "Nachrichtenversand"),
+        (ObserveActivity, "Lesen des Auftragsstatus"),
+        (AssistantCapability::DelegateTasks, DELEGATION_SCOPE),
+        (
+            AssistantCapability::ReadPersonaRevision,
+            "Abruf des Anzeigenamens und der Persona-Revisionsnummer",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(capability, label)| capabilities.contains(&capability).then_some(label))
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+impl Report<'_> {
+    fn text(&self) -> String {
+        let action = if self.action == "grant" {
+            format!("{} freigeben", capability_labels(self.capabilities))
+        } else {
+            "Freigabe widerrufen".to_owned()
+        };
+        let confirm = self.confirmation.map_or_else(
+            || {
+                if self.action == "revoke" && self.previous_grant_revoked == Some(true) {
+                    "Freigabe war bereits widerrufen.".to_owned()
+                } else {
+                    "Bestätigte Änderung gespeichert.".to_owned()
+                }
+            },
+            |token| format!("Bestätigung für --confirm: {token}"),
+        );
+        let previous = self.previous_capabilities.map_or_else(String::new, |capabilities| {
+            let revoked = if self.previous_grant_revoked == Some(true) {
+                " (widerrufen)"
+            } else {
+                ""
+            };
+            let replacement = if self.action == "grant" {
+                "\nDie neue Gerätefreigabe ersetzt die bisherige vollständig."
+            } else {
+                ""
+            };
+            format!("\nBisher gespeichert: {}{revoked}{replacement}", capability_labels(capabilities))
+        });
+        let catalog = self.reviewed_catalog.map_or_else(String::new, |record| {
+            let model = record.model_route.as_ref().map_or_else(
+                || "keine konfiguriert".to_owned(),
+                |route| format!(
+                    "{} / {}",
+                    route.provider.as_str().escape_default(),
+                    route.model.as_str().escape_default(),
+                ),
+            );
+            format!(
+                "\nKonfigurationsrevision: {}\nAktuelle Modellroute: {model}",
+                record.config_revision,
+            )
+        });
+        let expiry = self
+            .expires_at
+            .map_or_else(String::new, |time| format!("\nAblauf: {time}"));
+        let revision = self
+            .grant_revision
+            .or(self.expected_grant_revision)
+            .map_or_else(|| "keine".to_owned(), |revision| revision.to_string());
+        format!(
+            "Personal UIA · {action}\nProfil: {}\nCoordinator: {}\nInstanz: {}\nGerät: {} (Mitgliedschaftsrevision {})\nFreigaberevision: {revision}{expiry}{previous}{catalog}\n{confirm}",
+            self.profile.escape_default(),
+            self.node.escape_default(),
+            self.instance_id.escape_default(),
+            self.device.escape_default(),
+            self.membership_revision,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TestResult, ctx};
+
+    #[test]
+    fn text_preview_lists_activity_for_read_only_and_combined_grants() {
+        use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
+
+        let preview = |capabilities: &[AssistantCapability]| Report {
+            version: 1,
+            state: "preview",
+            action: "grant",
+            profile: "profile",
+            node: "coordinator",
+            instance_id: "assistant",
+            device: "phone",
+            membership_revision: 1,
+            expected_grant_revision: None,
+            previous_grant_revoked: None,
+            grant_revision: None,
+            expires_at: None,
+            capabilities,
+            delegation_scope: capabilities
+                .contains(&AssistantCapability::DelegateTasks)
+                .then_some(DELEGATION_SCOPE),
+            confirmation: Some("review-token"),
+            previous_capabilities: None,
+            reviewed_catalog: None,
+        }.text();
+
+        let activity_only = preview(&[Discover, ObserveActivity]);
+        assert!(activity_only.contains("Lesen des Auftragsstatus"));
+        assert!(!activity_only.contains("Gesprächsverlauf"));
+        assert!(!activity_only.contains("Nachrichtenversand"));
+        assert!(preview(&[Discover, ReadConversation, ObserveActivity])
+            .contains("Lesen des Auftragsstatus"));
+        assert!(preview(&[Discover, ReadConversation, SendMessage, ObserveActivity])
+            .contains("Lesen des Auftragsstatus"));
+        assert!(!preview(SEND_MESSAGES).contains("Auftragsstatus"));
+        let revision = preview(&[Discover, AssistantCapability::ReadPersonaRevision]);
+        assert!(revision.contains("Abruf des Anzeigenamens und der Persona-Revisionsnummer"));
+        assert!(!revision.contains("Gesprächsverlauf"));
+        assert!(!revision.contains("Nachrichtenversand"));
+        assert!(!revision.contains("Auftragsstatus"));
+        assert!(!revision.contains(DELEGATION_SCOPE));
+    }
+
+    fn review_catalog() -> TestResult<PersonalUiaRecord> {
+        use harw_protocol::uia::{AssistantInstanceKey, DefinitionRef};
+        use harw_session_host::uia_catalog::PersonalUiaModelRoute;
+        use harw_types::{ModelId, NodeId, ProviderId, SessionId, TenantId};
+
+        let node = NodeId::try_from_str("fixture-node").map_err(ctx("fixture node"))?;
+        Ok(PersonalUiaRecord {
+            profile_policy: None,
+            instance: AssistantInstanceKey {
+                instance_id: AssistantInstanceId::parse("fixture-personal-uia")
+                    .map_err(ctx("fixture instance"))?,
+                scope: AssistantScope {
+                    issuer: node.clone(),
+                    issuer_key_fingerprint: [1; 32],
+                    tenant: TenantId::try_from_str("fixture-tenant")
+                        .map_err(ctx("fixture tenant"))?,
+                    user_id: "fixture-user".to_owned(),
+                },
+            },
+            coordinator_node: node,
+            coordinator_key: [1; 32],
+            canonical_session: SessionId::new(),
+            definition: DefinitionRef {
+                id: "fixture.agent.personal@1".to_owned(),
+                revision: NonZeroU64::MIN,
+                digest: ContentDigest::of(b"fixture definition"),
+            },
+            config_revision: NonZeroU64::MIN,
+            model_route: Some(PersonalUiaModelRoute {
+                provider: ProviderId::try_from_str("fixture-provider")
+                    .map_err(ctx("fixture provider"))?,
+                model: ModelId::try_from_str("fixture-model").map_err(ctx("fixture model"))?,
+            }),
+        })
+    }
+
+    #[test]
+    fn typed_grants_keep_observation_independent() -> TestResult {
+        use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
+
+        for (read_conversation, send_messages, expected) in [
+            (false, false, DISCOVER),
+            (true, false, READ_CONVERSATION),
+            (true, true, SEND_MESSAGES),
+        ] {
+            let permissions = GrantPermissions {
+                read_conversation,
+                send_messages,
+                observe_activity: false,
+                ..GrantPermissions::default()
+            };
+            assert_eq!(permissions.capabilities().map_err(ctx("without observe"))?, expected);
+            let observed = GrantPermissions {
+                observe_activity: true,
+                ..permissions
+            };
+            let mut expected = expected.to_vec();
+            expected.push(ObserveActivity);
+            assert_eq!(observed.capabilities().map_err(ctx("with observe"))?, expected.as_slice());
+        }
+        for observe_activity in [false, true] {
+            assert!(GrantPermissions {
+                read_conversation: false,
+                send_messages: true,
+                observe_activity,
+                ..GrantPermissions::default()
+            }.capabilities().is_err());
+        }
+        assert_eq!(SEND_MESSAGES, &[Discover, ReadConversation, SendMessage]);
+        Ok(())
+    }
+
+    #[test]
+    fn persona_revision_is_independent_of_every_other_grant_option() -> TestResult {
+        use AssistantCapability::ReadPersonaRevision;
+
+        for bits in 0..16 {
+            let legacy = GrantPermissions {
+                read_conversation: bits & 1 != 0,
+                send_messages: bits & 2 != 0,
+                observe_activity: bits & 4 != 0,
+                delegate_tasks: bits & 8 != 0,
+                ..GrantPermissions::default()
+            };
+            let opted_in = GrantPermissions {
+                read_persona_revision: true,
+                ..legacy
+            };
+            let Ok(mut expected) = legacy.capabilities() else {
+                assert!(opted_in.capabilities().is_err());
+                continue;
+            };
+            assert!(!expected.contains(&ReadPersonaRevision));
+            expected.push(ReadPersonaRevision);
+            let actual = opted_in.capabilities().map_err(ctx("revision grant"))?;
+            assert_eq!(actual, expected);
+            assert_eq!(exact_delegate_capabilities(&actual), legacy.delegate_tasks);
+            let grant = Action::Grant {
+                capabilities: &actual,
+                expires_at: Timestamp::MAX,
+            };
+            assert!(grant.requires_catalog_review());
+            assert_eq!(grant.delegation_scope().is_some(), legacy.delegate_tasks);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn typed_delegation_is_explicit_and_needs_the_entire_grant() -> TestResult {
+        use AssistantCapability::{
+            DelegateTasks, Discover, ObserveActivity, ReadConversation, SendMessage,
+        };
+
+        for bits in 0..8 {
+            let permissions = GrantPermissions {
+                read_conversation: bits & 1 != 0,
+                send_messages: bits & 2 != 0,
+                observe_activity: bits & 4 != 0,
+                ..GrantPermissions::default()
+            };
+            if let Ok(legacy) = permissions.capabilities() {
+                assert!(!legacy.contains(&DelegateTasks));
+            }
+            let delegated = GrantPermissions {
+                delegate_tasks: true,
+                ..permissions
+            };
+            if bits != 7 {
+                assert!(delegated.capabilities().is_err());
+                continue;
+            }
+            let granted = delegated.capabilities().map_err(ctx("delegate grant"))?;
+            assert_eq!(
+                granted.as_slice(),
+                &[Discover, ReadConversation, SendMessage, ObserveActivity, DelegateTasks],
+            );
+            assert!(exact_delegate_capabilities(&granted));
+            let mut extra = granted;
+            extra.push(AssistantCapability::SteerTasks);
+            assert!(!exact_delegate_capabilities(&extra));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_requires_unique_active_owner_device_with_approval_opt_in() -> TestResult {
+        use harw_node_listener::DeviceRecord;
+        use harw_types::{NodeId, TenantId};
+
+        let member = VerifiedUserMembership {
+            user_id: "fixture".into(),
+            tenant: TenantId::try_from_str("fixture").map_err(ctx("tenant"))?,
+            device: DeviceId::try_from_str("phone").map_err(ctx("device"))?,
+            node: NodeId::try_from_str("phone-node").map_err(ctx("node"))?,
+            key_fingerprint: [1; 32],
+            issued_revision: 1,
+        };
+        for (tier, approve_optin, eligible) in [
+            (PermissionTier::Owner, false, false),
+            (PermissionTier::Maintainer, true, false),
+            (PermissionTier::Owner, true, true),
+        ] {
+            let root = tempfile::tempdir().map_err(ctx("temporary registry"))?;
+            let registry = DeviceRegistry::new(root.path());
+            let record = DeviceRecord {
+                node_id: member.node.clone(),
+                device: member.device.clone(),
+                tenant: member.tenant.clone(),
+                tier,
+                revoked: false,
+                label: "fixture".into(),
+                approve_optin,
+            };
+            registry.enroll(&record).map_err(ctx("enroll device"))?;
+            let check = || require_delegate_owner(root.path(), &member);
+            assert_eq!(check().is_ok(), eligible);
+            if eligible {
+                let mut other = member.clone();
+                other.tenant = TenantId::try_from_str("other").map_err(ctx("other tenant"))?;
+                assert!(require_delegate_owner(root.path(), &other).is_err());
+                registry
+                    .set_tier(&member.device, PermissionTier::Maintainer)
+                    .map_err(ctx("downgrade device"))?;
+                assert!(check().is_err());
+                registry
+                    .set_tier(&member.device, PermissionTier::Owner)
+                    .map_err(ctx("restore device tier"))?;
+                check().map_err(ctx("restored owner"))?;
+                registry.mark_revoked(&member.device).map_err(ctx("revoke device"))?;
+                assert!(check().is_err());
+                registry.enroll(&record).map_err(ctx("ambiguous device"))?;
+                assert!(check().is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_grant_review_binds_exact_catalog_and_preserves_simple_reviews() -> TestResult {
+        use AssistantCapability::{Discover, ObserveActivity};
+
+        let catalog = review_catalog()?;
+        let mut revised = catalog.clone();
+        revised.config_revision = catalog.config_revision.saturating_add(1);
+        let mut changed_model = catalog.clone();
+        if let Some(route) = &mut changed_model.model_route {
+            route.model = harw_types::ModelId::try_from_str("revised-model")
+                .map_err(ctx("revised model"))?;
+        }
+        let mut changed_definition = catalog.clone();
+        changed_definition.definition.digest = ContentDigest::of(b"revised definition");
+
+        let payload = b"exact device-grant preview";
+        let advanced = Action::Grant {
+            capabilities: &[Discover, ObserveActivity],
+            expires_at: Timestamp::UNIX_EPOCH,
+        };
+        let advanced_token = review_token(payload, advanced, &catalog).map_err(ctx("reviewed token"))?;
+        let legacy = serde_json::to_vec(&(
+            "harw.personal-uia.coordinator-grant-review/v1",
+            ContentDigest::of(payload),
+            &catalog,
+        ))
+        .map_err(ctx("prior coordinator grant format"))?;
+        assert_eq!(advanced_token, ContentDigest::of(&legacy));
+        let delegated = Action::Grant {
+            capabilities: DELEGATE_TASKS,
+            expires_at: Timestamp::UNIX_EPOCH,
+        };
+        let delegated_token =
+            review_token(payload, delegated, &catalog).map_err(ctx("delegate token"))?;
+        assert_ne!(advanced_token, delegated_token);
+        for changed in [&revised, &changed_model, &changed_definition] {
+            assert_ne!(
+                delegated_token,
+                review_token(payload, delegated, changed).map_err(ctx("changed delegate token"))?,
+            );
+            assert_ne!(
+                advanced_token,
+                review_token(payload, advanced, changed).map_err(ctx("changed token"))?,
+            );
+        }
+        let discover = Action::Grant {
+            capabilities: DISCOVER,
+            expires_at: Timestamp::UNIX_EPOCH,
+        };
+        for action in [discover, Action::Revoke] {
+            assert_eq!(
+                review_token(payload, action, &revised).map_err(ctx("basic token"))?,
+                ContentDigest::of(payload),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn activity_only_review_explains_replacement_and_keeps_json_shape() -> TestResult {
+        use AssistantCapability::{Discover, ObserveActivity};
+
+        let catalog = review_catalog()?;
+        let mut report = Report {
+            version: 1,
+            state: "preview",
+            action: "grant",
+            profile: "profile",
+            node: "coordinator",
+            instance_id: "assistant",
+            device: "phone",
+            membership_revision: 1,
+            expected_grant_revision: Some(NonZeroU64::MIN),
+            previous_grant_revoked: Some(false),
+            grant_revision: None,
+            expires_at: None,
+            capabilities: &[Discover, ObserveActivity],
+            delegation_scope: None,
+            confirmation: Some("review-token"),
+            previous_capabilities: Some(SEND_MESSAGES),
+            reviewed_catalog: Some(&catalog),
+        };
+        let review = report.text();
+        assert_eq!(
+            review.lines().next(),
+            Some("Personal UIA · Ansicht, Lesen des Auftragsstatus freigeben"),
+        );
+        assert!(review.contains("Bisher gespeichert: Ansicht, Gesprächsverlauf, Nachrichtenversand"));
+        assert!(review.contains("Die neue Gerätefreigabe ersetzt die bisherige vollständig."));
+        assert!(review.contains("Konfigurationsrevision: 1"));
+        assert!(review.contains("Aktuelle Modellroute: fixture-provider / fixture-model"));
+
+        let json = serde_json::to_value(&report).map_err(ctx("review report"))?;
+        assert_eq!(json["capabilities"], serde_json::json!(["discover", "observe_activity"]));
+        assert!(json.get("previous_capabilities").is_none());
+        assert!(json.get("reviewed_catalog").is_none());
+        assert!(json.get("delegation_scope").is_none());
+
+        let delegated = Action::Grant {
+            capabilities: DELEGATE_TASKS,
+            expires_at: Timestamp::UNIX_EPOCH,
+        };
+        report.capabilities = delegated.capabilities();
+        report.delegation_scope = delegated.delegation_scope();
+        assert!(report.text().contains(DELEGATION_SCOPE));
+        let json = serde_json::to_value(&report).map_err(ctx("delegate review report"))?;
+        assert_eq!(json["delegation_scope"], DELEGATION_SCOPE);
+        assert_eq!(json["capabilities"], serde_json::json!([
+            "discover", "read_conversation", "send_message", "observe_activity", "delegate_tasks"
+        ]));
+        report.delegation_scope = None;
+        report.state = "applied";
+        report.action = "revoke";
+        report.capabilities = &[];
+        report.previous_grant_revoked = Some(true);
+        report.grant_revision = report.expected_grant_revision;
+        report.confirmation = None;
+        report.reviewed_catalog = None;
+        assert!(report.text().contains("Freigabe war bereits widerrufen."));
+        Ok(())
+    }
+
+    #[test]
+    fn presentation_grant_expiry_is_explicit_and_bounded() -> TestResult {
+        let now = "2026-12-13T10:00:00Z"
+            .parse::<Timestamp>()
+            .map_err(ctx("fixture timestamp"))?;
+        let limit = now
+            .checked_add(MAX_GRANT_TTL)
+            .map_err(ctx("fixture expiry"))?;
+        let past_limit = limit
+            .checked_add(SignedDuration::from_nanos(1))
+            .map_err(ctx("outside expiry limit"))?;
+        assert!(check_expiry(now, now).is_err());
+        assert!(check_expiry(now, limit).is_ok());
+        assert!(check_expiry(now, past_limit).is_err());
+        assert!(check_expiry(now, Timestamp::UNIX_EPOCH).is_err());
+        assert_eq!(DISCOVER, &[AssistantCapability::Discover]);
+        assert_eq!(
+            READ_CONVERSATION,
+            &[
+                AssistantCapability::Discover,
+                AssistantCapability::ReadConversation,
+            ]
+        );
+        Ok(())
+    }
+}

@@ -23,10 +23,28 @@ name = "harw"
 path = "src/main.rs"
 
 [features]
+onion-child-info-broker = ["onion-internal-probe", "harw-node-listener/onion-child-info-broker"]
+onion-internal-probe = ["onion", "harw-node-listener/onion-internal-probe", "harw-session-remote/endpoint-credentials"]
 default = []
+# Linux release/source-install profile. The listener and launcher policies
+# still require explicit provisioning. Other EOP roles are separate builds.
+linux-product = ["onion-terminal", "onion-fleet-process", "eop-client"]
 # Tor onion ingress of the session listener (embedded arti =0.48.0 via harw-onion/service).
 # Build the gateway with: cargo build -p harw-cli --features onion --bin harw
-onion = ["dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
+onion = ["onion-dod-client", "onion-files-client", "dep:harw-tool-remote", "dep:aws-lc-rs", "harw-session-remote/onion", "harw-node-listener/onion-rollover", "harw-node-listener/onion-files", "harw-node-listener/onion-internal", "dep:harw-onion", "harw-onion/service", "harw-cloud-gateway?/hub-owner-onion"]
+# The authenticated Onion terminal additionally needs an explicit fixed launcher policy.
+onion-terminal = ["onion", "onion-terminal-client", "dep:harw-terminal", "harw-node-listener/onion-terminal"]
+# Terminal client over a separate pinned Tor circuit, without gateway ingress.
+onion-terminal-client = ["harw-session-remote/onion", "harw-session-remote/terminal", "harw-tui/onion-terminal"]
+onion-agent-tools = ["onion", "onion-agent-tools-client", "harw-node-listener/read-only-workspace-tools"]
+onion-agent-tools-client = ["harw-session-remote/onion", "dep:harw-onion", "harw-onion/client", "dep:harw-tool-remote"]
+# Dedicated read-only Files on the pinned attachment's retained Onion connector.
+onion-files-client = ["dep:harwness-sdk", "harwness-sdk/cloud-files-shared-carrier", "harw-tui/onion-cloud-files", "harw-session-remote/onion"]
+# Separate DoD client stream on the hosted attachment's existing Arti connector.
+onion-dod-client = ["dep:harwness-sdk", "harwness-sdk/dod-shared-carrier", "harw-tui/onion-dod", "harw-session-remote/onion"]
+# Fixed human commands over the pinned client-plane service.
+onion-operator-command = ["onion", "onion-operator-command-client", "harw-terminal/operator-command", "harw-node-listener/onion-operator-command"]
+onion-operator-command-client = ["dep:harwness-sdk", "harwness-sdk/operator-command", "harw-tui/onion-operator-command", "harw-session-remote/onion"]
 # Optional exact Root-Hub placement and owner process proof. Default-off at startup.
 direct-owner-placement = [
     "dep:harw-cloud-gateway",
@@ -44,10 +62,21 @@ owner-placement-hub = [
     "harw-cloud-gateway/hub-owner-create-receipt",
 ]
 owner-placement-hub-onion = ["owner-placement-hub", "onion", "harw-cloud-gateway/hub-owner-onion"]
+onion-fleet = ["owner-placement-hub-onion", "dep:harwness-sdk", "harw-cloud-gateway/hub-fleet-hosted-turns", "harwness-sdk/fleet", "harwness-sdk/operator-command-shared-carrier", "harw-tui/onion-fleet"]
+onion-fleet-process = ["onion-fleet", "onion-operator-command", "harw-session-remote/operator-command", "harwness-sdk/operator-command-shared-carrier"]
+onion-fleet-compile = ["onion-fleet", "harw-cloud-gateway/hub-fleet-compile", "harw-runtime/cloud-compile-owner", "dep:harw-job-executor-bwrap", "dep:harw-placement-model"]
 # jemalloc als globaler Allokator nur auf ausdrücklichen Wunsch (G-067): auf
 # Kerneln mit 16K-Seiten (RPi 5, `PAGESIZE=16384`) kann ein auf 4K-Systemen
 # gebautes jemalloc abstürzen. Ohne Feature gilt der System-Allokator.
 jemalloc = ["dep:tikv-jemallocator"]
+
+# Explicit embedded transport profiles used by generated native crates.
+eop-client = ["harw-runtime/eop-client", "dep:harw-onion", "harw-onion/client", "harw-session-remote/onion"]
+eop-agent-outbound = ["harw-runtime/eop-agent-outbound"]
+eop-agent-peer = ["harw-runtime/eop-agent-peer", "onion"]
+eop-client-gateway = ["harw-runtime/eop-client-gateway", "onion"]
+eop-dual-plane = ["harw-runtime/eop-dual-plane", "onion"]
+eop-local-broker = ["harw-runtime/eop-local-broker"]
 
 [dependencies]
 bytes = "1"
@@ -93,6 +122,7 @@ harw-ops = { path = "../harw-ops" }
 harw-sandbox = { path = "../harw-sandbox" }
 harw-tui = { path = "../harw-tui" }
 harw-memory = { path = "../harw-memory" }
+harw-tool-remote = { path = "../harw-tool-remote", optional = true }
 harw-types = { path = "../harw-types" }
 harw-extension-api = { path = "../harw-extension-api" }
 # Exact-source WorkDriver collection tool and retained execution context.
@@ -184,6 +214,7 @@ harw-observe-prom = { path = "../harw-observe-prom" }
 harw-observe-otlp = { path = "../harw-observe-otlp" }
 harw-runtime = { path = "../harw-runtime", features = ["cloud-workload-placement"] }
 harw-protocol = { path = "../harw-protocol" }
+harwness-sdk = { path = "../harwness-sdk", default-features = false, optional = true }
 # W00 S09: `harw attach` connects through the session client (SessionPort).
 harw-session-remote = { path = "../harw-session-remote" }
 # Composition root of the opt-in session ingress (`src/session_serve.rs`,
@@ -222,21 +253,27 @@ harw-session-ws = { path = "../harw-session-ws" }
 harw-cloud-gateway = { path = "../harw-cloud/harw-cloud-gateway", optional = true, features = ["hub-owner-process-proof", "hub-owner-local-host"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+harw-terminal = { path = "../harw-terminal", optional = true }
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 harw-killer = { path = "../harw-killer" }
 # Sandboxed verify for the work driver (`src/verify_sandbox.rs`): the
 # Bubblewrap backends (feature `bwrap`) next to the Landlock trampoline.
 # Linux-only.
 harw-job-runtime = { path = "../harw-job-runtime", features = ["bwrap"] }
+harw-job-executor-bwrap = { path = "../harw-job-executor-bwrap", optional = true }
+harw-placement-model = { path = "../harw-placement-model", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "process", "io-util", "fs", "test-util"] }
 # Nur Test: ML-DSA-65-Testschlüssel für die Loopback-Tests des Remote-Ingress.
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # Nur Test: bindet den Hub-Namespace an `HarwKeyPurpose::SecretsKek` (Ring D nur als dev-dependency).
 harw-dod-encrypt = { path = "../harw-dod/crates/harw-dod-encrypt" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+harw-auth-hub = { path = "../harw-auth-hub" }
 
 [lints]
 workspace = true

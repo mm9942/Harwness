@@ -436,6 +436,60 @@ fn is_delegated_writable(dir: &Dir) -> bool {
         })
 }
 
+/// A pinned cgroup v2 directory. Opening it does not require write access
+/// to the root or controller configuration. Recovery callers must establish
+/// their own authority over the exact child before using its control files.
+#[derive(Debug)]
+pub struct CgroupV2Root {
+    root: Dir,
+    canonical: PathBuf,
+    requested: PathBuf,
+}
+
+impl CgroupV2Root {
+    /// Pin the root and verify it is on a cgroup v2 mount.
+    pub fn open(path: &Path) -> Result<Self, CgroupError> {
+        let (root, canonical) = open_root(path)?;
+        if !is_cgroup2(&root)? {
+            return Err(CgroupError::CgroupUnavailable {
+                root: path.to_path_buf(),
+                reason: CgroupUnavailableReason::NotCgroup2,
+            });
+        }
+        Ok(Self {
+            root,
+            canonical,
+            requested: path.into(),
+        })
+    }
+
+    /// Duplicate the pinned directory for exact-FD recovery operations.
+    pub fn duplicate_fd(&self) -> io::Result<std::os::fd::OwnedFd> {
+        self.root.as_fd().try_clone_to_owned()
+    }
+
+    /// Check new-job delegation on this same directory and enable controllers.
+    pub fn into_delegated(self) -> Result<CgroupV2Fs, CgroupError> {
+        let unavailable = |reason| CgroupError::CgroupUnavailable {
+            root: self.requested.clone(),
+            reason,
+        };
+        if !is_delegated_writable(&self.root) {
+            return Err(unavailable(CgroupUnavailableReason::NotDelegated));
+        }
+        let root_proc_path = proc_path_of(&self.canonical)
+            .ok_or_else(|| unavailable(CgroupUnavailableReason::NotCgroup2))?;
+        let mut backend = CgroupV2Fs {
+            root: self.root,
+            root_proc_path,
+            enabled: BTreeSet::new(),
+            root_display: self.canonical,
+        };
+        backend.enable_controllers();
+        Ok(backend)
+    }
+}
+
 /// cgroup v2 backend over cgroupfs files, rooted at a delegated directory.
 #[derive(Debug)]
 pub struct CgroupV2Fs {
@@ -460,27 +514,7 @@ impl CgroupV2Fs {
     /// [`CgroupError::CgroupUnavailable`] with a typed
     /// [`CgroupUnavailableReason`].
     pub fn open(path: &Path) -> Result<Self, CgroupError> {
-        let unavailable = |reason| CgroupError::CgroupUnavailable {
-            root: path.to_path_buf(),
-            reason,
-        };
-        let (root, canonical) = open_root(path)?;
-        if !is_cgroup2(&root)? {
-            return Err(unavailable(CgroupUnavailableReason::NotCgroup2));
-        }
-        if !is_delegated_writable(&root) {
-            return Err(unavailable(CgroupUnavailableReason::NotDelegated));
-        }
-        let root_proc_path = proc_path_of(&canonical)
-            .ok_or_else(|| unavailable(CgroupUnavailableReason::NotCgroup2))?;
-        let mut backend = Self {
-            root,
-            root_proc_path,
-            enabled: BTreeSet::new(),
-            root_display: canonical,
-        };
-        backend.enable_controllers();
-        Ok(backend)
+        CgroupV2Root::open(path)?.into_delegated()
     }
 
     /// Opens the default delegated root: the cgroup this process runs in,
@@ -498,6 +532,11 @@ impl CgroupV2Fs {
     #[must_use]
     pub fn enabled_controllers(&self) -> &BTreeSet<CgroupController> {
         &self.enabled
+    }
+
+    /// Duplicate the already verified delegated directory for exact-FD operations.
+    pub fn duplicate_root_fd(&self) -> io::Result<std::os::fd::OwnedFd> {
+        self.root.as_fd().try_clone_to_owned()
     }
 
     /// Root path (diagnostics only; no authority).

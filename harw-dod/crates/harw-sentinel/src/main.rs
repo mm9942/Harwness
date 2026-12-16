@@ -21,7 +21,7 @@
 //!
 //! # IPC-Empfangspfad: `SOCK_SEQPACKET`, nicht ein Ringpuffer
 //! Die privilegierten Sonden dieses Programms (`harw-probe-fs`,
-//! `harw-probe-bpf`, künftig ein `harw-probe-netlink`) senden ihre
+//! `harw-probe-bpf`, optional `harw-probe-netlink`) senden ihre
 //! Ereignisse über einen `SOCK_SEQPACKET`-Unix-Socket an diesen Prozess
 //! (Modul [`ipc`]). Drei Gründe, warum kein Ringpuffer im geteilten
 //! Speicher: **Nachrichtengrenzen** (ein `recv()` liefert genau ein
@@ -756,6 +756,8 @@ impl SettingSource {
     }
 }
 
+const AUDIT_PROBE_USER: &str = "harw-probe-netlink";
+
 /// Die wirksamen Sonden-Konten der `SO_PEERCRED`-Zulassung.
 ///
 /// # Description
@@ -870,8 +872,8 @@ fn plan_container_sensors(
 /// # Description
 /// Läuft wie der Landlock- und der Listener-Historien-Fall vor dem ersten
 /// [`poll_once`], damit die Regel `sensor-degraded` die Blindheit im
-/// ersten Zyklus meldet (Befund und Exportzeile) — einmal je Start, denn
-/// die Anordnung ändert sich nicht während des Laufs.
+/// ersten Zyklus meldet (Befund und Exportzeile). Der Laufzeit-Watcher
+/// reicht weitere Degradationsepisoden vor dem jeweiligen Poll nach.
 ///
 /// # Arguments
 /// - `unsupported` (`&[container_plan::UnsupportedLayout]`): aus dem Plan.
@@ -1141,6 +1143,22 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // Optionaler Gesundheitsexport (`--health-export`, Vorgabe: `health.json`
     // neben dem Befundexport); sein Verzeichnis braucht dieselbe Regel.
     let mut health = build_health_exporter(&cli, &settings);
+    if peer_users.iter().any(|entry| entry == AUDIT_PROBE_USER) {
+        let probe_uid = peers
+            .resolved
+            .iter()
+            .find(|peer| peer.entry == AUDIT_PROBE_USER)
+            .map(|peer| peer.uid)
+            .filter(|&uid| {
+                bound_ipc.is_some()
+                    && uid != peer_allow::ROOT_UID
+                    && !peers
+                        .resolved
+                        .iter()
+                        .any(|peer| peer.uid == uid && peer.entry != AUDIT_PROBE_USER)
+            });
+        health = health.map(|exporter| exporter.with_auth_probe(probe_uid));
+    }
 
     let roots = landlock_roots(
         &cli,
@@ -1216,15 +1234,31 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
     // PL-100 WP1.8: nicht unterstützte Container-Anordnungen ebenso (keine
     // stille Blindheit).
     record_unsupported_container_layouts(&containers.unsupported, &mut sentinel, Timestamp::now());
+    let mut container_watch = container_plan::UnsupportedLayoutWatch::from_plan(&containers);
 
     let mut resolver = cgroup_resolve::CgroupResolver::new(cli.cgroup_root.clone());
 
     let mut rules = build_rule_cycle(&cli, &settings, &home, host_rule_config, spool);
+    if let Some(escalator_spool) = spool_writer::EscalatorSpoolWriter::open(&home) {
+        rules = rules.with_escalator_spool(escalator_spool);
+    }
     // PL-100 WP1.6: eine verworfene Listener-Historie wird nie still neu
     // gelernt (vor dem ersten Zyklus, wie der Landlock-Fall).
     record_listener_load_failure(&rules, &mut sentinel, Timestamp::now());
+    let advisory = cli.advisory_config();
 
     loop {
+        let newly_degraded = container_watch.poll(&cli.cgroup_root);
+        let now = Timestamp::now();
+        record_unsupported_container_layouts(&newly_degraded, &mut sentinel, now);
+        if let Some(health) = health.as_mut() {
+            health.note_coverage(source_coverage(
+                &container_watch,
+                advisory.as_ref(),
+                inbox.is_some(),
+                now,
+            ));
+        }
         poll_once(
             &mut sentinel,
             inbox.as_ref(),
@@ -1239,6 +1273,36 @@ fn run(cli: Cli, settings: DodSettings) -> SentinelBinResult<()> {
             return Ok(());
         }
         std::thread::sleep(timing.interval());
+    }
+}
+
+fn source_coverage(
+    containers: &container_plan::UnsupportedLayoutWatch,
+    advisory: Option<&harw_dod_advisory::AdvisoryConfig>,
+    ipc_listener: bool,
+    now: Timestamp,
+) -> health_export::Coverage {
+    use container_plan::{LayoutCoverage, UnsupportedLayout};
+    use harw_dod_advisory::DatabaseFreshness;
+
+    let advisory_db = match advisory.map(|config| config.database_freshness(now)) {
+        None => "disabled",
+        Some(DatabaseFreshness::Missing) => "missing",
+        Some(DatabaseFreshness::Degraded) => "degraded",
+        Some(DatabaseFreshness::Stale(_)) => "stale",
+        Some(DatabaseFreshness::Fresh(_)) => "fresh",
+    };
+    let docker_cgroupfs = match containers.coverage(UnsupportedLayout::DockerCgroupfs) {
+        LayoutCoverage::Disabled => "disabled",
+        LayoutCoverage::NotDetected => "not_detected",
+        LayoutCoverage::Unsupported => "unsupported",
+        LayoutCoverage::Degraded => "degraded",
+    };
+    health_export::Coverage {
+        filesystem: "unsupported",
+        advisory_db,
+        docker_cgroupfs,
+        ipc_listener: if ipc_listener { "available" } else { "missing" },
     }
 }
 
@@ -1592,6 +1656,10 @@ fn run_print_sandbox(
     let state_files = [
         ("throttle", throttle_state_path(&home)),
         ("listener-history", listener_state_path(&home)),
+        (
+            "listener-installation-witness",
+            home.join(listener_state::INSTALLATION_WITNESS_FILE_NAME),
+        ),
     ];
     write_sandbox_report(out, &prepared, &peers, peer_source, &state_files)?;
     let (containers, container_source) =
@@ -1762,7 +1830,7 @@ fn poll_once(
     sink: &dyn TelemetrySink,
     rules: &mut findings::RuleCycle,
     exporter: Option<&mut export::FindingsExporter>,
-    health: Option<&mut health_export::HealthExporter>,
+    mut health: Option<&mut health_export::HealthExporter>,
     resolver: Option<&mut cgroup_resolve::CgroupResolver>,
 ) {
     let now = Timestamp::now();
@@ -1780,7 +1848,7 @@ fn poll_once(
         "poll cycle complete"
     );
 
-    let cgroup_kids = drain_external_events(sentinel, inbox, resolver);
+    let cgroup_kids = drain_external_events(sentinel, inbox, resolver, health.as_deref_mut());
 
     let reported = rules.evaluate(sentinel.buffer(), sink, now, &cgroup_kids, exporter);
     tracing::debug!(
@@ -1879,9 +1947,10 @@ fn check_export_destinations(cli: &Cli, home: &Path) -> Result<(), export::Expor
         })?;
     let throttle_state = throttle_state_path(&state_dir);
     let listener_history = listener_state_path(&state_dir);
+    let listener_witness = state_dir.join(listener_state::INSTALLATION_WITNESS_FILE_NAME);
     let socket = ipc_socket_path(cli, &state_dir);
     let health = cli.resolved_health_export();
-    let mut destinations = Vec::with_capacity(5);
+    let mut destinations = Vec::with_capacity(6);
     if let Some(findings) = cli.findings_export.as_deref() {
         destinations.push(export::Destination::findings(findings));
     }
@@ -1895,6 +1964,10 @@ fn check_export_destinations(cli: &Cli, home: &Path) -> Result<(), export::Expor
     destinations.push(export::Destination::state(
         "listener history",
         &listener_history,
+    ));
+    destinations.push(export::Destination::state(
+        "listener installation witness",
+        &listener_witness,
     ));
     export::validate_export_path("ipc socket", &socket)?;
     if socket
@@ -2003,6 +2076,7 @@ fn build_findings_exporter(
 /// - `inbox` (`Option<&`[`IpcInboxHandle`]`>`): siehe [`poll_once`].
 /// - `resolver` (`Option<&mut cgroup_resolve::CgroupResolver>`): siehe
 ///   [`poll_once`].
+/// - `health`: optional tracker for the configured Audit probe.
 ///
 /// # Returns
 /// Die Kernel-IDs der in diesem Aufruf aufgelösten Cgroup-Pfade
@@ -2020,6 +2094,7 @@ fn drain_external_events(
     sentinel: &mut Sentinel,
     inbox: Option<&IpcInboxHandle>,
     mut resolver: Option<&mut cgroup_resolve::CgroupResolver>,
+    mut health: Option<&mut health_export::HealthExporter>,
 ) -> cgroup_resolve::CgroupKids {
     let mut cgroup_kids = cgroup_resolve::CgroupKids::default();
     let Some(inbox) = inbox else {
@@ -2077,15 +2152,29 @@ fn drain_external_events(
     if let Some(resolver) = resolver.as_deref_mut() {
         resolver.begin_batch();
     }
+    let received_at = Timestamp::now();
     for mut item in received {
+        if let Some(health) = health.as_deref_mut() {
+            health.note_auth_probe_event(item.peer.uid, &item.event, received_at);
+        }
         // Rohe cgroup-ID der Sonde -> Pfad unter `--cgroup-root`, oder
         // keine cgroup (PL-97 E4, siehe `cgroup_resolve`).
         // Die Kernel-ID bleibt für diesen Zyklus neben dem Pfad erhalten
         // (`cgroup_kid` der Befunde, PL-100 WP0.4/WP0.9).
-        if let Some(actor) = item.event.actor.as_mut() {
-            let kid = cgroup_resolve::resolve_actor_cgroup(actor, resolver.as_deref_mut());
-            if let (Some(kid), Some(path)) = (kid, actor.cgroup.as_ref()) {
+        let kid = item.event.actor.as_mut().and_then(|actor| {
+            cgroup_resolve::resolve_actor_cgroup(actor, resolver.as_deref_mut())
+        });
+        if let Some(kid) = kid {
+            if let Some(path) = item
+                .event
+                .actor
+                .as_ref()
+                .and_then(|actor| actor.cgroup.as_ref())
+            {
                 cgroup_kids.record(path.as_str(), kid);
+            }
+            if dropped == 0 {
+                cgroup_kids.record_probe_event(&item.event, kid);
             }
         }
         tracing::debug!(
@@ -2106,6 +2195,7 @@ fn drain_external_events(
     _sentinel: &mut Sentinel,
     _inbox: Option<&IpcInboxHandle>,
     _resolver: Option<&mut cgroup_resolve::CgroupResolver>,
+    _health: Option<&mut health_export::HealthExporter>,
 ) -> cgroup_resolve::CgroupKids {
     cgroup_resolve::CgroupKids::default()
 }
@@ -2491,6 +2581,11 @@ mod tests {
              closing a oneshot channel\n",
         )
         .map_err(ctx("write advisory"))?;
+        std::fs::write(
+            db.join(harw_dod_advisory::DATABASE_FRESHNESS_FILE),
+            format!("{}\n", Timestamp::now()),
+        )
+        .map_err(ctx("write database update witness"))?;
         let project = base.join("project");
         std::fs::create_dir(&project).map_err(ctx("project dir"))?;
         let lockfile = project.join("Cargo.lock");
@@ -4125,11 +4220,167 @@ egress_allow_cidrs = []
         path.iter().try_fold(value, |value, key| value.get(*key))
     }
 
+    #[test]
+    fn test_deleted_listener_history_is_not_a_first_install() -> TestResult {
+        let home = tempfile::tempdir().map_err(ctx("home"))?;
+        let export_dir = home.path().join("export");
+        std::fs::create_dir(&export_dir).map_err(ctx("export dir"))?;
+        let findings = export_dir.join("findings.jsonl");
+        let cli = export_cli(home.path(), &findings)?;
+        let settings = DodSettings::builtin_defaults();
+
+        let first = start_with(
+            &cli,
+            &settings,
+            home.path(),
+            vec![listener_opened(22)],
+            None,
+        )?;
+        assert_eq!(first.written(), 0, "a first installation learns quietly");
+        std::fs::remove_file(listener_state_path(home.path())).map_err(ctx("delete history"))?;
+
+        start_with(
+            &cli,
+            &settings,
+            home.path(),
+            vec![listener_opened(4444)],
+            None,
+        )?;
+        let lines = client_lines(&findings)?;
+        assert!(lines.iter().any(|line| line.rule_id == "listener-new"));
+        assert!(lines.iter().any(|line| line.rule_id == "sensor-degraded"));
+        assert!(stored_listener_history(home.path())?.is_primed());
+        Ok(())
+    }
+
+    #[test]
+    fn test_review_d1_coverage_reports_probe_and_advisory_state_without_findings() -> TestResult {
+        use harw_dod_client::{CoverageState, SourceCoverage};
+        let home = tempfile::tempdir().map_err(ctx("fixture"))?;
+        let db_path = home.path().join("advisories");
+        std::fs::create_dir_all(db_path.join("crates")).map_err(ctx("database fixture"))?;
+        let advisory = harw_dod_advisory::AdvisoryConfig {
+            lockfiles: Vec::new(),
+            db_path,
+            max_advisories: 1,
+        };
+        let cgroup_root = home.path().join("cgroup");
+        std::fs::create_dir(&cgroup_root).map_err(ctx("cgroup root"))?;
+        let plan = container_plan::plan(ContainerSensorMode::Auto, &cgroup_root, home.path());
+        let mut watch = container_plan::UnsupportedLayoutWatch::from_plan(&plan);
+        let health_path = home.path().join("health.json");
+        let mut health =
+            health_export::HealthExporter::new(health_path.clone(), Default::default());
+        let now = Timestamp::from_second(1_700_000_000).map_err(ctx("clock"))?;
+        let mut report = |watch: &container_plan::UnsupportedLayoutWatch,
+                          advisory: Option<&harw_dod_advisory::AdvisoryConfig>,
+                          ipc|
+         -> TestResult<SourceCoverage> {
+            health.note_coverage(source_coverage(watch, advisory, ipc, now));
+            assert!(health.record_cycle(
+                &harw_observe::NullSink,
+                &[],
+                &[],
+                Default::default(),
+                Default::default(),
+                now,
+            ));
+            harw_dod_client::read_health(&health_path)
+                .map_err(ctx("parse health export"))?
+                .and_then(|report| report.coverage)
+                .ok_or(TestError::Missing("source coverage"))
+        };
+
+        assert_eq!(
+            report(&watch, None, false)?,
+            SourceCoverage {
+                filesystem: CoverageState::Unsupported,
+                advisory_db: CoverageState::Disabled,
+                docker_cgroupfs: CoverageState::NotDetected,
+                ipc_listener: CoverageState::Missing,
+            }
+        );
+        assert_eq!(
+            report(&watch, Some(&advisory), true)?.advisory_db,
+            CoverageState::Missing
+        );
+
+        let docker = cgroup_root.join("docker");
+        std::fs::create_dir(&docker).map_err(ctx("late layout"))?;
+        assert_eq!(
+            watch.poll(&cgroup_root),
+            [container_plan::UnsupportedLayout::DockerCgroupfs]
+        );
+        let witness = advisory
+            .db_path
+            .join(harw_dod_advisory::DATABASE_FRESHNESS_FILE);
+        std::fs::write(&witness, "2023-10-01T00:00:00Z\n").map_err(ctx("stale witness"))?;
+        assert_eq!(
+            report(&watch, Some(&advisory), true)?,
+            SourceCoverage {
+                filesystem: CoverageState::Unsupported,
+                advisory_db: CoverageState::Stale,
+                docker_cgroupfs: CoverageState::Unsupported,
+                ipc_listener: CoverageState::Available,
+            }
+        );
+        std::fs::write(&witness, "2023-11-14T22:13:21Z\n").map_err(ctx("future witness"))?;
+        assert_eq!(
+            report(&watch, Some(&advisory), true)?.advisory_db,
+            CoverageState::Degraded
+        );
+        std::fs::write(&witness, "2023-11-14T22:13:20Z\n").map_err(ctx("fresh witness"))?;
+        assert_eq!(
+            report(&watch, Some(&advisory), true)?.advisory_db,
+            CoverageState::Fresh
+        );
+        assert!(
+            watch.poll(&witness).is_empty(),
+            "one impaired episode does not repeat the finding"
+        );
+        assert_eq!(
+            report(&watch, None, true)?.docker_cgroupfs,
+            CoverageState::Degraded
+        );
+        let moved_root = home.path().join("moved-cgroup");
+        std::fs::rename(&cgroup_root, &moved_root).map_err(ctx("remove cgroup root"))?;
+        assert!(watch.poll(&cgroup_root).is_empty());
+        assert_eq!(
+            report(&watch, None, true)?.docker_cgroupfs,
+            CoverageState::Degraded
+        );
+        std::fs::rename(&moved_root, &cgroup_root).map_err(ctx("restore cgroup root"))?;
+        assert!(
+            watch.poll(&cgroup_root).is_empty(),
+            "the layout's return continues the same impaired episode"
+        );
+        assert_eq!(
+            report(&watch, None, true)?.docker_cgroupfs,
+            CoverageState::Unsupported
+        );
+        std::fs::remove_dir(&docker).map_err(ctx("remove unsupported layout"))?;
+        assert!(watch.poll(&cgroup_root).is_empty());
+        assert_eq!(
+            report(&watch, None, true)?.docker_cgroupfs,
+            CoverageState::NotDetected
+        );
+        std::fs::remove_dir(&cgroup_root).map_err(ctx("remove empty cgroup root"))?;
+        assert_eq!(
+            watch.poll(&cgroup_root),
+            [container_plan::UnsupportedLayout::DockerCgroupfs],
+            "confirmed absence re-arms the degraded finding"
+        );
+        assert_eq!(
+            report(&watch, None, true)?.docker_cgroupfs,
+            CoverageState::Degraded
+        );
+        Ok(())
+    }
+
     /// PL-100 WP1.6: eine unbrauchbare gespeicherte Historie bricht den
-    /// Start nicht ab, wird aber nie still neu gelernt — der erste Zyklus
-    /// exportiert einen `sensor-degraded`-Befund, `health.json` meldet
-    /// `listener_history` als `degraded`, und die neu gelernte Historie ist
-    /// danach wieder gültig gespeichert.
+    /// Start nicht ab. Der erste Zyklus exportiert `sensor-degraded` und
+    /// bewertet die beobachteten Listener gegen eine leere Historie.
+    /// `health.json` bleibt degraded; danach wird die Historie gespeichert.
     #[test]
     fn test_unusable_listener_history_is_reported_as_sensor_degraded_and_in_health() -> TestResult {
         let home = tempfile::tempdir().map_err(ctx("tempdir"))?;
@@ -4151,10 +4402,13 @@ egress_allow_cidrs = []
             Some(&mut health),
         )?;
 
-        assert_eq!(exporter.written(), 1, "exactly the sensor-degraded finding");
+        assert_eq!(exporter.written(), 2, "degradation and new listener");
         let lines = client_lines(&findings)?;
-        let line = lines.first().ok_or(TestError::Missing("export line"))?;
-        assert_eq!(line.rule_id, "sensor-degraded");
+        assert!(lines.iter().any(|line| line.rule_id == "listener-new"));
+        let line = lines
+            .iter()
+            .find(|line| line.rule_id == "sensor-degraded")
+            .ok_or(TestError::Missing("sensor-degraded export line"))?;
         assert!(
             line.summary
                 .contains(listener_state::LISTENER_HISTORY_STATUS_SENSOR_ID),
@@ -4724,7 +4978,8 @@ egress_allow_cidrs = []
                 SentinelConfig::default(),
             );
 
-            let kids = drain_external_events(&mut sentinel, Some(&inbox), Some(&mut resolver));
+            let kids =
+                drain_external_events(&mut sentinel, Some(&inbox), Some(&mut resolver), None);
 
             let path = job.to_str().ok_or(TestError::Missing("utf-8 path"))?;
             assert_eq!(kids.kid_of(path), Some(job_id));

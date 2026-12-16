@@ -18,6 +18,8 @@
 //! | [`ApprovalHandler`], [`AutoDeny`], [`approval_fn`] | Freigaben |
 //! | [`SdkError`] | ein Fehlertyp für alles |
 //! | `RemoteHarwness` → `RemoteSession` (Feature `remote`) | dieselbe Sitzung in einem anderen Prozess, über die Control-Plane |
+//! | `ConnectionProfile` und `NodeContext` (Feature `remote`) | gepinnte Verbindungen mit eigener Schlüsselhoheit |
+//! | Feature `onion` | gepinnte Verbindungen über einen gemeinsam genutzten eingebetteten Tor-Client |
 //!
 //! # Voraussetzungen
 //! - Eine Tokio-Runtime (`rt` oder `rt-multi-thread`, mit `time`).
@@ -48,17 +50,65 @@
 
 mod adapter;
 mod approval;
+#[cfg(feature = "onion")]
+mod assistant_activity;
+#[cfg(feature = "onion")]
+mod assistant_conversation;
+#[cfg(feature = "onion")]
+mod assistant_cycle_start;
+#[cfg(feature = "onion")]
+mod assistant_history;
+#[cfg(feature = "onion")]
+mod assistant_presentation;
+#[cfg(feature = "onion")]
+mod assistant_submit_receipt;
 mod builder;
+#[cfg(feature = "cloud-files")]
+mod cloud_files;
+mod deployment;
+#[cfg(feature = "onion")]
+mod dod;
 mod error;
 mod event;
 mod harwness;
 mod ids;
+#[cfg(all(unix, feature = "fleet"))]
+pub mod fleet;
 mod media;
 mod session;
 mod tool;
+mod uia_selection;
 
+#[cfg(feature = "agent-tools")]
+mod agent_tools;
+#[cfg(feature = "remote")]
+mod node_credentials;
 #[cfg(feature = "remote")]
 mod remote;
+#[cfg(feature = "remote")]
+mod remote_error;
+#[cfg(feature = "remote")]
+mod remote_node;
+#[cfg(feature = "remote")]
+mod remote_profile;
+#[cfg(feature = "remote")]
+mod remote_source;
+#[cfg(feature = "remote-workspace")]
+mod remote_workspace;
+#[cfg(feature = "onion")]
+mod rollover;
+#[cfg(feature = "onion")]
+mod rollover_error;
+#[cfg(feature = "operator-command")]
+mod operator_command;
+#[cfg(feature = "operator-command")]
+pub use operator_command::{
+    OperatorCommandChannel, OperatorCommandClient, OperatorCommandConnection, OperatorCommandError,
+    OperatorCommandEvent, OperatorCommandIntent, OperatorCommandOutput, OperatorCommandProfile,
+    OperatorCommandReceipt, OperatorCommandState, OperatorCommandStatus, operator_command_text,
+};
+#[cfg(feature = "terminal")]
+mod terminal;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -71,9 +121,55 @@ pub use approval::{
     AUTO_DENY_REASON, ApprovalHandler, ApprovalPolicy, ApprovalRequest, AutoDeny, Decision,
     FnApproval, approval_fn,
 };
+#[cfg(feature = "onion")]
+pub use assistant_activity::{
+    AssistantActivityReference, AssistantActivityResult, AssistantActivityState,
+    AssistantActivityStatus, AssistantWorkDriverReference, AssistantWorkDriverStatus,
+    MAX_ASSISTANT_ACTIVITY_REFERENCE_BYTES,
+};
+#[cfg(feature = "onion")]
+pub use assistant_conversation::{
+    AssistantConversation, AssistantConversationPage, AssistantConversationPageWithParts, AssistantSubmissionError, AssistantSubmitOutcome,
+    MAX_ASSISTANT_SUBMIT_TEXT_BYTES,
+};
+#[cfg(feature = "onion")]
+pub use assistant_cycle_start::AssistantCycleConfirmation;
+#[cfg(feature = "onion")]
+pub use harw_protocol::uia::{AssistantCycleOffer, AssistantCycleStartReply, AssistantCycleStartState};
+#[cfg(feature = "onion")]
+pub use assistant_history::{
+    AssistantHistoryCursor, AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryPageWithParts, AssistantHistoryPart,
+    AssistantHistoryPartCursor, AssistantHistoryReader, AssistantHistoryRole,
+    MAX_ASSISTANT_HISTORY_PAGE_MESSAGES,
+};
+#[cfg(feature = "onion")]
+pub use assistant_presentation::AssistantPresentationClient;
+#[cfg(feature = "onion")]
+pub use harw_protocol::uia::AssistantPersonaRevisionReply;
+#[cfg(feature = "onion")]
+pub use assistant_submit_receipt::{AssistantSubmitIntent, AssistantSubmitReceipt, AssistantSubmitStatus};
+pub use harw_protocol::uia::{
+    AssistantAvailability, AssistantCapability, AssistantInstanceId, AssistantInstanceKey,
+    AssistantInstanceRef, AssistantOwnerWorkReference, AssistantPresentationSnapshot,
+    AssistantScope, CoordinatorRef, DefinitionRef, DiscoveryCursor, DiscoveryLimit, DiscoveryPage,
+    DiscoveryRequest, MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES, UiaProtocolError,
+};
 pub use builder::{DEFAULT_PRINCIPAL_ID, HarwnessBuilder, Mode, ReasoningEffort};
+#[cfg(feature = "cloud-files")]
+pub use cloud_files::{
+    CloudDirectory, CloudFileBlock, CloudFileDownload, CloudFileEntry, CloudFileExport,
+    CloudFilesClient, CloudFilesCursor, CloudFilesError, CloudFilesPage, CloudFilesVisit,
+    MAX_CLOUD_FILE_BYTES,
+};
+pub use deployment::{DeploymentProfile, TransportProfile};
+#[cfg(feature = "onion")]
+pub use dod::{
+    DodAnswerIntent, DodChoice, DodClient, DodCoverage, DodDefenseAuditState, DodDisposition, DodError, DodFinding,
+    DodInbox, DodPageCursor, DodProbeCounters, DodQuestion, DodReceipt, DodRecovery, DodSensor,
+    DodSnapshot, DodSourceIdentity, DodVerdict,
+};
 pub use error::{Result, SdkError};
-pub use event::{EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage};
+pub use event::{BackgroundResultOrigin, EventSource, EventStream, FinishStatus, SdkEvent, ToolOutput, Usage};
 pub use harwness::Harwness;
 pub use ids::SessionId;
 pub use media::{Image, MAX_IMAGES_PER_MESSAGE};
@@ -81,9 +177,45 @@ pub use session::{
     CancelHandle, MAX_RESUMES_PER_TURN, Message, Role, Session, TurnReport, TurnStatus,
 };
 pub use tool::{ContextItem, ContextSource, FnTool, Tool, ToolContext, ToolError};
+pub use uia_selection::{PersonalUiaRefresh, PersonalUiaSelection, PersonalUiaUpdate};
 
+#[cfg(feature = "agent-tools")]
+pub use agent_tools::{
+    AgentRuntimeProof, AgentTool, AgentToolCall, AgentToolContext, AgentToolDescriptor,
+    AgentToolProfile, AgentToolResult, AgentToolSession, AgentToolTarget, AgentToolTrust, InternalServiceSigner,
+};
+#[cfg(feature = "remote")]
+pub use node_credentials::{NodeCredentials, NodeSigner, SigningError};
 #[cfg(feature = "remote")]
 pub use remote::{RemoteBuilder, RemoteHarwness, RemoteSession, RemoteSessionInfo};
+#[cfg(feature = "remote")]
+pub use remote_error::{
+    RemoteCallErrorKind, RemoteConnectError, RemoteConnectErrorKind, RemoteConnectStage,
+};
+#[cfg(feature = "remote")]
+pub use remote_node::NodeContext;
+#[cfg(feature = "remote")]
+pub use remote_profile::{ConnectionProfile, OwnerStatusHubProfile, ProfileError};
+#[cfg(feature = "remote")]
+pub use remote_source::{RemoteSessionRef, RemoteSource};
+#[cfg(feature = "remote-workspace")]
+pub use remote_workspace::{
+    UntrustedWorkspaceResult, WorkspaceAgentClient, WorkspaceAgentConnection, WorkspaceAgentError,
+    WorkspaceAgentTarget, WorkspaceAgentTool,
+};
+#[cfg(feature = "onion")]
+pub use rollover::{
+    CheckpointOwner, LocatorAuthority, LocatorGeneration, ManagedRolloverTarget, PinCheckpoint, PinMount,
+    RolloverError, RolloverPhase, RolloverPlane, RolloverScope, RolloverStatus,
+};
+#[cfg(feature = "onion")]
+pub use rollover_error::RolloverFailure;
+#[cfg(feature = "terminal")]
+pub use terminal::{
+    PartialInputReceipt, TerminalClient, TerminalConnection, TerminalDisconnect, TerminalError, TerminalEvent,
+    TerminalLimits, TerminalOpenIntent, TerminalOutput, TerminalProfile, TerminalRef,
+    TerminalRefusal, TerminalSize, TerminalSnapshot, TerminalState,
+};
 
 /// `serde_json`, in der Fassung, die die SDK-Signaturen verwenden.
 pub use serde_json;
