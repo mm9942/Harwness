@@ -1736,9 +1736,19 @@ pub(super) fn enroll_fixture(
     remote: &Path,
     tenant: &TenantId,
 ) -> TestResult<std::sync::Arc<Registry>> {
+    enroll_fixture_with_peer(remote, tenant, None)
+}
+
+pub(super) fn enroll_fixture_with_peer(
+    remote: &Path,
+    tenant: &TenantId,
+    extra: Option<(&str, u8)>,
+) -> TestResult<std::sync::Arc<Registry>> {
     let mut pins = String::new();
     let mut members = Vec::new();
-    for (name, seed, revision) in [(ORIGIN, 31, 1), (OTHER_DEVICE, 32, 2)] {
+    let devices = [(ORIGIN, 31), (OTHER_DEVICE, 32)].into_iter().chain(extra);
+    for (index, (name, seed)) in devices.enumerate() {
+        let revision = index + 1;
         let node = NodeId::try_from_str(name)?;
         let device = DeviceId::try_from_str(name)?;
         let public = synthetic_key(seed)?;

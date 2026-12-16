@@ -27,7 +27,8 @@ use harw_plan::{FileGoalStore, GoalStore};
 use harw_protocol::uia::{AssistantCapability, AssistantWorkDriverStatusRequest};
 use harw_runtime::EntryKind;
 use harw_session_host::{
-    HostError, record::RecordStore as HostRecords, uia_grants::PersonalUiaGrantStore,
+    AssistantGrantAuthority as _, HostError, record::RecordStore as HostRecords,
+    uia_grants::PersonalUiaGrantStore,
 };
 use harw_session_remote::AssistantSubmitReceiptHandle;
 use harw_session_store::{JobListQuery, JobStore};
@@ -54,8 +55,8 @@ use crate::{
         instance,
         integration_tests::{
             COORDINATOR, OBJECTIVE, ORIGIN, OTHER_DEVICE, PERSONAL_MODEL, PERSONAL_PROVIDER,
-            enroll_fixture, publish_catalog, serve_public_key, synthetic_key, write_completed_turn,
-            write_provider,
+            enroll_fixture_with_peer, publish_catalog, serve_public_key, synthetic_key,
+            write_completed_turn, write_provider,
         },
         run_json_with_launcher,
     },
@@ -72,6 +73,7 @@ mod signed_cutover;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+const UNGRANTED: (&str, u8) = ("cycle-fixture-ungranted", 33);
 const PROCESS_PROFILE: &str = "detached-fixture-profile";
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(20);
 const TRIGGER: &str = "detached-fixture";
@@ -261,7 +263,10 @@ fn run_overlap_fixture(
     }
 
     let tenant = TenantId::try_from_str("detached-fixture-tenant")?;
-    let registry = enroll_fixture(&remote, &tenant)?;
+    let personal_overlap =
+        binary.is_some() && matches!(live, Some(LiveWork::Cycle | LiveWork::Goal));
+    let registry =
+        enroll_fixture_with_peer(&remote, &tenant, personal_overlap.then_some(UNGRANTED))?;
     let origin = registry.owner_provisioning_membership(&DeviceId::try_from_str(ORIGIN)?)?;
     let mut record = publish_catalog(&remote, &tenant, &public_key)?;
     let records = HostRecords::new(&host_root);
@@ -292,11 +297,13 @@ fn run_overlap_fixture(
         None
     };
     let cutover_host = if cycle_cutover {
-        Some(authhub.block_on(onion_overlap::FixtureHost::open(&home, &profile, &remote))?)
+        Some(authhub.block_on(onion_overlap::FixtureHost::open(
+            &home, &profile, &remote, None,
+        ))?)
     } else {
         None
     };
-    let mut overlap = if matches!(live, Some(LiveWork::Cycle | LiveWork::Goal)) {
+    let mut overlap = if personal_overlap {
         Some(authhub.block_on(onion_overlap::LiveHost::start(
             root.path(),
             &home,
@@ -331,7 +338,11 @@ fn run_overlap_fixture(
         ],
     )?;
 
-    if matches!(live, Some(LiveWork::Cycle)) {
+    if personal_overlap {
+        // C authenticates as an enrolled device of this owner, but has no UIA grant.
+        let ungranted =
+            registry.owner_provisioning_membership(&DeviceId::try_from_str(UNGRANTED.0)?)?;
+        assert!(grants.current_grant(&instance, &ungranted)?.is_none());
         let reader =
             registry.owner_provisioning_membership(&DeviceId::try_from_str(OTHER_DEVICE)?)?;
         grants.grant(
@@ -347,7 +358,7 @@ fn run_overlap_fixture(
     }
 
     if let Some(model) = goal_model {
-        let live = overlap.take().ok_or("missing Goal fixture host")?;
+        let mut live = overlap.take().ok_or("missing Goal fixture host")?;
         let result = (|| {
             let binary = binary.ok_or("missing detached Goal binary")?;
             let admission = goal.ok_or("missing personal Goal admission")?;
@@ -400,7 +411,8 @@ fn run_overlap_fixture(
                     Ok(onion_overlap::GOAL_REPLY)
                 }))
                 .map_err(|_| "duplicate Goal discussion handler")?;
-            authhub.block_on(live.check_goal_completion(selector.clone(), revision))?;
+            let completed =
+                authhub.block_on(live.check_goal_completion(selector.clone(), revision))?;
             let (report, ungranted) = disclose_completed_goal(
                 binary,
                 &home,
@@ -423,7 +435,7 @@ fn run_overlap_fixture(
                 .approved_report
                 .set((onion_overlap::GOAL_QUESTION, report))
                 .map_err(|_| "duplicate owner confirmation")?;
-            let result = authhub.block_on(chat.discuss(&live, &selector, &ungranted));
+            let result = authhub.block_on(chat.discuss(&mut live, &completed, &ungranted));
             let request = foreground.verified_request(
                 result,
                 before,

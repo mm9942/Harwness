@@ -1,6 +1,6 @@
 //! Live fixture only: one real Host, one published Client Onion and the
-//! original enrolled device and a separate read-only observer. The sender
-//! recovers a lost reply and discusses an approved result after host restart.
+//! original sender, a read-only observer and an enrolled device without a
+//! personal grant. Each overlap reopens the same host state and job.
 
 use std::{num::NonZeroU16, sync::Mutex};
 
@@ -16,7 +16,7 @@ use harw_protocol::{
     uia::{
         AssistantHistoryMessage, AssistantHistoryRole, AssistantInstanceRef, AssistantJobState,
         AssistantJobStatusReply, AssistantJobStatusRequest, AssistantSubmitOutcome,
-        AssistantSubmitStatus,
+        AssistantSubmitStatus, AssistantWorkDriverStatusReply, DiscoveryRequest,
     },
 };
 use harw_registry_defaults::ConfigAgents;
@@ -243,12 +243,20 @@ pub(super) struct FixtureHost {
 }
 
 impl FixtureHost {
-    pub(super) async fn open(home: &Path, profile: &Path, remote: &Path) -> TestResult<Self> {
+    pub(super) async fn open(
+        home: &Path,
+        profile: &Path,
+        remote: &Path,
+        extra: Option<(&str, u8)>,
+    ) -> TestResult<Self> {
         let node = fixture_node(COORDINATOR, 30)?;
         let phone = fixture_node(ORIGIN, 31)?;
         let mut pins = PinnedPeers::new();
         pins.pin_identity(&phone.identity)?;
         pins.pin_identity(&fixture_node(OTHER_DEVICE, 32)?.identity)?;
+        if let Some((name, seed)) = extra {
+            pins.pin_identity(&fixture_node(name, seed)?.identity)?;
+        }
         let verifier: Arc<dyn NodeVerifier> = Arc::new(TranscriptWrappedVerifier::new(pins));
         let mut config = RemoteServeConfig::new(&profile.join(STATE_DIR_NAME), home, profile);
         let peer_file = tokio::fs::read(remote.join(crate::session_listener::PEERS_FILE)).await?;
@@ -312,7 +320,7 @@ impl LiveHost {
             phone,
             config,
             verifier,
-        } = FixtureHost::open(home, profile, remote).await?;
+        } = FixtureHost::open(home, profile, remote, Some(UNGRANTED)).await?;
         let intake = Arc::new(Mutex::new(Some(ingress.intake())));
         let published = Arc::clone(&intake);
         let server = OnionServer::launch_verified(
@@ -380,10 +388,14 @@ impl LiveHost {
     }
 
     fn observer(&self) -> TestResult<OnionConnector> {
+        self.peer(OTHER_DEVICE, 32)
+    }
+
+    fn peer(&self, name: &str, seed: u8) -> TestResult<OnionConnector> {
         let mut pins = PinnedPeers::new();
         pins.pin_identity(&self.node.identity)?;
         Ok(OnionConnector::with_client(
-            fixture_node(OTHER_DEVICE, 32)?,
+            fixture_node(name, seed)?,
             Arc::new(TranscriptWrappedVerifier::new(pins)),
             self.connector.onion_client_owner(),
         )
@@ -392,6 +404,28 @@ impl LiveHost {
             dial: TOR_STEP,
             node_handshake: TOR_STEP,
         }))
+    }
+
+    // Use the exact fresh selector that worked for B. A failed handshake,
+    // a stale epoch or a transport error cannot satisfy this refusal.
+    async fn denied_reader(
+        &self,
+        instance: &AssistantInstanceRef,
+        revision: NonZeroU64,
+        cancel: &ConnectCancellation,
+    ) -> TestResult<OnionConnector> {
+        let peer = self.peer(UNGRANTED.0, UNGRANTED.1)?;
+        let mut chat = peer
+            .connect_assistant_conversation(&self.profile, cancel)
+            .await?;
+        assert_eq!(chat.coordinator_epoch(), instance.coordinator.epoch.get());
+        assert!(matches!(
+            chat.history(instance, revision, None, NonZeroU16::MIN, cancel)
+                .await,
+            Err(PortError::NotFound)
+        ));
+        assert!(!chat.can_submit());
+        Ok(peer)
     }
 
     // Keep both slots on A for the conversation and independent history.
@@ -415,7 +449,7 @@ impl LiveHost {
         &self,
         selector: AssistantWorkDriverStatusRequest,
         revision: u64,
-    ) -> TestResult {
+    ) -> TestResult<AssistantWorkDriverStatusReply> {
         let cancel = ConnectCancellation::new();
         let activity = self
             .connector
@@ -434,6 +468,80 @@ impl LiveHost {
             activity.work_driver_status(changed, &cancel).await,
             Err(PortError::NotFound)
         ));
+        Ok(completed)
+    }
+
+    async fn reopen_goal(
+        &mut self,
+        completed: &AssistantWorkDriverStatusReply,
+        messages: &[AssistantHistoryMessage],
+    ) -> TestResult {
+        self.restart_ingress().await?;
+        let cancel = ConnectCancellation::new();
+        let reader = self.observer()?;
+        let selection = reader
+            .connect_assistant_presentation(&self.profile, &cancel)
+            .await?;
+        let old = &completed.request;
+        assert!(matches!(
+            selection.presentation(&old.instance, &cancel).await,
+            Err(PortError::Denied(_))
+        ));
+        let page = selection
+            .discover(&DiscoveryRequest::default(), &cancel)
+            .await?;
+        let [row] = page.entries.as_slice() else {
+            return Err("expected one personal UIA after Goal restart".into());
+        };
+        assert!(page.next.is_none());
+        let epoch = row.instance.coordinator.epoch;
+        assert!(epoch > old.instance.coordinator.epoch);
+        // Only the epoch may change. The pin, owner, job, admission,
+        // configuration and terminal attempt all remain the same.
+        let mut expected = completed.clone();
+        expected.request.instance.coordinator.epoch = epoch;
+        let fresh = &expected.request.instance;
+        let revision = old.config_revision;
+        assert!(row.instance == *fresh && row.config_revision == revision);
+        let selected = selection.presentation(fresh, &cancel).await?;
+        assert!(selected.instance == *fresh && selected.config_revision == revision);
+        drop(selection);
+
+        let activity = reader
+            .connect_assistant_work_driver(&self.profile, &cancel)
+            .await?;
+        let observed = activity
+            .work_driver_status(expected.request.clone(), &cancel)
+            .await?;
+        assert!(observed.follows(completed) && observed == expected);
+        drop(activity);
+        let denied = self.denied_reader(fresh, revision, &cancel).await?;
+        let private = denied
+            .connect_assistant_work_driver(&self.profile, &cancel)
+            .await?;
+        assert!(matches!(
+            private
+                .work_driver_status(expected.request.clone(), &cancel)
+                .await,
+            Err(PortError::NotFound)
+        ));
+        drop(private);
+
+        let (mut author, mut peer) = tokio::try_join!(
+            self.connector
+                .connect_assistant_conversation(&self.profile, &cancel),
+            reader.connect_assistant_conversation(&self.profile, &cancel),
+        )?;
+        let limit = NonZeroU16::new(4).ok_or("Goal discussion history size")?;
+        let (a, b) = tokio::try_join!(
+            author.history(fresh, revision, None, limit, &cancel),
+            peer.history(fresh, revision, None, limit, &cancel),
+        )?;
+        assert!(a.can_submit && !b.can_submit);
+        assert!(a.history.next.is_none() && b.history.next.is_none());
+        assert!(a.history.messages.as_slice() == messages);
+        assert!(b.history.messages.as_slice() == messages);
+        assert!(peer.prepare_submit(fresh, revision, GOAL_QUESTION).is_err());
         Ok(())
     }
 
@@ -473,6 +581,10 @@ impl LiveHost {
 
     pub(super) async fn restart(&mut self, pending: PendingForeground) -> TestResult {
         self.pending = Some(pending);
+        self.restart_ingress().await
+    }
+
+    async fn restart_ingress(&mut self) -> TestResult {
         tokio::time::timeout(RESTART, async {
             self.intake
                 .lock()
@@ -561,6 +673,18 @@ impl LiveHost {
                 AssistantSubmitStatus::Unknown
             ));
             ungranted.purge();
+            // The same request ID on A cannot authenticate changed text.
+            let mut changed: Value = serde_json::from_slice(&pending.checkpoint)?;
+            changed["text_digest"] = serde_json::to_value(ContentDigest::of(b"changed text"))?;
+            let wrong =
+                scope.restore_after_reselection(fresh, revision, &serde_json::to_vec(&changed)?)?;
+            assert!(matches!(
+                receipts
+                    .lookup_receipt(fresh, revision, &wrong, &cancel)
+                    .await,
+                Err(PortError::NotFound)
+            ));
+            assert!(!wrong.is_recoverable());
             drop(receipts);
             let activity = self
                 .connector
@@ -577,8 +701,7 @@ impl LiveHost {
             assert_eq!(result.verified_criteria.get(), 1);
             assert!(result.requires_owner_acceptance);
             drop(activity);
-            self.discuss_result(fresh, revision, &status, &pending)
-                .await
+            Box::pin(self.discuss_result(fresh, revision, &status, &pending)).await
         }
         .await;
         self.shutdown().await;
@@ -606,6 +729,12 @@ impl LiveHost {
             scope.restore_after_reselection(fresh, revision, &pending.checkpoint),
             Err(PortError::Denied(_))
         ));
+        // Also reach the host with B's own binding and the same synthetic
+        // request ID and digest. A's receipt stays private despite shared history.
+        let mut checkpoint: Value = serde_json::from_slice(&pending.checkpoint)?;
+        checkpoint["source"] = serde_json::to_value(scope.binding_digest())?;
+        let foreign =
+            scope.restore_after_reselection(fresh, revision, &serde_json::to_vec(&checkpoint)?)?;
         drop(selection);
         let activity = reader
             .connect_assistant_activity(&self.profile, &cancel)
@@ -616,6 +745,26 @@ impl LiveHost {
         assert!(current.follows(&pending.running));
         assert!(current == *completed);
         drop(activity);
+        let denied = self.denied_reader(fresh, revision, &cancel).await?;
+        let (receipts, private) = tokio::try_join!(
+            reader.connect_assistant_submit_status(&self.profile, &cancel),
+            denied.connect_assistant_activity(&self.profile, &cancel),
+        )?;
+        assert!(matches!(
+            receipts
+                .lookup_receipt(fresh, revision, &foreign, &cancel)
+                .await?,
+            AssistantSubmitStatus::Unknown
+        ));
+        assert!(!foreign.has_owner_work_reference());
+        foreign.purge();
+        assert!(matches!(
+            private
+                .job_status(job_request(fresh, revision, &completed.work_id), &cancel)
+                .await,
+            Err(PortError::NotFound)
+        ));
+        drop((receipts, private));
         let (mut author, mut peer) = tokio::try_join!(
             self.connector
                 .connect_assistant_conversation(&self.profile, &cancel),
@@ -831,10 +980,11 @@ impl GoalChat {
 
     pub(super) async fn discuss(
         mut self,
-        host: &LiveHost,
-        selector: &AssistantWorkDriverStatusRequest,
+        host: &mut LiveHost,
+        completed: &AssistantWorkDriverStatusReply,
         ungranted: &AssistantSubmitReceiptHandle,
     ) -> TestResult {
+        let selector = &completed.request;
         let instance = &selector.instance;
         let revision = selector.config_revision;
         let receipts = host
@@ -886,7 +1036,8 @@ impl GoalChat {
         assert_eq!(answer.role, AssistantHistoryRole::Assistant);
         assert_eq!(answer.text, GOAL_REPLY);
         assert!(!question.truncated && !answer.truncated);
-        Ok(())
+        drop(self);
+        Box::pin(host.reopen_goal(completed, &after.history.messages)).await
     }
 }
 
