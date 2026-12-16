@@ -185,6 +185,9 @@ async fn actual_internal_receipt_requires_the_registered_running_attempt() -> Te
             move |peer, fingerprint| peer == &node && fingerprint == key
         },
     )?;
+    // A cold bootstrap alone may consume NETWORK_TIMEOUT. Allow a separate
+    // network step for descriptor publication before creating any job lease.
+    let startup_budget = config.bootstrap_timeout + NETWORK_TIMEOUT;
     let manager = OnionServiceManager::new(
         OnionAggregateLimits {
             circuits: config.limits.max_circuits,
@@ -197,10 +200,6 @@ async fn actual_internal_receipt_requires_the_registered_running_attempt() -> Te
             config,
         }],
     )?;
-    let client = OnionClient::launch(&OnionClientConfig::new(
-        root.path().join("dial/state"),
-        root.path().join("dial/cache"),
-    ))?;
     let mut publisher = manager.start(&id, |_| {}, {
         let intake = intake.clone();
         move |stream| {
@@ -211,10 +210,26 @@ async fn actual_internal_receipt_requires_the_registered_running_attempt() -> Te
         }
     })?;
     let result: TestResult = async {
-        let active = publisher
-            .wait_published(NETWORK_TIMEOUT)
-            .await
-            .ok_or("no publication")?;
+        let active = publisher.wait_published(startup_budget).await.ok_or_else(|| {
+            use harw_onion::OnionPublisherStatus as Status;
+
+            // Report only the supervisor stage. A publication includes a locator.
+            let state = publisher.status().borrow().clone();
+            let phase = match state {
+                Status::Failed(stage) => return format!("receipt publisher failed at {stage:?}"),
+                Status::Stopped => return "receipt publisher stopped".to_owned(),
+                Status::Starting => "starting",
+                Status::Publishing(_) => "publishing descriptor",
+                Status::Recovering => "recovering",
+                Status::Published(_) => "publication changed",
+            };
+            format!("receipt publication unavailable after up to {startup_budget:?} ({phase})")
+        })?;
+        // Match the signed cutover fixture's startup order.
+        let client = OnionClient::launch(&OnionClientConfig::new(
+            root.path().join("dial/state"),
+            root.path().join("dial/cache"),
+        ))?;
         let endpoint = Endpoint {
             client: &client,
             version: &version,
