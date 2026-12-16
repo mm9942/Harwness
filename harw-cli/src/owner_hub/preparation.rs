@@ -352,6 +352,80 @@ mod tests {
     }
 
     #[test]
+    fn planned_refresh_resumes_four_exact_rows_without_a_second_advance() -> TestResult {
+        let root = private_root()?;
+        let next = number(42)?;
+        let mut rows = Vec::new();
+        // One stopped host can have sessions from different assignment generations.
+        for (name, epoch) in [("chat", 40), ("two", 41), ("three", 41), ("four", 40)] {
+            let mut initial = selection(&root, false)?;
+            initial.session = harw_types::SessionId::try_from_str(name).map_err(ctx("session"))?;
+            let first = initial
+                .prepare_assignment("tenant", number(epoch)?, root.path())
+                .map_err(ctx("initial assignment"))?;
+            let previous = if epoch == 40 {
+                OwnerDirectory::open(&initial.owner_directory)
+                    .map_err(ctx("open previous directory"))?
+                    .refresh_same_node(&first, "owner-a", 41)
+                    .map_err(ctx("previous refresh"))?
+            } else {
+                first
+            };
+            let mut plan = selection(&root, true)?;
+            plan.session = initial.session;
+            some_or(plan.refresh.as_mut(), "planned predecessor")?.generation = previous.generation;
+            let successor = OwnerFence {
+                owner_epoch: next.get(),
+                generation: number(previous.generation.get() + 1)?,
+                ..previous.clone()
+            };
+            rows.push((plan, previous, successor));
+        }
+
+        // Two writes committed. The operator has no output for the second
+        // and must retain the four original selections across the interruption.
+        for (plan, _, _) in rows.iter().take(2) {
+            plan.prepare_assignment("tenant", next, root.path())
+                .map_err(ctx("interrupted refresh"))?;
+        }
+        // Applying the first row's generation to a different session must fail.
+        let mut wrong = selection(&root, true)?;
+        wrong.session = harw_types::SessionId::try_from_str("three").map_err(ctx("session"))?;
+        some_or(wrong.refresh.as_mut(), "wrong predecessor")?.generation = number(2)?;
+        assert!(
+            wrong
+                .prepare_assignment("tenant", next, root.path())
+                .is_err()
+        );
+        let directory = OwnerDirectory::open(&root.path().join("owners"))
+            .map_err(ctx("reopen partial directory"))?;
+        for (index, (plan, previous, successor)) in rows.iter().enumerate() {
+            let current = directory
+                .current("tenant", plan.session.as_str())
+                .map_err(ctx("check partial result"))?;
+            let expected = if index < 2 { successor } else { previous };
+            assert_eq!(current.as_ref(), Some(expected));
+        }
+        for (plan, _, successor) in rows {
+            let result = plan
+                .prepare_assignment("tenant", next, root.path())
+                .map_err(ctx("resume exact plan"))?;
+            assert_eq!(result, successor);
+            assert!(
+                plan.prepare_assignment("tenant", number(43)?, root.path())
+                    .is_err()
+            );
+            assert_eq!(
+                directory
+                    .current("tenant", plan.session.as_str())
+                    .map_err(ctx("read final assignment"))?,
+                Some(successor)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refresh_never_provisions_or_adopts_another_assignment() -> TestResult {
         let root = private_root()?;
         let refresh = selection(&root, true)?;

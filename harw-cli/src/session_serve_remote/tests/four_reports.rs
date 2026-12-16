@@ -266,6 +266,21 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
             assert_eq!(row.host_epoch, 1);
         }
     }
+    // The right target epoch and all four assignments still require the
+    // matching process credential. A partial rollout must not consume it.
+    let other = node("other-proof-process", 32)?;
+    let mismatched = pin.replace(&hex_key(&process.identity), &hex_key(&other.identity));
+    std::fs::write(&pin_file, mismatched)?;
+    let refusal = start_owner(&config, &owner, &phone, &hub)
+        .await
+        .err()
+        .ok_or("a mismatched process credential started the Gateway")?;
+    assert!(
+        refusal
+            .to_string()
+            .contains("credential does not match the process pin")
+    );
+    assert_eq!(records.durable_epoch()?, NonZeroU64::MIN);
     std::fs::write(&pin_file, pin.as_bytes())?;
     // The pinned Hub ID remains correct in both cases. Neither its key
     // nor the process key may also authenticate an ordinary phone node.

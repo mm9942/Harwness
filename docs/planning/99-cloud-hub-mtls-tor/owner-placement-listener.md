@@ -70,8 +70,8 @@ incarnations require a separately reconciled refresh.
 
 The command prints the selected `owner_epoch`, `report_assignment` and
 `observe_grant` as private operator output. Put the report assignment in the
-Owner's `[[report_assignments]]` and add the grant to
-`owner-observe-grants-v1.json` in the selected policy revision. Pin that exact
+Owner's `[[report_assignments]]`. Only include the proposed grant in
+`owner-observe-grants-v1.json` after separate Observe approval. Pin that exact
 file's SHA-256 in the Hub config. Start the existing Owner with its dedicated
 Observe key and exact Hub pin, then start the Hub. After the Owner reports to
 the Hub, verify the exact chat from its original device before distributing
@@ -99,10 +99,40 @@ changed instances, stale epochs and mismatched generations fail closed.
 Version 1 remains initial-only. A refresh emits only `owner_epoch` and
 `report_assignment`. It leaves topology and Observe grants unchanged.
 
-Use the returned generation in the Owner report and the next epoch and fresh
-process public key in both trust configurations. Supply the matching dedicated
-Owner credential. Restart the Owner and Hub and verify the new report and
-status from the original device. Keep any withdrawn Observe grant withdrawn.
+### Check a planned static Gateway restart
+
+Before version 2 preparation, match the selected profile to the profile the
+Gateway will actually open. Compare every predecessor with the authorized
+directory row and the prior Owner pin. Version 2 uses the named profile and
+the explicit predecessor. Only version 3 also checks the active profile and
+the digest of the old Owner pin.
+
+For four sessions retain four independently approved selections. Use the
+same stopped epoch and target epoch for all four. Each session has its own
+generation. A partial update leaves a mixture of old and new rows. With the
+Owner still fenced, reconcile each row and repeat only its original version 2
+selection after lost output. Stop on any unexpected row. Never derive new
+authorization from the observed directory contents.
+
+An already Active NetSec node cannot accept another Activate. Undrain only
+applies to a Draining or Drained node. If the required live epoch is missing,
+leave status unavailable pending independently authorized reconciliation.
+A gateway restart cannot allocate an activation or change topology.
+
+Before allowing one startup, check these bindings together.
+
+| Surface | Required value |
+| --- | --- |
+| Gateway | Keep `HARW_DIRECT_OWNER_PLACEMENT=1` and the authorized `HARW_DIRECT_OWNER_STATUS_INSTANCE`. |
+| Owner `session-host/remote/owner-placement-hub.toml` | Set `owner_epoch` to the common next epoch and each `[[report_assignments]]` generation to that session's returned value. Preserve the Hub identity and locator. |
+| Hub `[[owners]]` | For the same node and instance, set `epoch` to the common next epoch. Keep the separately verified Owner transport pin and `proof_onion`. |
+| Process proof | Both files need the same fresh `process_public_key_hex`. Only the Owner receives the matching private, read-only 32-byte systemd credential `harw-owner-observe-ml-dsa-65`. |
+| NetSec and Observe | Independently confirm the exact live activation and existing grants. Preparation neither activates a node nor restores withdrawals. |
+
+Allow one Owner start for the prepared epoch and load the matching Hub
+configuration on restart. Check a fresh report and a fenced status read
+from the original device for each authorized session. Keep withdrawn grants
+withdrawn. Successful Chat alone cannot confirm the handover.
 
 ### Restart a static Onion Owner or its Status Hub
 
