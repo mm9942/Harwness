@@ -41,6 +41,7 @@ import uniffi.harw_mobile_ffi.ConnectionRoute
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
 import uniffi.harw_mobile_ffi.MobilePersonalUiaAvailability
 import uniffi.harw_mobile_ffi.MobilePersonalUiaHistoryPage
+import uniffi.harw_mobile_ffi.MobilePersonalUiaMessage
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
 import uniffi.harw_mobile_ffi.MobilePersonalUiaPendingSend
 import uniffi.harw_mobile_ffi.MobilePersonalUiaReceipt
@@ -139,6 +140,12 @@ internal fun personalUiaReceiptNotice(status: MobilePersonalUiaReceiptStatus, ca
 internal fun personalUiaHistoryUnavailable(interactive: Boolean): Int = if (interactive) {
     R.string.personal_uia_writing_unavailable
 } else R.string.personal_uia_history_unavailable
+
+internal fun personalUiaHistoryNotice(message: MobilePersonalUiaMessage, hasOlder: Boolean): Int? = when {
+    !message.truncated -> null
+    hasOlder -> R.string.personal_uia_history_partial_with_older
+    else -> R.string.personal_uia_history_partial
+}
 
 private class PersonalUiaScreenRequests {
     var deleting by mutableStateOf(false)
@@ -893,8 +900,16 @@ private fun PersonalUiaHistory(
                     MobilePersonalUiaMessageRole.ASSISTANT -> R.string.personal_uia_history_assistant
                 }
                 Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
+                val notice = personalUiaHistoryNotice(message, page.hasOlder)
+                if (notice != null) {
+                    Text(
+                        stringResource(notice),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 Text(message.text, style = MaterialTheme.typography.bodyMedium)
-                if (message.truncated) {
+                if (notice != null) {
                     Text(stringResource(R.string.personal_uia_history_excerpt), style = MaterialTheme.typography.labelSmall)
                 }
             }

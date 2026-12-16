@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_history_partial">Seul le début du message est disponible. Vous ne pouvez pas charger la suite dans cet historique.</string>
+    <string name="personal_uia_history_partial_with_older">Seul le début du message est disponible ici. Lire les messages précédents ne permet pas de voir la suite.</string>
+</resources>

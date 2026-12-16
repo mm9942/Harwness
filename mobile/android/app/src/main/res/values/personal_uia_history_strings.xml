@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_history_partial">Only the beginning of this message is available. You can’t load the rest in this view.</string>
+    <string name="personal_uia_history_partial_with_older">Only the beginning of this message is available here. Reading older messages won’t show the rest.</string>
+</resources>

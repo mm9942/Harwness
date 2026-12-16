@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_uia_history_partial">Du siehst nur den Anfang der Nachricht. Den Rest kannst du in diesem Verlauf nicht laden.</string>
+    <string name="personal_uia_history_partial_with_older">Hier ist nur der Anfang der Nachricht verfügbar. Über ältere Nachrichten lässt sich der Rest nicht laden.</string>
+</resources>
