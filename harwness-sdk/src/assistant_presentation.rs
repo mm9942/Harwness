@@ -338,6 +338,13 @@ impl AssistantPresentationClient {
     /// must confirm continuity with the last result before replacing the
     /// reference. Subsequent reads use [`Self::read_activity`].
     ///
+    /// After a client restart, start with the saved authenticated snapshot
+    /// and import the [`crate::AssistantCycleConfirmation::export_activity`]
+    /// document under its original epoch before reauthorization. The restored
+    /// reference has no previous observations. Always require the fresh read.
+    /// A configuration change invalidates the reference even if the new
+    /// presentation was applied successfully.
+    ///
     /// # Errors
     /// Rejects a new selection, changed configuration, stale epoch, authority
     /// refusal or inconsistent reply. A transport interruption leaves the
