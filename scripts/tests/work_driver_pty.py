@@ -438,6 +438,49 @@ PLAN_CHOICE = re.compile(r"4\.\s*(Start in WorkDriver|Im WorkDriver starten)", r
 LIVE = re.compile(r"LIVE\s*·\s*WorkDriver", re.I)
 
 
+def live_window(text):
+    """Extract the bordered LIVE pane from the current VT grid in both layouts."""
+    rows = text.split("\n")
+    for top, row in enumerate(rows):
+        frame = re.search(r"┌[ ─]*LIVE\b[^┌┐]*┐", row, re.I)
+        if not frame:
+            continue
+        left, right = frame.span()
+        bottom = "└" + "─" * (right - left - 2) + "┘"
+        body = []
+        for line in rows[top + 1:]:
+            segment = line[left:right]
+            if segment == bottom:
+                return frame.group(), body
+            if len(segment) != right - left or not segment.startswith("│"):
+                break
+            # The right border can carry the pane's scrollbar.
+            body.append(segment[1:-1].rstrip())
+    return "", []
+
+
+def work_driver_marker(text, state, receipt=None):
+    """Require the selected job's phase or terminal footer inside LIVE."""
+    title, body = live_window(text)
+    if not body:
+        return None
+    if state != "running" and any(re.search(r"phase:\s*running\b", line, re.I) for line in body):
+        return None
+    if state == "completed":
+        if LIVE.search(title):
+            return None
+        return re.match(r"WorkDriver\s*·\s*completed\b", body[-1], re.I)
+    if not LIVE.search(title):
+        return None
+    if state == "blocked":
+        # The 150x48 landscape frame wraps the exact staged candidate path.
+        detail = "".join("".join(body[1:]).split())
+        if (not receipt or f"coding-candidates/{receipt}.json" not in detail
+                or "Publicationblocked" not in detail):
+            return None
+    return re.fullmatch(rf"phase:\s*{re.escape(state)}", body[0], re.I)
+
+
 def short_screen(text):
     return [s[:180] for s in text.splitlines() if s.strip()][-50:]
 
@@ -549,17 +592,16 @@ class Proof:
                     binding_sha256=hashlib.sha256(binding).hexdigest(), jobs=1)
 
     def live(self, name):
-        text = self.wait(name, lambda s: LIVE.search(s) and re.search(r"phase:\s*running", s))
+        text = self.wait(name, lambda s: work_driver_marker(s, "running"))
         self.running(name)
+        title, body = live_window(text)
         self.result["checks"][-1].update(
-            columns=self.tui.screen.w, rows=self.tui.screen.h,
-            lines=[s.strip() for s in text.splitlines() if LIVE.search(s) or "phase:" in s])
+            columns=self.tui.screen.w, rows=self.tui.screen.h, lines=[title, body[0]])
 
     def streamed_live(self, name, minimum):
         def counter(text):
             return max([int(n) for n in re.findall(r"H23_F(\d{3})", text)] or [0])
-        self.wait(name, lambda s: counter(s) >= minimum and LIVE.search(s)
-                  and re.search(r"phase:\s*running", s), 12)
+        self.wait(name, lambda s: counter(s) >= minimum and work_driver_marker(s, "running"), 12)
         self.live(name)
         marker = counter(self.tui.screen.text())
         check(self.model.foreground_started.is_set() and not self.model.foreground_done.is_set(),
@@ -710,13 +752,10 @@ class Proof:
         check(self.records() == [row] and self.model.starts == 1, "Goal review changed the job")
 
     def after_worker(self, row, reopened=False):
-        # Completed jobs move to the footer. Blocked jobs keep LIVE and
-        # can wrap the reason across multiple rows, including off-screen.
-        blocked = row["job"]["state"] == "blocked"
-        marker = re.compile(r"phase:\s*blocked\b" if blocked else r"WorkDriver\s*·\s*completed\b", re.I)
+        state = row["job"]["state"]
+        receipt = self.model.candidate_receipt if state == "blocked" else None
         def rendered(text):
-            return (marker.search(text) and (not blocked or LIVE.search(text))
-                    and not re.search(r"phase:\s*running\b", text, re.I))
+            return work_driver_marker(text, state, receipt)
         self.wait("post-worker display", rendered, 30)
         # One complete discovery interval after the fresh render.
         self.tui.settle(5)
@@ -724,8 +763,8 @@ class Proof:
         check(rendered(screen) and not APPROVAL.search(screen) and not APPROVAL_TITLE.search(screen),
               "post-worker status lost or replacement approval requested")
         check(self.records() == [row] and self.model.starts == 1, "job changed after worker stopped")
-        self.record("post-worker display", state=row["job"]["state"], reopened=reopened,
-                    visible=marker.search(screen).group(), no_reprompt=True, jobs=1)
+        self.record("post-worker display", state=state, reopened=reopened,
+                    visible=rendered(screen).group(), receipt=receipt, no_reprompt=True, jobs=1)
 
     def goal_refresh(self, revision):
         # A manual verdict is only a proposal. It need not attach evidence.
