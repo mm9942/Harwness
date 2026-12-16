@@ -2,8 +2,6 @@ package dev.harw.mobile
 
 import android.content.ContentResolver
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -24,6 +22,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import java.io.InputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityKind
 import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityReference
@@ -32,17 +33,53 @@ import uniffi.harw_mobile_ffi.MobilePersonalUiaActivityStatus
 
 private const val MaxActivityReferenceBytes = 4096
 
+// A nullable reference represents a real slot with no previously selected job.
+internal typealias PersonalUiaJobPicker = PersonalUiaDocumentPicker<MobilePersonalUiaActivityReference?, Uri>
+internal typealias PersonalUiaJobRequest = PersonalUiaDocumentRequest<MobilePersonalUiaActivityReference?, Uri>
+
+internal fun PersonalUiaJobRequest.currentJob(connection: HarwConnection): Boolean {
+    val selected = connection.personalUiaSelections.value.selected ?: return false
+    return matches(personalUiaSource(connection.state.value), selected.slot, selected.activity) &&
+        connection.personalUiaActivityReferenceCurrent(source, selected)
+}
+
 internal fun readPersonalUiaActivityReference(input: InputStream): ByteArray {
     val bytes = ByteArray(MaxActivityReferenceBytes + 1)
-    var size = 0
-    while (size < bytes.size) {
-        val count = input.read(bytes, size, bytes.size - size)
-        if (count < 0) break
-        require(count > 0) { "Empty read from activity reference" }
-        size += count
+    try {
+        var size = 0
+        while (size < bytes.size) {
+            val count = input.read(bytes, size, bytes.size - size)
+            if (count < 0) break
+            require(count > 0) { "Empty read from activity reference" }
+            size += count
+        }
+        require(size in 1..MaxActivityReferenceBytes) { "Invalid activity reference size" }
+        return bytes.copyOf(size)
+    } finally {
+        bytes.fill(0)
     }
-    require(size in 1..MaxActivityReferenceBytes) { "Invalid activity reference size" }
-    return bytes.copyOf(size)
+}
+
+// The content provider can block during either open or read. Keep bytes in this
+// scope until the verified visit accepts them, even on coroutine cancellation.
+internal suspend fun <T : Any> importPersonalUiaJobDocument(
+    current: suspend () -> Boolean,
+    open: () -> InputStream?,
+    accept: suspend (ByteArray) -> T?,
+): T? = withContext(Dispatchers.IO) {
+    ensureActive()
+    if (!current()) return@withContext null
+    requireNotNull(open()).use { stream ->
+        ensureActive()
+        if (!current()) return@withContext null
+        val document = readPersonalUiaActivityReference(stream)
+        try {
+            ensureActive()
+            if (current()) accept(document) else null
+        } finally {
+            document.fill(0)
+        }
+    }
 }
 
 private class ActivityRead(
@@ -60,11 +97,14 @@ internal fun PersonalUiaActivityPanel(
     source: PersonalUiaSource?,
     entry: PersonalUiaEntry?,
     enabled: Boolean,
+    picker: PersonalUiaJobPicker,
+    chooseFile: () -> Unit,
+    unlocked: () -> Boolean,
     onProtectActivity: () -> Unit,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val resolver = LocalContext.current.contentResolver
-    var picker by remember { mutableStateOf<ActivityRead?>(null) }
+    val ticket = picker.request
     var read by remember(connection, source, entry?.slot) { mutableStateOf<ActivityRead?>(null) }
     var observation by remember(connection, source, entry?.slot) {
         mutableStateOf<PersonalUiaActivityObservation<MobilePersonalUiaActivityReference>?>(null)
@@ -74,22 +114,37 @@ internal fun PersonalUiaActivityPanel(
     }
     val currentEnabled by rememberUpdatedState(enabled)
     val anchor = if (source != null) entry?.activityAnchor(source) else null
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val pending = picker
-        picker = null
-        if (uri != null && enabled && pending != null && pending.anchor.matches(anchor) &&
-            connection.personalUiaActivityReferenceCurrent(pending.source, pending.entry)
-        ) read = ActivityRead(pending.source, pending.entry, uri)
+    LaunchedEffect(lifecycle, ticket, ticket?.document, source, entry?.slot, entry?.activity, enabled) {
+        if (ticket == null || ticket.document == null) return@LaunchedEffect
+        if (!enabled || source == null || entry == null || !ticket.matches(source, entry.slot, entry.activity)) {
+            picker.clear(ticket)
+            return@LaunchedEffect
+        }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val uri = ticket.claim(unlocked()) ?: return@repeatOnLifecycle
+            try {
+                if (currentEnabled && read == null && picker.request === ticket && ticket.currentJob(connection)) {
+                    onProtectActivity()
+                    read = ActivityRead(source, entry, uri)
+                }
+            } finally {
+                picker.clear(ticket)
+            }
+        }
     }
     DisposableEffect(lifecycle, connection, source, entry?.slot) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
+                read = null
                 observation = null
                 failed = null
             }
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycle.removeObserver(observer)
+            read = null
+        }
     }
     LaunchedEffect(lifecycle, connection, read, enabled) {
         if (!enabled) {
@@ -103,14 +158,17 @@ internal fun PersonalUiaActivityPanel(
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             if (started) return@repeatOnLifecycle
             started = true
-            fun stillReading() = currentEnabled && read === pending && lifecycle.currentState == Lifecycle.State.RESUMED
+            val attempt = currentCoroutineContext()
+            fun stillReading() = attempt.isActive && currentEnabled && read === pending && unlocked() &&
+                lifecycle.currentState == Lifecycle.State.RESUMED
             fun current() = stillReading() && connection.personalUiaActivityReferenceCurrent(pending.source, pending.entry)
             try {
                 if (!current()) return@repeatOnLifecycle
                 observation = null
                 failed = null
-                observation = readActivity(connection, resolver, pending, ::stillReading)
-                if (current() && observation == null) failed = pending.anchor
+                val result = readActivity(connection, resolver, pending, ::stillReading)
+                if (stillReading()) observation = result
+                if (current() && result == null) failed = pending.anchor
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -122,12 +180,19 @@ internal fun PersonalUiaActivityPanel(
     }
     if (entry == null) return
     val selected = enabled && source != null && connection.personalUiaActivityReferenceCurrent(source, entry)
-    val available = selected && read == null && picker == null
+    val available = selected && read == null && ticket == null
     OutlinedButton(enabled = available, onClick = {
-        if (source != null && connection.personalUiaActivityReferenceCurrent(source, entry)) {
+        if (source != null && unlocked() && lifecycle.currentState == Lifecycle.State.RESUMED &&
+            currentEnabled && read == null && connection.personalUiaActivityReferenceCurrent(source, entry) &&
+            picker.begin(source, entry.slot, entry.activity)
+        ) {
             onProtectActivity()
-            picker = ActivityRead(source, entry)
-            launcher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+            try {
+                chooseFile()
+            } catch (_: Exception) {
+                picker.finish(null) { false }
+                failed = anchor
+            }
         }
     }) { Text(stringResource(R.string.personal_uia_activity_import)) }
     if (entry.activity != null) {
@@ -204,15 +269,16 @@ private suspend fun readActivity(
     fun current() = stillReading() && connection.personalUiaActivityReferenceCurrent(pending.source, pending.entry)
     val visit = connection.reopenPersonalUiaVisit(pending.source, pending.entry, activityOnly = true) ?: return null
     return try {
-        if (!current()) return null
-        val document = withContext(Dispatchers.IO) {
-            requireNotNull(resolver.openInputStream(uri)).use(::readPersonalUiaActivityReference)
-        }
-        val reference = try {
-            if (!current()) return null
-            visit.importActivity(document)
-        } finally {
-            document.fill(0)
+        // Reopening can verify a newer configuration or coordinator. An import
+        // belongs only to the selection that originally opened the picker.
+        if (!current() || visit.reference()?.use { it.sameReference(pending.entry.reference) } != true) return null
+        val reference = importPersonalUiaJobDocument(
+            current = { withContext(Dispatchers.Main.immediate) { current() } },
+            open = { resolver.openInputStream(uri) },
+        ) { document ->
+            withContext(Dispatchers.Main.immediate) {
+                if (current()) visit.importActivity(document) else null
+            }
         } ?: return null
         if (!current()) return null
         val result = visit.activity(reference) ?: return null

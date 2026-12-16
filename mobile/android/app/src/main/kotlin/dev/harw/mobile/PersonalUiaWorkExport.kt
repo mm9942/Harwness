@@ -22,49 +22,49 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 // Window memory only. Do not retain a displayed name, conversation, proof or document bytes.
-internal typealias PersonalUiaWorkPicker = PersonalUiaExportPicker<PersonalUiaReceiptEntry, Uri>
-internal typealias WorkExportTicket = PersonalUiaExportRequest<PersonalUiaReceiptEntry, Uri>
+internal typealias PersonalUiaWorkPicker = PersonalUiaDocumentPicker<PersonalUiaReceiptEntry, Uri>
+internal typealias WorkExportTicket = PersonalUiaDocumentRequest<PersonalUiaReceiptEntry, Uri>
 
-internal class PersonalUiaExportRequest<R : Any, D : Any>(
+internal class PersonalUiaDocumentRequest<R, D : Any>(
     val source: PersonalUiaSource,
     private val slot: Any,
-    private val receipt: R,
+    private val reference: R,
 ) {
-    var destination by mutableStateOf<D?>(null)
+    var document by mutableStateOf<D?>(null)
         internal set
     private var started = false
 
-    fun matches(active: PersonalUiaSource?, selected: Any?, completed: R?) =
-        source == active && slot === selected && receipt === completed
+    fun matches(active: PersonalUiaSource?, selected: Any?, activeReference: R?) =
+        source == active && slot === selected && reference === activeReference
 
     fun claim(unlocked: Boolean): D? {
-        val file = destination ?: return null
+        val file = document ?: return null
         if (!unlocked || started) return null
         started = true
         return file
     }
 }
 
-internal class PersonalUiaExportPicker<R : Any, D : Any> {
-    var request by mutableStateOf<PersonalUiaExportRequest<R, D>?>(null)
+internal class PersonalUiaDocumentPicker<R, D : Any> {
+    var request by mutableStateOf<PersonalUiaDocumentRequest<R, D>?>(null)
         private set
 
-    fun begin(source: PersonalUiaSource, slot: Any, receipt: R): Boolean {
+    fun begin(source: PersonalUiaSource, slot: Any, reference: R): Boolean {
         if (request != null) return false
-        request = PersonalUiaExportRequest<R, D>(source, slot, receipt)
+        request = PersonalUiaDocumentRequest<R, D>(source, slot, reference)
         return true
     }
 
-    fun finish(destination: D?, current: (PersonalUiaExportRequest<R, D>) -> Boolean) {
+    fun finish(document: D?, current: (PersonalUiaDocumentRequest<R, D>) -> Boolean) {
         val pending = request ?: return
-        if (pending.destination != null) return
-        if (destination == null || !current(pending)) clear(pending)
-        else pending.destination = destination
+        if (pending.document != null) return
+        if (document == null || !current(pending)) clear(pending)
+        else pending.document = document
     }
 
-    fun clear(expected: PersonalUiaExportRequest<R, D>) {
+    fun clear(expected: PersonalUiaDocumentRequest<R, D>) {
         if (request === expected) {
-            expected.destination = null
+            expected.document = null
             request = null
         }
     }
@@ -91,8 +91,8 @@ internal fun PersonalUiaWorkExport(
     val receipt = entry.completedReceipt
     val ticket = picker.request
     var notice by remember(source, entry.slot, receipt) { mutableStateOf<Int?>(null) }
-    LaunchedEffect(lifecycle, ticket, ticket?.destination, enabled) {
-        if (ticket == null || ticket.destination == null) return@LaunchedEffect
+    LaunchedEffect(lifecycle, ticket, ticket?.document, enabled) {
+        if (ticket == null || ticket.document == null) return@LaunchedEffect
         if (!enabled || !ticket.matches(source, entry.slot, receipt)) {
             picker.clear(ticket)
             return@LaunchedEffect

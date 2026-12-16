@@ -163,7 +163,9 @@ internal fun PersonalUiaScreen(
     onProtectHistory: () -> Unit,
     workExport: PersonalUiaWorkPicker,
     chooseWorkFile: () -> Unit,
-    exportUnlocked: () -> Boolean,
+    jobImport: PersonalUiaJobPicker,
+    chooseJobFile: () -> Unit,
+    workUnlocked: () -> Boolean,
     onBack: () -> Unit,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -178,10 +180,11 @@ internal fun PersonalUiaScreen(
     val recovery = rememberRecoveryState(connection, source, selections.entries.isEmpty(), requests.recoveryRevision)
     val workOwner = selections.selected.takeIf { source != null }
     val export = workExport.request
-    val returning = export != null && export.destination != null &&
-        export.matches(source, workOwner?.slot, workOwner?.completedReceipt)
+    val jobFile = jobImport.request
+    val returning = export?.document != null && export.matches(source, workOwner?.slot, workOwner?.completedReceipt) ||
+        jobFile?.document != null && jobFile.matches(source, workOwner?.slot, workOwner?.activity)
     var showWork by remember(source, selections.selectedSlot) { mutableStateOf(returning) }
-    LaunchedEffect(export, returning) {
+    LaunchedEffect(export, jobFile, returning) {
         if (returning) showWork = true
     }
 
@@ -243,8 +246,8 @@ internal fun PersonalUiaScreen(
             if (presentation != null) {
                 PersonalUiaConversationControls(connection, source, lifecycle, state, outstanding, onProtectHistory)
             }
-            // The optional job document picker pauses the Activity. Keep its launcher alive
-            // across that pause, scoped to this verified selection, outside the UIA picker.
+            // Optional job documents are scoped to this verified selection.
+            // Neither picker participates in choosing a UIA.
             if (source != null && workOwner != null && (presentation != null || showWork)) {
                 if (workOwner.cycleDocument != null && conversation.cycle?.selected !== workOwner.activity) {
                     Text(stringResource(R.string.personal_uia_cycle_saved))
@@ -264,11 +267,15 @@ internal fun PersonalUiaScreen(
                         )
                     }
                     PersonalUiaWorkExport(
-                        connection, source, workOwner, state.conversationIdle(), workExport, chooseWorkFile, exportUnlocked,
+                        connection, source, workOwner, state.conversationIdle() && jobFile == null,
+                        workExport, chooseWorkFile, workUnlocked,
                     )
                     PersonalUiaActivityPanel(
                         connection, source, workOwner,
-                        enabled = state.conversationIdle(),
+                        enabled = state.conversationIdle() && export == null,
+                        picker = jobImport,
+                        chooseFile = chooseJobFile,
+                        unlocked = workUnlocked,
                         onProtectActivity = onProtectHistory,
                     )
                 }

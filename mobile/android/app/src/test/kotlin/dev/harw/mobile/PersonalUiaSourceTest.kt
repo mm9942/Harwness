@@ -2,6 +2,10 @@ package dev.harw.mobile
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -58,7 +62,7 @@ class PersonalUiaSourceTest {
         val source = requireNotNull(personalUiaSource(online))
         val slot = Any()
         val receipt = Any()
-        val picker = PersonalUiaExportPicker<Any, String>()
+        val picker = PersonalUiaDocumentPicker<Any, String>()
         assertTrue(picker.begin(source, slot, receipt))
         assertFalse(picker.begin(source, slot, Any()))
         picker.finish("file") { it.matches(source, slot, receipt) }
@@ -69,7 +73,7 @@ class PersonalUiaSourceTest {
         assertNull(ticket.claim(unlocked = true))
         picker.clear(ticket)
         assertNull(picker.request)
-        val restarted = PersonalUiaExportPicker<Any, String>()
+        val restarted = PersonalUiaDocumentPicker<Any, String>()
         restarted.finish("late") { error("No request survives process death") }
         assertNull(restarted.request)
     }
@@ -79,7 +83,7 @@ class PersonalUiaSourceTest {
         val source = requireNotNull(personalUiaSource(online))
         val slot = Any()
         val receipt = Any()
-        val picker = PersonalUiaExportPicker<Any, String>()
+        val picker = PersonalUiaDocumentPicker<Any, String>()
         for (next in listOf(
             source.copy(generation = 8L), source.copy(deviceNodeId = "new"),
             source.copy(profileVisit = SessionProfileVisit("other", 0)),
@@ -132,6 +136,84 @@ class PersonalUiaSourceTest {
     }
 
     private data class ActivityReference(val id: String)
+
+    @Test
+    fun optionalJobFileSurvivesOnlyInItsWindowForTheSameOriginalActivity() {
+        val source = requireNotNull(personalUiaSource(online))
+        val slot = Any()
+        val previous = ActivityReference("job")
+        val picker = PersonalUiaDocumentPicker<ActivityReference?, String>()
+        picker.finish("unsolicited") { error("No request from the user") }
+        assertNull(picker.request)
+        assertTrue(picker.begin(source, slot, null))
+        picker.finish("wrong") { it.matches(source, slot, previous) }
+        assertNull(picker.request)
+        assertTrue(picker.begin(source, slot, previous))
+        picker.finish("stale") { it.matches(source, slot, previous.copy()) }
+        assertNull(picker.request)
+        assertTrue(picker.begin(source, slot, null))
+        picker.finish("first") { it.matches(source, slot, null) }
+        val ticket = requireNotNull(picker.request)
+        assertNull(ticket.claim(unlocked = false))
+        assertFalse(ticket.matches(source.copy(generation = 8L), slot, null))
+        assertFalse(ticket.matches(source.copy(profileVisit = SessionProfileVisit("other", 0)), slot, null))
+        assertFalse(ticket.matches(source, Any(), null))
+        assertFalse(ticket.matches(source, slot, previous))
+        assertEquals("first", ticket.claim(unlocked = true))
+        assertNull(ticket.claim(unlocked = true))
+        picker.clear(ticket)
+        assertNull(ticket.document)
+    }
+
+    @Test
+    fun jobImportRefusesLockedOrChangedSelectionBeforeDecodingAnyReference() = runBlocking {
+        val payload = byteArrayOf(1, 2, 3)
+        var current = false
+        assertNull(importPersonalUiaJobDocument<Boolean>({ current }, { error("Locked") }) {
+            error("Must not decode")
+        })
+        current = true
+        assertNull(importPersonalUiaJobDocument<Boolean>({ current }, {
+            current = false
+            ByteArrayInputStream(payload)
+        }) { error("Selection changed while opening") })
+        current = true
+        val switching = object : ByteArrayInputStream(payload) {
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                current = false
+                return super.read(bytes, offset, length)
+            }
+        }
+        assertNull(importPersonalUiaJobDocument<Boolean>({ current }, { switching }) {
+            error("Activity changed while reading")
+        })
+        val result = importPersonalUiaJobDocument({ true }, { ByteArrayInputStream(payload) }) {
+            assertArrayEquals(payload, it)
+            "confirmed"
+        }
+        assertEquals("confirmed", result)
+    }
+
+    @Test
+    fun cancellationDuringJobImportClearsTemporaryBytesAndNeverRedelivers() = runBlocking {
+        val payload = byteArrayOf(1, 2, 3)
+        val captured = CompletableDeferred<ByteArray>()
+        var opens = 0
+        val pending = launch {
+            importPersonalUiaJobDocument<Boolean>({ true }, {
+                opens++
+                ByteArrayInputStream(payload)
+            }) {
+                captured.complete(it)
+                awaitCancellation()
+            }
+        }
+        val bytes = captured.await()
+        pending.cancelAndJoin()
+        assertTrue(pending.isCancelled)
+        assertEquals(1, opens)
+        assertArrayEquals(ByteArray(payload.size), bytes)
+    }
 
     @Test
     fun compareAndSetAnchorRequiresExactSlotAndStartingReferenceIncludingAnEmptySelection() {

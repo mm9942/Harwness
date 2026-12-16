@@ -181,6 +181,10 @@ internal open class MainActivity : HarwLocaleActivity() {
         window.workExport.finish(uri?.takeIf { it.scheme == "content" }) { it.current(cloud) }
     }
 
+    private val jobFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        window.jobImport.finish(uri?.takeIf { it.scheme == "content" }) { it.currentJob(cloud) }
+    }
+
     private fun pickPrivateLibraryPhoto(
         owner: LocalUiaDevSession, vault: VaultPinScope, revision: ULong,
     ) {
@@ -628,10 +632,17 @@ internal open class MainActivity : HarwLocaleActivity() {
             }
         }
         val export = window.workExport.request
-        LaunchedEffect(export, export?.destination, personalSelections.selectedSlot, cloudState.generation) {
-            if (export != null && export.destination != null && window.workExport.request === export) {
+        LaunchedEffect(export, export?.document, personalSelections.selectedSlot, cloudState.generation) {
+            if (export != null && export.document != null && window.workExport.request === export) {
                 if (export.current(cloud)) openSettings(SettingsRoute.PersonalUia)
                 else window.workExport.clear(export)
+            }
+        }
+        val jobFile = window.jobImport.request
+        LaunchedEffect(jobFile, jobFile?.document, personalSelections.selected, cloudState.generation) {
+            if (jobFile != null && jobFile.document != null && window.jobImport.request === jobFile) {
+                if (jobFile.currentJob(cloud)) openSettings(SettingsRoute.PersonalUia)
+                else window.jobImport.clear(jobFile)
             }
         }
         var devProfile by remember { mutableStateOf<LocalUiaProfile?>(null) }
@@ -1127,7 +1138,9 @@ internal open class MainActivity : HarwLocaleActivity() {
                     onProtectHistory = ::preparePrivateWindow,
                     workExport = window.workExport,
                     chooseWorkFile = { workFilePicker.launch("harw-owner-work-reference.json") },
-                    exportUnlocked = {
+                    jobImport = window.jobImport,
+                    chooseJobFile = { jobFilePicker.launch(serverProfileImportMimeTypes()) },
+                    workUnlocked = {
                         !isFinishing && settingsRouteName == SettingsRoute.PersonalUia.name &&
                             (startupPin == null || startupAuthenticated)
                     },
@@ -1836,7 +1849,8 @@ internal class HarwWindowModel(private val savedState: SavedStateHandle) : ViewM
     val chatFiles = ChatFileDrafts(viewModelScope)
     val chatFileRequests = ChatFileRequests(viewModelScope)
     val statusHubFile = StatusHubFilePick<Uri>()
-    val workExport = PersonalUiaExportPicker<PersonalUiaReceiptEntry, Uri>()
+    val workExport = PersonalUiaDocumentPicker<PersonalUiaReceiptEntry, Uri>()
+    val jobImport = PersonalUiaJobPicker()
     var dodRoute by mutableStateOf<DodRoute?>(null)
     var operatorCommands by mutableStateOf<OperatorCommandsVisit?>(null)
         private set
