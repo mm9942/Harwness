@@ -34,14 +34,19 @@ const MAX_RECENT_SESSION_PROPOSALS: usize = 64;
 const ENQUEUE: &str = "work_driver.enqueue";
 
 #[derive(Default)]
-pub(super) struct StartState {
+pub(crate) struct StartState {
     launcher: Option<WorkDriverLauncher>,
     last_read: Option<Instant>,
     read: Option<oneshot::Receiver<Vec<WorkDriverProposal>>>,
     seen: VecDeque<WorkId>,
     reviewed: Option<(Arc<OpContext>, WorkDriverProposal)>,
     pending: Option<Pending>,
-    result: Option<oneshot::Receiver<String>>,
+    result: Option<Submission>,
+}
+
+struct Submission {
+    reply: oneshot::Receiver<String>,
+    report_here: bool,
 }
 
 struct Pending {
@@ -63,11 +68,38 @@ enum StartDecision {
 }
 
 impl StartState {
-    pub(super) fn new(launcher: Option<WorkDriverLauncher>) -> Self {
+    pub(crate) fn new(launcher: Option<WorkDriverLauncher>) -> Self {
         Self {
             launcher,
             ..Self::default()
         }
+    }
+
+    /// Only a committed chat switch drops reviews and proposals. Preparation
+    /// already approved by the operator may still be running in the old chat.
+    pub(crate) fn switched_session(&mut self) {
+        let mut next = Self::new(self.launcher.clone());
+        if let Some(mut submission) = self.result.take() {
+            submission.report_here = false;
+            next.result = Some(submission);
+        }
+        *self = next;
+    }
+
+    fn completed_start(&mut self) -> Option<String> {
+        let submission = self.result.as_mut()?;
+        let message = match submission.reply.try_recv() {
+            Ok(text) => submission.report_here.then_some(text),
+            Err(oneshot::error::TryRecvError::Empty) => return None,
+            Err(oneshot::error::TryRecvError::Closed) => None,
+        };
+        self.result = None;
+        message
+    }
+
+    /// The launcher can exist independently of the LIVE activity filter.
+    pub(super) fn needs_refresh(&self) -> bool {
+        self.result.is_some() || self.read.is_some() || self.last_read.is_some()
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -86,6 +118,8 @@ impl StartState {
         // Automatic proposals need a worker that can reopen the approved target.
         self.launcher.is_some()
             && self.pending.is_none()
+            && self.result.is_none()
+            && approval_unobstructed(app)
             && app.pending_approval_dialog.is_none()
             && app.pending_host_permit_dialog.is_none()
             && (self.reviewed.is_some() || app.pending_turns.is_empty())
@@ -99,16 +133,9 @@ impl StartState {
         handler: &TuiApprovalHandler,
     ) -> bool {
         let mut changed = false;
-        if let Some(result) = self.result.as_mut() {
-            match result.try_recv() {
-                Ok(text) => {
-                    app.push_line(Role::System, text);
-                    self.result = None;
-                    changed = true;
-                }
-                Err(oneshot::error::TryRecvError::Empty) => return false,
-                Err(oneshot::error::TryRecvError::Closed) => self.result = None,
-            }
+        if let Some(text) = self.completed_start() {
+            app.push_line(Role::System, text);
+            changed = true;
         }
         if self
             .pending
@@ -119,6 +146,10 @@ impl StartState {
             return true;
         }
         if !self.can_discover(app) {
+            // Re-read durable jobs and declines after leaving the picker.
+            if self.read.take().is_some() {
+                self.last_read = None;
+            }
             return changed;
         }
         let Some(runtime) = local_runtime(app) else {
@@ -225,16 +256,7 @@ impl StartState {
             let shown = Instant::now();
             let deadline = shown + handler.timeout();
             child_approvals::yield_to_root(app);
-            app.pending_approval_dialog = Some(ApprovalDialog::new(ApprovalDialogRequest {
-                call,
-                cwd: Some(app.project_root().to_owned()),
-                justification: Some(justification.to_owned()),
-                risk: None,
-                origin: None,
-                remember_rule: None,
-                deadline,
-                reason_input_enabled: false,
-            }));
+            app.pending_approval_dialog = Some(start_dialog(app, call, justification, deadline));
             if self.seen.len() == MAX_RECENT_SESSION_PROPOSALS {
                 self.seen.pop_front();
             }
@@ -267,20 +289,7 @@ impl StartState {
         self.read = Some(receive);
         self.last_read = Some(Instant::now());
         tokio::task::spawn_blocking(move || {
-            let workspace = ctx.sandbox().workspace();
-            let discovered = store
-                .read_work_driver_declines(
-                    &principal,
-                    workspace.tenant(),
-                    workspace.workspace(),
-                )
-                .map_err(|error| error.to_string())
-                .and_then(|declines| {
-                    let mut proposals = proposed_starts(&ctx).map_err(|error| error.to_string())?;
-                    proposals.retain(|proposal| !declines.contains(&proposal.id));
-                    Ok(proposals)
-                });
-            let proposals = discovered.unwrap_or_else(|error| {
+            let proposals = discover(&ctx, &store, &principal).unwrap_or_else(|error| {
                 tracing::debug!(%error, "could not inspect WorkDriver proposals");
                 Vec::new()
             });
@@ -296,6 +305,9 @@ impl StartState {
         key: crossterm::event::KeyEvent,
     ) -> bool {
         let Some(pending) = self.pending.as_ref() else { return false };
+        if !approval_unobstructed(app) {
+            return false;
+        }
         let armed = approval_dialog_key_is_armed(key, pending.shown.elapsed());
         if let Some(dialog) = app.pending_approval_dialog.as_mut()
             && let DialogAction::Decided(choice) = dialog.handle_key(key, armed)
@@ -331,6 +343,10 @@ impl StartState {
             && decision == StartDecision::Decline
             && matches!(resolution, harw_core::ApprovalResolution::Reject { .. })
         {
+            app.push_line(
+                Role::System,
+                format!("WorkDriver start declined ({}).", pending.proposal_id),
+            );
             let result = tokio::task::spawn_blocking(move || {
                 let workspace = pending.context.sandbox().workspace();
                 pending.store.record_work_driver_decline(
@@ -348,6 +364,10 @@ impl StartState {
                     "WorkDriver decline could not be saved for future sessions.".to_owned(),
                 );
             }
+            return;
+        }
+        if decision == StartDecision::Expire {
+            app.push_line(Role::System, "WorkDriver start approval expired.");
             return;
         }
         if !delivered
@@ -376,7 +396,10 @@ impl StartState {
         let arguments = call.arguments.clone();
         let scoped_launch = app.work_driver_activity_filter.is_some();
         let (send, receive) = oneshot::channel();
-        self.result = Some(receive);
+        self.result = Some(Submission {
+            reply: receive,
+            report_here: true,
+        });
         tokio::spawn(async move {
             let prepare = Arc::clone(&launcher);
             let id = pending.proposal_id.clone();
@@ -431,6 +454,51 @@ impl StartState {
     }
 }
 
+fn discover(
+    ctx: &OpContext,
+    store: &JobStore,
+    principal: &Principal,
+) -> Result<Vec<WorkDriverProposal>, String> {
+    let workspace = ctx.sandbox().workspace();
+    let declines = store
+        .read_work_driver_declines(principal, workspace.tenant(), workspace.workspace())
+        .map_err(|error| error.to_string())?;
+    let mut proposals = proposed_starts(ctx).map_err(|error| error.to_string())?;
+    proposals.retain(|proposal| !declines.contains(&proposal.id));
+    Ok(proposals)
+}
+
+fn start_dialog(
+    app: &ChatApp,
+    call: ToolCall,
+    justification: &str,
+    deadline: Instant,
+) -> ApprovalDialog {
+    ApprovalDialog::new(ApprovalDialogRequest {
+        call,
+        cwd: Some(app.project_root().to_owned()),
+        justification: Some(justification.to_owned()),
+        risk: None,
+        origin: None,
+        remember_rule: None,
+        deadline,
+        reason_input_enabled: false,
+    })
+    .once_only()
+}
+
+// These views render before the approval dialog. Their navigation keys
+// must never confirm a hidden WorkDriver start.
+fn approval_unobstructed(app: &ChatApp) -> bool {
+    #[cfg(all(unix, feature = "onion-terminal"))]
+    if let Some(workspace) = &app.terminal_workspace
+        && workspace.borrow().visible()
+    {
+        return false;
+    }
+    app.overlay.is_none() && !app.sudo.is_open() && !app.plan_ui.is_open()
+}
+
 fn launch_result(result: Result<Result<(), String>, tokio::task::JoinError>) -> Result<(), String> {
     result.map_err(|error| error.to_string())?
 }
@@ -470,7 +538,241 @@ fn local_runtime(app: &ChatApp) -> Option<&harw_runtime::RuntimeAssembly> {
 mod tests {
     use super::*;
     use crate::runtime_root::tests::runtime_backed_app;
-    use crate::test_support::TestResult;
+    use crate::test_support::{TestError, TestResult, ctx};
+
+    #[test]
+    fn session_picker_keeps_navigation_out_of_one_shot_work_driver_approval() -> TestResult {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut runtime = runtime_backed_app()?;
+        let app = &mut runtime.app;
+        let mut start = StartState::new(Some(Arc::new(|_, _| Ok(()))));
+        let id = WorkId::new();
+        start.seen.push_back(id.clone());
+        let (send, reply) = oneshot::channel();
+        start.result = Some(Submission {
+            reply,
+            report_here: true,
+        });
+        app.open_session_picker(Vec::new());
+        assert!(!approval_unobstructed(app));
+        send.send("same chat".to_owned())
+            .map_err(TestError::Unexpected)?;
+        assert_eq!(start.completed_start().as_deref(), Some("same chat"));
+        assert!(!start.can_discover(app));
+        app.overlay = None;
+        assert!(start.can_discover(app));
+        assert!(start.seen.contains(&id));
+
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            name: ToolName::new(ENQUEUE),
+            arguments: serde_json::json!({"goal_id": "visible-goal"}),
+        };
+        let mut dialog = start_dialog(app, call, "fixture", Instant::now() + OBSERVE_INTERVAL);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Down), true),
+            DialogAction::Stay
+        ));
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Enter), true),
+            DialogAction::Decided(ApprovalChoice::Reject { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn switched_chat_waits_for_inflight_start_without_displaying_its_reply() -> TestResult {
+        let runtime = runtime_backed_app()?;
+        let mut start = StartState::new(Some(Arc::new(|_, _| Ok(()))));
+        let (send, reply) = oneshot::channel();
+        start.result = Some(Submission {
+            reply,
+            report_here: true,
+        });
+        start.seen.push_back(WorkId::new());
+        start.switched_session();
+        assert!(start.seen.is_empty());
+        assert!(start.needs_refresh());
+        assert!(start.completed_start().is_none());
+        assert!(!start.can_discover(&runtime.app));
+        start.switched_session();
+        send.send("old chat".to_owned())
+            .map_err(TestError::Unexpected)?;
+        assert!(start.completed_start().is_none());
+        assert!(start.can_discover(&runtime.app));
+        assert!(!start.needs_refresh());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resumed_discovery_skips_declined_goal_and_cancelled_plan() -> TestResult {
+        use harw_operations::{OpInput, Operation, ServiceMap};
+        use harw_ops::work_driver::{
+            WorkDriverCaller, WorkDriverEnqueueOperation, WorkDriverStopOperation,
+            latest_owned_activity_matching,
+        };
+        use harw_plan::{
+            Criterion, FileGoalStore, FilePlanStore, Goal, GoalAction, GoalId, GoalStatus,
+            GoalStore, PlanAction, PlanId, PlanNodeStatus, PlanStore, PlanToolConfig, TaskId,
+            VerificationStep,
+        };
+
+        let dir = tempfile::tempdir().map_err(ctx("fixture"))?;
+        let root = dir.path().canonicalize().map_err(ctx("workspace"))?;
+        let goals = || -> TestResult<Arc<dyn GoalStore>> {
+            Ok(Arc::new(
+                FileGoalStore::new(root.join("goal")).map_err(ctx("goals"))?,
+            ))
+        };
+        let plans = || -> TestResult<Arc<dyn PlanStore>> {
+            Ok(Arc::new(
+                FilePlanStore::new(root.join("plan")).map_err(ctx("plans"))?,
+            ))
+        };
+        let goal = Goal {
+            id: GoalId::new("active-goal"),
+            revision: 0,
+            statement: "Produce the fixture".into(),
+            non_goals: vec![],
+            invariants: vec![],
+            acceptance_criteria: vec![Criterion {
+                description: "The fixture exists".into(),
+                verification: vec![VerificationStep::Artifact {
+                    path: "proof".into(),
+                }],
+            }],
+            constraints: vec![],
+            open_questions: vec![],
+            status: GoalStatus::Active,
+            plan_id: None,
+            plan_revision: None,
+            evidence: vec![],
+            created_at: harw_plan::testing::fixture_time(),
+            updated_at: harw_plan::testing::fixture_time(),
+            tenant: None,
+        };
+        goals()?
+            .apply(GoalAction::Set { goal }, "test")
+            .map_err(ctx("goal"))?;
+        let seed = plans()?;
+        for action in [
+            PlanAction::Create {
+                plan_id: PlanId::new("active-plan"),
+                goal: "Independent fixture".into(),
+            },
+            PlanAction::AddNode {
+                node: harw_plan::testing::base_node("writer"),
+            },
+            PlanAction::SetStatus {
+                id: TaskId::new("writer"),
+                status: PlanNodeStatus::Ready,
+                reason: None,
+            },
+        ] {
+            seed.apply(action, "test").map_err(ctx("plan"))?;
+        }
+        drop(seed);
+        let principal = Principal::trusted_ingress(
+            PrincipalKind::Human,
+            "fixture",
+            IngressSurface::Tui,
+            PermissionTier::Operator,
+        );
+        let open = || -> TestResult<(Arc<JobStore>, OpContext)> {
+            let jobs = Arc::new(JobStore::new(&root));
+            let sandbox = harw_runtime::root_sandbox(harw_runtime::EntryKind::Tui, &root)
+                .map_err(ctx("sandbox"))?;
+            let mut services = ServiceMap::new();
+            services.insert(Arc::clone(&jobs));
+            services.insert(principal.clone());
+            services.insert(goals()?);
+            services.insert(plans()?);
+            services.insert(PlanToolConfig::enabled_defaults());
+            services.insert(Arc::new(WorkDriverCaller::for_uia(None)));
+            let session = harw_types::SessionId::new();
+            Ok((
+                jobs,
+                OpContext::new(session, TurnId::new(), sandbox, services),
+            ))
+        };
+        {
+            let (jobs, session) = open()?;
+            let both = discover(&session, &jobs, &principal).map_err(TestError::Unexpected)?;
+            assert_eq!(both.len(), 2);
+            let goal = both
+                .iter()
+                .find(|start| start.arguments.get("goal_id").is_some())
+                .ok_or(TestError::Missing("goal proposal"))?;
+            let scope = session.sandbox().workspace();
+            jobs.record_work_driver_decline(
+                &principal,
+                scope.tenant(),
+                scope.workspace(),
+                &goal.id,
+            )
+            .map_err(ctx("decline"))?;
+            assert!(jobs.get(&goal.id).is_err());
+        }
+
+        let (jobs, session) = open()?;
+        let remaining = discover(&session, &jobs, &principal).map_err(TestError::Unexpected)?;
+        let [plan] = remaining.as_slice() else {
+            return Err(TestError::Missing("one independent plan"));
+        };
+        assert_eq!(plan.arguments["plan_target"]["plan_id"], "active-plan");
+        let submit = || OpInput::model_tool(plan.arguments.clone());
+        WorkDriverEnqueueOperation
+            .run(&session, submit())
+            .await
+            .map_err(ctx("admission"))?;
+        let activity = |jobs: &JobStore, session: &OpContext| {
+            latest_owned_activity_matching(jobs, &principal, session.sandbox().workspace(), |id| {
+                id == &plan.id
+            })
+            .map_err(ctx("activity"))?
+            .ok_or(TestError::Missing("admitted plan"))
+        };
+        let active = activity(&jobs, &session)?;
+        assert!(active.is_active());
+        assert!(!frozen_start_is_current(
+            &session,
+            &plan.id,
+            &plan.arguments
+        ));
+        assert!(
+            WorkDriverEnqueueOperation
+                .run(&session, submit())
+                .await
+                .is_err()
+        );
+        let stop = OpInput::model_tool(serde_json::json!({
+            "job_id": plan.id.as_str(),
+            "reason": "operator stop",
+        }));
+        WorkDriverStopOperation
+            .run(&session, stop)
+            .await
+            .map_err(ctx("stop"))?;
+        drop(session);
+        drop(jobs);
+
+        let (jobs, resumed) = open()?;
+        let ended = activity(&jobs, &resumed)?;
+        assert_eq!(ended.work_id, active.work_id);
+        assert!(!ended.is_active());
+        assert!(super::super::jobs_glue::work_driver_line(&ended).contains("cancelled"));
+        assert_eq!(ended.reason.as_deref(), Some("operator stop"));
+        let prompts = discover(&resumed, &jobs, &principal).map_err(TestError::Unexpected)?;
+        assert!(prompts.is_empty());
+        assert!(
+            WorkDriverEnqueueOperation
+                .run(&resumed, submit())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn automatic_discovery_requires_a_detached_launcher() -> TestResult {

@@ -185,6 +185,7 @@ mod render;
 // Beenden-Dialog).
 pub(crate) mod jobs_glue;
 mod work_driver_start;
+pub(crate) use work_driver_start::StartState as WorkDriverStart;
 // PL-97 M3: Aktivitäts-Reducer (PL-71) hinter den Werkzeugzellen —
 // Gruppierung, Job-Lebenszyklus, Fehlschlag-Bursts für Finished / Failed.
 pub(crate) mod activity_glue;
@@ -2921,7 +2922,7 @@ pub(crate) async fn run_loop(
     approval_driver: &ApprovalDriver,
     approvals: &mut ApprovalPromptReceiver,
     host_permit_prompts: &mut HostPermitPromptReceiver,
-    work_driver_launcher: Option<crate::WorkDriverLauncher>,
+    work_driver_start: &mut WorkDriverStart,
 ) -> Result<TuiRunOutcome, TuiError> {
     // Seitenkanäle der Turn-Ereignisverarbeitung: Werkzeugnamen-Korrelation und
     // die eine Verlaufszelle je Kind-Session.
@@ -2933,7 +2934,6 @@ pub(crate) async fn run_loop(
 
     let mut spinner = Spinner::new();
     let mut provider_error_streak = 0_u32;
-    let mut work_driver_start = work_driver_start::StartState::new(work_driver_launcher);
     // Ein fertiger Busy-Auftrag weckt die Schleife über einen Frame, auch
     // wenn sein Turn schon vorbei ist (Runde 4, Teil H).
     app.busy_jobs.set_waker(frame_req.clone());
@@ -3062,7 +3062,7 @@ pub(crate) async fn run_loop(
             // Plan R9, Teil F: Wecker für Job-Ereignisse und ein Takt für
             // Laufzeit/Fortschritt, solange Jobs laufen.
             let jobs_wake = jobs_glue::waker(app);
-            let jobs_tick = jobs_glue::needs_refresh(app);
+            let jobs_tick = jobs_glue::needs_refresh(app) || work_driver_start.needs_refresh();
             let work_driver_tick = work_driver_start.is_open();
             // PL-100 Phase 4 (B22): Wecker zum Ablauf einer gespeicherten
             // Host-Arbeitsphase (Restlaufzeit, höchstens alle 30 s).

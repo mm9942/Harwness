@@ -717,7 +717,7 @@ pub fn run_tui_with_sources(
     options: TuiRunOptions,
     sources: TuiClientSources,
 ) -> Result<(), TuiError> {
-    let work_driver_launcher = sources.work_driver.clone();
+    let mut work_driver_start = crate::app::WorkDriverStart::new(sources.work_driver.clone());
     let work_driver_activity_filter = sources.work_driver_activity_filter.clone();
     // Keep the original root paired with this host's filter on /new and
     // /resume too. Service maps are created for each model call.
@@ -957,7 +957,7 @@ pub fn run_tui_with_sources(
                     &approval_driver,
                     &mut approvals,
                     &mut host_permit_prompts,
-                    work_driver_launcher.clone(),
+                    &mut work_driver_start,
                 ) => step,
             };
             match step? {
@@ -1048,6 +1048,7 @@ pub fn run_tui_with_sources(
                                 workspace
                             });
                             app = next_runtime.app;
+                            work_driver_start.switched_session();
                             app.work_driver_activity_filter.clone_from(&work_driver_activity_filter);
                             #[cfg(all(unix, feature = "onion-operator-command"))]
                             {
