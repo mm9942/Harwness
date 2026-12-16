@@ -289,12 +289,20 @@ impl<'a> Local<'a> {
             &reviewed.trust,
             reviewed.directory,
         )?;
-        require_device_approval(&self.approvals, review)?;
-        review_confirmation(&self.triggers, review, None)?;
-        if !execution::Prepared::read(&self.jobs, work)?
-            .matches(review.schedule(), &reviewed.execution)
-        {
-            return Err(HostError::Revoked);
+        recheck_preparation(
+            &self.approvals,
+            &self.triggers,
+            &self.jobs,
+            review,
+            work,
+            &reviewed.execution,
+        )?;
+        // Follow routes are checked by the live publication above. Fixed
+        // routes also have to match the approved destination at commit.
+        if self.target.record().profile_policy.is_none() {
+            reviewed
+                .execution
+                .current_config(&self.mount.home, self.target)?;
         }
         if !confirmed {
             return Ok(None);
@@ -326,7 +334,7 @@ impl<'a> Local<'a> {
     fn launch_once(&self, offer: &AssistantCycleOffer) {
         // The test harness itself is not a worker executable.
         #[cfg(test)]
-        if std::env::var_os("HARW_DETACHED_TEST_BIN").is_none() {
+        if !launch::fixture_enabled(&self.mount.home) {
             return;
         }
         // Admission is durable even if launch fails or its reply is lost.
@@ -346,6 +354,22 @@ impl<'a> Local<'a> {
             ),
         }
     }
+}
+
+pub(super) fn recheck_preparation(
+    approvals: &ApprovalStore,
+    triggers: &TriggerAdmissionStore,
+    jobs: &JobStore,
+    review: &TriggerCycleReview,
+    work: &harw_types::WorkId,
+    binding: &execution::Binding,
+) -> Result<(), HostError> {
+    require_device_approval(approvals, review)?;
+    review_confirmation(triggers, review, None)?;
+    if !execution::Prepared::read(jobs, work)?.matches(review.schedule(), binding) {
+        return Err(HostError::Revoked);
+    }
+    Ok(())
 }
 
 fn make_offer(

@@ -6,7 +6,9 @@ use harw_types::{ReviewDecision, SystemClock};
 
 use super::*;
 use super::super::{
-    OwnerAdmission, device_approval_id,
+    OwnerAdmission,
+    device::recheck_preparation,
+    device_approval_id,
     launch::{LaunchOutcome, start_with_spawner},
     read_source, require_device_approval, run_json_with_launcher,
 };
@@ -28,9 +30,13 @@ struct Fixture {
 }
 
 fn set_approval_opt_in(remote: &Path, enabled: bool) -> TestResult {
+    set_device_approval_opt_in(remote, ORIGIN, enabled)
+}
+
+fn set_device_approval_opt_in(remote: &Path, name: &str, enabled: bool) -> TestResult {
     let registry = DeviceRegistry::new(remote);
     let mut devices = registry.records()?;
-    let device = DeviceId::try_from_str(ORIGIN)?;
+    let device = DeviceId::try_from_str(name)?;
     let origin = devices
         .iter_mut()
         .find(|row| row.device == device)
@@ -533,4 +539,153 @@ fn delegated_execution_rechecks_approval_opt_in_with_an_unchanged_send_grant() -
     assert!(!executed);
     assert_eq!(jobs.get(&work)?, job);
     Ok(())
+}
+
+#[test]
+fn device_start_rechecks_payload_schedule_and_binding_after_preview() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let fixture = Fixture::open(root.path())?;
+    fixture
+        .target
+        .apply_fixture_grant(fixture.expiry, DELEGATE)?;
+    let preview = fixture.run("prepare-for-device", None)?;
+    fixture.run("prepare-for-device", Some(token(&preview)?))?;
+    let review = fixture.review(&preview)?;
+    let work = review.schedule().occurrence_id().ok_or("work")?;
+    let approval = &review.request().approval;
+    let instance = fixture.target.instance_dir();
+    let approvals = ApprovalStore::new(&instance);
+    let triggers = TriggerAdmissionStore::new(&instance);
+    let jobs = JobStore::new(&fixture.owner.profile);
+    let store = harw_job_store::RecordStore::<()>::open_existing_ambient(jobs.root())?
+        .ok_or("missing preparation")?;
+    let kind = "personal-intent-cycles";
+    let original = store
+        .read_sidecar(kind, work.as_str())?
+        .ok_or("missing binding")?;
+    let mut stored: Value = serde_json::from_slice(&original)?;
+    let binding: execution::Binding = serde_json::from_value(stored["binding"].clone())?;
+    let check = |expected: &execution::Binding| {
+        recheck_preparation(&approvals, &triggers, &jobs, &review, &work, expected)
+    };
+    check(&binding)?;
+
+    // The second review is valid in isolation. It has the same receipt,
+    // approval ID, binding and WorkId, but a different approved workload.
+    let mut spec: Value = serde_json::from_slice(&fs::read(&fixture.spec)?)?;
+    spec["token_budget"] = json!(1024);
+    fs::write(&fixture.spec, serde_json::to_vec(&spec)?)?;
+    let other = fixture.review(&fixture.run("prepare-for-device", None)?)?;
+    assert_eq!(other.schedule().occurrence_id().as_ref(), Some(&work));
+    assert_eq!(other.request().approval.request, approval.request);
+    assert_eq!(other.schedule().source, binding.source()?);
+    assert_ne!(other.schedule().approval, review.schedule().approval);
+
+    let payload = approvals
+        .root()
+        .join(approval.session.as_str())
+        .join(approval.request.as_str())
+        .with_extension("payload.json");
+    let approved = fs::read(&payload)?;
+    fs::write(&payload, serde_json::to_vec(other.approval_payload())?)?;
+    assert!(matches!(check(&binding), Err(HostError::Revoked)));
+    fs::write(&payload, approved)?;
+    check(&binding)?;
+
+    // Replace just the schedule. Reopening the sidecar and checking its
+    // source succeeds. Only comparison with the reviewed schedule rejects it.
+    stored["schedule"] = serde_json::to_value(other.schedule())?;
+    store.write_sidecar(kind, work.as_str(), &serde_json::to_vec(&stored)?)?;
+    assert!(execution::Prepared::read(&jobs, &work)?.matches(other.schedule(), &binding));
+    assert!(matches!(check(&binding), Err(HostError::Revoked)));
+    store.write_sidecar(kind, work.as_str(), &original)?;
+    check(&binding)?;
+
+    // Keep the stored data exact, but change the caller's reconstructed
+    // execution. The original source and schedule must not mask this drift.
+    stored["binding"]["device"] = json!(OTHER_DEVICE);
+    let rebound: execution::Binding = serde_json::from_value(stored["binding"].clone())?;
+    assert_ne!(rebound.source()?, binding.source()?);
+    assert!(matches!(check(&rebound), Err(HostError::Revoked)));
+    check(&binding)?;
+    fixture.assert_not_admitted(&review)?;
+
+    // An intervening conflicting trigger must remain untouched, even when
+    // both the approval and the execution reservation are still exact.
+    triggers.create(other.schedule())?;
+    assert!(matches!(check(&binding), Err(HostError::Busy(_))));
+    assert_eq!(
+        triggers.get(&review.schedule().key)?.as_ref(),
+        Some(other.schedule())
+    );
+    assert!(jobs.list(&JobListQuery::default())?.jobs.is_empty());
+    assert!(
+        store
+            .read_sidecar("personal-cycle-launches", work.as_str())?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn prepared_cycle_cannot_transfer_to_another_delegating_owner_device() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let fixture = Fixture::open(root.path())?;
+    let owner = &fixture.owner;
+    set_device_approval_opt_in(&owner.remote, OTHER_DEVICE, true)?;
+    let other = owner.authhub.block_on(Target::open(
+        &owner.home,
+        &DeviceId::try_from_str(OTHER_DEVICE)?,
+        Some(INSTANCE),
+    ))?;
+    assert_eq!(fixture.target.member().user_id, other.member().user_id);
+    assert_eq!(fixture.target.member().tenant, other.member().tenant);
+    assert_ne!(fixture.target.member().device, other.member().device);
+    fixture
+        .target
+        .apply_fixture_grant(fixture.expiry, DELEGATE)?;
+    other.apply_fixture_grant(fixture.expiry, DELEGATE)?;
+    let preview = fixture.run("prepare-for-device", None)?;
+    fixture.run("prepare-for-device", Some(token(&preview)?))?;
+    let review = fixture.review(&preview)?;
+    let source = read_source(&fixture.document)?;
+    let prepare = [
+        "prepare-for-device",
+        "--source",
+        fixture.document.to_str().ok_or("source")?,
+        "--spec",
+        fixture.spec.to_str().ok_or("spec")?,
+    ];
+    // Both devices have full delegation and approval opt-in. The second
+    // cannot obtain a review of the first device's completed chat turn.
+    assert!(invoke(&owner.home, OTHER_DEVICE, &prepare).is_err());
+    let own_turn = write_completed_turn(
+        &other.instance_dir(),
+        &owner.record,
+        source.instance,
+        other.member(),
+    )?;
+    assert_eq!(own_turn.text_digest, source.text_digest);
+    fs::write(&fixture.document, own_turn.encode_document()?)?;
+    let second = invoke(&owner.home, OTHER_DEVICE, &prepare)?;
+    assert_eq!(second["work_id"], preview["work_id"]);
+    assert_ne!(second["approval_digest"], preview["approval_digest"]);
+    let second_review = fixture.review(&second)?;
+    let reference = &second_review.request().approval;
+    assert_ne!(reference.request, review.request().approval.request);
+    let confirm = [&prepare[..], &["--confirm", token(&second)?]].concat();
+    assert!(invoke(&owner.home, OTHER_DEVICE, &confirm).is_err());
+    let approvals = ApprovalStore::new(&other.instance_dir());
+    assert!(
+        approvals
+            .resolution(&reference.session, &reference.request)?
+            .is_none()
+    );
+    assert!(
+        approvals
+            .payload(&reference.session, &reference.request)?
+            .is_none()
+    );
+    require_device_approval(&approvals, &review)?;
+    fixture.assert_not_admitted(&review)
 }
