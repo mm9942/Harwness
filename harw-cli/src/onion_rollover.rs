@@ -62,11 +62,18 @@ async fn promote_committed_publisher(publisher: &OnionCandidatePublisher) -> Res
                 _ => return Err("committed publisher is unavailable"),
             }
         };
-        match publisher.promote(&publication) {
-            Ok(()) => return Ok(()),
-            Err(_) if !publication.is_live() => continue,
-            Err(_) => return Err("could not promote the committed publisher"),
+        // Release the watch borrow above before the manager takes its own
+        // snapshot across promotion. A retiring launch may still report live.
+        if publisher
+            .promote_if_current(&publication)
+            .map_err(|_| "could not promote the committed publisher")?
+        {
+            return Ok(());
         }
+        status
+            .changed()
+            .await
+            .map_err(|_| "committed publisher is unavailable")?;
     }
 }
 

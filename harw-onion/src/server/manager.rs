@@ -132,26 +132,58 @@ impl OnionCandidatePublisher {
     /// Release the temporary-publisher designation once this candidate is
     /// live and its exact predecessor has been stopped and joined. Admission
     /// remains the enclosing controller's responsibility.
+    /// Drop any borrowed supervisor status before calling this method.
     pub fn promote(&self, publication: &OnionPublication) -> Result<(), OnionError> {
+        if self.promote_if_current(publication)? {
+            Ok(())
+        } else {
+            Err(config_error(
+                "candidate publication changed before promotion",
+            ))
+        }
+    }
+
+    /// Promote only the observed launch. A false result leaves the candidate
+    /// turn reserved so a recovering supervisor can publish the route again.
+    /// Drop any borrowed supervisor status before calling this method.
+    pub fn promote_if_current(&self, publication: &OnionPublication) -> Result<bool, OnionError> {
         let reservation = self.reservation.upgrade().ok_or_else(|| {
             config_error("candidate publisher no longer owns its reservation")
         })?;
-        promote_claim(&self.claim, publication)?;
+        if !promote_claim(&self.claim, publication, &self.status())? {
+            return Ok(false);
+        }
         let turn = reservation
             .candidate_turn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         drop(turn);
-        Ok(())
+        Ok(true)
     }
 }
 
-fn promote_claim(claim: &Arc<()>, publication: &OnionPublication) -> Result<(), OnionError> {
-    if !publication.is_live() || !publication.belongs_to(claim) {
+fn promote_claim(
+    claim: &Arc<()>,
+    publication: &OnionPublication,
+    status: &tokio::sync::watch::Receiver<super::OnionPublisherStatus>,
+) -> Result<bool, OnionError> {
+    if !publication.belongs_to(claim) {
         return Err(config_error(
             "candidate publication changed before promotion",
         ));
+    }
+    // A recovering supervisor reuses the reservation. Pin this launch's
+    // Published state across the role change, before taking the process lock.
+    let state = status.borrow();
+    status
+        .has_changed()
+        .map_err(|_| config_error("candidate publisher status is unavailable"))?;
+    if !matches!(
+        &*state,
+        super::OnionPublisherStatus::Published(current) if current.same_launch(publication)
+    ) {
+        return Ok(false);
     }
     let mut active = ACTIVE
         .lock()
@@ -169,8 +201,8 @@ fn promote_claim(claim: &Arc<()>, publication: &OnionPublication) -> Result<(), 
         .find(|entry| Arc::ptr_eq(&entry.claim, claim))
         .filter(|entry| entry.candidate)
         .ok_or_else(|| config_error("candidate reservation is unavailable"))?;
-    role.candidate = false;
-    Ok(())
+    // Serialize only the physical role change with retirement.
+    Ok(publication.with_live(|| role.candidate = false).is_some())
 }
 
 impl OnionServiceManager {
@@ -950,14 +982,57 @@ mod tests {
         let (old_owner, old_pub) = publication(&old, &old_reserved)?;
         let candidate = new_manager.reserve_candidate(&old_pub, LocatorGeneration::FIRST)?;
         let (_new_owner, new_pub) = publication(&new, &candidate)?;
+        let (_sender, status) = tokio::sync::watch::channel(
+            super::super::OnionPublisherStatus::Published(new_pub.clone()),
+        );
         let held_stream_owner = old_reserved.clone();
         old_owner.retire();
         drop(old_reserved);
-        assert!(promote_claim(&candidate.claim, &new_pub).is_err());
+        assert!(promote_claim(&candidate.claim, &new_pub, &status).is_err());
         drop(held_stream_owner);
-        promote_claim(&candidate.claim, &new_pub)?;
-        assert!(promote_claim(&candidate.claim, &new_pub).is_err());
+        assert!(promote_claim(&candidate.claim, &new_pub, &status)?);
+        assert!(promote_claim(&candidate.claim, &new_pub, &status).is_err());
         assert!(new_pub.is_live());
+        Ok(())
+    }
+
+    #[test]
+    fn promotion_requires_the_current_published_launch_even_for_the_same_claim() -> TestResult {
+        use super::super::OnionPublisherStatus::{Published, Publishing};
+
+        let _test_reservations = TEST_RESERVATIONS.lock().map_err(|_| "test reservations")?;
+        let dir = tempfile::tempdir()?;
+        let old = spec(dir.path(), "current-old", OnionPlane::Client)?;
+        let mut next = spec(dir.path(), "current-next", OnionPlane::Client)?;
+        next.id = old.id.clone();
+        next.locator_generation = LocatorGeneration::new(2)?;
+        let active = OnionServiceManager::new(PROCESS_LIMITS, [old.clone()])?.reserve(&old.id)?;
+        let (owner, predecessor) = publication(&old, &active)?;
+        let candidate = OnionServiceManager::new(PROCESS_LIMITS, [next.clone()])?
+            .reserve_candidate(&predecessor, LocatorGeneration::FIRST)?;
+        owner.retire();
+        drop(active);
+
+        let (first_owner, first) = publication(&next, &candidate)?;
+        let (sender, status) = tokio::sync::watch::channel(Published(first.clone()));
+        let observed = first.clone();
+        let (closed, stale) = tokio::sync::watch::channel(Published(first.clone()));
+        drop(closed);
+        assert!(promote_claim(&candidate.claim, &observed, &stale).is_err());
+        sender.send_replace(Publishing(first.clone()));
+        assert!(observed.is_live());
+        assert!(!promote_claim(&candidate.claim, &observed, &status)?);
+
+        // A restart keeps the claim, locator and durable generation. Only
+        // the actual launch identity distinguishes these two live values.
+        let (_replacement_owner, replacement) = publication(&next, &candidate)?;
+        sender.send_replace(Published(replacement.clone()));
+        assert!(!promote_claim(&candidate.claim, &observed, &status)?);
+        first_owner.retire();
+        sender.send_replace(Published(first));
+        assert!(!promote_claim(&candidate.claim, &observed, &status)?);
+        sender.send_replace(Published(replacement.clone()));
+        assert!(promote_claim(&candidate.claim, &replacement, &status)?);
         Ok(())
     }
 }
