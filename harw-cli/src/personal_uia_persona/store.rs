@@ -68,6 +68,10 @@ impl Ledger {
             })
     }
 
+    fn valid_restore(&self, before: u64, source: u64, fields: &PersonalPersonaOverrides) -> bool {
+        source < before && self.fields_at(source).as_ref() == Some(fields)
+    }
+
     fn fields_at(&self, revision: u64) -> Option<PersonalPersonaOverrides> {
         match revision {
             0 => Some(PersonalPersonaOverrides::default()),
@@ -193,10 +197,10 @@ pub(super) fn append(
     if ledger.current() != *expected || (restored_revision.is_none() && fields == expected.fields) {
         return Err(conflict());
     }
-    if let Some(source) = restored_revision {
-        if source >= expected.revision || ledger.fields_at(source).as_ref() != Some(&fields) {
-            return Err(conflict());
-        }
+    if restored_revision
+        .is_some_and(|source| !ledger.valid_restore(expected.revision, source, &fields))
+    {
+        return Err(conflict());
     }
     ledger.entries.push(Revision {
         fields,
@@ -315,6 +319,16 @@ fn decode_ledger(scope: ContentDigest, bytes: &[u8]) -> Result<Ledger, HostError
     let ledger: Ledger = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
     if ledger.version != VERSION || ledger.scope != scope {
         return Err(unavailable());
+    }
+    // Before anchoring legacy bytes, enforce the same source and content
+    // checks as append. Each index is the revision just before that entry.
+    for (before, entry) in ledger.entries.iter().enumerate() {
+        if entry
+            .restored_revision
+            .is_some_and(|source| !ledger.valid_restore(before as u64, source, &entry.fields))
+        {
+            return Err(unavailable());
+        }
     }
     Ok(ledger)
 }

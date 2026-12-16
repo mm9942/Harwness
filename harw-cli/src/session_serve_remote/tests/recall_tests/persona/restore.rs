@@ -108,6 +108,28 @@ impl Gateway {
     }
 }
 
+fn compiled_rights(home: &Path, profile: &Path) -> TestResult<Value> {
+    let policy = crate::personal_uia_recall::ProcessorRoutePolicy::new(home, profile)?;
+    let (_, definitions, _) = harw_runtime::load_config_with_agents(policy.spec())?;
+    let executable = definitions
+        .executable_agents
+        .get(DEFINITION)
+        .ok_or("missing executable Persona definition")?;
+    Ok(json!({
+        "snapshot": executable.snapshot_id().to_string(),
+        "authority": executable.authority(),
+        "admitted": executable.tool_surface().admitted(),
+        "forbidden": executable.tool_surface().forbidden(),
+        "depth": executable.spawn_contract().max_depth(),
+        "children": executable.spawn_contract().child_orchestrators(),
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_restore_after_restart_rejects_stale_base_and_preserves_rights() -> TestResult {
+    Box::pin(run_gateway_fixture(Exercise::Historical)).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_persona_requires_fresh_review_even_for_identical_fields() -> TestResult {
     Box::pin(run_gateway_fixture(Exercise::Persona)).await
@@ -120,6 +142,7 @@ async fn discovery_skips_only_absent_catalog_slots_on_restart() -> TestResult {
 
 enum Exercise {
     Persona,
+    Historical,
     MissingSibling,
 }
 
@@ -254,6 +277,8 @@ async fn run_gateway_fixture(exercise: Exercise) -> TestResult {
     let permissions =
         |target: &Target| target.with_current_catalog(|_, _| target.current_send_grant());
     let before = [permissions(&sender)?, permissions(&peer)?];
+    let compiled = compiled_rights(&home, &profile)?;
+    assert_eq!(compiled["snapshot"], record.definition.digest.to_string());
 
     let mounted = RecallDirectory::new(state.clone(), Arc::new(open_private(&state)?));
     let snapshot = mounted.current_persona(&record)?;
@@ -322,6 +347,102 @@ async fn run_gateway_fixture(exercise: Exercise) -> TestResult {
     let unacknowledged = with_confirmation(&restore[..3], &unacknowledged)?;
     assert!(run(&second.id, &unacknowledged).await.is_err());
     assert!(run(&first.id, &rollback).await.is_err());
+    if matches!(exercise, Exercise::Historical) {
+        // Even a compiled name hidden by the override is part of the reviewed base.
+        let definition = profile.join("agents/fixture-uia/definition.toml");
+        let original = fs::read_to_string(&definition)?;
+        let altered = original.replace(PERSONA_NAME, "another installed name");
+        assert_ne!(original, altered);
+        fs::write(&definition, altered)?;
+        assert_ne!(
+            compiled_rights(&home, &profile)?["snapshot"],
+            compiled["snapshot"]
+        );
+        assert!(run(&second.id, &rollback).await.is_err());
+        assert_eq!(mounted.current_persona(&record)?.revision, 1);
+        fs::write(&definition, original)?;
+        assert_eq!(run(&second.id, &restore).await?, review);
+
+        // A mixed patch must not even preview the otherwise legal rename.
+        let next_name = "second reviewed name";
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "name": {"set": next_name}, "permissions": {"set": "unexpected"},
+            }))?,
+        )?;
+        assert!(run(&first.id, &edit).await.is_err());
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"name": {"set": next_name}}))?,
+        )?;
+        let next = run(&first.id, &edit).await?;
+        assert_eq!(next["previous_persona_revision"], 1);
+        let changed = run(&first.id, &with_confirmation(&edit, &next)?).await?;
+        assert_eq!(changed["persona_revision"], 2);
+        restarted.assert_name(&peer, next_name)?;
+        assert!(run(&second.id, &rollback).await.is_err());
+
+        let prior = ["restore", "--revision", "1", "--allow-discover-readership"];
+        let pending = run(&second.id, &prior).await?;
+        assert_eq!(pending["previous_persona_revision"], 2);
+        assert_eq!(pending["previous"]["name"], next_name);
+        assert_eq!(pending["proposed"], renamed["projection"]);
+        let confirm = with_confirmation(&prior, &pending)?;
+        assert!(run(&outsider.id, &confirm).await.is_err());
+        assert!(run(&first.id, &confirm).await.is_err());
+        let reverted = run(&second.id, &confirm).await?;
+        assert_eq!(reverted["state"], "stored");
+        assert_eq!(reverted["restore_source"], 1);
+        assert_eq!(reverted["persona_revision"], 3);
+        restarted.assert_name(&sender, REVISION_ONE_NAME)?;
+        assert_eq!(compiled_rights(&home, &profile)?, compiled);
+
+        let epoch = restarted.host.epoch();
+        drop(restarted);
+        let reopened = Gateway::open(&remote, &home, &gateway)?;
+        assert!(reopened.host.epoch() > epoch);
+        reopened.assert_name(&peer, REVISION_ONE_NAME)?;
+        reopened.assert_name(&other, PERSONA_NAME)?;
+        let visible = run(&first.id, &["show"]).await?;
+        assert_eq!(visible["persona_revision"], 3);
+        assert_eq!(visible["projection"], renamed["projection"]);
+
+        // The same device sees the same before/after fields as at revision one.
+        // The intervening edit and restoration still invalidate its old review.
+        let fresh = run(&second.id, &restore).await?;
+        assert_eq!(fresh["previous"], review["previous"]);
+        assert_eq!(fresh["proposed"], review["proposed"]);
+        assert_ne!(fresh["confirmation"], review["confirmation"]);
+        assert!(run(&second.id, &rollback).await.is_err());
+        assert_eq!(run(&first.id, &["show"]).await?, visible);
+
+        let approved = with_confirmation(&restore, &fresh)?;
+        let base = run(&second.id, &approved).await?;
+        assert_eq!(base["previous_persona_revision"], 3);
+        assert_eq!(base["persona_revision"], 4);
+        assert_eq!(base["restore_source"], 0);
+        assert_eq!(base["proposed"], initial["projection"]);
+        reopened.assert_name(&sender, PERSONA_NAME)?;
+        reopened.assert_name(&peer, PERSONA_NAME)?;
+        assert_eq!(mounted.current_persona(&record)?.revision, 4);
+        assert_eq!([permissions(&sender)?, permissions(&peer)?], before);
+        assert!(matches!(
+            permissions(&other),
+            Err(harw_session_host::HostError::Revoked)
+        ));
+        assert_eq!(compiled_rights(&home, &profile)?, compiled);
+        assert!(matches!(
+            mounted.revalidate_persona_disclosure(&record, &snapshot, &old, |_| Ok(())),
+            Err(harw_session_host::HostError::Revoked)
+        ));
+        assert!(matches!(
+            model.requests.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        return Ok(());
+    }
+
     let restored = run(&second.id, &rollback).await?;
     assert_eq!(restored["persona_revision"], 2);
     assert_eq!(restored["previous_persona_revision"], 1);
@@ -370,6 +491,7 @@ async fn run_gateway_fixture(exercise: Exercise) -> TestResult {
     );
     mounted.revalidate_persona_disclosure(&record, &latest, &current, |_| Ok(()))?;
     assert_eq!([permissions(&sender)?, permissions(&peer)?], before);
+    assert_eq!(compiled_rights(&home, &profile)?, compiled);
     assert!(matches!(
         model.requests.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)

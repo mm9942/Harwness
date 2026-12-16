@@ -187,6 +187,56 @@ fn a_valid_legacy_journal_is_adopted_once_with_its_existing_revision() -> TestRe
 }
 
 #[test]
+fn legacy_restore_must_match_an_earlier_revision_before_adoption() -> TestResult {
+    let folder = private_fixture_dir()?;
+    let instance = open_private(folder.path())?;
+    let record = fixture()?;
+    let scope = scope(&record)?;
+    let legacy = Journal::Legacy.name(scope);
+    let mut ledger = Ledger::empty(scope);
+    for name in ["first", "second"] {
+        ledger.entries.push(Revision {
+            fields: PersonalPersonaOverrides::new(Some(name.to_owned()), None, None)?,
+            receipt: ContentDigest::of(name.as_bytes()),
+            restored_revision: None,
+        });
+    }
+    let first = ledger.entries[0].fields.clone();
+    let second = ledger.entries[1].fields.clone();
+    // Entry three can only restore revision zero or one, with its exact fields.
+    for (source, fields) in [
+        (0, &first),
+        (1, &second),
+        (2, &second),
+        (3, &first),
+        (u64::MAX, &first),
+    ] {
+        ledger.entries.push(Revision {
+            fields: fields.clone(),
+            receipt: ContentDigest::of(b"invalid restoration"),
+            restored_revision: Some(source),
+        });
+        write_private(&instance, &legacy, &encode_ledger(&ledger)?)?;
+        assert!(current(&instance, &record).is_err());
+        assert!(read_head(&instance, scope)?.is_none());
+        ledger.entries.truncate(2);
+    }
+    ledger.entries.push(Revision {
+        fields: first.clone(),
+        receipt: ContentDigest::of(b"approved restoration"),
+        restored_revision: Some(1),
+    });
+    write_private(&instance, &legacy, &encode_ledger(&ledger)?)?;
+    let adopted = current(&instance, &record)?;
+    assert_eq!(adopted.revision, 3);
+    assert!(adopted.fields == first);
+    let reopened = open_private(folder.path())?;
+    assert!(current(&reopened, &record)? == adopted);
+    assert!(fields_at(&reopened, &record, 2)? == second);
+    Ok(())
+}
+
+#[test]
 fn legacy_upgrade_resumes_from_its_published_baseline() -> TestResult {
     let folder = private_fixture_dir()?;
     let instance = open_private(folder.path())?;
