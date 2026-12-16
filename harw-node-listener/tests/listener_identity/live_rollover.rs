@@ -400,9 +400,9 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
     drop(wrong_peer);
 
     let receipt_path = rig._dir.path().join("recorded-commit.json");
-    let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let persisted = receipt_path.clone();
+    let (observed, operations) = std::sync::mpsc::sync_channel(8);
     let writer = tokio::spawn({
-        let submissions = submissions.clone();
         async move {
             while let Some(request) = receipts.recv().await {
                 let (action, outcome) = request.into_parts();
@@ -426,14 +426,26 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
                             let _ = outcome.send(Err(()));
                             continue;
                         }
-                        submissions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        // Deliberately lose the response after writing the original.
+                        let Ok(id) = ack.commitment() else {
+                            let _ = outcome.send(Err(()));
+                            continue;
+                        };
+                        if observed.try_send(("write", id)).is_err() {
+                            break;
+                        }
+                        // Drop the reply only after persistence. The client must
+                        // resolve this uncertainty by reading on a fresh stream.
+                        drop(outcome);
                     }
                     CommitReceiptAction::Read(id) => {
                         let receipt = std::fs::read(&receipt_path)
                             .ok()
                             .and_then(|bytes| CommittedAck::from_wire(&bytes).ok())
                             .filter(|ack| ack.commitment().ok() == Some(id));
+                        let kind = if receipt.is_some() { "hit" } else { "miss" };
+                        if observed.try_send((kind, id)).is_err() {
+                            break;
+                        }
                         let _ = outcome.send(Ok(receipt));
                     }
                 }
@@ -527,8 +539,15 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
         managed
             .acknowledge_committed(committed.revision(), &cancellation)
             .await
-            .is_err(),
-        "first commit receipt response should be lost after persistence"
+            .map_err(|error| format!("automatic commit receipt recovery: {error:?}"))?,
+        "the first call must resolve the lost response using the stored receipt"
+    );
+    let original = std::fs::read(&persisted)?;
+    let id = CommittedAck::from_wire(&original)?.commitment()?;
+    assert_eq!(
+        operations.try_iter().collect::<Vec<_>>(),
+        [("miss", id), ("write", id), ("hit", id)],
+        "one initial lookup, one durable commit and one exact recovery read"
     );
     assert!(
         managed
@@ -537,7 +556,8 @@ async fn actual_candidate_checks_authenticated_member_and_sealed_ingress_before_
             .map_err(|error| format!("managed commit receipt recovery: {error:?}"))?,
         "managed commit receipt recovery did not confirm the original"
     );
-    assert_eq!(submissions.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(operations.try_iter().collect::<Vec<_>>(), [("hit", id)]);
+    assert_eq!(std::fs::read(&persisted)?, original);
     let current = managed
         .acquire_channel(
             ClientChannel::Session,
