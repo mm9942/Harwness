@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -20,10 +21,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import java.text.Normalizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
@@ -71,12 +74,38 @@ internal class PersonalUiaDirectoryRows<T : Any> {
     }
 }
 
-/** Equal display names need separate labels. Never use a definition ID as a name or key a click by name. */
-internal fun personalUiaNameOrdinals(names: List<String>): List<Int?> {
-    val totals = names.groupingBy { it }.eachCount()
-    val seen = mutableMapOf<String, Int>()
-    return names.map { name ->
-        if (totals[name] == 1) null else ((seen[name] ?: 0) + 1).also { seen[name] = it }
+/** Number equal names within one source. Moving the active profile to the top
+ * must not swap the numbers. IDs only order the group and never enter a label. */
+internal fun personalUiaNameOrdinals(names: List<String>, ids: List<String>): List<Int?> {
+    require(names.size == ids.size)
+    val ordinals = MutableList<Int?>(names.size) { null }
+    val groups = names.indices.groupBy { Normalizer.normalize(names[it].trim(), Normalizer.Form.NFC) }
+    for (group in groups.values) {
+        if (group.size < 2) continue
+        group.sortedBy { ids[it] }.forEachIndexed { index, row -> ordinals[row] = index + 1 }
+    }
+    return ordinals
+}
+
+/** Put the distinguishing number first in compact chips that can ellipsize. */
+@Composable
+internal fun personalUiaChoiceLabel(name: String, ordinal: Int?): String =
+    if (ordinal == null) name else stringResource(R.string.personal_uia_option_number, ordinal) + " · " + name
+
+/** Pickers scroll vertically. Keep the original name fully readable before a tap,
+ * separate from any ordinal, even when a name itself looks like a numbered label. */
+@Composable
+internal fun PersonalUiaChoiceText(
+    name: String,
+    ordinal: Int?,
+    selected: Boolean = false,
+    style: TextStyle = LocalTextStyle.current,
+) {
+    Column {
+        if (ordinal != null) {
+            Text(stringResource(R.string.personal_uia_option_number, ordinal), style = MaterialTheme.typography.labelMedium)
+        }
+        Text(if (selected) "✓ $name" else name, style = style, softWrap = true, maxLines = Int.MAX_VALUE)
     }
 }
 
@@ -108,6 +137,7 @@ internal fun PersonalUiaDirectory(
         enabled = idle,
         load = { localConnection.localPersonalUias() },
         name = { it.name.ifBlank { unnamed } },
+        id = { it.id },
         onSelect = { choice ->
             if (phone != null && phone == localConnection.state.value.localPersonalUiaSource() &&
                 lifecycle.currentState == Lifecycle.State.RESUMED
@@ -127,6 +157,7 @@ internal fun PersonalUiaDirectory(
         load = { source?.let { connection.discoverPersonalUias(it) } },
         release = { it.selection.close() },
         name = { it.displayName },
+        id = { it.instanceId },
         status = {
             when (it.availability) {
                 MobilePersonalUiaAvailability.AVAILABLE -> R.string.personal_uia_directory_available
@@ -153,6 +184,7 @@ private fun <T : Any> PersonalUiaDirectorySection(
     enabled: Boolean,
     load: suspend () -> List<T>?,
     name: (T) -> String,
+    id: (T) -> String,
     opening: Boolean = false,
     disconnected: Int = unavailable,
     release: (T) -> Unit = {},
@@ -189,11 +221,8 @@ private fun <T : Any> PersonalUiaDirectorySection(
             Text(stringResource(message), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else if (choices != null) {
             val names = choices.map(name)
-            val ordinals = personalUiaNameOrdinals(names)
+            val ordinals = personalUiaNameOrdinals(names, choices.map(id))
             choices.forEachIndexed { index, choice ->
-                val label = ordinals[index]?.let {
-                    stringResource(R.string.personal_uia_distinct_saved, names[index], it)
-                } ?: names[index]
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.medium,
@@ -206,7 +235,7 @@ private fun <T : Any> PersonalUiaDirectorySection(
                     },
                 ) {
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                        Text(label, style = MaterialTheme.typography.titleSmall)
+                        PersonalUiaChoiceText(names[index], ordinals[index], style = MaterialTheme.typography.titleSmall)
                         status(choice)?.let {
                             Text(stringResource(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }

@@ -27,7 +27,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -59,6 +58,9 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val unnamed = stringResource(R.string.personal_uia_unnamed_local_definition)
     var profiles by remember { mutableStateOf<List<UiaProfile>>(emptyList()) }
+    val ordinals = remember(profiles, unnamed) {
+        personalUiaNameOrdinals(profiles.map { it.displayName(unnamed) }, profiles.map { it.id })
+    }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -113,18 +115,16 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
             if (profiles.isEmpty()) {
                 Text("Noch keine UI-Agenten.", style = MaterialTheme.typography.bodyMedium)
             }
-            profiles.forEach { profile ->
-                val displayName = profile.displayName(unnamed)
+            profiles.forEachIndexed { index, profile ->
+                val original = profile.displayName(unnamed)
+                val displayName = personalUiaChoiceLabel(original, ordinals[index])
                 Surface(
                     tonalElevation = 2.dp,
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            displayName, style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
+                        PersonalUiaChoiceText(original, ordinals[index], style = MaterialTheme.typography.titleMedium)
                         Text(
                             if (profile.active) "Aktiv" else "Vorhanden",
                             style = MaterialTheme.typography.labelMedium,
@@ -239,7 +239,8 @@ internal fun UiaScreen(store: UiaStore, onBack: () -> Unit) {
     }
 
     pendingDelete?.let { profile ->
-        val displayName = profile.displayName(unnamed)
+        val ordinal = ordinals.getOrNull(profiles.indexOfFirst { it.id == profile.id })
+        val displayName = personalUiaChoiceLabel(profile.displayName(unnamed), ordinal)
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("UI-Agent löschen?") },

@@ -331,6 +331,36 @@ class HomeNavigationTest {
     }
 
     @Test
+    fun longNamesKeepTheirDistinctEndingsAndSelectionWhenTheActiveProfileMoves() {
+        val prefix = "Ari 👩‍💻 " + "abc".repeat(22)
+        val first = UiaProfile("a", prefix + " East", false)
+        val second = UiaProfile("b", prefix + " East", true)
+        val other = UiaProfile("c", prefix + " West", false)
+        val profiles = listOf(second, first, other)
+        val options = draftUiaOptions(profiles, "a", "b", "Unnamed")
+        assertEquals(profiles.map { it.name }, options.map { it.name })
+        assertEquals(listOf(2, 1, null), options.map { it.ordinal })
+        val picked = options.single { it.effective }
+        assertEquals(DraftUiaOption("a", first.name, 1, true), picked)
+        val changed = listOf(first.copy(active = true), second.copy(active = false), other)
+        assertEquals(picked, draftUiaOptions(changed, "a", null, "Unnamed").single { it.effective })
+    }
+
+    @Test
+    fun ambiguousDefinitionIdsCannotBecomeChoicesOrEnableSendingAnExplicitDraft() {
+        val profiles = listOf(
+            UiaProfile("same", "Ari", true),
+            UiaProfile("same", "Zoe", false),
+            UiaProfile(" ", "Other", false),
+            UiaProfile("valid", "", false),
+        )
+        val options = draftUiaOptions(profiles, "same", "valid", "Unnamed")
+        assertEquals(listOf(DraftUiaOption("valid", "Unnamed", null, false)), options)
+        assertFalse(NewChatDraft(local = true, uiaId = "same").uiaReady(profiles))
+        assertFalse(NewChatDraft(local = true, uiaId = " ").uiaReady(profiles))
+    }
+
+    @Test
     fun localUiaNamePresentationUsesTheNativeProjection() {
         val row = UiaProfile(id = "local-definition", name = "Ari 👩‍💻", active = true)
         assertEquals("Ari 👩‍💻", row.displayName("Unnamed"))

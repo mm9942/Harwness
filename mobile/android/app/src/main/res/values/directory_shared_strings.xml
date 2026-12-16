@@ -72,6 +72,11 @@
     <string name="personal_uia_private_cloud">Open server private chat</string>
     <string name="personal_uia_local_definitions">Local UIA definitions</string>
     <string name="personal_uia_unnamed_local_definition">Unnamed local UIA</string>
+    <string name="personal_uia_option_number">Option %1$d</string>
+    <string name="personal_uia_inherit_default">Project or profile default</string>
+    <string name="personal_uia_use_profile">Use the active profile UIA</string>
+    <string name="personal_uia_set_project">Set %1$s as the project default</string>
+    <string name="personal_uia_clear_project">Remove project default (%1$s)</string>
     <string name="personal_uia_directory_phone">On this device</string>
     <string name="personal_uia_directory_server">On the server</string>
     <string name="personal_uia_directory_phone_empty">No personal UIAs on this device. Add one in Settings.</string>

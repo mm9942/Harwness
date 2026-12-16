@@ -18,9 +18,21 @@ class PersonalUiaDirectoryTest {
     fun onlyNamesRepeatedWithinOneSourceReceiveNumbers() {
         assertEquals(
             listOf(1, null, 2, 1, 2),
-            personalUiaNameOrdinals(listOf("Ari", "Zoe", "Ari", "Unnamed", "Unnamed")),
+            personalUiaNameOrdinals(
+                listOf("Ari", "Zoe", "Ari", "Unnamed", "Unnamed"),
+                listOf("a", "b", "c", "d", "e"),
+            ),
         )
-        assertEquals(listOf<Int?>(null), personalUiaNameOrdinals(listOf("Ari")))
+        assertEquals(listOf<Int?>(null), personalUiaNameOrdinals(listOf("Ari"), listOf("c")))
+    }
+
+    @Test
+    fun duplicateNumbersFollowTheSameOptionsAcrossReorderingAndUnicodeSpellings() {
+        val names = listOf("Éva", "E\u0301va", " Éva ", "Éva 2")
+        val ids = listOf("third", "first", "second", "other")
+        val ordinals = personalUiaNameOrdinals(names, ids)
+        assertEquals(listOf(3, 1, 2, null), ordinals)
+        assertEquals(ordinals.reversed(), personalUiaNameOrdinals(names.reversed(), ids.reversed()))
     }
 
     @Test

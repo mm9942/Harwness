@@ -373,7 +373,7 @@ internal data class NewChatDraft(
         local == localBackend && (uiaId == null || (local && uiaId.isNotBlank()))
 
     fun uiaReady(profiles: List<UiaProfile>?): Boolean =
-        uiaId == null || (local && profiles?.any { it.id == uiaId } == true)
+        uiaId == null || (local && uiaId.isNotBlank() && profiles?.count { it.id == uiaId } == 1)
 }
 
 internal class LocalUiaDraftReview(val uiaId: String, val draft: NewChatDraft)
@@ -387,16 +387,16 @@ internal fun draftUiaOptions(
     inherited: String?,
     unnamed: String,
 ): List<DraftUiaOption> {
-    val names = profiles.map { it.name.ifBlank { unnamed } }
-    val ordinals = personalUiaNameOrdinals(names)
-    return profiles.mapIndexed { index, profile ->
+    val choices = localPersonalUiaChoices(profiles)
+    val names = choices.map { it.name.ifBlank { unnamed } }
+    val ordinals = personalUiaNameOrdinals(names, choices.map { it.id })
+    return choices.mapIndexed { index, profile ->
         DraftUiaOption(profile.id, names[index], ordinals[index], profile.id == (explicit ?: inherited))
     }
 }
 
 @Composable
-private fun DraftUiaOption.label(): String =
-    ordinal?.let { stringResource(R.string.personal_uia_distinct_saved, name, it) } ?: name
+internal fun DraftUiaOption.label(): String = personalUiaChoiceLabel(name, ordinal)
 
 /**
  * Neuer Chat: die normale Unterhaltungsansicht als Entwurf. Oben Lokal|Cloud und Modell, in der Mitte die
@@ -491,15 +491,15 @@ internal fun NewChatScreen(
                             })
                         }
                         DropdownMenuItem(text = {
-                            Text(if (draft.uiaId == null) "✓ Projekt-/Profil-Standard" else "Projekt-/Profil-Standard")
+                            val label = stringResource(R.string.personal_uia_inherit_default)
+                            Text(if (draft.uiaId == null) "✓ $label" else label)
                         }, onClick = {
                             onUia(null)
                             agentsOpen = false
                         })
                         options.forEach { agent ->
                             DropdownMenuItem(text = {
-                                val label = agent.label()
-                                Text(if (agent.id == draft.uiaId) "✓ $label" else label)
+                                PersonalUiaChoiceText(agent.name, agent.ordinal, selected = agent.id == draft.uiaId)
                             }, onClick = {
                                 onUia(agent.id)
                                 agentsOpen = false

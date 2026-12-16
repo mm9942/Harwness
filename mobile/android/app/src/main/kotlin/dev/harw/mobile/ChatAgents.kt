@@ -108,9 +108,14 @@ internal fun rememberChatAgentControl(
             }
         }
     }
-    val label = if (selected.isFailure) stringResource(R.string.chat_local_uia_missing) else current?.displayName(unnamed)
-    return ChatAgentControl(label, selected.isFailure || all.isNotEmpty() || projectDefault != null) { close ->
-        if (selected.isFailure) {
+    val options = remember(all, current?.id, unnamed) {
+        draftUiaOptions(all, current?.id, null, unnamed)
+    }
+    val active = options.singleOrNull { it.effective }
+    val missing = selected.isFailure || (current != null && active == null)
+    val label = if (missing) stringResource(R.string.chat_local_uia_missing) else active?.label()
+    return ChatAgentControl(label, missing || options.isNotEmpty() || projectDefault != null) { close ->
+        if (missing) {
             DropdownMenuItem(text = { Text(stringResource(R.string.unified_home_refresh)) }, onClick = {
                 if (canChange()) {
                     close()
@@ -120,32 +125,34 @@ internal fun rememberChatAgentControl(
             })
         }
         DropdownMenuItem(
-            text = { Text("Aktive Profil-UIA verwenden") },
+            text = { Text(stringResource(R.string.personal_uia_use_profile)) },
             onClick = {
                 save(close, notifyChat = true) { it.setSessionUia(sessionId, null) }
             },
         )
-        all.forEach { uia ->
-            val name = uia.displayName(unnamed)
+        options.forEach { uia ->
             DropdownMenuItem(
-                text = { Text(if (uia.id == current?.id) "✓ $name" else name) },
+                text = { PersonalUiaChoiceText(uia.name, uia.ordinal, selected = uia.effective) },
                 onClick = {
                     save(close, notifyChat = true) { it.setSessionUia(sessionId, uia.id) }
                 },
             )
         }
         val project = projectKey?.takeIf { it != NoProjectKey }
-        if (project != null && current != null) {
+        if (project != null && active != null) {
             HorizontalDivider()
             DropdownMenuItem(
-                text = { Text("${current.displayName(unnamed)} als Standard für dieses Projekt") },
+                text = { Text(stringResource(R.string.personal_uia_set_project, active.label())) },
                 onClick = {
-                    save(close, notifyChat = false) { it.setProjectDefaultUia(project, current.id) }
+                    save(close, notifyChat = false) { it.setProjectDefaultUia(project, active.id) }
                 },
             )
             if (projectDefault != null) {
                 DropdownMenuItem(
-                    text = { Text("Projekt-Standard (${projectDefault.displayName(unnamed)}) entfernen") },
+                    text = {
+                        val default = options.singleOrNull { it.id == projectDefault.id }
+                        Text(stringResource(R.string.personal_uia_clear_project, default?.label() ?: projectDefault.displayName(unnamed)))
+                    },
                     onClick = {
                         save(close, notifyChat = false) { it.setProjectDefaultUia(project, null) }
                     },

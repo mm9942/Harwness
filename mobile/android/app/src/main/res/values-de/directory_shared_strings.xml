@@ -72,6 +72,11 @@
     <string name="personal_uia_private_cloud">Privaten Server-Chat öffnen</string>
     <string name="personal_uia_local_definitions">Lokale UIA-Definitionen</string>
     <string name="personal_uia_unnamed_local_definition">Unbenannte lokale UIA</string>
+    <string name="personal_uia_option_number">Auswahl %1$d</string>
+    <string name="personal_uia_inherit_default">Projekt- oder Profilstandard</string>
+    <string name="personal_uia_use_profile">Aktive Profil-UIA verwenden</string>
+    <string name="personal_uia_set_project">%1$s als Standard für dieses Projekt verwenden</string>
+    <string name="personal_uia_clear_project">Projektstandard entfernen (%1$s)</string>
     <string name="personal_uia_directory_phone">Auf diesem Gerät</string>
     <string name="personal_uia_directory_server">Auf dem Server</string>
     <string name="personal_uia_directory_phone_empty">Auf diesem Gerät gibt es noch keine persönliche UIA. Du kannst sie in den Einstellungen anlegen.</string>
