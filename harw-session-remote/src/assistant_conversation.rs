@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harw_protocol::PortError;
-use harw_protocol::channel::{ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_FEATURE};
+use harw_protocol::channel::{
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+};
 use harw_protocol::methods::METHOD_ASSISTANT_SUBMIT;
 use harw_protocol::session_wire::ClientCaps;
 use harw_protocol::uia::{
@@ -15,7 +17,8 @@ use harw_types::{ContentDigest, SessionId};
 use tokio::time::Instant;
 
 use crate::{
-    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryPage,
+    AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryPage, AssistantHistoryPart,
+    AssistantHistoryPartCursor,
     AssistantSubmitReceiptHandle, ConnectCancellation, ConnectOptions,
 };
 
@@ -145,6 +148,19 @@ impl AssistantConversationConnection {
             });
         }
         Ok(AssistantConversationPage { history, can_submit: self.can_submit() })
+    }
+
+    /// Read only the next text fragment. This never obtains or renews a submit proof.
+    pub async fn history_part(
+        &self,
+        expected: &AssistantInstanceRef,
+        config_revision: NonZeroU64,
+        cursor: &AssistantHistoryPartCursor,
+        cancellation: &ConnectCancellation,
+    ) -> Result<AssistantHistoryPart, PortError> {
+        self.history
+            .history_part(expected, config_revision, cursor, cancellation)
+            .await
     }
 
     /// Prepare one reviewed message and its recoverable request identity.
@@ -278,7 +294,11 @@ pub(crate) fn connect_options() -> ConnectOptions {
     let mut options = crate::assistant_history::connect_options();
     options.client_label = "Harwness Assistant conversation".into();
     options.requested_caps = Some(SUBMIT_CAPS);
-    options.features = vec![ASSISTANT_HISTORY_FEATURE.into(), ASSISTANT_SUBMIT_FEATURE.into()];
+    options.features = vec![
+        ASSISTANT_HISTORY_FEATURE.into(),
+        ASSISTANT_SUBMIT_FEATURE.into(),
+        ASSISTANT_HISTORY_PART_FEATURE.into(),
+    ];
     options
 }
 
@@ -334,7 +354,14 @@ mod tests {
             };
             let params: HelloParams = serde_json::from_value(hello.params).map_err(|_| "hello params")?;
             assert_eq!(hello.method, METHOD_SESSION_HELLO);
-            assert_eq!(params.features.as_slice(), [ASSISTANT_HISTORY_FEATURE, ASSISTANT_SUBMIT_FEATURE]);
+            assert_eq!(
+                params.features.as_slice(),
+                [
+                    ASSISTANT_HISTORY_FEATURE,
+                    ASSISTANT_SUBMIT_FEATURE,
+                    ASSISTANT_HISTORY_PART_FEATURE,
+                ]
+            );
             assert_eq!(params.requested_caps, Some(SUBMIT_CAPS));
             let mut ack = HelloAck {
                 wire_minor: SESSION_WIRE_MINOR,
@@ -345,6 +372,12 @@ mod tests {
             assert!(!crate::assistant_presentation::negotiated(&ack, &connect_options()));
             ack.features.push(ASSISTANT_SUBMIT_FEATURE.into());
             ack.granted = SUBMIT_CAPS;
+            // The original pair is sufficient, but history alone is not.
+            assert!(crate::assistant_presentation::negotiated(
+                &ack,
+                &connect_options()
+            ));
+            ack.features.push(ASSISTANT_HISTORY_PART_FEATURE.into());
             assert!(crate::assistant_presentation::negotiated(&ack, &connect_options()));
             let reply = ok_response(hello.id, serde_json::to_value(ack).map_err(|_| "ack")?);
             server.send(encode_response(&reply).map_err(|_| "encode hello ack")?)
@@ -364,13 +397,54 @@ mod tests {
                 let page = WireHistoryPage {
                     instance: selected.clone(),
                     config_revision: revision,
-                    messages: Vec::new(),
+                    messages: vec![crate::AssistantHistoryMessage {
+                        id: ItemId::from_str("reply"),
+                        role: crate::AssistantHistoryRole::Assistant,
+                        text: "a".repeat(harw_protocol::uia::MAX_ASSISTANT_HISTORY_TEXT_BYTES),
+                        truncated: true,
+                    }],
                     next: None,
                     submit_proof: Some(proof),
                 };
                 let reply = ok_response(request.id, serde_json::to_value(page).map_err(|_| "page")?);
                 server.send(encode_response(&reply).map_err(|_| "response")?)
                     .await.map_err(|_| "send history page")?;
+
+                if attempt == 0 {
+                    let raw = server
+                        .next()
+                        .await
+                        .ok_or("missing part")?
+                        .map_err(|_| "read part")?;
+                    let Inbound::Request(request) =
+                        decode(raw, &limits).map_err(|_| "decode part")?
+                    else {
+                        return Err("expected history part request");
+                    };
+                    assert_eq!(
+                        request.method,
+                        harw_protocol::methods::METHOD_ASSISTANT_HISTORY_PART
+                    );
+                    let part: harw_protocol::uia::AssistantHistoryPartRequest =
+                        serde_json::from_value(request.params).map_err(|_| "part params")?;
+                    let result = harw_protocol::uia::AssistantHistoryPart {
+                        instance: selected.clone(),
+                        config_revision: revision,
+                        item_id: part.item_id,
+                        role: part.role,
+                        offset: part.offset,
+                        text: "tail".into(),
+                        has_more: false,
+                    };
+                    let reply = ok_response(
+                        request.id,
+                        serde_json::to_value(result).map_err(|_| "part")?,
+                    );
+                    server
+                        .send(encode_response(&reply).map_err(|_| "response")?)
+                        .await
+                        .map_err(|_| "send part")?;
+                }
 
                 let raw = server.next().await.ok_or("no submit request")?.map_err(|_| "read request")?;
                 let Inbound::Request(request) = decode(raw, &limits).map_err(|_| "decode request")? else {
@@ -423,6 +497,20 @@ mod tests {
         ));
         assert!(conversation.can_submit());
         let intent = conversation.prepare_submit(&expected, revision, "Hello")?;
+        let expires = conversation.proof.as_ref().ok_or("missing proof")?.expires;
+        let [Some(cursor)] = page.history.continuations.as_slice() else {
+            return Err("missing conversation continuation".into());
+        };
+        let part = conversation
+            .history_part(&expected, revision, cursor, &cancellation)
+            .await?;
+        assert_eq!(part.message.text, "tail");
+        assert!(!part.message.truncated && part.next.is_none());
+        assert_eq!(
+            conversation.proof.as_ref().ok_or("lost proof")?.expires,
+            expires
+        );
+        // The prepared intent must still match the exact original generation.
         let receipt = intent.receipt_handle();
         let request_id = intent.request.request_id.clone();
         assert!(!receipt.has_owner_work_reference());

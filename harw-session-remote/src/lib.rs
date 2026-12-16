@@ -75,7 +75,7 @@ pub use assistant_conversation::{
 #[cfg(feature = "onion-files")]
 pub use assistant_history::{
     AssistantHistoryConnection, AssistantHistoryCursor, AssistantHistoryMessage,
-    AssistantHistoryPage, AssistantHistoryRole,
+    AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartCursor, AssistantHistoryRole,
 };
 #[cfg(feature = "onion-files")]
 pub use assistant_presentation::AssistantPresentationConnection;

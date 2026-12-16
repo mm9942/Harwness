@@ -8,7 +8,8 @@ use std::time::Duration;
 use harw_protocol::PortError;
 use harw_protocol::channel::{
     ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE, ASSISTANT_HISTORICAL_RECEIPT_FEATURE,
-    ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+    ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE, ASSISTANT_PRESENTATION_FEATURE,
+    ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_SUBMIT_STATUS_FEATURE, ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
     AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
@@ -309,7 +310,7 @@ pub(crate) fn negotiated_connection(
 }
 
 pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
-    let mut legacy_feature = None;
+    let mut legacy_features = None;
     let required = match offered.features.as_slice() {
         [feature]
             if feature == ASSISTANT_PRESENTATION_FEATURE
@@ -324,12 +325,24 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
             if (base == ASSISTANT_SUBMIT_STATUS_FEATURE
                 && extension == ASSISTANT_HISTORICAL_RECEIPT_FEATURE)
                 || (base == ASSISTANT_PRESENTATION_FEATURE
-                    && extension == ASSISTANT_DISCOVERY_FEATURE) =>
+                    && extension == ASSISTANT_DISCOVERY_FEATURE)
+                || (base == ASSISTANT_HISTORY_FEATURE
+                    && extension == ASSISTANT_HISTORY_PART_FEATURE) =>
         {
-            legacy_feature = Some(base);
+            legacy_features = Some(&offered.features[..1]);
             ClientCaps::OBSERVE
         }
         [history, submit] if history == ASSISTANT_HISTORY_FEATURE && submit == ASSISTANT_SUBMIT_FEATURE => {
+            crate::assistant_conversation::SUBMIT_CAPS
+        }
+        [history, submit, part]
+            if history == ASSISTANT_HISTORY_FEATURE
+                && submit == ASSISTANT_SUBMIT_FEATURE
+                && part == ASSISTANT_HISTORY_PART_FEATURE =>
+        {
+            // Fragment reads are optional. Both original conversation
+            // features and the exact submit capabilities remain mandatory.
+            legacy_features = Some(&offered.features[..2]);
             crate::assistant_conversation::SUBMIT_CAPS
         }
         _ => return false,
@@ -337,8 +350,7 @@ pub(crate) fn negotiated(ack: &HelloAck, offered: &ConnectOptions) -> bool {
     ack.host_epoch != 0
         && offered.requested_caps == Some(required)
         && ack.granted == required
-        && (ack.features == offered.features
-            || matches!(ack.features.as_slice(), [name] if Some(name) == legacy_feature))
+        && (ack.features == offered.features || Some(ack.features.as_slice()) == legacy_features)
 }
 
 fn require_target(
