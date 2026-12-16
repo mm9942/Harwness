@@ -42,6 +42,17 @@ python3 mobile/scripts/verify-ota-release.py --apk "$APK" --commit ca958f3ac14fb
 
 Run the [German handset checklist](../../../mobile/PHONE-TEST-BETA-77-DE.md). Verify retention of the PIN, local transcript and selected model after reboot. Use an existing Chat profile without a Hub first. Check each test separately with a recorded device and OS version. Keep keys, locators, actual user conversations and model credentials out of evidence.
 
+### Candidate upgrade from Stable 61 and Beta 78
+
+Retain the public Stable and Beta manifests and the exact signed APKs before publishing. Use these codes only if the independent public check still yields 61 and 78. Build the [candidate](../../../mobile/PHONE-TEST-BETA-79-DE.md) from a clean checkout. Use its generated bindings and native library, APK provenance and actual source commit.
+
+```sh
+python3 mobile/scripts/verify-ota-release.py --apk "$APK" --commit "$CANDIDATE_COMMIT" \
+  --ota-root "$OTA_BEFORE_79" --previous-stable-version-code 61 --previous-beta-version-code 78
+```
+
+Check for `predecessorEvidence=matched-prepublication-codes`, the retained file hashes and an unchanged signing certificate. Verify the update event, first public Beta download and unchanged Stable feed separately. Run both in-place upgrades on provisioned phones. Record failures or unavailable fixtures separately for each source version. Keep PIN, credentials, conversation history and saved Chat and Hub addresses intact.
+
 ## 2. First on-device chat with xAI direct Grok 4.6
 
 1. Privately sign in to a paid staging xAI API account with access to Grok 4.6 and create a disposable scoped API credential. The handset's xAI route takes this API key. In **Provider → API → Provider hinzufügen** select **xAI** (the **Custom (OpenAI-compatible)** family), verify `https://api.x.ai/v1`, set **Modell-ID oder Deployment-Name** to `grok-4.6` in place of the preset suggestion and enter **API-Schlüssel**. Tap **Prüfen und speichern**. Keep the staging key on the intended route and revoke it after testing.

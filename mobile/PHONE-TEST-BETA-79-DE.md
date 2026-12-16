@@ -1,0 +1,107 @@
+# Beta 79 auf dem Android-Handy testen
+
+Ziel ist der Kandidat **0.4.20-beta.18 (79)**. Nutze Testprofile und erfundene
+Inhalte. Notiere je Ausgangsversion und Sprache **bestanden**, **Fehler** oder
+**nicht geprüft**. Fehlen Paket, Testserver oder Rechte, bleibt der jeweilige
+Schritt offen. Keine Schlüssel, Adressen, Kennungen, Pfade, Dateien, QR-Codes,
+Chattexte oder Bildschirmfotos in den Bericht aufnehmen.
+
+## Aktualisierung
+
+Starte getrennte Durchläufe mit **Stabil (61)** und **0.4.20-beta.17 (78)**.
+Wähle **Menü → Einstellungen → Update-Kanal → Beta**, dann **App-Updates**.
+Nur beim passenden Angebot **Jetzt installieren** antippen und in Android
+bestätigen. Prüfe unter **Cloud-Verbindung** die **App-Version 0.4.20-beta.18
+(79)**. Profil, lokaler Verlauf und bestehender PIN-Zugang müssen erhalten bleiben.
+
+## Persönliche UIA auswählen
+
+Die Auswahl braucht weder Datei noch QR-Code noch Status-Hub. Bereite je
+Quelle zwei UIAs mit demselben langen Namen und eine dritte mit abweichendem
+Namensende vor. Verwende pro UIA ein eigenes Testwort.
+
+1. Öffne offline **Menü → Persönliche UIA**. Prüfe unter **Auf diesem Gerät**
+   die vollständigen Namen mit **Auswahl 1** und **Auswahl 2** ohne interne
+   Kennungen. Wähle die zweite UIA. Prüfe **Lokal**, Name und Modell. Gehe
+   zurück, ohne zu senden. Bei **Abbrechen** bleibt ein alter Entwurf erhalten.
+   Sende die Testwörter erst mit betriebsbereitem Modell.
+2. Verbinde das registrierte Testgerät über **Nur Onion**. Prüfe die langen
+   Namen und Nummern auch unter **Auf dem Server**. Nur freigegebene UIAs
+   dürfen sichtbar sein. Nutze **Gespräch zum Schreiben
+   öffnen → Nachricht senden → Neueste Nachrichten lesen**. Bei unklarer
+   Zustellung **Nachrichtenstatus prüfen**, ohne erneut zu senden.
+3. Vergleiche nach **UIA wechseln** und **Aktualisieren** die Verläufe.
+   Bei unveränderter Liste müssen Nummern je Quelle und Testwörter je Chat
+   zugeordnet bleiben. Prüfe auch die lokalen Chats nach dem Wiederöffnen.
+
+## Persona-Version
+
+Wähle bei einer verfügbaren Server-UIA **UIA-Details und Jobstatus →
+Persona-Version prüfen**. Mit reinen Chatrechten muss die Version verborgen
+und der Chat nutzbar bleiben. Prüfe getrennt mit `ReadPersonaRevision` für
+genau dieses Gerät und diese UIA. Vergleiche **Installiertes Original
+(Version 0)** oder **Persona-Version** mit der bekannten Testrevision.
+Die Prüfung darf keinen Persona-Text anzeigen.
+
+Sperre das Handy während der Abfrage und separat nach der Anzeige. Nach dem
+Entsperren oder Wechsel zur gleichnamigen UIA darf kein alter oder verspäteter
+Wert erscheinen. Erst erneutes Antippen darf eine Prüfung auslösen.
+
+## Grok 4.6 direkt über xAI
+
+1. Wähle online **Einstellungen → Anbieter auf diesem Gerät → Lokal → API →
+   xAI**. Trage unter **Modell-ID oder Deployment-Name** `grok-4.6` ein.
+   Nutze einen Testzugang, tippe auf **Prüfen und speichern** und wähle das
+   Modell. Auch bei **Lokal** erhält xAI die Anfrage samt Kontext.
+2. Fordere im lokalen UIA-Chat eine lange nummerierte Antwort mit Schlusswort
+   an. Prüfe Modell und Ende nach Wiederöffnen. Wiederhole mit einer direkt an
+   xAI gebundenen Server-UIA. Folge bei Bedarf **Weiterlesen** bis **Ende der
+   Nachricht**. Ein kurzer Text allein belegt kein Limit.
+3. Prüfe [im Testbuild](PHONE-TEST.md#choose-a-model-on-the-phone-and-check-direct-xai),
+   dass für normale Antworten auf beiden direkten Wegen `max_tokens`,
+   `max_completion_tokens` und `max_output_tokens` fehlen. Ohne diese
+   Beobachtung bleibt die Feldprüfung offen. Anbietergrenzen gelten weiterhin.
+
+## Rückfragen und Freigaben
+
+Teste harmlose Anfragen in gewöhnlichen Chats unter **Lokal** und **Cloud**.
+Lass einen zweiten Chat offen. Öffne den ersten erneut, in der Cloud auch nach
+Trennen und Wiederverbinden. Wähle bei **Rückfrage des Agenten** die Aktion
+**Antworten → Antwort senden**. Der Chat soll genau einmal weiterlaufen.
+
+Öffne zwei Freigabeanfragen über **Prüfen** oder **Liste öffnen**. Wähle für
+die erste **Einmal erlauben**, für die zweite **Ablehnen**. Bestätige am
+Gerät. Nur die erlaubte Aktion darf einmal laufen. Der zweite Chat bleibt
+nutzbar. Ohne Freigaberecht oder bei unvollständiger Liste muss die
+Entscheidung gesperrt bleiben. Prüfe bei Bedarf **Neu laden**.
+
+## Optionaler Status-Hub
+
+Nutze ein separates Profil mit Tor-Chat-Adresse ohne Hub, gespeicherte UIA
+oder offene Nachweise. Prüfe den Chat zuerst ohne Hub. Wähle unter **Einstellungen
+→ Cloud-Verbindung** bei getrennter Verbindung **Nur Onion**. Teste **Status-Hub
+aus Datei hinzufügen** mit dem privaten Hub-JSON oder **Status-Hub-QR-Code
+scannen** mit dem separaten Hub-Code. Ein Abbruch muss das Profil unverändert
+lassen. Vergleiche vor **Angaben stimmen, speichern** Hub-Adresse, Knoten-ID
+und Fingerabdruck über einen zweiten vertrauenswürdigen Kanal.
+
+Beide Tor-Adressen müssen lesbar sein, die Chat-Adresse unverändert. Tippe auf
+**Verbinden** und im berechtigten Cloud-Chat auf **Chat-Einstellungen →
+Host-Status verifizieren**. Prüfe nach Erfolg und erneutem Verbinden, dass
+die Bestätigung erloschen ist. Bei Hub-Ausfall bleibt der Chat über Onion
+nutzbar. Ein Wechsel zu direkter IP darf nicht stattfinden.
+
+## Shell, Dateien und Bedienbarkeit
+
+- Öffne neben dem Chat **Shell** mit einem freigegebenen Testterminal.
+  Prüfe nummerierte Zeilen, Scrollen und Drehen. Nutze bei Bedarf **Terminal
+  erneut verbinden**. Unbestätigte Eingaben dürfen sich nicht wiederholen.
+- Öffne **Dateien → Freigegebene Ordner**. Wähle eine Testdatei und brich
+  **Speichern unter…** ab. Nach Entzug der Freigabe und **Neu laden** darf
+  kein neuer Download dieser Datei möglich sein.
+- Wähle unter **Einstellungen → Darstellung → App-Sprache** jeweils
+  **Deutsch**, **English**, **Français** und **Español**, dann **Übernehmen**.
+  Prüfe UIA-Auswahl, Persona-Meldungen und Freigaben mit TalkBack, großer
+  Schrift und schmalem Display. Quelle, Nummer, Name und Aktion müssen
+  unterscheidbar und erreichbar sein. Melde abgeschnittene oder unübersetzte
+  Bedienelemente je Sprache. Chattexte müssen unverändert bleiben.

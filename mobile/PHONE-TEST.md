@@ -1,6 +1,7 @@
 # Harw Android phone test
 
-[Beta 78 auf dem Android-Handy testen (Deutsch)](PHONE-TEST-BETA-78-DE.md)
+[Beta 79 auf dem Android-Handy testen (Deutsch)](PHONE-TEST-BETA-79-DE.md)
+· [Beta 78 (Deutsch)](PHONE-TEST-BETA-78-DE.md)
 · [Beta 77 (Deutsch)](PHONE-TEST-BETA-77-DE.md)
 
 The arm64 debug APK uses the same pinned node handshake and hosted-session wire protocol as the Harw gateway. Android Keystore protects the phone identity. The gateway runs with a dedicated home and its own AuthHub. It listens on `127.0.0.1` for USB tests or on its assigned Tailscale address when started with `--tailnet`. The phone's enrollment and the server profile are public JSON documents. Verify the source of the profile before importing it because it supplies the server identity pin. [Public file formats](INTERFACE.md)
@@ -280,6 +281,15 @@ On the gateway host, open a second terminal and run `harw attach --socket "$STAT
 4. Leave and reopen the app while the foreground notification is active. Confirm the sessions are available and any running turn was submitted only once. Disconnect from the connection screen or stop the connection from its notification, then connect again.
 5. To exercise a failed pin on the phone, create a copy of the valid profile and replace only its `server_public_key_hex` with the `public_key_hex` from the phone's enrollment. Push and import this altered profile while disconnected. Connection should fail before session access. Push and import the original profile to recover.
 6. To check **Interrupt**, use a turn long enough to cancel while running. To check **Approve** and **Reject**, use an authorized real-provider setup with a harmless action that parks for approval and start the launcher with `--allow-approval`. The text-only smoke fixture cannot trigger an approval.
+
+## Beta 79 handset checks
+
+Use the [German candidate checklist](PHONE-TEST-BETA-79-DE.md) for separate
+in-place upgrades from Stable 61 and Beta 78 to **0.4.20-beta.18 (79)**.
+Check the [Persona revision](PHONE-TEST-BETA-79-DE.md#persona-version)
+with its own grant. The [optional Status Hub](PHONE-TEST-BETA-79-DE.md#optionaler-status-hub)
+can be tested independently of choosing a Personal UIA. Leave any check
+without a matching test setup unverified.
 
 ## Beta 78 handover checks
 
