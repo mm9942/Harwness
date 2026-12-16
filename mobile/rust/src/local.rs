@@ -1703,6 +1703,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_chat_route_synchronous_overrides_imported_model_until_switched_back()
     -> TestResult {
+        use crate::TranscriptKind;
+        use crate::projection::{FrameAction, SessionState};
+        use harw_protocol::session_wire::{DEFAULT_TAIL_ITEMS, features};
+
         let dir = tempfile::tempdir()?;
         let home = AppHome::open(dir.path())?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1726,7 +1730,8 @@ mod tests {
         assert!(config.models.values().any(|model| {
             model.id == "grok-4.6" && model.provider == "xai" && model.stream == Some(true)
         }));
-        let backend = open_local_home(home, keystore, Vec::new(), (None, None)).await?;
+        let backend =
+            open_local_home(home.clone(), keystore.clone(), Vec::new(), (None, None)).await?;
         let port = backend.port();
         let session = port.create(CreateParams::default()).await?.session_id;
         let (request, (reply, _)) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1750,7 +1755,7 @@ mod tests {
         store.set_route_synchronous("xai".into(), false)?;
         assert_eq!(std::fs::read_to_string(model_path)?, imported);
         let streaming = port.create(CreateParams::default()).await?.session_id;
-        let (reply, _) = run_fixture_api_turn(
+        let (reply, completed) = run_fixture_api_turn(
             port,
             &listener,
             &streaming,
@@ -1761,7 +1766,61 @@ mod tests {
         .await?;
         // The profile file still describes a 128-token output reserve. It
         // must neither constrain this wire request nor clip the committed item.
-        assert_eq!(reply?, long_fixture_reply());
+        let expected = long_fixture_reply();
+        assert_eq!(expected.len(), 21_524);
+        assert_eq!(reply?, expected);
+
+        // TurnCompleted can precede DurableAdvanced. Close both the original
+        // host and the HTTP fixture before rebuilding Android's compact view.
+        wait_for_fixture_idle(port, &streaming).await?;
+        port.detach(streaming.clone()).await?;
+        drop(backend);
+        drop(listener);
+        let features = vec![features::COMPACT.into(), features::COMPACT_REASONING.into()];
+        let reopened = open_local_home(home, keystore, features, (None, None)).await?;
+        let port = reopened.port();
+        let (ack, mut replay) = port
+            .attach(AttachParams {
+                session_id: streaming.clone(),
+                from: None,
+                profile: StreamProfile::CompactReasoning,
+                tail_items: DEFAULT_TAIL_ITEMS,
+            })
+            .await?;
+        assert_eq!(ack.session.session_id, streaming);
+        assert_eq!(ack.head.generation, completed.generation);
+        assert!(ack.head.durable >= completed.durable);
+        let mut view = SessionState::default();
+        view.attached(&ack, true);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = replay.next().await? {
+                assert!(matches!(view.observe(&frame), FrameAction::Continue));
+                if matches!(frame.frame, SessionFrame::Presence { .. }) {
+                    return Ok::<(), PortError>(());
+                }
+            }
+            Err(PortError::Protocol(
+                "missing replay presence after restart".into(),
+            ))
+        })
+        .await??;
+
+        let snapshot = view.snapshot(&streaming, true);
+        assert!(
+            snapshot.online && snapshot.running_turn_id.is_none() && snapshot.live_text.is_none()
+        );
+        let mut replies = snapshot
+            .transcript
+            .iter()
+            .filter(|row| row.kind == TranscriptKind::Assistant);
+        let saved = replies.next().ok_or("missing saved assistant reply")?;
+        assert!(
+            replies.next().is_none(),
+            "duplicate assistant reply after restart"
+        );
+        assert!(saved.text.ends_with("Schluss der Antwort."));
+        assert_eq!(saved.text, expected);
+        port.detach(streaming).await?;
         Ok(())
     }
 
