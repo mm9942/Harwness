@@ -180,17 +180,25 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
             if first != read_slots(&remote, &registry, &owner, device)? {
                 return Err(HostError::Revoked);
             }
-            snapshot = Some(first);
+            let delegate_owner =
+                first.slots.iter().any(|(_, grant)| {
+                    grant.as_ref().is_some_and(|row| {
+                        row.capabilities
+                            .contains(&AssistantCapability::DelegateTasks)
+                    })
+                }) && crate::personal_uia_grant::require_delegate_owner(&path, &member).is_ok();
+            snapshot = Some((first, delegate_owner));
             Ok(())
         })
         .map_err(
             |_| "Einrichtung nicht eindeutig. Profil, Mitgliedschaft und Gateway-Schlüssel prüfen.",
         )?;
+    let (inventory, delegate_owner) = snapshot.ok_or(STORAGE_ERROR)?;
     let Inventory {
         profile_has_capacity,
         slots,
         missing_catalog_instances,
-    } = snapshot.ok_or(STORAGE_ERROR)?;
+    } = inventory;
     if harw_home::active_profile_name(home) != name {
         return Err("Aktives Profil hat sich geändert. Erneut prüfen.".into());
     }
@@ -199,7 +207,8 @@ pub(crate) async fn inspect(home: &Path, device: &DeviceId) -> Result<DeviceSetu
         .into_iter()
         .map(|(record, grant)| {
             let device_grant = Grant::inspect(grant.as_ref(), &member, now);
-            let details = detail::Details::new(&record, grant.as_ref(), &device_grant);
+            let details =
+                detail::Details::new(&record, grant.as_ref(), &device_grant, delegate_owner);
             Instance {
                 instance_id: record.instance.instance_id.as_str().to_owned(),
                 definition_current: definitions.iter().any(|(definition, _)| {
@@ -394,7 +403,11 @@ fn device_grant_expires_and_cannot_follow_reenrollment() -> Result<(), Box<dyn s
     row.capabilities.push(AssistantCapability::ObserveActivity);
     let details = |state: &PersonalUiaGrantState, at| {
         let status = Grant::inspect(Some(state), &member, at);
-        serde_json::to_value(detail::GrantDetails::for_binding(Some(state), &status))
+        serde_json::to_value(detail::GrantDetails::for_binding(
+            Some(state),
+            &status,
+            true,
+        ))
     };
     assert_eq!(
         details(&row, now)?["permissions"],
@@ -404,6 +417,34 @@ fn device_grant_expires_and_cannot_follow_reenrollment() -> Result<(), Box<dyn s
             "send_message",
             "observe_activity"
         ])
+    );
+    let original = details(&row, now)?;
+    row.capabilities.push(AssistantCapability::DelegateTasks);
+    assert_eq!(
+        details(&row, now)?["permissions"],
+        serde_json::json!([
+            "discover",
+            "read_conversation",
+            "send_message",
+            "observe_activity",
+            "delegate_tasks"
+        ])
+    );
+    let ineligible = detail::GrantDetails::for_binding(Some(&row), &inspect(&row), false);
+    assert_eq!(serde_json::to_value(ineligible)?, original);
+    let mut incomplete = row.clone();
+    incomplete
+        .capabilities
+        .retain(|cap| *cap != AssistantCapability::ObserveActivity);
+    assert_eq!(
+        details(&incomplete, now)?["permissions"],
+        serde_json::json!(["discover", "read_conversation", "send_message"])
+    );
+    let mut retired = row.clone();
+    retired.revoked = true;
+    assert_eq!(
+        details(&retired, now)?["permissions"],
+        serde_json::json!([])
     );
     let mut independent = row.clone();
     independent.capabilities = vec![AssistantCapability::ObserveActivity];

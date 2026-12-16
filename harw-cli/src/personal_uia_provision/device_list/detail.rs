@@ -6,7 +6,7 @@ use super::{
     AssistantCapability, AssistantInstanceId, DeviceSetup, Grant, Instance, PersonalUiaGrantState,
     PersonalUiaRecord, Serialize, Timestamp,
 };
-use crate::personal_uia_grant::capability_labels;
+use crate::personal_uia_grant::{capability_labels, exact_delegate_capabilities};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +28,7 @@ impl Details {
         record: &PersonalUiaRecord,
         grant: Option<&PersonalUiaGrantState>,
         status: &Grant,
+        delegate_owner: bool,
     ) -> Self {
         let model_binding = if record.profile_policy.is_some() {
             ModelBinding::FollowProfile
@@ -39,7 +40,7 @@ impl Details {
         Self {
             model_binding,
             config_revision: record.config_revision,
-            grant: GrantDetails::for_binding(grant, status),
+            grant: GrantDetails::for_binding(grant, status, delegate_owner),
         }
     }
 }
@@ -52,11 +53,15 @@ pub(super) struct GrantDetails {
 }
 
 impl GrantDetails {
-    pub(super) fn for_binding(row: Option<&PersonalUiaGrantState>, status: &Grant) -> Option<Self> {
+    pub(super) fn for_binding(
+        row: Option<&PersonalUiaGrantState>,
+        status: &Grant,
+        delegate_owner: bool,
+    ) -> Option<Self> {
         use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
 
         let row = row?;
-        let permissions = match status {
+        let mut permissions = match status {
             // A re-enrolled device must not inherit details from its previous binding.
             Grant::Stale => return None,
             Grant::Revoked | Grant::Expired => Vec::new(),
@@ -69,6 +74,12 @@ impl GrantDetails {
                     .collect()
             }
         };
+        if delegate_owner
+            && matches!(status, Grant::Messages)
+            && exact_delegate_capabilities(&row.capabilities)
+        {
+            permissions.push(AssistantCapability::DelegateTasks);
+        }
         Some(Self {
             revision: row.revision,
             expires_at: row.expires_at,

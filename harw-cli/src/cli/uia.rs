@@ -101,6 +101,10 @@ pub enum UiaAction {
         /// Erlaubt einen begrenzten Statusabruf für bekannte Hintergrundaufgaben.
         #[arg(long)]
         observe_activity: bool,
+        /// Erlaubt einem Owner-Gerät mit approve nur den Start vorab freigegebener,
+        /// rein lesender Intent Cycles.
+        #[arg(long, requires_all = ["read_conversation", "send_messages", "observe_activity"])]
+        delegate_tasks: bool,
         #[arg(long)]
         confirm: Option<String>,
     },
@@ -190,6 +194,51 @@ mod tests {
                 }
             }) if device == "phone" && instance == "test-personal-uia"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn personal_uia_delegation_requires_read_send_and_activity_opt_in() -> TestResult {
+        let base = [
+            "harw",
+            "uia",
+            "grant-personal",
+            "--device",
+            "test-device",
+            "--expires-at",
+            "2027-01-01T10:00:00Z",
+        ];
+        let prerequisites = [
+            "--read-conversation",
+            "--send-messages",
+            "--observe-activity",
+        ];
+        for missing in prerequisites {
+            let args = base
+                .into_iter()
+                .chain(["--delegate-tasks"])
+                .chain(prerequisites.into_iter().filter(|flag| *flag != missing));
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        for enabled in [false, true] {
+            let args = base
+                .into_iter()
+                .chain(prerequisites)
+                .chain(enabled.then_some("--delegate-tasks"));
+            let cli = Cli::try_parse_from(args).map_err(ctx("parse task grant"))?;
+            assert!(matches!(
+                cli.command,
+                Some(crate::cli::Command::Uia {
+                    action: super::UiaAction::GrantPersonal {
+                        read_conversation: true,
+                        send_messages: true,
+                        observe_activity: true,
+                        delegate_tasks,
+                        ..
+                    }
+                }) if delegate_tasks == enabled
+            ));
+        }
         Ok(())
     }
 

@@ -10,6 +10,7 @@ use std::{
 };
 
 use harw_fsutil::{ensure_owned_directory, open_dir_at};
+use harw_node_listener::DeviceRegistry;
 use harw_protocol::uia::{
     AssistantCapability, AssistantInstanceId, AssistantInstanceRef, AssistantScope, CoordinatorRef,
 };
@@ -19,7 +20,7 @@ use harw_session_host::uia_grants::{
     AssistantMembershipGate, PersonalUiaGrantState, PersonalUiaGrantStore,
 };
 use harw_session_host::{AssistantGrantAuthority as _, HostError};
-use harw_types::{ContentDigest, DeviceId};
+use harw_types::{ContentDigest, DeviceId, PermissionTier};
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
@@ -46,6 +47,21 @@ const SEND_MESSAGES: &[AssistantCapability] = &[
     AssistantCapability::ReadConversation,
     AssistantCapability::SendMessage,
 ];
+
+const DELEGATE_TASKS: &[AssistantCapability] = &[
+    AssistantCapability::Discover,
+    AssistantCapability::ReadConversation,
+    AssistantCapability::SendMessage,
+    AssistantCapability::ObserveActivity,
+    AssistantCapability::DelegateTasks,
+];
+const DELEGATION_SCOPE: &str =
+    "Start vorab freigegebener, rein lesender Intent Cycles (nur für Owner-Geräte mit approve)";
+
+pub(crate) fn exact_delegate_capabilities(capabilities: &[AssistantCapability]) -> bool {
+    capabilities.len() == DELEGATE_TASKS.len()
+        && DELEGATE_TASKS.iter().all(|cap| capabilities.contains(cap))
+}
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -78,6 +94,12 @@ impl Action {
         }
     }
 
+    fn delegation_scope(self) -> Option<&'static str> {
+        self.capabilities()
+            .contains(&AssistantCapability::DelegateTasks)
+            .then_some(DELEGATION_SCOPE)
+    }
+
     fn requires_catalog_review(self) -> bool {
         matches!(self, Self::Grant { capabilities, .. } if capabilities != DISCOVER)
     }
@@ -88,12 +110,22 @@ pub(crate) struct GrantPermissions {
     pub(crate) read_conversation: bool,
     pub(crate) send_messages: bool,
     pub(crate) observe_activity: bool,
+    pub(crate) delegate_tasks: bool,
 }
 
 impl GrantPermissions {
     fn capabilities(self) -> Result<&'static [AssistantCapability], String> {
         use AssistantCapability::{Discover, ObserveActivity, ReadConversation, SendMessage};
 
+        if self.delegate_tasks {
+            if !self.read_conversation || !self.send_messages || !self.observe_activity {
+                return Err(
+                    "--delegate-tasks erfordert --read-conversation, --send-messages und --observe-activity."
+                        .into(),
+                );
+            }
+            return Ok(DELEGATE_TASKS);
+        }
         Ok(match (self.read_conversation, self.send_messages, self.observe_activity) {
             (true, true, false) => SEND_MESSAGES,
             (true, false, false) => READ_CONVERSATION,
@@ -270,6 +302,7 @@ fn run(
         grant_revision: applied,
         expires_at: action.expiry(),
         capabilities: action.capabilities(),
+        delegation_scope: action.delegation_scope(),
         confirmation: confirm.is_none().then_some(token.as_str()),
     };
     let json = serde_json::to_value(&report)
@@ -493,6 +526,20 @@ impl Target {
             .ok_or(HostError::Revoked)
     }
 
+    /// Sample the exact grant inside an ordered Target callback, before the
+    /// short commit that independently checks its revision and expiry.
+    pub(crate) fn current_delegate_grant(&self) -> Result<PersonalUiaGrantState, HostError> {
+        if !self.registry.binding_is_current(&self.member)? {
+            return Err(HostError::Revoked);
+        }
+        require_delegate_owner(&self.remote_dir, &self.member)?;
+        let grant = self.current_send_grant()?;
+        if !exact_delegate_capabilities(&grant.capabilities) {
+            return Err(HostError::Revoked);
+        }
+        Ok(grant)
+    }
+
     /// Called within the current owner membership and catalog operation.
     pub(crate) fn with_current_recall_grant<T>(
         &self,
@@ -536,6 +583,42 @@ impl Target {
         expires_at: Timestamp,
         effect: impl FnOnce() -> Result<T, HostError>,
     ) -> Result<T, HostError> {
+        self.with_current_effect_grant(
+            epoch,
+            revision,
+            expires_at,
+            AssistantCapability::SendMessage,
+            effect,
+        )
+    }
+
+    /// Called under the Target's policy, membership, epoch and catalog guards.
+    /// Keep the exact delegation grant locked through one admission.
+    pub(crate) fn with_current_delegate_grant<T>(
+        &self,
+        epoch: NonZeroU64,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        require_delegate_owner(&self.remote_dir, &self.member)?;
+        self.with_current_effect_grant(
+            epoch,
+            revision,
+            expires_at,
+            AssistantCapability::DelegateTasks,
+            effect,
+        )
+    }
+
+    fn with_current_effect_grant<T>(
+        &self,
+        epoch: NonZeroU64,
+        revision: NonZeroU64,
+        expires_at: Timestamp,
+        capability: AssistantCapability,
+        effect: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
         let (instance, store) = self.store_at_epoch(epoch)?;
         let mut effect = Some(effect);
         let mut output = None;
@@ -544,7 +627,7 @@ impl Target {
             &self.member,
             revision,
             expires_at,
-            AssistantCapability::SendMessage,
+            capability,
             &mut || {
                 output = Some(effect.take().ok_or(HostError::Revoked)?()?);
                 Ok(())
@@ -605,6 +688,10 @@ impl Target {
         action: Action,
         current: Option<&PersonalUiaGrantState>,
     ) -> Result<String, String> {
+        if action.delegation_scope().is_some() {
+            self.with_current_catalog(|_, _| require_delegate_owner(&self.remote_dir, &self.member))
+                .map_err(|error| error.to_string())?;
+        }
         let remote = directory_identity(&self.remote).map_err(|_| STORAGE_ERROR)?;
         let grants = directory_identity(&self.grants).map_err(|_| STORAGE_ERROR)?;
         let exact = serde_json::to_vec(&(
@@ -670,6 +757,12 @@ impl Target {
                 capabilities,
             } => {
                 check_expiry(Timestamp::now(), expires_at)?;
+                if action.delegation_scope().is_some() {
+                    if !exact_delegate_capabilities(capabilities) {
+                        return Err(HostError::Revoked);
+                    }
+                    require_delegate_owner(&self.remote_dir, &self.member)?;
+                }
                 if !action.requires_catalog_review() {
                     return self
                         .store
@@ -706,6 +799,37 @@ impl Target {
     }
 }
 
+/// The caller holds the remote policy guard. Membership and the pinned
+/// peer key are checked independently by the registry and grant store.
+pub(crate) fn require_delegate_owner(
+    remote: &Path,
+    member: &VerifiedUserMembership,
+) -> Result<(), HostError> {
+    let scan = DeviceRegistry::new(remote)
+        .scan_bounded(1024 * 1024)
+        .map_err(|_| HostError::Revoked)?;
+    let mut records = scan
+        .records
+        .iter()
+        .filter(|row| row.device == member.device || row.node_id == member.node);
+    let row = records.next().ok_or(HostError::Revoked)?;
+    if !scan.rejected.is_empty()
+        || records.next().is_some()
+        || row.revoked
+        || row.device != member.device
+        || row.node_id != member.node
+        || row.tenant != member.tenant
+    {
+        return Err(HostError::Revoked);
+    }
+    if row.tier != PermissionTier::Owner || !row.approve_optin {
+        return Err(HostError::Denied(
+            "Der Aufgabenstart erfordert ein aktives Owner-Gerät mit approve.".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn review_token(
     payload: &[u8],
     action: Action,
@@ -715,8 +839,12 @@ fn review_token(
     if !action.requires_catalog_review() {
         return Ok(review);
     }
-    let bound = serde_json::to_vec(&("harw.personal-uia.coordinator-grant-review/v1", review, catalog))
-        .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
+    let bound = if let Some(scope) = action.delegation_scope() {
+        serde_json::to_vec(&("harw.personal-uia.delegate-cycle-review/v1", review, catalog, scope))
+    } else {
+        serde_json::to_vec(&("harw.personal-uia.coordinator-grant-review/v1", review, catalog))
+    }
+    .map_err(|_| "Personal-UIA-Bestätigung konnte nicht erzeugt werden.")?;
     Ok(ContentDigest::of(&bound))
 }
 
@@ -762,6 +890,8 @@ struct Report<'a> {
     expires_at: Option<Timestamp>,
     capabilities: &'a [AssistantCapability],
     #[serde(skip_serializing_if = "Option::is_none")]
+    delegation_scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     confirmation: Option<&'a str>,
     #[serde(skip)]
     previous_capabilities: Option<&'a [AssistantCapability]>,
@@ -777,6 +907,7 @@ pub(crate) fn capability_labels(capabilities: &[AssistantCapability]) -> String 
         (ReadConversation, "Gesprächsverlauf"),
         (SendMessage, "Nachrichtenversand"),
         (ObserveActivity, "Lesen des Auftragsstatus"),
+        (AssistantCapability::DelegateTasks, DELEGATION_SCOPE),
     ]
     .into_iter()
     .filter_map(|(capability, label)| capabilities.contains(&capability).then_some(label))
@@ -869,6 +1000,9 @@ mod tests {
             grant_revision: None,
             expires_at: None,
             capabilities,
+            delegation_scope: capabilities
+                .contains(&AssistantCapability::DelegateTasks)
+                .then_some(DELEGATION_SCOPE),
             confirmation: Some("review-token"),
             previous_capabilities: None,
             reviewed_catalog: None,
@@ -934,6 +1068,7 @@ mod tests {
                 read_conversation,
                 send_messages,
                 observe_activity: false,
+                ..GrantPermissions::default()
             };
             assert_eq!(permissions.capabilities().map_err(ctx("without observe"))?, expected);
             let observed = GrantPermissions {
@@ -949,9 +1084,100 @@ mod tests {
                 read_conversation: false,
                 send_messages: true,
                 observe_activity,
+                ..GrantPermissions::default()
             }.capabilities().is_err());
         }
         assert_eq!(SEND_MESSAGES, &[Discover, ReadConversation, SendMessage]);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_delegation_is_explicit_and_needs_the_entire_grant() -> TestResult {
+        use AssistantCapability::{
+            DelegateTasks, Discover, ObserveActivity, ReadConversation, SendMessage,
+        };
+
+        for bits in 0..8 {
+            let permissions = GrantPermissions {
+                read_conversation: bits & 1 != 0,
+                send_messages: bits & 2 != 0,
+                observe_activity: bits & 4 != 0,
+                ..GrantPermissions::default()
+            };
+            if let Ok(legacy) = permissions.capabilities() {
+                assert!(!legacy.contains(&DelegateTasks));
+            }
+            let delegated = GrantPermissions {
+                delegate_tasks: true,
+                ..permissions
+            };
+            if bits != 7 {
+                assert!(delegated.capabilities().is_err());
+                continue;
+            }
+            let granted = delegated.capabilities().map_err(ctx("delegate grant"))?;
+            assert_eq!(
+                granted,
+                &[Discover, ReadConversation, SendMessage, ObserveActivity, DelegateTasks],
+            );
+            assert!(exact_delegate_capabilities(granted));
+            let mut extra = granted.to_vec();
+            extra.push(AssistantCapability::SteerTasks);
+            assert!(!exact_delegate_capabilities(&extra));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_requires_unique_active_owner_device_with_approval_opt_in() -> TestResult {
+        use harw_node_listener::DeviceRecord;
+        use harw_types::{NodeId, TenantId};
+
+        let member = VerifiedUserMembership {
+            user_id: "fixture".into(),
+            tenant: TenantId::try_from_str("fixture").map_err(ctx("tenant"))?,
+            device: DeviceId::try_from_str("phone").map_err(ctx("device"))?,
+            node: NodeId::try_from_str("phone-node").map_err(ctx("node"))?,
+            key_fingerprint: [1; 32],
+            issued_revision: 1,
+        };
+        for (tier, approve_optin, eligible) in [
+            (PermissionTier::Owner, false, false),
+            (PermissionTier::Maintainer, true, false),
+            (PermissionTier::Owner, true, true),
+        ] {
+            let root = tempfile::tempdir().map_err(ctx("temporary registry"))?;
+            let registry = DeviceRegistry::new(root.path());
+            let record = DeviceRecord {
+                node_id: member.node.clone(),
+                device: member.device.clone(),
+                tenant: member.tenant.clone(),
+                tier,
+                revoked: false,
+                label: "fixture".into(),
+                approve_optin,
+            };
+            registry.enroll(&record).map_err(ctx("enroll device"))?;
+            let check = || require_delegate_owner(root.path(), &member);
+            assert_eq!(check().is_ok(), eligible);
+            if eligible {
+                let mut other = member.clone();
+                other.tenant = TenantId::try_from_str("other").map_err(ctx("other tenant"))?;
+                assert!(require_delegate_owner(root.path(), &other).is_err());
+                registry
+                    .set_tier(&member.device, PermissionTier::Maintainer)
+                    .map_err(ctx("downgrade device"))?;
+                assert!(check().is_err());
+                registry
+                    .set_tier(&member.device, PermissionTier::Owner)
+                    .map_err(ctx("restore device tier"))?;
+                check().map_err(ctx("restored owner"))?;
+                registry.mark_revoked(&member.device).map_err(ctx("revoke device"))?;
+                assert!(check().is_err());
+                registry.enroll(&record).map_err(ctx("ambiguous device"))?;
+                assert!(check().is_err());
+            }
+        }
         Ok(())
     }
 
@@ -976,7 +1202,25 @@ mod tests {
             expires_at: Timestamp::UNIX_EPOCH,
         };
         let advanced_token = review_token(payload, advanced, &catalog).map_err(ctx("reviewed token"))?;
+        let legacy = serde_json::to_vec(&(
+            "harw.personal-uia.coordinator-grant-review/v1",
+            ContentDigest::of(payload),
+            &catalog,
+        ))
+        .map_err(ctx("prior coordinator grant format"))?;
+        assert_eq!(advanced_token, ContentDigest::of(&legacy));
+        let delegated = Action::Grant {
+            capabilities: DELEGATE_TASKS,
+            expires_at: Timestamp::UNIX_EPOCH,
+        };
+        let delegated_token =
+            review_token(payload, delegated, &catalog).map_err(ctx("delegate token"))?;
+        assert_ne!(advanced_token, delegated_token);
         for changed in [&revised, &changed_model, &changed_definition] {
+            assert_ne!(
+                delegated_token,
+                review_token(payload, delegated, changed).map_err(ctx("changed delegate token"))?,
+            );
             assert_ne!(
                 advanced_token,
                 review_token(payload, advanced, changed).map_err(ctx("changed token"))?,
@@ -1014,6 +1258,7 @@ mod tests {
             grant_revision: None,
             expires_at: None,
             capabilities: &[Discover, ObserveActivity],
+            delegation_scope: None,
             confirmation: Some("review-token"),
             previous_capabilities: Some(SEND_MESSAGES),
             reviewed_catalog: Some(&catalog),
@@ -1032,7 +1277,21 @@ mod tests {
         assert_eq!(json["capabilities"], serde_json::json!(["discover", "observe_activity"]));
         assert!(json.get("previous_capabilities").is_none());
         assert!(json.get("reviewed_catalog").is_none());
+        assert!(json.get("delegation_scope").is_none());
 
+        let delegated = Action::Grant {
+            capabilities: DELEGATE_TASKS,
+            expires_at: Timestamp::UNIX_EPOCH,
+        };
+        report.capabilities = delegated.capabilities();
+        report.delegation_scope = delegated.delegation_scope();
+        assert!(report.text().contains(DELEGATION_SCOPE));
+        let json = serde_json::to_value(&report).map_err(ctx("delegate review report"))?;
+        assert_eq!(json["delegation_scope"], DELEGATION_SCOPE);
+        assert_eq!(json["capabilities"], serde_json::json!([
+            "discover", "read_conversation", "send_message", "observe_activity", "delegate_tasks"
+        ]));
+        report.delegation_scope = None;
         report.state = "applied";
         report.action = "revoke";
         report.capabilities = &[];

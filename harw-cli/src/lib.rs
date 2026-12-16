@@ -1434,6 +1434,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 read_conversation,
                 send_messages,
                 observe_activity,
+                delegate_tasks,
                 confirm,
             } => personal_uia_grant::grant(
                 &global,
@@ -1444,6 +1445,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                     read_conversation,
                     send_messages,
                     observe_activity,
+                    delegate_tasks,
                 },
                 confirm.as_deref(),
             ),
