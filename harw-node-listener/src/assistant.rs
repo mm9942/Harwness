@@ -1,5 +1,6 @@
 //! Discover authorized personal UIAs and read an exact selection through an authenticated carrier.
 
+mod cycle;
 mod parts;
 
 use std::{collections::VecDeque, sync::{Arc, Mutex, OnceLock}};
@@ -8,6 +9,7 @@ use harw_protocol::{
     PortError, PortFuture,
     uia::{
         AssistantCapability, DiscoveryPage, DiscoveryRequest,
+        AssistantCyclePreview, AssistantCycleStartReply, AssistantOwnerWorkReference,
         AssistantHistoryMessage, AssistantHistoryPage, AssistantHistoryRequest, AssistantHistoryRole,
         AssistantHistoryPart, AssistantHistoryPartRequest,
         AssistantHistoryToken, AssistantInstanceId, AssistantPresentationSnapshot,
@@ -39,6 +41,7 @@ pub(super) struct Reader {
     submission: Option<Mount>,
     delivery: Option<Arc<OnceLock<CarrierDecisionGate>>>,
     submit_proof: SubmitProofSlot,
+    cycle_proof: cycle::ProofSlot,
 }
 
 impl Reader {
@@ -56,6 +59,7 @@ impl Reader {
             submission,
             delivery,
             submit_proof: SubmitProofSlot::default(),
+            cycle_proof: cycle::ProofSlot::default(),
         }
     }
 
@@ -87,6 +91,46 @@ impl Reader {
 }
 
 impl AssistantPresentationPort for Reader {
+    fn cycle_start_available(&self) -> bool {
+        self.connection.identity_is_current()
+            && cycle::eligible(self.connection.identity())
+            && self.delivery.as_ref().is_some_and(|gate| gate.get().is_some())
+            && self.submission.as_ref().is_some_and(|mount| mount.port.cycle_start_available())
+    }
+
+    fn cycle_preview(
+        &self,
+        source: AssistantOwnerWorkReference,
+    ) -> PortFuture<'_, PrivateResponse<AssistantCyclePreview>> {
+        Box::pin(async move {
+            // Invalidate even if authorization or this lookup subsequently fails.
+            let visit = self.cycle_proof.begin()?;
+            source.validate().map_err(|_| PortError::Revoked)?;
+            let mount = self.submission.as_ref().filter(|_| self.cycle_start_available())
+                .ok_or(PortError::Revoked)?;
+            let (offer, held) = mount.port.cycle_preview(self.connection.clone(), source.clone()).await?;
+            visit.reply(&source, offer, held)
+        })
+    }
+
+    fn cycle_start(
+        &self,
+        preview: AssistantCyclePreview,
+    ) -> PortFuture<'_, PrivateResponse<AssistantCycleStartReply>> {
+        Box::pin(async move {
+            // A mismatch, denial, cancellation or uncertain commit cannot be retried.
+            let offer = self.cycle_proof.consume(&preview)?;
+            let mount = self.submission.as_ref().filter(|_| self.cycle_start_available())
+                .ok_or(PortError::Revoked)?;
+            let (value, held) = mount.port.cycle_start(self.connection.clone(), offer).await?;
+            value.validate_for(&preview).map_err(|_| PortError::Revoked)?;
+            Ok(PrivateResponse {
+                value,
+                guard: PrivateResponseGuard::new_polling(move |transmit| held.try_release(transmit)),
+            })
+        })
+    }
+
     fn work_driver_status_available(&self) -> bool {
         self.host.persistent_uia_work_driver_status_available()
             && self

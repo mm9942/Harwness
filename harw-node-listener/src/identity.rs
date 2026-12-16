@@ -583,7 +583,10 @@ impl RegistryIdentityMapper {
         self.resolve(node, identity.connection).is_ok_and(|current|
             current.device == identity.device && current.tenant == identity.tenant
                 && current.principal.id() == identity.principal.id()
-                && current.principal.tier() == identity.principal.tier())
+                && current.principal.tier() == identity.principal.tier()
+                // An Owner can lose the per-device approval opt-in without
+                // changing tiers. Do not wait for the background revoker.
+                && current.caps == identity.caps)
     }
 
     fn resolve(
@@ -725,6 +728,25 @@ mod registry_tests {
         let reconnected = mapper.resolve(&node, ConnectionId::next())?;
         assert!(mapper.enrolled_for_files(&reconnected));
         assert_eq!(reconnected.principal.tier(), PermissionTier::Operator);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_approval_changes_invalidate_the_old_identity_before_the_watcher_runs() -> TestResult {
+        let opted_in = "node-a|dev-1|acme|owner|active|phone|approve\n";
+        let (dir, registry) = registry(opted_in)?;
+        let mapper = RegistryIdentityMapper::new(dir.path());
+        let node = NodeId::try_from_str("node-a")?;
+        let owner = mapper.resolve(&node, ConnectionId::next())?;
+        assert!(owner.caps.approve && mapper.enrolled_human_identity(&owner));
+        std::fs::write(registry.path(), "node-a|dev-1|acme|owner|active|phone\n")?;
+        assert!(!mapper.enrolled_human_identity(&owner));
+        let limited = mapper.resolve(&node, ConnectionId::next())?;
+        assert!(!limited.caps.approve && mapper.enrolled_human_identity(&limited));
+        std::fs::write(registry.path(), opted_in)?;
+        assert!(!mapper.enrolled_human_identity(&limited));
+        let fresh = mapper.resolve(&node, ConnectionId::next())?;
+        assert!(fresh.caps.approve && mapper.enrolled_human_identity(&fresh));
         Ok(())
     }
 

@@ -9,10 +9,12 @@ use std::{
 use harw_protocol::{
     PortError, PortFuture,
     uia::{
-        AssistantInstanceRef, AssistantSubmitOutcome, AssistantSubmitProof, AssistantSubmitRequest,
+        AssistantCycleOffer, AssistantCycleStartReply, AssistantInstanceRef,
+        AssistantOwnerWorkReference, AssistantSubmitOutcome, AssistantSubmitProof,
+        AssistantSubmitRequest,
     },
 };
-use harw_session_host::{AssistantSubmitHorizon, HostConnection};
+use harw_session_host::{AssistantDeliveryGuard, AssistantSubmitHorizon, HostConnection};
 use harw_types::ContentDigest;
 
 const PROOF_TTL: Duration = Duration::from_secs(5 * 60);
@@ -27,6 +29,30 @@ pub trait PersonalUiaSubmitPort: Send + Sync {
         horizon: AssistantSubmitHorizon,
         request: AssistantSubmitRequest,
     ) -> PortFuture<'_, AssistantSubmitOutcome>;
+
+    /// A turn composer alone does not authorize the dedicated cycle carrier.
+    fn cycle_start_available(&self) -> bool {
+        false
+    }
+
+    /// Check the current Owner, grants, receipt and independent local approval.
+    fn cycle_preview(
+        &self,
+        _connection: Arc<HostConnection>,
+        _source: AssistantOwnerWorkReference,
+    ) -> PortFuture<'_, (AssistantCycleOffer, AssistantDeliveryGuard)> {
+        Box::pin(async { Err(PortError::Revoked) })
+    }
+
+    /// Reauthorize at commit and return a fresh guard for this exact reply.
+    /// The listener has consumed the single-use proof before calling this port.
+    fn cycle_start(
+        &self,
+        _connection: Arc<HostConnection>,
+        _offer: AssistantCycleOffer,
+    ) -> PortFuture<'_, (AssistantCycleStartReply, AssistantDeliveryGuard)> {
+        Box::pin(async { Err(PortError::Revoked) })
+    }
 }
 
 pub(super) struct Mount {
