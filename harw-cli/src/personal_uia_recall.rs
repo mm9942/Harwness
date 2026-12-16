@@ -502,6 +502,9 @@ impl PersonalPersonaDisclosureAuthority for PersonaGrant {
 }
 
 #[cfg(test)]
+mod isolated_stores;
+
+#[cfg(test)]
 mod tests {
     use super::selection;
 
