@@ -52,8 +52,8 @@ use harw_protocol::{
 use harw_session_remote::{
     ConnectCancellation, ConnectionProfile, OnionConnector, OwnerStatusDevice,
     rollover::{
-        CheckpointOwner, LocatorAuthority, PinCheckpoint, PinMount, RecoveryBundle,
-        RolloverEnrollment, RolloverError,
+        CheckpointOwner, LocatorAuthority, ManagedStatusStage, PinCheckpoint, PinMount,
+        RecoveryBundle, RolloverEnrollment, RolloverError,
     },
 };
 
@@ -86,24 +86,56 @@ impl CheckpointOwner for FixtureClientFloor {
     }
 }
 
-// Denied can also be returned locally. Count completed reads of the actual
-// Hub floor so each negative report must reach the post-directory check.
+// A local refusal or expired liveness can stop a request before the floor.
+// Distinguish the actual observer refusal from other Hub failures.
 struct ObservedFloor {
     source: Arc<dyn ManagedStatusSource>,
     current_reads: AtomicUsize,
-    failed_reads: AtomicUsize,
+    forbidden_reads: AtomicUsize,
 }
 
 impl ManagedStatusSource for ObservedFloor {
     fn current(&self) -> Result<ManagedStatusEvidence, HubIngressError> {
         let result = self.source.current();
-        let reads = if result.is_ok() {
-            &self.current_reads
-        } else {
-            &self.failed_reads
+        let reads = match &result {
+            Ok(_) => &self.current_reads,
+            Err(HubIngressError::Forbidden) => &self.forbidden_reads,
+            Err(_) => return result,
         };
         reads.fetch_add(1, Ordering::Release);
         result
+    }
+}
+
+// One phone visit with no concurrent reports. The first grant check precedes
+// the Hub's freshness gate, and HubExchange also covers transport failures.
+// Require this request to reach the actual signed floor and be refused there.
+async fn check_withdrawn_floor(
+    visit: impl std::future::Future<Output = Result<OwnerObservationStatus, RolloverError>>,
+    checks: &AtomicUsize,
+    floor: &ObservedFloor,
+) -> TestResult {
+    let before = checks.load(Ordering::Acquire);
+    let current = floor.current_reads.load(Ordering::Acquire);
+    let forbidden = floor.forbidden_reads.load(Ordering::Acquire);
+    let started = tokio::time::Instant::now();
+    let result = visit.await;
+    let elapsed = started.elapsed();
+    let checked = checks.load(Ordering::Acquire) - before;
+    let reads = floor.current_reads.load(Ordering::Acquire) - current;
+    let rejected = floor.forbidden_reads.load(Ordering::Acquire) - forbidden;
+    match result {
+        Err(RolloverError::ManagedStatus(ManagedStatusStage::HubExchange))
+            if checked > 0 && reads == 0 && rejected == 1 =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err("old Hub accepted a replaced observer artifact".into()),
+        Err(error) => Err(format!(
+            "withdrawn-floor check inconclusive ({error}, elapsed {elapsed:?}, \
+             {checked} exact grant checks, {reads} current floors, {rejected} forbidden)"
+        )
+        .into()),
     }
 }
 
@@ -195,7 +227,7 @@ async fn read_while_reporting(
     let status = result.map_err(|error| {
         let phase = if provision { "first start" } else { "restart" };
         let current = floor.current_reads.load(Ordering::Acquire);
-        let rejected = floor.failed_reads.load(Ordering::Acquire);
+        let rejected = floor.forbidden_reads.load(Ordering::Acquire);
         format!(
             "managed Owner status on {phase} failed ({error}, {checked} exact grant checks, \
              {renewed} renewed reports, last report error {last_error:?}, \
@@ -735,8 +767,8 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
     };
     // Each call must use a fresh deadline and read the current floor. Pin
     // the network future separately from the already large fixture.
-    let read_status = || {
-        Box::pin(client.read_managed_owner_status(&profile, session.clone(), deadline(), &cancel))
+    let read_status = |until| {
+        Box::pin(client.read_managed_owner_status(&profile, session.clone(), until, &cancel))
     };
     for provision in [true, false] {
         let process_pin = pin()?;
@@ -758,7 +790,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         let floor = Arc::new(ObservedFloor {
             source,
             current_reads: AtomicUsize::new(0),
-            failed_reads: AtomicUsize::new(0),
+            forbidden_reads: AtomicUsize::new(0),
         });
         let (stop, task) = start_hub(link, floor.clone())?;
         drop(wait_for_fixture_onion(&onion.phone, &onion.hub_locator).await?);
@@ -792,7 +824,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
         .map_err(|_| {
             let phase = if provision { "first start" } else { "restart" };
             let current = floor.current_reads.load(Ordering::Acquire);
-            let rejected = floor.failed_reads.load(Ordering::Acquire);
+            let rejected = floor.forbidden_reads.load(Ordering::Acquire);
             format!(
                 "managed Owner report unavailable on {phase} ({attempts} attempts, \
                  {authenticated} authenticated, {current} current floors, {rejected} rejected, \
@@ -800,7 +832,7 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
             )
         })?;
         let status = Box::pin(read_while_reporting(
-            read_status(),
+            read_status(deadline()),
             reporter.fixture_client(),
             &placement,
             &checks,
@@ -835,41 +867,55 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
                 "legacy status must reach the authenticated Owner and fail negotiation"
             );
 
+            // The Chat monitor can hold the pin workflow during a control
+            // poll. Check the local mount before refreshing the report and
+            // keep the same absolute budget for the entire negative visit.
+            let until = deadline();
+            let mounted = tokio::time::timeout_at(until, client.status())
+                .await
+                .map_err(|_| "pre-withdrawal Client pin workflow timed out")??;
+            assert_eq!(mounted.active_generation, successor);
+            assert!(mounted.commit_confirmed);
+
+            // The separate legacy dial can outlast the last real report.
+            // Refresh once while the signed inputs are still intact, then
+            // perform the phone visit before sending any further report.
+            let reporter = reporter.fixture_client();
+            let current = floor.current_reads.load(Ordering::Acquire);
+            tokio::time::timeout_at(
+                until,
+                reporter.publish_owner_report_once(&placement, || std::future::ready(true)),
+            )
+            .await
+            .map_err(|_| "pre-withdrawal Owner report timed out")?
+            .map_err(|error| format!("pre-withdrawal Owner report failed ({error})"))?;
+            assert_eq!(
+                floor.current_reads.load(Ordering::Acquire) - current,
+                1,
+                "the old Hub must accept the live floor before withdrawal"
+            );
             harw_fsutil::write_atomic(
                 &observer_artifact,
                 &signed,
                 harw_fsutil::AtomicWriteOptions::private(),
             )?;
-            let failures = floor.failed_reads.load(Ordering::Acquire);
+            check_withdrawn_floor(read_status(until), &checks, &floor).await?;
+
+            // This later denied report needs its own independent floor read.
+            let forbidden = floor.forbidden_reads.load(Ordering::Acquire);
             assert!(
                 matches!(
                     reporter
-                        .fixture_client()
-                        .publish_owner_report_once(&placement, || async { true })
+                        .publish_owner_report_once(&placement, || std::future::ready(true))
                         .await,
                     Err(OwnerPlacementLookupError::Denied)
                 ),
                 "a replaced observer artifact must fence reports before Hub restart"
             );
-            assert!(
-                floor.failed_reads.load(Ordering::Acquire) > failures,
+            assert_eq!(
+                floor.forbidden_reads.load(Ordering::Acquire) - forbidden,
+                1,
                 "the Hub must observe the withdrawn floor during the report"
-            );
-            // A failed dial, handshake or reservation cannot demonstrate that
-            // this Hub saw the exact phone after the observer was withdrawn.
-            let before = checks.load(Ordering::Acquire);
-            match read_status().await {
-                Err(RolloverError::ManagedStatus(
-                    harw_session_remote::rollover::ManagedStatusStage::HubExchange,
-                )) => {}
-                Err(error) => {
-                    return Err(format!("withdrawn-floor check missed the Hub ({error})").into());
-                }
-                Ok(_) => return Err("old Hub accepted a replaced observer artifact".into()),
-            }
-            assert!(
-                checks.load(Ordering::Acquire) > before,
-                "the old Hub must check the exact phone grant on the denied status read"
             );
             assert!(
                 phone_port
@@ -913,6 +959,73 @@ async fn run_fixture(root: &Path, tasks: &mut OwnerTasks) -> TestResult {
     }
     drop(attachment);
     drop(phone_port);
+    Ok(())
+}
+
+#[tokio::test]
+async fn withdrawn_status_requires_a_distinct_authenticated_floor_refusal() -> TestResult {
+    use harw_session_remote::{ConnectFailure, ConnectFailureKind, ConnectStage};
+
+    struct Refusal(HubIngressError);
+    impl ManagedStatusSource for Refusal {
+        fn current(&self) -> Result<ManagedStatusEvidence, HubIngressError> {
+            Err(self.0)
+        }
+    }
+
+    // Prior visits, including a denied report, must not satisfy this visit.
+    let checks = AtomicUsize::new(1);
+    let mut floor = ObservedFloor {
+        source: Arc::new(Refusal(HubIngressError::Forbidden)),
+        current_reads: AtomicUsize::new(1),
+        forbidden_reads: AtomicUsize::new(1),
+    };
+    let exchange = || Err(RolloverError::ManagedStatus(ManagedStatusStage::HubExchange));
+    for (checked, read, accepted) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let visit = async {
+            if checked {
+                checks.fetch_add(1, Ordering::Release);
+            }
+            if read {
+                let _ = floor.current();
+            }
+            exchange()
+        };
+        assert_eq!(
+            check_withdrawn_floor(visit, &checks, &floor).await.is_ok(),
+            accepted
+        );
+    }
+    for result in [
+        Ok(OwnerObservationStatus::Idle),
+        Err(RolloverError::ManagedStatus(
+            ManagedStatusStage::OwnerReservation,
+        )),
+        Err(ConnectFailure::new(ConnectStage::Configuration, ConnectFailureKind::Timeout).into()),
+    ] {
+        let visit = async {
+            checks.fetch_add(1, Ordering::Release);
+            let _ = floor.current();
+            result
+        };
+        assert!(check_withdrawn_floor(visit, &checks, &floor).await.is_err());
+    }
+    floor.source = Arc::new(Refusal(HubIngressError::Unavailable));
+    let unavailable = async {
+        checks.fetch_add(1, Ordering::Release);
+        let _ = floor.current();
+        exchange()
+    };
+    assert!(
+        check_withdrawn_floor(unavailable, &checks, &floor)
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
