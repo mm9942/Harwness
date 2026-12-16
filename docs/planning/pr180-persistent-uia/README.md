@@ -8,6 +8,8 @@ The [hosted gate history](01-integration.md#integrated-checkpoint-9ef55019) and 
 
 The goal is one or more independently persistent, user-defined personal UIAs visible by selected name in the APK, configurable in Settings, capable of long-horizon thinking, authorized cross-server and cross-session monitoring, delegation and durable execution. Preserve private local/cloud/shared rooms as distinct trust boundaries.
 
+[Beta 77](04c-dod-android-evidence.md#signed-beta-77-and-ota-delivery) shipped on 16 December from `ca958f3a`. It adds personal history continuation and stricter handling of stale approvals and Hub status. The [handset checklist](../../../mobile/PHONE-TEST-BETA-77-DE.md) covers the upgrade, independent model choices and both Onion addresses.
+
 [Beta 76](04c-dod-android-evidence.md#signed-beta-76-and-ota-delivery) shipped on 16 December 2026 from `2829e87c` with selection of device and server UIAs without a file. The signed release passed 671 JVM tests, 385 Linux mobile-core tests, two real Tor fixtures and a public Beta download. The update event moved from 75 to 76 while Stable stayed at 61. [Physical upgrade and handset checks](android-walkthrough.md) remain open.
 
 The [15 December CLI run](04-source-closeout.md#repeated-on-15-december) exercised three PTYs. [Live Tor runs](04b-gateway-evidence.md#personal-gateway-runs-on-15-december) covered profile changes, recall, Goal overlap and signed Client cutover. The [Beta 76 source](04c-dod-android-evidence.md#mobile-candidate-on-2829e87c) passed both Tor fixtures and [SonarCloud](https://github.com/mm9942/Harwness/runs/153011051563). Managed status, physical installs and privileged VM tests remain separate gates.

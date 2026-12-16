@@ -32,6 +32,16 @@ python3 mobile/scripts/verify-ota-release.py --apk "$APK" --commit 2829e87cd6f78
 
 Check the installed version code, original data and preserved model route after restarting. Continue with the [Beta 76 device guide](../../../mobile/PHONE-TEST.md#beta-76-handover-checks). Record the real phone result independently of the server event.
 
+### Upgrade from Stable 61 and Beta 76 to Beta 77
+
+Keep separate copies of the old installations and use each as an upgrade source. On both, select Beta and check the new offer after reconnecting. Compare the package, version, certificate and digest against [the signed Beta 77 checks](04c-dod-android-evidence.md#signed-beta-77-and-ota-delivery).
+
+```sh
+python3 mobile/scripts/verify-ota-release.py --apk "$APK" --commit ca958f3ac14fbe7f00c7d5f4d6918d163d2c263d --ota-root "$OTA_BEFORE_77"
+```
+
+Run the [German handset checklist](../../../mobile/PHONE-TEST-BETA-77-DE.md). Verify retention of the PIN, local transcript and selected model after reboot. Use an existing Chat profile without a Hub first. Check each test separately with a recorded device and OS version. Keep keys, locators, actual user conversations and model credentials out of evidence.
+
 ## 2. First on-device chat with xAI direct Grok 4.6
 
 1. Privately sign in to a paid staging xAI API account with access to Grok 4.6 and create a disposable scoped API credential. The handset's xAI route takes this API key. In **Provider → API → Provider hinzufügen** select **xAI** (the **Custom (OpenAI-compatible)** family), verify `https://api.x.ai/v1`, set **Modell-ID oder Deployment-Name** to `grok-4.6` in place of the preset suggestion and enter **API-Schlüssel**. Tap **Prüfen und speichern**. Keep the staging key on the intended route and revoke it after testing.
