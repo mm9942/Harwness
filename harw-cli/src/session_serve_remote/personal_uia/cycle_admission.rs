@@ -1,6 +1,9 @@
 //! Exercise the real Owner CLI, SDK and mounted FleetSubmissions on one gateway.
 //! All keys, memberships, model traffic and durable records belong to this fixture.
 
+#[path = "cycle_admission/worker.rs"]
+mod worker;
+
 use clap::Parser as _;
 use harw_session_store::{JobListQuery, JobStore, TriggerAdmissionStore};
 use harw_types::WorkId;
@@ -90,7 +93,7 @@ impl Owner<'_> {
         fixture_key(&document, &source.encode_document()?)?;
         let workspace = root.join("workspace");
         fs::create_dir(&workspace)?;
-        fs::write(workspace.join("README.md"), "# Fixture\n\n## Usage\n")?;
+        fs::write(workspace.join("README.md"), worker::README)?;
         harw_home::trust::trust_project(self.home, &workspace)?;
         let now = Timestamp::now();
         let spec = root.join("review.json");
@@ -131,23 +134,34 @@ impl Owner<'_> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires live Tor for verified Client Onion admission and no detached worker binary"]
+#[ignore = "requires live Tor for verified Client Onion admission"]
 async fn live_onion_owner_prepares_and_sdk_confirms_one_personal_cycle_from_a_real_receipt(
 ) -> TestResult {
-    if std::env::var_os("HARW_DETACHED_TEST_BIN").is_some() {
-        return Err("this admission test needs HARW_DETACHED_TEST_BIN unset".into());
-    }
-    tokio::time::timeout(Duration::from_secs(720), Box::pin(run())).await?
+    tokio::time::timeout(Duration::from_secs(720), Box::pin(run(None))).await?
 }
 
-async fn run() -> TestResult {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires live Tor and HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
+async fn live_onion_sdk_recovers_one_verified_detached_cycle_after_losing_the_start_ack()
+-> TestResult {
+    if std::env::var_os("HARW_DETACHED_TEST_BIN").is_none() {
+        return Err("select the fixture CLI with --with-cli".into());
+    }
+    let script = Arc::new(worker::Script::default());
+    tokio::time::timeout(Duration::from_secs(720), Box::pin(run(Some(script)))).await?
+}
+
+async fn run(script: Option<Arc<worker::Script>>) -> TestResult {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let profile = harw_home::profile_dir(&home, &harw_home::active_profile_name(&home))?;
     if profile != home.join("profiles/default") {
         return Err("cycle fixture requires the default profile".into());
     }
-    let mut model = LoopbackModel::start().await?;
+    let mut model = match &script {
+        Some(script) => script.start().await?,
+        None => LoopbackModel::start().await?,
+    };
     write_model_profile(&home, &profile, model.address)?;
     let gateway = wrapped_node("cycle-gateway", 55)?;
     let phone = node(PHONE, 56)?;
@@ -225,7 +239,16 @@ async fn run() -> TestResult {
                 .with_onion_storage(root.path().join("client-state"), root.path().join("client-cache"));
             let client = context.assistant_presentation(&server)?;
             let jobs = JobStore::new(&profile);
-            Box::pin(confirm_and_recover(root.path(), &owner, &target, &jobs, &client, &mut model)).await
+            Box::pin(confirm_and_recover(
+                root.path(),
+                &owner,
+                &target,
+                &jobs,
+                &client,
+                &mut model,
+                script.as_deref(),
+            ))
+            .await
         }
         .await;
         onion.stop_and_join().await;
@@ -243,6 +266,7 @@ async fn confirm_and_recover(
     jobs: &JobStore,
     client: &sdk::AssistantPresentationClient,
     model: &mut LoopbackModel,
+    script: Option<&worker::Script>,
 ) -> TestResult {
     let discovery = client.discover(&DiscoveryRequest::default()).await
         .map_err(|error| format!("cycle discovery failed ({error})"))?;
@@ -286,12 +310,16 @@ async fn confirm_and_recover(
     no_admission()?;
     let prepared = owner.prepare(root, &source).await?;
     no_admission()?;
+    let work_id = WorkId::try_from_str(prepared["work_id"].as_str().ok_or("work ID")?)?;
+    let worker = script
+        .map(|script| script.install(owner.home, root, &work_id))
+        .transpose()?;
     let confirmation = client.preview_cycle(&selection, &receipt).await
         .map_err(|error| format!("cycle preview failed ({error})"))?;
     let offer = confirmation.offer().clone();
     assert!(offer.source == source);
     assert_eq!(offer.activity.trigger_id.as_str(), TRIGGER);
-    assert_eq!(offer.activity.work_id.as_str(), prepared["work_id"].as_str().ok_or("work ID")?);
+    assert_eq!(offer.activity.work_id, work_id);
     assert_eq!(serde_json::to_value(offer.approval_digest)?, prepared["approval_digest"]);
     assert_eq!(offer.token_budget.get(), 2048);
     assert_eq!((offer.read_targets.get(), offer.checks.get()), (1, 1));
@@ -309,35 +337,49 @@ async fn confirm_and_recover(
     if let Some(store) = harw_job_store::RecordStore::<()>::open_existing_ambient(jobs.root())? {
         assert!(store.read_sidecar("personal-cycle-launches", work.as_str())?.is_none());
     }
-    let reply = confirmation.confirm(&selection).await
-        .map_err(|error| format!("cycle confirmation failed ({error})"))?;
-    assert!(reply.state == sdk::AssistantCycleStartState::Admitted);
-    assert!(reply.offer == offer);
+    if let Some(worker) = &worker {
+        worker.confirm_without_ack(confirmation, &selection).await?;
+    } else {
+        let reply = confirmation
+            .confirm(&selection)
+            .await
+            .map_err(|error| format!("cycle confirmation failed ({error})"))?;
+        assert!(reply.state == sdk::AssistantCycleStartState::Admitted);
+        assert!(reply.offer == offer);
+    }
     receipt.purge();
     assert!(!receipt.has_owner_work_reference());
 
     let schedule = triggers.get(&key)?.ok_or("missing admitted trigger")?;
     assert_eq!(schedule.occurrence_id().as_ref(), Some(work));
     assert_eq!(schedule.approval, offer.approval_digest);
-    let ready = jobs.get(work)?;
-    assert_eq!(ready.job.state, harw_job_runtime::JobState::Ready);
-    assert_eq!(ready.lease_epoch, 0);
-    assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![ready.clone()]);
-
     let activity = selection.import_activity(&fs::read(&saved)?)?;
+    if let Some(worker) = &worker {
+        worker
+            .observe_running_and_wait(&mut model.requests, client, &selection, &activity)
+            .await?;
+    }
+    let stored = jobs.get(work)?;
+    assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![stored.clone()]);
     let status = client.read_activity(&selection, &activity).await
         .map_err(|error| format!("cycle activity read failed ({error})"))?;
-    assert_eq!(status.state, sdk::AssistantActivityState::Ready);
-    assert_eq!(status.job_revision, ready.revision);
-    assert!(status.result.is_none());
+    assert_eq!(status.job_revision, stored.revision);
     let recovered = owner.command(
         "cycle-personal", &["recover", "--trigger", TRIGGER, "--work", work.as_str()], None,
     ).await?;
     assert_eq!(recovered["activity"], expected);
-    assert_eq!(recovered["status"]["state"], "ready");
-    assert_eq!(recovered["status"]["revision"], ready.revision);
-    assert!(recovered["result"].is_null());
-    assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![ready]);
+    assert_eq!(recovered["status"]["revision"], stored.revision);
+    if let Some(worker) = &worker {
+        worker.check_completion(root, &stored, &status, &recovered, &mut model.requests)?;
+    } else {
+        assert_eq!(stored.job.state, harw_job_runtime::JobState::Ready);
+        assert_eq!(stored.lease_epoch, 0);
+        assert_eq!(status.state, sdk::AssistantActivityState::Ready);
+        assert!(status.result.is_none());
+        assert_eq!(recovered["status"]["state"], "ready");
+        assert!(recovered["result"].is_null());
+    }
+    assert_eq!(jobs.list(&JobListQuery::default())?.jobs, vec![stored]);
     assert!(matches!(model.requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     Ok(())
 }
