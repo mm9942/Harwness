@@ -29,6 +29,8 @@ use harw_protocol::{
 };
 use harw_session_remote::{FencedOwnerStatusLink, OwnerStatusDevice, OwnerStatusHubLink};
 
+mod withdrawal;
+
 const INSTANCE: &str = "fixture-owner";
 
 // Only the scheduled reports start new connections between arming this
@@ -63,6 +65,7 @@ impl NodeSigner for PauseReport {
 
 struct CountedProof {
     pinned: PinnedOwnerPlacementProofExchange,
+    withdrawal: Arc<withdrawal::Withdrawal>,
     opens: AtomicUsize,
 }
 
@@ -74,7 +77,10 @@ impl OwnerPlacementProofExchange for CountedProof {
         plan: &'a DirectOwnerStatusPlan,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ProofResult> + Send + 'a>> {
         self.opens.fetch_add(1, Ordering::Release);
-        self.pinned.open(plan)
+        Box::pin(async move {
+            let link = self.pinned.open(plan).await?;
+            Ok(self.withdrawal.intercept(plan, link))
+        })
     }
 }
 
@@ -82,6 +88,7 @@ impl OwnerPlacementProofExchange for CountedProof {
 // resolver itself rejected the unrelated session on the accepted channel.
 struct ObservedGrants {
     policy: ExplicitDirectObserveGrants,
+    withdrawal: Arc<withdrawal::Withdrawal>,
     blocked: SessionId,
     granted: Arc<AtomicBool>,
     unrelated: SessionId,
@@ -109,6 +116,9 @@ impl HubSessionGrants for ObservedGrants {
                 .policy
                 .resolve_direct_observe(caller, key, session)
                 .await;
+            if grant.is_none() {
+                self.withdrawal.record_denial(session);
+            }
             if session == self.blocked.as_str() && grant.is_some() {
                 self.granted.store(true, Ordering::Release);
             }
@@ -338,8 +348,10 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
     let blocked = remaining.first().ok_or("missing second session")?;
     let granted = Arc::new(AtomicBool::new(false));
     let denied = Arc::new(AtomicBool::new(false));
+    let withdrawal = Arc::new(withdrawal::Withdrawal::new(blocked.clone()));
     let grants = ObservedGrants {
         policy,
+        withdrawal: Arc::clone(&withdrawal),
         blocked: blocked.clone(),
         granted: Arc::clone(&granted),
         unrelated: unrelated.clone(),
@@ -367,6 +379,7 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
     )?;
     let proof = Arc::new(CountedProof {
         pinned: PinnedOwnerPlacementProofExchange::new(hub.local.clone()),
+        withdrawal: Arc::clone(&withdrawal),
         opens: AtomicUsize::new(0),
     });
     let exchange = Arc::clone(&proof);
@@ -445,6 +458,26 @@ pub(super) async fn exercise(root: &Path) -> TestResult {
             "the Hub must deny the exact session"
         );
         assert_eq!(proof.opens.load(Ordering::Acquire), sessions.len());
+    }
+
+    // The second session just returned Idle. Withdraw only the Observe
+    // policy during its next proof, then try a fresh pair of status links.
+    let (direct, status) = status_links(&device, &owner, owner_addr, &hub, hub_addr).await?;
+    Box::pin(withdrawal.exercise(&policy_root, direct, status, &chat, &unrelated)).await?;
+    assert_eq!(proof.opens.load(Ordering::Acquire), sessions.len() + 1);
+    {
+        let (mut direct, mut status) =
+            status_links(&device, &owner, owner_addr, &hub, hub_addr).await?;
+        let reserved = direct.reserve(blocked.clone()).await?;
+        assert!(matches!(
+            reserved.read(&mut status).await,
+            Err(PortError::Denied(_))
+        ));
+        assert!(
+            withdrawal.take_denial(),
+            "fresh links must not restore Observe"
+        );
+        assert_eq!(proof.opens.load(Ordering::Acquire), sessions.len() + 1);
     }
 
     let _ = stop.send(());
