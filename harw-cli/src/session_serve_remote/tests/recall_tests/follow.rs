@@ -476,19 +476,20 @@ impl Binding<'_> {
             .await?;
         Box::pin(self.reject_reply_after_provider_rollback(&selection, &mut old, model, &cancel))
             .await?;
+        let scope = selection.receipt_recovery_scope()?;
         drop(selection);
-        // A new turn on the replacement slot must still complete normally.
+        // Retain only what a handset can persist before dispatch. The original
+        // reply below supplies independent expected IDs for the lookup.
+        let intent = old.prepare_submit(&a.instance, a.config_revision, FIRST_TEXT)?;
+        let checkpoint = intent.receipt_handle().encode_recovery_checkpoint(
+            &a.instance,
+            a.config_revision,
+            scope.binding_digest(),
+        )?;
         let AssistantSubmitOutcome::Completed {
             user_message,
             assistant_message,
-        } = submit(
-            &mut old,
-            &a.instance,
-            a.config_revision,
-            FIRST_TEXT,
-            &cancel,
-        )
-        .await?
+        } = old.submit_prepared(intent, &cancel).await?
         else {
             return Err("model A did not complete".into());
         };
@@ -508,7 +509,29 @@ impl Binding<'_> {
         assert_eq!(reply.id, assistant_message);
         let stale = old.prepare_submit(&a.instance, a.config_revision, "Stale A request")?;
 
+        let status = connector
+            .connect_assistant_submit_status(profile, &cancel)
+            .await?;
+        let saved = scope.restore(&a.instance, a.config_revision, &checkpoint)?;
+        assert!(matches!(
+            status.lookup_receipt(&a.instance, a.config_revision, &saved, &cancel).await?,
+            AssistantSubmitStatus::Completed { user_message: u, assistant_message: r }
+                if u == user_message && r == assistant_message
+        ));
+        assert!(!saved.has_owner_work_reference());
+
+        // Recreate an unresolved checkpoint. The same read channel must now
+        // reject A, even though it just confirmed this pair before the change.
+        let pending = scope.restore(&a.instance, a.config_revision, &checkpoint)?;
         let second = self.follow_second().await?;
+        assert!(matches!(
+            status
+                .lookup_receipt(&a.instance, a.config_revision, &pending, &cancel)
+                .await,
+            Err(PortError::Denied(_) | PortError::NotFound | PortError::Revoked)
+        ));
+        assert!(!pending.is_recoverable() && !pending.has_owner_work_reference());
+        drop(status);
         assert!(matches!(
             old.submit_prepared(stale, &cancel).await?,
             AssistantSubmitOutcome::RefreshRequired,
@@ -526,6 +549,12 @@ impl Binding<'_> {
         assert!(b.availability == AssistantAvailability::Available);
         assert!(a.instance == b.instance && a.definition == b.definition);
         assert_eq!(a.config_revision.checked_add(1), Some(b.config_revision));
+        let current_scope = selection.receipt_recovery_scope()?;
+        assert!(current_scope.binding_digest() == scope.binding_digest());
+        assert!(matches!(
+            current_scope.restore(&b.instance, b.config_revision, &checkpoint),
+            Err(PortError::Denied(_))
+        ));
         drop(selection);
         let mut current = connector
             .connect_assistant_conversation(profile, &cancel)
