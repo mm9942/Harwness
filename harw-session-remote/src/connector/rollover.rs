@@ -46,6 +46,38 @@ pub struct ManagedOnionRollover {
     _lease: File,
 }
 
+// Pass the original caller's deadline through every authenticated control
+// stream, including fallback state reads and receipt reconciliation.
+#[derive(Clone, Copy)]
+pub(crate) struct ControlIo<'a> {
+    pub(crate) cancellation: &'a ConnectCancellation,
+    pub(crate) deadline: Option<Instant>,
+}
+
+impl<'a> ControlIo<'a> {
+    pub(crate) fn standalone(cancellation: &'a ConnectCancellation) -> Self {
+        Self {
+            cancellation,
+            deadline: None,
+        }
+    }
+
+    // Only the outer guard covers both stages. Each Arti owner receives
+    // the configured phase limits separately, even on a standalone call.
+    fn dial_deadline(
+        self,
+        start: Instant,
+        budgets: super::OnionConnectBudgets,
+    ) -> std::result::Result<Instant, ConnectFailure> {
+        let bootstrap = checked_deadline(start, budgets.bootstrap)?;
+        Ok(self.limit(checked_deadline(bootstrap, budgets.dial)?))
+    }
+
+    fn limit(self, deadline: Instant) -> Instant {
+        self.deadline.map_or(deadline, |until| deadline.min(until))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RolloverCarrier {
     node: super::DirectConnector,
@@ -95,7 +127,7 @@ impl RolloverCarrier {
         &self,
         target: &harw_onion::OnionLocator,
         isolation: IsolationScope,
-        budget: std::time::Duration,
+        deadline: Instant,
         generation: NonZeroU64,
     ) -> std::result::Result<harw_onion::OnionStream, super::ConnectFailure> {
         use super::{ConnectFailure, ConnectFailureKind};
@@ -103,13 +135,19 @@ impl RolloverCarrier {
         self.require_network(generation).map_err(|_| stale())?;
         let io = match &self.onion {
             OnionCarrier::Desktop(client) => {
-                Box::pin(client.dial_isolated_retaining_client(target, isolation, budget))
-                    .await
-                    .map_err(super::onion_failure)?
+                Box::pin(client.dial_isolated_retaining_client_before(
+                    target,
+                    isolation,
+                    self.budgets.bootstrap,
+                    self.budgets.dial,
+                    deadline,
+                ))
+                .await
+                .map_err(super::onion_failure)?
             }
             #[cfg(all(feature = "onion-vpn", unix))]
             OnionCarrier::Platform(route) => {
-                Box::pin(route.dial(target, isolation, budget, generation)).await?
+                Box::pin(route.dial(target, isolation, self.budgets, deadline, generation)).await?
             }
         };
         self.require_network(generation).map_err(|_| stale())?;
@@ -198,16 +236,18 @@ impl ManagedOnionRollover {
         expected: PinRevision,
         cancellation: &ConnectCancellation,
     ) -> Result<bool> {
-        self.acknowledge_committed_checked(expected, cancellation, |_| Ok(()))
+        let io = ControlIo::standalone(cancellation);
+        self.acknowledge_committed_checked(expected, io, |_| Ok(()))
             .await
     }
 
     pub(crate) async fn acknowledge_committed_checked(
         &self,
         expected: PinRevision,
-        cancellation: &ConnectCancellation,
+        io: ControlIo<'_>,
         check_checkpoint: impl Fn(PinCheckpoint) -> Result<()>,
     ) -> Result<bool> {
+        let cancellation = io.cancellation;
         let _one_probe = self
             .probing
             .try_lock()
@@ -235,7 +275,7 @@ impl ManagedOnionRollover {
                 snapshot.active().locator(),
                 isolation,
                 generation,
-                cancellation,
+                io,
             )
         };
         let (mut transport, deadline) = open().await?;
@@ -326,6 +366,17 @@ impl ManagedOnionRollover {
         source: HandoverSource,
         cancellation: &ConnectCancellation,
     ) -> Result<Option<HandoverState>> {
+        self.read_handover_with(expected, source, ControlIo::standalone(cancellation))
+            .await
+    }
+
+    pub(crate) async fn read_handover_with(
+        &self,
+        expected: PinRevision,
+        source: HandoverSource,
+        io: ControlIo<'_>,
+    ) -> Result<Option<HandoverState>> {
+        let cancellation = io.cancellation;
         let snapshot = self.store.current()?;
         if snapshot.is_recovering() {
             return Err(RolloverError::RecoveryPending);
@@ -360,7 +411,7 @@ impl ManagedOnionRollover {
             route,
             isolation,
             network,
-            cancellation,
+            io,
         )
         .await?;
         let response = async {
@@ -406,16 +457,17 @@ impl ManagedOnionRollover {
         expected: PinRevision,
         cancellation: &ConnectCancellation,
     ) -> Result<()> {
-        self.probe_staged_checked(expected, cancellation, |_| Ok(()))
+        self.probe_staged_checked(expected, ControlIo::standalone(cancellation), |_| Ok(()))
             .await
     }
 
     pub(crate) async fn probe_staged_checked(
         &self,
         expected: PinRevision,
-        cancellation: &ConnectCancellation,
+        io: ControlIo<'_>,
         check_checkpoint: impl FnOnce(PinCheckpoint) -> Result<()>,
     ) -> Result<()> {
+        let cancellation = io.cancellation;
         let _one_probe = self
             .probing
             .try_lock()
@@ -437,7 +489,7 @@ impl ManagedOnionRollover {
             expected,
             pending,
             None,
-            cancellation,
+            io,
             || {
                 // The controller can record staging as soon as it receives
                 // this challenge. Check the local floor after the dial.
@@ -532,7 +584,7 @@ impl ManagedOnionRollover {
                     let io = Box::pin(connector.dial_isolated(
                         locator.locator(),
                         isolation,
-                        dial_budget(&connector)?,
+                        deadline,
                         network,
                     ))
                     .await?;
@@ -642,16 +694,23 @@ impl ManagedOnionRollover {
         decision: SignedDecision,
         cancellation: &ConnectCancellation,
     ) -> Result<PinSnapshot> {
-        self.commit_checked(expected, decision, cancellation, |_| Ok(())).await
+        self.commit_checked(
+            expected,
+            decision,
+            ControlIo::standalone(cancellation),
+            |_| Ok(()),
+        )
+        .await
     }
 
     pub(crate) async fn commit_checked(
         &self,
         expected: PinRevision,
         decision: SignedDecision,
-        cancellation: &ConnectCancellation,
+        io: ControlIo<'_>,
         check_checkpoint: impl FnOnce(PinCheckpoint) -> Result<()>,
     ) -> Result<PinSnapshot> {
+        let cancellation = io.cancellation;
         let _one_probe = self
             .probing
             .try_lock()
@@ -663,7 +722,7 @@ impl ManagedOnionRollover {
             expected,
             &pending,
             Some(&decision),
-            cancellation,
+            io,
             || Ok(()),
         )
         .await?;
@@ -691,9 +750,10 @@ impl ManagedOnionRollover {
     pub(crate) async fn finish_recovery(
         &self,
         expected: PinRevision,
-        cancellation: &ConnectCancellation,
+        io: ControlIo<'_>,
         check_checkpoint: impl FnOnce(PinCheckpoint) -> Result<()>,
     ) -> Result<PinSnapshot> {
+        let cancellation = io.cancellation;
         let _one_probe = self
             .probing
             .try_lock()
@@ -705,7 +765,7 @@ impl ManagedOnionRollover {
             expected,
             &candidate,
             Some(&decision),
-            cancellation,
+            io,
             || Ok(()),
         )
         .await
@@ -875,6 +935,36 @@ fn rollover_control_body_failure(error: Box<dyn std::error::Error + Send + Sync>
 #[cfg(test)]
 mod commit_ack_tests {
     use super::*;
+
+    #[test]
+    fn managed_control_streams_share_one_absolute_deadline() -> Result<()> {
+        let seconds = std::time::Duration::from_secs;
+        let budgets = crate::OnionConnectBudgets {
+            bootstrap: seconds(240),
+            dial: seconds(60),
+            node_handshake: seconds(60),
+        };
+        let start = Instant::now();
+        let until = start + seconds(90);
+        let cancellation = ConnectCancellation::new();
+        let io = ControlIo {
+            cancellation: &cancellation,
+            deadline: Some(until),
+        };
+        // A later probe or receipt read inherits the same upper bound.
+        for elapsed in [0, 40, 85] {
+            let now = start + seconds(elapsed);
+            assert_eq!(io.dial_deadline(now, budgets)?, until);
+            let handshake = now + budgets.node_handshake;
+            assert_eq!(io.limit(handshake), handshake.min(until));
+        }
+        let independent = ControlIo::standalone(&cancellation);
+        assert_eq!(
+            independent.dial_deadline(start, budgets)?,
+            start + seconds(300)
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_a_complete_empty_receipt_miss_permits_submission()
@@ -1143,9 +1233,10 @@ async fn probe(
     revision: PinRevision,
     pending: &SignedOffer,
     committed_decision: Option<&SignedDecision>,
-    cancellation: &ConnectCancellation,
+    io: ControlIo<'_>,
     before_request: impl FnOnce() -> Result<()>,
 ) -> Result<CandidateProof> {
+    let cancellation = io.cancellation;
     require_pins(connector, enrollment)?;
     let network = connector.network_generation();
     let route = locator(&pending.offer.candidate)?;
@@ -1173,7 +1264,7 @@ async fn probe(
         route.locator(),
         isolation,
         network,
-        cancellation,
+        io,
     )
     .await?;
 
@@ -1319,11 +1410,11 @@ async fn connect_authenticated(
     target: &harw_onion::OnionLocator,
     isolation: IsolationScope,
     network: NonZeroU64,
-    cancellation: &ConnectCancellation,
+    io: ControlIo<'_>,
 ) -> Result<(NodeTransportClient, Instant)> {
     require_pins(connector, enrollment)?;
-    let budget = dial_budget(connector)?;
-    let dial_deadline = checked_deadline(Instant::now(), budget)?;
+    let cancellation = io.cancellation;
+    let dial_deadline = io.dial_deadline(Instant::now(), connector.budgets)?;
     let lifetime = connector
         .channels
         .network_liveness(network)
@@ -1336,7 +1427,7 @@ async fn connect_authenticated(
             tokio::select! {
                 biased;
                 () = lifetime.retired() => Err(super::cancelled(ConnectStage::Dial)),
-                dial = connector.dial_isolated(target, isolation, budget, network) => dial,
+                dial = connector.dial_isolated(target, isolation, dial_deadline, network) => dial,
             }
         },
     )
@@ -1344,7 +1435,7 @@ async fn connect_authenticated(
     connector.require_network(network)?;
     let stream = FencedStream::new(dialed??, lifetime, ());
     let options = transport_options(connector);
-    let deadline = checked_deadline(Instant::now(), options.handshake_timeout)?;
+    let deadline = io.limit(checked_deadline(Instant::now(), options.handshake_timeout)?);
     let handshake = during(
         ConnectStage::NodeHandshake,
         deadline,
@@ -1393,21 +1484,6 @@ fn require_pins(connector: &RolloverCarrier, enrollment: &RolloverEnrollment) ->
         return Err(RolloverError::Scope);
     }
     Ok(())
-}
-
-fn dial_budget(
-    connector: &RolloverCarrier,
-) -> std::result::Result<std::time::Duration, super::ConnectFailure> {
-    connector
-        .budgets
-        .bootstrap
-        .checked_add(connector.budgets.dial)
-        .ok_or_else(|| {
-            super::ConnectFailure::new(
-                ConnectStage::Configuration,
-                super::ConnectFailureKind::Configuration,
-            )
-        })
 }
 
 fn transport_options(connector: &RolloverCarrier) -> ClientOptions {

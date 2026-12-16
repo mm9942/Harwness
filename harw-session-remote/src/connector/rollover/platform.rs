@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use harw_node_transport::{LocalNode, NodeVerifier};
 use harw_onion::{OnionClient, OnionLocator, OnionStream, ProtectedOnionClient};
 
@@ -111,7 +109,8 @@ impl PlatformRolloverCarrier {
         &self,
         target: &OnionLocator,
         isolation: IsolationScope,
-        budget: Duration,
+        budgets: OnionConnectBudgets,
+        deadline: Instant,
         generation: NonZeroU64,
     ) -> std::result::Result<OnionStream, ConnectFailure> {
         let stale = || ConnectFailure::new(ConnectStage::Dial, ConnectFailureKind::Cancelled);
@@ -121,10 +120,24 @@ impl PlatformRolloverCarrier {
         let dial = async {
             match network {
                 PlatformOnionNetwork::Physical(client) => {
-                    Box::pin(client.dial_isolated_retaining_client(target, isolation, budget)).await
+                    Box::pin(client.dial_isolated_retaining_client_before(
+                        target,
+                        isolation,
+                        budgets.bootstrap,
+                        budgets.dial,
+                        deadline,
+                    ))
+                    .await
                 }
                 PlatformOnionNetwork::Protected(client) => {
-                    Box::pin(client.dial_hub_isolated(target, isolation, budget)).await
+                    Box::pin(client.dial_hub_isolated_before(
+                        target,
+                        isolation,
+                        budgets.bootstrap,
+                        budgets.dial,
+                        deadline,
+                    ))
+                    .await
                 }
             }
         };

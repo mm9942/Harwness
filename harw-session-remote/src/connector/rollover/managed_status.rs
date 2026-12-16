@@ -74,12 +74,11 @@ impl ManagedOnionRollover {
         let transport = transport_options(&self.connector);
 
         let read = async {
-            let time = dial_budget(&self.connector)?;
             let (mut owner_link, mut hub_link) = open_status_links(
                 self.connector
-                    .dial_isolated(locator.locator(), owner_scope, time, network),
+                    .dial_isolated(locator.locator(), owner_scope, deadline, network),
                 self.connector
-                    .dial_isolated(hub.onion(), hub_scope, time, network),
+                    .dial_isolated(hub.onion(), hub_scope, deadline, network),
                 |io| {
                     let owner_io = Box::pin(FencedStream::new(io, lifetime.clone(), lease));
                     device.connect_managed_owner(

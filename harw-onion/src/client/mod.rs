@@ -303,6 +303,27 @@ impl OnionClient {
             .map(|io| self.retain_stream(io))
     }
 
+    /// Keep the isolated stream and this Arti owner together. Bootstrap
+    /// and circuit establishment each run within the caller's deadline.
+    pub async fn dial_isolated_retaining_client_before(
+        self: &Arc<Self>,
+        locator: &OnionLocator,
+        scope: IsolationScope,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+        deadline: Instant,
+    ) -> Result<OnionStream, OnionError> {
+        let io = retry::dial_with_budgets(
+            deadline,
+            bootstrap_timeout,
+            dial_timeout,
+            self.bootstrap(),
+            |until| self.connect_before(locator, scope, true, until),
+        )
+        .await?;
+        Ok(self.retain_stream(io))
+    }
+
     /// Dial the pinned client-plane service on its separate operator command circuit group.
     pub async fn dial_operator_command_retaining_client(
         self: &Arc<Self>,
@@ -331,6 +352,42 @@ impl OnionClient {
         })
     }
 
+    async fn bootstrap(&self) -> Result<(), OnionError> {
+        self.client
+            .bootstrap()
+            .await
+            .map_err(|error| map_arti_error(error, OnionStage::Bootstrap))
+    }
+
+    async fn connect_before(
+        &self,
+        locator: &OnionLocator,
+        scope: IsolationScope,
+        retry: bool,
+        deadline: Instant,
+    ) -> Result<OnionStream, OnionError> {
+        let connect = |fresh| async move {
+            let prefs = isolation::preferences(locator, scope, fresh);
+            if fresh {
+                tracing::debug!(onion = %locator.redacted(), "retrying with a fresh onion circuit");
+            }
+            self.client
+                .connect_with_prefs((locator.host(), locator.port()), &prefs)
+                .await
+        };
+        let stream = if retry {
+            let initial_budget = retry::initial_circuit_budget(Instant::now(), deadline);
+            retry_circuit(initial_budget, connect, |error| {
+                circuit_retry_delay(error.kind())
+            })
+            .await
+        } else {
+            connect(false).await
+        }
+        .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
+        Ok(Box::pin(stream))
+    }
+
     async fn dial_inner(
         &self,
         locator: &OnionLocator,
@@ -340,34 +397,8 @@ impl OnionClient {
         dial_timeout: Option<Duration>,
     ) -> Result<OnionStream, OnionError> {
         let deadline = Instant::now() + timeout;
-        let attempt = |deadline: Instant| async move {
-            let connect = |fresh| async move {
-                let prefs = isolation::preferences(locator, scope, fresh);
-                if fresh {
-                    tracing::debug!(onion = %locator.redacted(), "retrying with a fresh onion circuit");
-                }
-                self.client
-                    .connect_with_prefs((locator.host(), locator.port()), &prefs)
-                    .await
-            };
-            let stream = if retry {
-                let initial_budget = deadline.saturating_duration_since(Instant::now()) / 2;
-                retry_circuit(initial_budget, connect, |error| {
-                    circuit_retry_delay(error.kind())
-                })
-                .await
-            } else {
-                connect(false).await
-            }
-            .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
-            Ok::<OnionStream, OnionError>(Box::pin(stream))
-        };
-        let bootstrap = async {
-            self.client
-                .bootstrap()
-                .await
-                .map_err(|e| map_arti_error(e, OnionStage::Bootstrap))
-        };
+        let attempt = |deadline| self.connect_before(locator, scope, retry, deadline);
+        let bootstrap = self.bootstrap();
         let result = match dial_timeout {
             Some(dial_timeout) => {
                 tokio::time::timeout_at(deadline, bootstrap)

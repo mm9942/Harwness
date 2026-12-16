@@ -183,23 +183,53 @@ impl ProtectedOnionClient {
         timeout: Duration,
     ) -> Result<OnionStream, OnionError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let stream = dial_before_deadline(deadline, timeout, self.bootstrap(), async {
-            let connect = |fresh| async move {
-                self.hub
-                    .connect_with_prefs(
-                        (target.host(), target.port()),
-                        &preferences(target, scope, fresh),
-                    )
-                    .await
-            };
-            let first_budget = deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
-            retry_circuit(first_budget, connect, |error| {
-                circuit_retry_delay(error.kind())
-            })
+        dial_before_deadline(
+            deadline,
+            timeout,
+            self.bootstrap(),
+            self.connect_isolated_before(target, scope, deadline),
+        )
+        .await
+    }
+
+    /// Keep bootstrap and the isolated circuit on this protected relay
+    /// provider, each within the caller's remaining operation deadline.
+    pub async fn dial_hub_isolated_before(
+        &self,
+        target: &OnionLocator,
+        scope: IsolationScope,
+        bootstrap_timeout: Duration,
+        dial_timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<OnionStream, OnionError> {
+        super::retry::dial_with_budgets(
+            deadline,
+            bootstrap_timeout,
+            dial_timeout,
+            self.bootstrap(),
+            |until| self.connect_isolated_before(target, scope, until),
+        )
+        .await
+    }
+
+    async fn connect_isolated_before(
+        &self,
+        target: &OnionLocator,
+        scope: IsolationScope,
+        deadline: tokio::time::Instant,
+    ) -> Result<OnionStream, OnionError> {
+        let connect = |fresh| async move {
+            self.hub
+                .connect_with_prefs(
+                    (target.host(), target.port()),
+                    &preferences(target, scope, fresh),
+                )
+                .await
+        };
+        let first = super::retry::initial_circuit_budget(tokio::time::Instant::now(), deadline);
+        let stream = retry_circuit(first, connect, |error| circuit_retry_delay(error.kind()))
             .await
-            .map_err(|error| map_arti_error(error, OnionStage::Dial))
-        })
-        .await?;
+            .map_err(|error| map_arti_error(error, OnionStage::Dial))?;
         Ok(Box::pin(super::RetainedOnionStream {
             io: Box::pin(stream),
             _client: Arc::clone(&self.hub),

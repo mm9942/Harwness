@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::*;
-use crate::connector::rollover::RolloverCarrier;
+use crate::connector::rollover::{ControlIo, RolloverCarrier};
 
 /// Caller-owned trusted durability and rollback floor, retained independently
 /// of the route journal and its backups. A successful compare-and-set means
@@ -262,7 +262,8 @@ impl MountedRollover {
             return Ok(status(&current, None, None, workflow.confirmed));
         }
         let handover = if current.pending().is_some() {
-            self.read_staged_state(&current, workflow.confirmed, cancellation)
+            let io = ControlIo::standalone(cancellation);
+            self.read_staged_state(&current, workflow.confirmed, io)
                 .await?
                 .map(|(_, state)| state)
         } else {
@@ -359,7 +360,11 @@ impl MountedRollover {
         };
         let network = self.carrier.network_generation();
         fence.workflow.synchronized = None;
-        let observe = self.synchronize_locked(&mut fence, cancellation);
+        let io = ControlIo {
+            cancellation,
+            deadline,
+        };
+        let observe = self.synchronize_locked(&mut fence, io);
         let result = match deadline {
             Some(deadline) => by_deadline(deadline, cancellation, observe).await,
             None => observe.await,
@@ -394,6 +399,10 @@ impl MountedRollover {
         deadline: Instant,
         cancellation: &ConnectCancellation,
     ) -> Result<RolloverStatus> {
+        let io = ControlIo {
+            cancellation,
+            deadline: Some(deadline),
+        };
         let mut awaiting_final_proof = false;
         let result = by_deadline(deadline, cancellation, async {
             let workflow = self.workflow.lock().await;
@@ -422,11 +431,11 @@ impl MountedRollover {
             }
             if current.is_recovering() {
                 awaiting_final_proof = true;
-                current = self.finish_recovery(current.revision(), cancellation).await?;
+                current = self.finish_recovery(current.revision(), io).await?;
                 awaiting_final_proof = false;
                 self.retain(&mut fence.workflow, &current)?;
             }
-            self.confirm(&mut fence.workflow, &current, cancellation).await?;
+            self.confirm(&mut fence.workflow, &current, io).await?;
             let phase = suffix.last().map(|(_, decision)| decision_phase(decision));
             let report = status(&current, phase, None, fence.workflow.confirmed);
             fence.armed = false;
@@ -439,18 +448,17 @@ impl MountedRollover {
     async fn synchronize_locked(
         &self,
         fence: &mut WorkflowFence<'_>,
-        cancellation: &ConnectCancellation,
+        io: ControlIo<'_>,
     ) -> Result<RolloverStatus> {
+        let cancellation = io.cancellation;
         let workflow = &mut fence.workflow;
         let mut current = self.store.current()?;
         self.retain(workflow, &current)?;
         if current.is_recovering() {
             fence.armed = true;
-            current = self
-                .finish_recovery(current.revision(), cancellation)
-                .await?;
+            current = self.finish_recovery(current.revision(), io).await?;
             self.retain(workflow, &current)?;
-            self.confirm(workflow, &current, cancellation).await?;
+            self.confirm(workflow, &current, io).await?;
             return Ok(status(
                 &current,
                 Some(RolloverPhase::Committed),
@@ -459,9 +467,9 @@ impl MountedRollover {
             ));
         }
         let revision = current.revision();
-        let read = |source| self.carrier.read_handover(revision, source, cancellation);
+        let read = |source| self.carrier.read_handover_with(revision, source, io);
         let handover = if current.pending().is_some() {
-            self.read_staged_state(&current, workflow.confirmed, cancellation)
+            self.read_staged_state(&current, workflow.confirmed, io)
                 .await?
         } else {
             // Read the exact successor before recovering an earlier ACK.
@@ -490,14 +498,14 @@ impl MountedRollover {
         let Some((source, handover)) = handover else {
             fence.armed =
                 current.committed.is_some() && workflow.confirmed != Some(current.active_record());
-            self.confirm(workflow, &current, cancellation).await?;
+            self.confirm(workflow, &current, io).await?;
             return Ok(status(&current, None, None, workflow.confirmed));
         };
         fence.armed = true;
         let (current, phase, mut progress) = self
-            .advance(workflow, current, source, handover, cancellation)
+            .advance(workflow, current, source, handover, io)
             .await?;
-        self.confirm(workflow, &current, cancellation).await?;
+        self.confirm(workflow, &current, io).await?;
         if phase == RolloverPhase::Committed
             && progress.required == 1
             && workflow.confirmed == Some(current.active_record())
@@ -517,7 +525,7 @@ impl MountedRollover {
         &self,
         current: &PinSnapshot,
         confirmed: Option<Digest>,
-        cancellation: &ConnectCancellation,
+        io: ControlIo<'_>,
     ) -> Result<Option<(HandoverSource, HandoverState)>> {
         // After restart the predecessor's local ACK cache is empty. The
         // exact staged candidate may already be the only reachable route.
@@ -525,7 +533,7 @@ impl MountedRollover {
             current.committed.is_some() && confirmed != Some(current.active_record());
         read_staged_handover(predecessor_unconfirmed, |source| {
             self.carrier
-                .read_handover(current.revision(), source, cancellation)
+                .read_handover_with(current.revision(), source, io)
         })
         .await
     }
@@ -533,10 +541,10 @@ impl MountedRollover {
     async fn finish_recovery(
         &self,
         revision: PinRevision,
-        cancellation: &ConnectCancellation,
+        io: ControlIo<'_>,
     ) -> Result<PinSnapshot> {
         self.carrier
-            .finish_recovery(revision, cancellation, |expected| self.require_checkpoint(expected))
+            .finish_recovery(revision, io, |expected| self.require_checkpoint(expected))
             .await
     }
 
@@ -864,8 +872,9 @@ impl MountedRollover {
         mut current: PinSnapshot,
         source: HandoverSource,
         handover: HandoverState,
-        cancellation: &ConnectCancellation,
+        io: ControlIo<'_>,
     ) -> Result<(PinSnapshot, RolloverPhase, HandoverProgress)> {
+        let cancellation = io.cancellation;
         self.retain(workflow, &current)?;
         if let Some(decision) = &handover.decision {
             let digest = decision.decision.commitment()?;
@@ -920,7 +929,7 @@ impl MountedRollover {
         let Some(decision) = handover.decision else {
             let probe = self
                 .carrier
-                .probe_staged_checked(current.revision(), cancellation, |expected| {
+                .probe_staged_checked(current.revision(), io, |expected| {
                     self.require_checkpoint(expected)
                 })
                 .await;
@@ -940,11 +949,7 @@ impl MountedRollover {
             }
             let update = self
                 .carrier
-                .read_handover(
-                    current.revision(),
-                    HandoverSource::StagedCandidate,
-                    cancellation,
-                )
+                .read_handover_with(current.revision(), HandoverSource::StagedCandidate, io)
                 .await?;
             let Some(state) = update else {
                 return Ok((current, RolloverPhase::Staged, handover.progress));
@@ -956,10 +961,10 @@ impl MountedRollover {
                 return Ok((current, RolloverPhase::Staged, state.progress));
             };
             return self
-                .finish(workflow, current, decision, state.progress, cancellation)
+                .finish(workflow, current, decision, state.progress, io)
                 .await;
         };
-        self.finish(workflow, current, decision, handover.progress, cancellation)
+        self.finish(workflow, current, decision, handover.progress, io)
             .await
     }
 
@@ -969,9 +974,9 @@ impl MountedRollover {
         current: PinSnapshot,
         decision: SignedDecision,
         progress: HandoverProgress,
-        cancellation: &ConnectCancellation,
+        io: ControlIo<'_>,
     ) -> Result<(PinSnapshot, RolloverPhase, HandoverProgress)> {
-        if cancellation.is_cancelled() {
+        if io.cancellation.is_cancelled() {
             return Err(RolloverError::Probe);
         }
         self.retain(workflow, &current)?;
@@ -980,7 +985,7 @@ impl MountedRollover {
             DecisionKind::Abort => self.store.abort(current.revision(), decision)?,
             DecisionKind::Commit { .. } => {
                 self.carrier
-                    .commit_checked(current.revision(), decision, cancellation, |expected| {
+                    .commit_checked(current.revision(), decision, io, |expected| {
                         self.require_checkpoint(expected)
                     })
                     .await?
@@ -994,12 +999,12 @@ impl MountedRollover {
         &self,
         workflow: &mut Workflow,
         current: &PinSnapshot,
-        cancellation: &ConnectCancellation,
+        io: ControlIo<'_>,
     ) -> Result<()> {
         if current.committed.is_some() && workflow.confirmed != Some(current.active_record()) {
             if !self
                 .carrier
-                .acknowledge_committed_checked(current.revision(), cancellation, |expected| {
+                .acknowledge_committed_checked(current.revision(), io, |expected| {
                     self.require_checkpoint(expected)
                 })
                 .await?

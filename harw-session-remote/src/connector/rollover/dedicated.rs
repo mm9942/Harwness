@@ -54,7 +54,7 @@ impl ManagedOnionRollover {
             let stream = Box::pin(self.connector.dial_isolated(
                 snapshot.active().locator(),
                 isolation,
-                dial_budget(&self.connector)?,
+                deadline,
                 network,
             ))
             .await?;
