@@ -402,7 +402,7 @@ impl Binding<'_> {
             .reply_gate
             .lock()
             .map_err(|_| "fixture reply gate poisoned")?
-            .replace(pause);
+            .replace(ModelReply::Paused(pause));
         assert!(previous.is_none());
 
         // The real HTTP request has passed admission. Keep the answer blocked

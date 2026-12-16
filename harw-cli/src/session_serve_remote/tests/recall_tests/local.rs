@@ -52,6 +52,12 @@ async fn combined_recall_reply_requires_both_current_disclosures() -> TestResult
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_personal_reply_binds_each_wire_part_to_the_current_read_grant() -> TestResult {
+    let fixture = run_local_fixture(RevokeAt::BetweenHistoryParts);
+    tokio::time::timeout(Duration::from_secs(30), Box::pin(fixture)).await?
+}
+
 #[derive(Clone, Copy)]
 enum Expiry {
     Neither,
@@ -62,6 +68,7 @@ enum Expiry {
 enum RevokeAt {
     BeforeCompose,
     Dispatch,
+    BetweenHistoryParts,
     CombinedReply(Expiry),
 }
 
@@ -229,6 +236,9 @@ async fn run_local_fixture(revoke_at: RevokeAt) -> TestResult {
         };
         let input = |sender| input_with_deadline(sender, grant.expires_at);
 
+        if matches!(revoke_at, RevokeAt::BetweenHistoryParts) {
+            history_parts::arm(&model.reply_gate)?;
+        }
         assert!(matches!(
             composer
                 .compose(
@@ -246,6 +256,19 @@ async fn run_local_fixture(revoke_at: RevokeAt) -> TestResult {
         ));
         let ordinary = next_request(&mut model.requests).await?;
         assert!(!ordinary.to_string().contains(APPROVED_BODY));
+        if matches!(revoke_at, RevokeAt::BetweenHistoryParts) {
+            let history = transcript.load_history(&record.canonical_session).await?;
+            history_parts::check_wire(
+                history.items(),
+                &grants,
+                &instance,
+                &member,
+                &send,
+                record.config_revision,
+            )?;
+            assert_no_provider_request(&mut model.requests);
+            return Ok(());
+        }
 
         let expected_head = Cursor { durable: 2, ..head };
         let unrelated = message();

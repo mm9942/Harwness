@@ -2,6 +2,7 @@
 
 mod device_setup;
 mod follow;
+mod history_parts;
 mod local;
 mod owner_role;
 
@@ -569,6 +570,16 @@ async fn exercise_ingress(
         ));
         let ordinary = next_request(&mut requests).await?;
         assert!(!ordinary.to_string().contains(APPROVED_BODY));
+        let short = authorized
+            .history(instance, revision, None, NonZeroU16::MIN, &cancel)
+            .await?;
+        let [answer] = short.history.messages.as_slice() else {
+            return Err("missing ordinary reply".into());
+        };
+        assert_eq!(answer.role, AssistantHistoryRole::Assistant);
+        assert_eq!(answer.text, MODEL_REPLY);
+        assert!(!answer.truncated);
+        assert!(matches!(short.history.continuations.as_slice(), [None]));
 
         // This device has an independent, live send grant for the same owner.
         // It has no grant to disclose the other device's selected fact.
@@ -680,6 +691,7 @@ async fn exercise_ingress(
             revision,
             original_scope.binding_digest(),
         )?;
+        history_parts::arm(&reply_gate)?;
         let AssistantSubmitOutcome::Completed {
             user_message,
             assistant_message,
@@ -736,8 +748,15 @@ async fn exercise_ingress(
         assert!(!user.truncated);
         assert_eq!(assistant.id, assistant_message);
         assert_eq!(assistant.role, AssistantHistoryRole::Assistant);
-        assert_eq!(assistant.text, MODEL_REPLY);
-        assert!(!assistant.truncated);
+        Box::pin(history_parts::read_reply(
+            &origin_history,
+            &origin_page,
+            &mut authorized,
+            instance,
+            revision,
+            &cancel,
+        ))
+        .await?;
         assert!(matches!(
             outsider_history
                 .history(instance, revision, None, limit, &cancel)
@@ -760,7 +779,15 @@ async fn exercise_ingress(
         )
         .await?;
 
-        change_fact_and_make_peer_read_only()?;
+        Box::pin(history_parts::replace_grant(
+            &peer_history,
+            &peer_page,
+            instance,
+            revision,
+            &cancel,
+            change_fact_and_make_peer_read_only,
+        ))
+        .await?;
         assert!(matches!(
             submit(&mut authorized, instance, revision, RECALL, &cancel).await?,
             AssistantSubmitOutcome::RefreshRequired,
@@ -1021,7 +1048,7 @@ async fn recall_drops_response_after_processor_change(
     let previous = reply_gate
         .lock()
         .map_err(|_| "fixture reply gate poisoned")?
-        .replace(pause);
+        .replace(ModelReply::Paused(pause));
     assert!(previous.is_none());
     let text = format!("/recall {FACT} Which fact is currently approved?");
     let mutate = async {
@@ -1099,7 +1126,12 @@ async fn next_request(requests: &mut mpsc::Receiver<Value>) -> TestResult<Value>
         .ok_or_else(|| "loopback model received no request".into())
 }
 
-type ReplyGate = Arc<Mutex<Option<oneshot::Receiver<()>>>>;
+enum ModelReply {
+    Paused(oneshot::Receiver<()>),
+    Long,
+}
+
+type ReplyGate = Arc<Mutex<Option<ModelReply>>>;
 
 struct LoopbackModel {
     address: SocketAddr,
@@ -1164,14 +1196,19 @@ async fn model_response(
         .as_str()
         .ok_or("missing completion model")?
         .to_owned();
-    let pause = reply_gate
+    let next = reply_gate
         .lock()
         .map_err(|_| "fixture reply gate poisoned")?
         .take();
     sink.try_send(value)?;
-    if let Some(pause) = pause {
-        pause.await?;
-    }
+    let reply = match next {
+        Some(ModelReply::Paused(pause)) => {
+            pause.await?;
+            MODEL_REPLY.to_owned()
+        }
+        Some(ModelReply::Long) => history_parts::reply(),
+        None => MODEL_REPLY.to_owned(),
+    };
     let (content_type, body) = if stream {
         (
             "text/event-stream",
@@ -1179,7 +1216,7 @@ async fn model_response(
                 "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
                 json!({
                     "id": "recall-fixture-reply", "object": "chat.completion.chunk", "created": 1, "model": model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": MODEL_REPLY}, "finish_reason": null}],
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply}, "finish_reason": null}],
                 }),
                 json!({
                     "id": "recall-fixture-reply", "object": "chat.completion.chunk", "created": 1, "model": model,
@@ -1190,7 +1227,7 @@ async fn model_response(
     } else {
         ("application/json", json!({
             "id": "recall-fixture-reply", "object": "chat.completion", "created": 1, "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": MODEL_REPLY}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
         }).to_string())
     };
