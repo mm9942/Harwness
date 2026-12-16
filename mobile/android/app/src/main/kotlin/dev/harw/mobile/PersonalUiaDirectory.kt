@@ -40,8 +40,13 @@ internal class PersonalUiaDirectoryRows<T : Any> {
 
     fun contains(choice: T): Boolean = !loading && entries?.any { it === choice } == true
 
+    // A saved switch clears the old visit before presentation completes. Skip
+    // competing discovery, but keep a picked row alive for the final identity check.
+    fun shouldShow(opening: Boolean): Boolean = !opening || !loading
+
     suspend fun show(load: suspend () -> List<T>?, release: (T) -> Unit) {
         var received: List<T>? = null
+        var published = false
         try {
             received = try {
                 load()
@@ -53,10 +58,14 @@ internal class PersonalUiaDirectoryRows<T : Any> {
             currentCoroutineContext().ensureActive()
             entries = received
             loading = false
+            published = true
             awaitCancellation()
         } finally {
-            loading = true
-            entries = null
+            // A cancelled, undelivered load can finish after the picker has reopened.
+            if (published) {
+                loading = true
+                entries = null
+            }
             received?.forEach(release)
         }
     }
@@ -77,6 +86,7 @@ internal fun PersonalUiaDirectory(
     connection: HarwConnection,
     source: PersonalUiaSource?,
     idle: Boolean,
+    opening: Boolean,
     allowServerSelection: Boolean,
     onOpenLocal: (String) -> Unit,
     onOpenServer: (PersonalUiaSource, MobilePersonalUiaChoice) -> Unit,
@@ -113,6 +123,7 @@ internal fun PersonalUiaDirectory(
         empty = R.string.personal_uia_directory_server_empty,
         idle = idle,
         enabled = idle && allowServerSelection,
+        opening = opening,
         load = { source?.let { connection.discoverPersonalUias(it) } },
         release = { it.selection.close() },
         name = { it.displayName },
@@ -142,6 +153,7 @@ private fun <T : Any> PersonalUiaDirectorySection(
     enabled: Boolean,
     load: suspend () -> List<T>?,
     name: (T) -> String,
+    opening: Boolean = false,
     disconnected: Int = unavailable,
     release: (T) -> Unit = {},
     status: (T) -> Int? = { null },
@@ -150,6 +162,7 @@ private fun <T : Any> PersonalUiaDirectorySection(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var revision by remember(owner, source) { mutableIntStateOf(0) }
     val rows = remember(lifecycle, owner, source, revision) { PersonalUiaDirectoryRows<T>() }
+    if (!rows.shouldShow(opening)) return
     if (source != null) {
         LaunchedEffect(rows) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { rows.show(load, release) }

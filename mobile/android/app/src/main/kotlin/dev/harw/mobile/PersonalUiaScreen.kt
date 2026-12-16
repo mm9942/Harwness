@@ -256,6 +256,7 @@ internal fun PersonalUiaScreen(
                     connection = connection,
                     source = source,
                     idle = state.selectionIdle(),
+                    opening = requests.read != null,
                     allowServerSelection = recovery.allowsSelection && receipts.isEmpty(),
                     onOpenLocal = { if (state.selectionIdle()) onOpenLocalUia(it) },
                     onOpenServer = { expected, choice ->

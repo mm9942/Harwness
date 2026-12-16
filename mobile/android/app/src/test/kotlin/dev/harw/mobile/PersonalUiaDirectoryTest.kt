@@ -2,9 +2,11 @@ package dev.harw.mobile
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -48,6 +50,47 @@ class PersonalUiaDirectoryTest {
     }
 
     @Test
+    fun aSavedSwitchDefersDiscoveryAndAFailedOpenRestoresThePickerImmediately() = runBlocking {
+        val rows = PersonalUiaDirectoryRows<Any>()
+        assertFalse(rows.shouldShow(opening = true))
+        assertTrue(rows.shouldShow(opening = false))
+
+        val choice = Any()
+        val released = mutableListOf<Any>()
+        val picker = launch(start = CoroutineStart.UNDISPATCHED) {
+            rows.show({ listOf(choice) }) { released += it }
+        }
+        // Opening a discovered row still needs its exact native handle after the await.
+        assertTrue(rows.shouldShow(opening = true))
+        assertTrue(rows.contains(choice))
+        assertTrue(released.isEmpty())
+        picker.cancelAndJoin()
+        assertEquals(listOf(choice), released)
+    }
+
+    @Test
+    fun cancelledDiscoveryCannotClearANewerPickerAfterAFailedSwitch() = runBlocking {
+        val rows = PersonalUiaDirectoryRows<Any>()
+        val delayed = CompletableDeferred<List<Any>>()
+        val released = mutableListOf<Any>()
+        val first = launch(start = CoroutineStart.UNDISPATCHED) {
+            rows.show({ withContext(NonCancellable) { delayed.await() } }) { released += it }
+        }
+        first.cancel()
+        val current = Any()
+        val next = launch(start = CoroutineStart.UNDISPATCHED) {
+            rows.show({ listOf(current) }) { released += it }
+        }
+        val stale = Any()
+        delayed.complete(listOf(stale))
+        first.join()
+        assertEquals(listOf(stale), released)
+        assertTrue(rows.contains(current))
+        next.cancelAndJoin()
+        assertEquals(listOf(stale, current), released)
+    }
+
+    @Test
     fun emptyAndUnavailableAreDistinctAndRetriedChoicesExpire() = runBlocking {
         val rows = PersonalUiaDirectoryRows<LocalPersonalUiaChoice>()
         val released = mutableListOf<LocalPersonalUiaChoice>()
@@ -62,6 +105,7 @@ class PersonalUiaDirectoryTest {
         }
         assertFalse(rows.loading)
         assertNull(rows.entries)
+        assertTrue(rows.shouldShow(opening = true))
         failed.cancelAndJoin()
         val first = LocalPersonalUiaChoice("one", "Ari")
         val second = LocalPersonalUiaChoice("two", "Ari")
