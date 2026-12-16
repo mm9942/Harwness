@@ -29,7 +29,7 @@ internal data class DodAnswerStatus(
     val sending: Boolean = false,
     val unresolved: List<MobileDodAnswerRequest> = emptyList(),
     val receipt: MobileDodAnswerReceipt? = null,
-    val message: String? = null,
+    val messageRes: Int? = null,
     internal val binding: Any = Any(),
 ) {
     fun receiptLookup(activeActor: String?, preferred: String? = null): String? {
@@ -73,7 +73,7 @@ internal class DodAnswerStore(
             publish(scope, actor, bound.binding) { before ->
                 restored.fold(
                     onSuccess = { before.copy(loaded = true, unresolved = exact(scope, actor, it)) },
-                    onFailure = { before.copy(message = "Could not read the encrypted answer status.") },
+                    onFailure = { before.copy(messageRes = R.string.dod_status_answer_read_failed) },
                 )
             }
         }
@@ -86,7 +86,7 @@ internal class DodAnswerStore(
         val before = status.value
         val binding = before.binding
         if (!viewCurrent() || !recipientCurrent(scope, actor, binding) || !before.mayAnswer(request.ticket)) return
-        status.value = before.copy(sending = true, message = null)
+        status.value = before.copy(sending = true, messageRes = null)
         jobs.launch {
             val record = StoredDodAnswer(scope.source, actor, request.requestId, request.ticket, request)
             val wrote = storageResult {
@@ -102,7 +102,7 @@ internal class DodAnswerStore(
                 val restored = storageResult { read() }
                 publish(scope, actor, binding) { before -> before.copy(sending = false, loaded = restored.isSuccess,
                     unresolved = restored.getOrNull()?.let { exact(scope, actor, it) } ?: before.unresolved,
-                    message = "Could not record this answer before sending.") }
+                    messageRes = R.string.dod_status_answer_record_failed) }
                 return@launch
             }
             publish(scope, actor, binding) { it.copy(unresolved = it.unresolved + request) }
@@ -115,7 +115,7 @@ internal class DodAnswerStore(
                 is DodAnswerResult.Accepted -> complete(scope, binding, record, result.receipt)
                 DodAnswerResult.Unavailable -> complete(scope, binding, record, null)
                 DodAnswerResult.Unknown -> publish(scope, actor, binding) { it.copy(sending = false,
-                    message = "Outcome unknown. Check the retained receipt on this source.") }
+                    messageRes = R.string.dod_status_answer_unknown) }
             }
         }
     }
@@ -137,9 +137,9 @@ internal class DodAnswerStore(
         publish(scope, record.recipient, binding) {
             it.copy(sending = false, unresolved = if (cleared) it.unresolved - record.request else it.unresolved,
                 receipt = receipt,
-                message = if (cleared) {
-                    if (receipt == null) "Answer unavailable before sending." else null
-                } else "Could not clear the encrypted answer status. Check the retained receipt.")
+                messageRes = if (cleared) {
+                    if (receipt == null) R.string.dod_status_answer_unavailable else null
+                } else R.string.dod_status_answer_clear_failed)
         }
     }
 
