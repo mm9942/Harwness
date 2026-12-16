@@ -776,12 +776,15 @@ async fn authenticated_generic_stream_cannot_reach_the_rollover_probe() -> TestR
     let mut transport = NodeTransportClient::connect_over(
         client_io, &rig.enrolled.local, &rig.gateway.id, &rig.client_verifier, &ClientOptions::default(),
     ).await?;
+    // Let the server close the HTTP/1 connection after its refusal. Dropping
+    // the client first aborts the driver and can race the TLS shutdown write.
     let request = http::Request::post(harw_protocol::onion_rollover::PROBE_PATH)
         .header(http::header::HOST, "localhost")
+        .header(http::header::CONNECTION, "close")
         .body(harw_node_transport::empty_body())?;
     assert_eq!(transport.send_request(request).await?.status(), http::StatusCode::NOT_FOUND);
-    drop(transport);
     tokio::time::timeout(Duration::from_secs(5), task).await???;
+    drop(transport);
     Ok(())
 }
 
