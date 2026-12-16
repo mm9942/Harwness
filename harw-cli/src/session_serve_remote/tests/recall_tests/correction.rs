@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod live;
+
 const FACT: &str = "fixture-correction";
 const OLD: &str = "fixture local standard time";
 const NEW: &str = "fixture coordinated universal time";
