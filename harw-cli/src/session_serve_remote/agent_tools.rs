@@ -12,7 +12,11 @@ use harw_authority::{WorkspaceRegistration, WorkspaceRegistry};
 use harw_infra_client::{AuthHubClient, KeyRef};
 use harw_node_listener::{AgentToolIntake, RegistryScan};
 use harw_node_transport::{AuthHubNodeSigner, LocalNode, NodeIdentity, node_key_fingerprint};
-use harw_onion::{AcceptedOnionStream, OnionServer, OnionServerConfig, OnionSupervisor};
+use harw_onion::rotation::LocatorGeneration;
+use harw_onion::{
+    AcceptedOnionStream, OnionLocator, OnionPlane, OnionServer, OnionServerConfig, OnionServiceId,
+    OnionServiceManager, OnionServiceSpec,
+};
 use harw_session_host::{
     AgentCredential, ReadOnlyWorkspaceToolScope, SessionHost, ToolGrant, ToolHost,
     record::RecordStore,
@@ -23,11 +27,16 @@ use serde::Deserialize;
 use tokio::task::JoinHandle;
 
 use super::PeerPolicyGate;
-use crate::session_listener::{HubSign, NODE_IDENTITY_NAMESPACE, decode_hex, write_locator};
+use crate::onion_identity::{self, workspace};
+use crate::onion_internal::{DUAL_LIMITS, MANAGED_CLIENT_LIMIT};
+use crate::session_listener::{
+    HubSign, NODE_IDENTITY_NAMESPACE, ONION_STARTUP_TIMEOUT, decode_hex, write_locator,
+};
 use crate::session_serve::private_dir;
 
 const POLICY: &str = "r18-agent-tools.toml";
-const PUBLICATION: &str = "r18-agent-tools-onion";
+const LEGACY_PUBLICATION: &str = "r18-agent-tools-onion";
+const WORKSPACE_PUBLICATION: &str = "r18-workspace-onion";
 const MAX_POLICY_BYTES: u64 = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -35,6 +44,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentToolPolicy {
+    service_nickname: Option<String>,
     listener_node: NodeId,
     listener_fingerprint_hex: String,
     agent_node: NodeId,
@@ -45,6 +55,113 @@ struct AgentToolPolicy {
     workspace: WorkspaceId,
     workspace_root: PathBuf,
     tools: Vec<String>,
+}
+
+/// Existing standalone installations keep their Arti nickname and backup.
+/// The separate workspace is an explicit choice with its own identity.
+#[derive(Clone, Debug)]
+enum Publication {
+    Legacy,
+    Workspace { chat: Option<PathBuf> },
+}
+
+impl Publication {
+    fn select(nickname: Option<&str>, chat: Option<PathBuf>) -> Result<Self, String> {
+        match (nickname, chat) {
+            (None, None) => Ok(Self::Legacy),
+            (Some(workspace::NICKNAME), chat) => Ok(Self::Workspace { chat }),
+            (None, Some(_)) => Err(
+                "parallel chat and R18 tools require service_nickname = \"harw-workspace\" in r18-agent-tools.toml".into(),
+            ),
+            _ => Err("invalid R18 workspace service_nickname".into()),
+        }
+    }
+
+    fn lock_directory(&self, remote: &Path) -> Result<(PathBuf, Arc<File>), String> {
+        let remote = remote.canonicalize().map_err(|_| "agent Onion directory is unavailable")?;
+        let dir = remote.join(match self {
+            Self::Legacy => LEGACY_PUBLICATION,
+            Self::Workspace { .. } => WORKSPACE_PUBLICATION,
+        });
+        if let Self::Workspace { chat: Some(chat) } = self {
+            // The chat directory may not exist on first start. Resolve the
+            // longest existing prefix so a symlinked parent cannot alias us.
+            let unavailable = "could not verify human Onion storage";
+            let mut prefix = chat.as_path();
+            loop {
+                match prefix.symlink_metadata() {
+                    Ok(_) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        prefix = prefix.parent().ok_or(unavailable)?;
+                    }
+                    Err(_) => return Err(unavailable.into()),
+                }
+            }
+            let chat = prefix.canonicalize().map_err(|_| unavailable)?
+                .join(chat.strip_prefix(prefix).map_err(|_| unavailable)?);
+            let chat_backup = onion_identity::backup_dir(&chat);
+            let backup = onion_identity::backup_dir(&dir);
+            if [&dir, &backup].into_iter().any(|path| {
+                [&chat, &chat_backup].into_iter().any(|other| {
+                    path.starts_with(other) || other.starts_with(path)
+                })
+            }) {
+                return Err("agent Onion state must be separate from human Onion state".into());
+            }
+        }
+        private_dir(&dir)?;
+        let lock = Arc::new(private_directory(&dir)?);
+        lock.try_lock().map_err(|_| "workspace agent Onion publication is already in use")?;
+        Ok((dir, lock))
+    }
+
+    fn service(&self, dir: &Path) -> Result<OnionServiceSpec, String> {
+        let mut config = OnionServerConfig::new(dir.join("state"), dir.join("cache"));
+        for path in [&config.state_dir, &config.cache_dir] {
+            private_dir(path)?;
+            private_directory(path)?;
+        }
+        let expected = match self {
+            Self::Legacy => {
+                onion_identity::restore_if_missing(dir)?;
+                onion_identity::expected_locator(dir)?
+            }
+            Self::Workspace { chat } => {
+                config.nickname = workspace::NICKNAME.into();
+                if chat.is_some() {
+                    config.limits.max_circuits = DUAL_LIMITS.circuits - MANAGED_CLIENT_LIMIT;
+                    config.limits.max_streams = DUAL_LIMITS.streams - MANAGED_CLIENT_LIMIT;
+                }
+                workspace::restore_if_missing(dir)?;
+                workspace::expected_locator(dir)?
+            }
+        };
+        // The manager needs a pin even for the first launch. A recorded
+        // identity may only be restored or verified, never replaced.
+        let stored = OnionServer::stored_identity(&config).map_err(|error| error.to_string())?;
+        config.expected_locator = Some(match (expected, stored) {
+            (Some(pin), Some(actual)) if pin == actual => pin,
+            (Some(_), _) => return Err("workspace agent Onion identity changed".into()),
+            (None, Some(actual)) => actual,
+            (None, None) => OnionServer::provision_identity(&config)
+                .map_err(|error| error.to_string())?,
+        });
+        Ok(OnionServiceSpec {
+            id: OnionServiceId::new(workspace::NICKNAME).map_err(|error| error.to_string())?,
+            plane: OnionPlane::Internal,
+            locator_generation: LocatorGeneration::FIRST,
+            config,
+        })
+    }
+
+    fn record(&self, dir: &Path, locator: &OnionLocator) -> Result<(), String> {
+        write_locator(&dir.join("locator"), locator)?;
+        match self {
+            Self::Legacy => onion_identity::backup_now(dir)?,
+            Self::Workspace { .. } => workspace::backup_now(dir)?,
+        };
+        Ok(())
+    }
 }
 
 /// One publication shares a revocation decision across its timer and all
@@ -81,7 +198,7 @@ impl PublishedPolicy {
 #[derive(Clone, Debug)]
 pub(crate) struct ConfiguredAgentTools {
     policy: Arc<PublishedPolicy>,
-    human_onion: Option<PathBuf>,
+    publication: Publication,
     scope: ReadOnlyWorkspaceToolScope,
     workspace_root: PathBuf,
     local: LocalNode,
@@ -98,6 +215,7 @@ impl ConfiguredAgentTools {
         let text = read_private_policy(remote)?;
         let policy: AgentToolPolicy = toml::from_str(&text)
             .map_err(|_| format!("invalid {POLICY}"))?;
+        let publication = Publication::select(policy.service_nickname.as_deref(), human_onion)?;
         if policy.agent_id.is_empty() || policy.agent_id.len() > 128
             || !policy.agent_id.bytes().all(|byte|
                 byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
@@ -146,7 +264,7 @@ impl ConfiguredAgentTools {
         };
         Ok(Self {
             policy: Arc::new(PublishedPolicy::new(remote, &text)),
-            human_onion,
+            publication,
             scope: ReadOnlyWorkspaceToolScope {
                 agent_id: policy.agent_id,
                 node: policy.agent_node,
@@ -224,52 +342,47 @@ impl ConfiguredAgentTools {
             self.local.clone(), self.agent.clone(), credential, host, WsLimits::default(),
         ).map_err(|error| error.to_string())?);
 
-        let dir = self.policy.remote.join(PUBLICATION);
-        private_dir(&dir)?;
-        private_directory(&dir)?;
-        let dir = dir.canonicalize().map_err(|_| "agent Onion directory is unavailable")?;
-        if self.human_onion.as_ref().is_some_and(|human| {
-            let human = human.canonicalize().unwrap_or_else(|_| human.clone());
-            dir.starts_with(&human) || human.starts_with(&dir)
-        }) {
-            return Err("agent Onion state must be separate from human Onion state".into());
-        }
-        let state = dir.join("state");
-        let cache = dir.join("cache");
-        for path in [&state, &cache] {
-            private_dir(path)?;
-            private_directory(path)?;
-        }
-        crate::onion_identity::restore_if_missing(&dir)?;
-        let mut config = OnionServerConfig::new(state, cache);
-        config.expected_locator = crate::onion_identity::expected_locator(&dir)?;
+        let (dir, lock) = self.publication.lock_directory(&self.policy.remote)?;
+        let spec = self.publication.service(&dir)?;
+        let id = spec.id.clone();
+        let manager = OnionServiceManager::new(DUAL_LIMITS, [spec])
+            .map_err(|error| format!("agent Onion inventory: {error}"))?;
         let ready = Arc::new(AtomicBool::new(false));
         let handler = {
+            let lock = Arc::clone(&lock);
             let intake = Arc::clone(&intake);
             let ready = Arc::clone(&ready);
             move |stream: AcceptedOnionStream| {
+                // The manager retains this closure across supervisor restarts.
+                let lock = Arc::clone(&lock);
                 let intake = Arc::clone(&intake);
                 let ready = ready.load(Ordering::Acquire);
                 async move {
-                    if !ready {
+                    let _lock = lock;
+                    let (io, ingress) = stream.into_parts();
+                    let publication = ingress.publication();
+                    if !ready || !publication.is_live()
+                        || publication.plane() != OnionPlane::Internal
+                        || publication.service_id().as_str() != workspace::NICKNAME
+                    {
                         return;
                     }
-                    let (io, _) = stream.into_parts();
                     if let Err(error) = intake.serve(io, HANDSHAKE_TIMEOUT).await {
                         tracing::debug!(%error, "workspace agent Onion connection ended");
                     }
                 }
             }
         };
-        let server = OnionServer::launch_verified(config.clone(), |_| {}, handler.clone())
-            .await.map_err(|error| format!("agent Onion publication: {error}"))?;
-        write_locator(&dir.join("locator"), server.locator())?;
-        crate::onion_identity::backup_now(&dir)?;
+        let supervisor = manager.start(&id, |_| {}, handler)
+            .map_err(|error| format!("agent Onion publication: {error}"))?;
+        let publication = supervisor.wait_published(ONION_STARTUP_TIMEOUT).await
+            .ok_or("workspace agent Onion service could not publish")?;
+        self.publication.record(&dir, publication.locator())?;
         if !self.policy.current() {
             return Err("workspace agent policy changed during publication".into());
         }
-        ready.store(true, Ordering::Release);
-        let supervisor = OnionSupervisor::start_verified(server, config, |_| {}, handler);
+        publication.with_live(|| ready.store(true, Ordering::Release))
+            .ok_or("workspace agent Onion publisher retired during startup")?;
         let policy = Arc::clone(&self.policy);
         let active = Arc::clone(&intake);
         let task = tokio::spawn(async move {
@@ -339,6 +452,115 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn parallel_chat_requires_a_separate_workspace_before_provisioning() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let remote = root.path().canonicalize()?;
+        let chat = remote.join("chat");
+        assert!(Publication::select(None, Some(chat.clone())).is_err());
+        for invalid in ["", "harw-session", "harw-agent-internal", "harw-workspace "] {
+            assert!(Publication::select(Some(invalid), None).is_err());
+            assert!(Publication::select(Some(invalid), Some(chat.clone())).is_err());
+        }
+        let dir = remote.join(WORKSPACE_PUBLICATION);
+        let alias = remote.join("alias");
+        std::os::unix::fs::symlink(&remote, &alias)?;
+        for overlap in [
+            dir.clone(), dir.join("chat"), onion_identity::backup_dir(&dir),
+            alias.join(WORKSPACE_PUBLICATION).join("new-chat"),
+        ] {
+            let selected = Publication::select(Some("harw-workspace"), Some(overlap))?;
+            assert!(selected.lock_directory(&remote).is_err());
+        }
+        assert!(!dir.exists());
+        assert!(!remote.join(LEGACY_PUBLICATION).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_workspace_restores_only_its_selected_identity() -> TestResult {
+        for (setting, folder, nickname, other) in [
+            (None, LEGACY_PUBLICATION, "harw-session", WORKSPACE_PUBLICATION),
+            (Some("harw-workspace"), WORKSPACE_PUBLICATION, "harw-workspace", LEGACY_PUBLICATION),
+        ] {
+            let root = tempfile::tempdir()?;
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+            let selected = Publication::select(setting, None)?;
+            let (dir, lock) = selected.lock_directory(root.path())?;
+            assert!(dir.ends_with(folder));
+            assert!(selected.lock_directory(root.path()).is_err());
+            let service = selected.service(&dir)?;
+            assert_eq!(service.config.nickname, nickname);
+            assert_eq!(service.config.limits.max_circuits, 64);
+            assert_eq!(service.config.limits.max_streams, 64);
+            let locator = service.config.expected_locator.as_ref().ok_or("missing pin")?;
+            selected.record(&dir, locator)?;
+            drop(lock);
+
+            fs::remove_dir_all(&service.config.state_dir)?;
+            let (dir, _lock) = selected.lock_directory(root.path())?;
+            let restored = selected.service(&dir)?;
+            assert_eq!(restored.config.expected_locator.as_ref(), Some(locator));
+            assert_eq!(OnionServer::stored_identity(&restored.config)?.as_ref(), Some(locator));
+            let mismatched = OnionLocator::new(locator.host(), 9443)?;
+            write_locator(&dir.join("locator"), &mismatched)?;
+            assert!(selected.service(&dir).is_err());
+            assert_eq!(OnionServer::stored_identity(&restored.config)?.as_ref(), Some(locator));
+            assert!(!root.path().join(other).exists());
+            assert!(!onion_identity::backup_dir(&root.path().join(other)).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_and_chat_reserve_the_process_budget_before_launch() -> TestResult {
+        fn reserve(spec: OnionServiceSpec) -> Result<harw_onion::OnionSupervisor, harw_onion::OnionError> {
+            let id = spec.id.clone();
+            OnionServiceManager::new(DUAL_LIMITS, [spec])?.start(&id, |_| {}, |_| async {})
+        }
+
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        let chat = root.path().join("chat");
+        let selected = Publication::select(Some("harw-workspace"), Some(chat.clone()))?;
+        let (dir, _lock) = selected.lock_directory(root.path())?;
+        let service = selected.service(&dir)?;
+        assert_eq!(service.id.as_str(), "harw-workspace");
+        assert_eq!(service.config.nickname, "harw-workspace");
+        assert_eq!(service.plane, OnionPlane::Internal);
+        assert_eq!(service.locator_generation, LocatorGeneration::FIRST);
+        assert_eq!(service.config.limits.max_circuits, 24);
+        assert_eq!(service.config.limits.max_streams, 24);
+        let mut config = OnionServerConfig::new(chat.join("state"), chat.join("cache"));
+        private_dir(&config.state_dir)?;
+        private_dir(&config.cache_dir)?;
+        config.expected_locator = Some(OnionServer::provision_identity(&config)?);
+        config.limits.max_circuits = MANAGED_CLIENT_LIMIT;
+        config.limits.max_streams = MANAGED_CLIENT_LIMIT;
+        let client = OnionServiceSpec {
+            id: OnionServiceId::new(harw_protocol::channel::CLIENT_ONION_SERVICE)?,
+            plane: OnionPlane::Client,
+            locator_generation: LocatorGeneration::FIRST,
+            config,
+        };
+        // Enter the runtime only. Reservations happen synchronously and
+        // neither publisher can poll a network future on this thread.
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let _entered = runtime.enter();
+        let _workspace = reserve(service.clone())?;
+        assert!(reserve(service).is_err());
+        let mut extra = client.clone();
+        extra.config.limits.max_circuits += 1;
+        assert!(reserve(extra).is_err());
+        let mut extra = client.clone();
+        extra.config.limits.max_streams += 1;
+        assert!(reserve(extra).is_err());
+        let _chat = reserve(client)?;
+        Ok(())
+    }
 
     #[test]
     fn workspace_policy_withdrawal_survives_restore_before_tick() -> std::io::Result<()> {
