@@ -1948,8 +1948,13 @@ mod tests {
     };
 
     fn adapters() -> Vec<CommandAdapter> {
+        adapters_with_plan(&harw_plan::config::PlanToolConfig::default())
+    }
+
+    fn adapters_with_plan(plan: &harw_plan::config::PlanToolConfig) -> Vec<CommandAdapter> {
         let mut registry = OperationRegistry::new();
         crate::register_all(&mut registry);
+        crate::register_plan_tools(&mut registry, plan);
         registry
             .iter()
             .flat_map(|op| CommandAdapter::from_operation(Arc::clone(op)))
@@ -1982,7 +1987,12 @@ mod tests {
         }
         assert_eq!(HINT_TABLE.len(), 24);
         assert_eq!(SUMMARY_OVERRIDES.len(), 4);
-        assert_eq!(PLANNED_COMMANDS.len(), 16);
+        let mut planned = HashSet::new();
+        for &(name, key, description) in PLANNED_COMMANDS {
+            assert!(!name.is_empty() && planned.insert(name));
+            assert!(key.starts_with("commands.planned.") && !description.is_empty());
+        }
+        assert_eq!(planned.len(), 15);
         assert_eq!(
             help_for("matrix").and_then(|h| h.usage_key),
             Some("commands.usage.matrix")
@@ -2073,17 +2083,49 @@ mod tests {
 
     #[test]
     fn every_remote_policy_names_a_registered_command() {
-        let all = adapters();
+        let all = adapters_with_plan(&harw_plan::config::PlanToolConfig::enabled_defaults());
         for policy in REMOTE_POLICIES {
-            if policy.path == "/plan" {
-                continue; // nur mit Plan-Tools registriert
-            }
             assert!(
                 all.iter().any(|a| a.path() == policy.path),
                 "kein Adapter fuer {}",
                 policy.path
             );
         }
+    }
+
+    #[test]
+    fn read_only_plan_and_goal_forms_need_the_mounted_planning_tools() -> TestResult {
+        use harw_operations::FromRawArgs as _;
+
+        let closed = adapters();
+        let enabled = adapters_with_plan(&harw_plan::config::PlanToolConfig::enabled_defaults());
+        for line in ["/goal", "/goal show", "/plan show"] {
+            assert!(resolve_remote(&closed, line, &FULL).is_err());
+            let command = resolve_remote(&enabled, line, &OBSERVER)
+                .map_err(|e| TestError::Unexpected(format!("{line} denied: {}", e.reason_de())))?;
+            assert_eq!(command.verb.cap, RemoteCap::Observe);
+            if line == "/plan show" {
+                assert!(matches!(
+                    crate::plan::PlanCall::from_raw_args(&command.args).map(|call| call.args),
+                    Ok(crate::plan::PlanArgs::Inspect { id: None })
+                ));
+            } else {
+                assert!(matches!(
+                    crate::goal::GoalCall::from_raw_args(&command.args).map(|call| call.args),
+                    Ok(crate::goal::GoalArgs::Show)
+                ));
+            }
+        }
+        for line in [
+            "/goal set x marker",
+            "/goal show other",
+            "/goal achieve done",
+            "/plan show other",
+            "/plan create x",
+        ] {
+            assert!(resolve_remote(&enabled, line, &FULL).is_err(), "{line}");
+        }
+        Ok(())
     }
 
     #[test]
