@@ -330,7 +330,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::time::Duration;
 
@@ -366,19 +366,32 @@ mod tests {
             #[cfg(all(unix, feature = "protected-service"))]
             scope,
         )?;
-        let slots = Arc::new(Semaphore::new(1));
+        let limits = AcceptLimits {
+            max_streams: 1,
+            ..AcceptLimits::default()
+        };
+        upgraded_publication_socket(owner, publication, limits, None).await
+    }
+
+    pub(in crate::server) async fn upgraded_publication_socket(
+        owner: crate::publication::PublicationOwner,
+        publication: OnionPublication,
+        limits: AcceptLimits,
+        reservation: Option<Arc<super::super::manager::Reservation>>,
+    ) -> TestResult<AcceptedFixture> {
+        let slots = super::super::stream_slots(limits, reservation.as_deref());
         let (send, mut recv) = tokio::sync::mpsc::channel(1);
         let ctx = Arc::new(AcceptCtx {
+            virtual_port: publication.locator().port(),
             publication,
-            reservation: None,
+            reservation,
             handler: move |stream| {
                 let send = send.clone();
                 async move {
                     let _ = send.send(stream).await;
                 }
             },
-            limits: AcceptLimits::default(),
-            virtual_port: 443,
+            limits,
             stream_slots: slots.clone(),
             live_streams: Arc::new(AtomicUsize::new(0)),
         });

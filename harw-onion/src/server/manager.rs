@@ -526,14 +526,14 @@ mod tests {
     use super::*;
     use crate::{AcceptLimits, OnionServer};
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
     static TEST_RESERVATIONS: Mutex<()> = Mutex::new(());
 
     fn spec(
         path: &Path,
         id: &str,
         plane: OnionPlane,
-    ) -> Result<OnionServiceSpec, Box<dyn std::error::Error>> {
+    ) -> TestResult<OnionServiceSpec> {
         let path = path.join(id);
         let mut config = OnionServerConfig::new(path.join("state"), path.join("cache"));
         for dir in [&config.state_dir, &config.cache_dir] {
@@ -555,6 +555,192 @@ mod tests {
             locator_generation: LocatorGeneration::FIRST,
             config,
         })
+    }
+
+    const PROCESS_LIMITS: OnionAggregateLimits = OnionAggregateLimits {
+        circuits: 64,
+        streams: 64,
+    };
+
+    fn publisher(
+        path: &Path,
+        id: &str,
+        plane: OnionPlane,
+        capacity: usize,
+    ) -> TestResult<OnionServiceSpec> {
+        let mut service = spec(path, id, plane)?;
+        service.config.limits.max_circuits = capacity;
+        service.config.limits.max_streams = capacity;
+        Ok(service)
+    }
+
+    fn publication(
+        service: &OnionServiceSpec,
+        reserved: &Reservation,
+    ) -> TestResult<(crate::publication::PublicationOwner, OnionPublication)> {
+        Ok(crate::publication::PublicationOwner::new_scoped(
+            service.id.clone(),
+            service.plane,
+            service
+                .config
+                .expected_locator
+                .clone()
+                .ok_or("publication pin")?,
+            service.locator_generation,
+            Some(reserved.publication_claim()),
+            #[cfg(all(unix, feature = "protected-service"))]
+            None,
+        )?)
+    }
+
+    #[test]
+    fn separate_control_and_workspace_managers_share_the_client_process_budget() -> TestResult {
+        let _test_reservations = TEST_RESERVATIONS.lock().map_err(|_| "test reservations")?;
+        let dir = tempfile::tempdir()?;
+        let client = publisher(dir.path(), "harw-session", OnionPlane::Client, 40)?;
+        let control = publisher(dir.path(), "harw-fleet-control", OnionPlane::Internal, 24)?;
+        let workspace = publisher(dir.path(), "harw-workspace", OnionPlane::Internal, 24)?;
+        let start = |service: &OnionServiceSpec, limits| {
+            OnionServiceManager::new(limits, [service.clone()])?.start(
+                &service.id,
+                |_| {},
+                |_| async {},
+            )
+        };
+        let generous = OnionAggregateLimits {
+            circuits: 65,
+            streams: 65,
+        };
+        for (extra, blocked) in [(&control, &workspace), (&workspace, &control)] {
+            // Exercise start's synchronous admission. The current-thread runtime
+            // is never driven, so the queued supervisors cannot bootstrap Tor.
+            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+            let _entered = runtime.enter();
+            let _client = start(&client, PROCESS_LIMITS)?;
+            for (circuits, streams) in [(25, 24), (24, 25)] {
+                let mut large = extra.clone();
+                large.config.limits.max_circuits = circuits;
+                large.config.limits.max_streams = streams;
+                assert!(matches!(
+                    start(&large, generous),
+                    Err(OnionError::Config(reason)) if reason.contains("budget exhausted")
+                ));
+            }
+            let _active = start(extra, PROCESS_LIMITS)?;
+            assert!(matches!(
+                start(blocked, PROCESS_LIMITS),
+                Err(OnionError::Config(reason)) if reason.contains("budget exhausted")
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_leaves_room_for_the_exact_client_rotation_budget() -> TestResult {
+        let _test_reservations = TEST_RESERVATIONS.lock().map_err(|_| "test reservations")?;
+        let dir = tempfile::tempdir()?;
+        let workspace = publisher(dir.path(), "harw-workspace", OnionPlane::Internal, 24)?;
+        let client = publisher(dir.path(), "harw-session", OnionPlane::Client, 20)?;
+        let mut successor = publisher(dir.path(), "session-next", OnionPlane::Client, 20)?;
+        successor.id = client.id.clone();
+        successor.locator_generation = LocatorGeneration::new(2)?;
+        let tools = OnionServiceManager::new(PROCESS_LIMITS, [workspace.clone()])?;
+        let clients = OnionServiceManager::new(PROCESS_LIMITS, [client.clone()])?;
+        let _workspace = tools.reserve(&workspace.id)?;
+        let primary = clients.reserve(&client.id)?;
+        let (_owner, current) = publication(&client, &primary)?;
+        // An over-budget attempt must also give the process candidate turn back.
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let _entered = runtime.enter();
+        let launch = |spec| {
+            clients.start_candidate(
+                &current,
+                LocatorGeneration::FIRST,
+                spec,
+                |_| {},
+                |_| async {},
+            )
+        };
+        let mut oversized = successor.clone();
+        oversized.config.limits.max_streams += 1;
+        assert!(matches!(
+            launch(oversized),
+            Err(OnionError::Config(reason)) if reason.contains("budget exhausted")
+        ));
+        let _candidate = launch(successor)?;
+        Ok(())
+    }
+
+    #[test]
+    fn last_control_stream_half_holds_identity_paths_and_process_budget() -> TestResult {
+        let _test_reservations = TEST_RESERVATIONS.lock().map_err(|_| "test reservations")?;
+        let dir = tempfile::tempdir()?;
+        let control = publisher(dir.path(), "harw-fleet-control", OnionPlane::Internal, 24)?;
+        let workspace = publisher(dir.path(), "harw-workspace", OnionPlane::Internal, 24)?;
+        let client = publisher(dir.path(), "harw-session", OnionPlane::Client, 40)?;
+        let fleet = OnionServiceManager::new(PROCESS_LIMITS, [control.clone()])?;
+        let reserved = fleet.reserve(&control.id)?;
+        let (owner, current) = publication(&control, &reserved)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (owner, slots, handler, accepted) =
+            runtime.block_on(super::super::accept::tests::upgraded_publication_socket(
+                owner,
+                current,
+                control.config.limits,
+                Some(reserved),
+            ))?;
+        let (socket, ingress) = accepted.into_parts();
+        let (read, write) = tokio::io::split(socket);
+        owner.retire();
+        handler.abort();
+        assert!(
+            runtime
+                .block_on(handler)
+                .is_err_and(|error| error.is_cancelled())
+        );
+        drop(fleet);
+        drop(read);
+        assert!(!ingress.publication().is_live());
+        assert_eq!(slots.available_permits(), 23);
+
+        let reserve = |service: OnionServiceSpec| {
+            let id = service.id.clone();
+            OnionServiceManager::new(PROCESS_LIMITS, [service])?.reserve(&id)
+        };
+        let mut same_key = workspace.clone();
+        same_key.config.virtual_port = 9443;
+        same_key.config.expected_locator = Some(crate::OnionLocator::new(
+            ingress.publication().locator().host(),
+            9443,
+        )?);
+        assert!(matches!(reserve(same_key), Err(OnionError::Identity(_))));
+        let alias = dir.path().join("control-cache-link");
+        std::os::unix::fs::symlink(&control.config.cache_dir, &alias)?;
+        let mut same_path = workspace.clone();
+        same_path.config.state_dir = alias;
+        assert!(matches!(
+            reserve(same_path),
+            Err(OnionError::Config(reason)) if reason.contains("storage overlaps")
+        ));
+        let mut nested = workspace.clone();
+        nested.config.cache_dir = control.config.state_dir.join("nested");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&nested.config.cache_dir)?;
+        assert!(matches!(
+            reserve(nested),
+            Err(OnionError::Config(reason)) if reason.contains("storage overlaps")
+        ));
+        let _client = reserve(client)?;
+        assert!(matches!(
+            reserve(workspace.clone()),
+            Err(OnionError::Config(reason)) if reason.contains("budget exhausted")
+        ));
+        drop(write);
+        assert_eq!(slots.available_permits(), 24);
+        drop(reserve(control)?);
+        let _workspace = reserve(workspace)?;
+        Ok(())
     }
 
     #[test]
@@ -761,24 +947,9 @@ mod tests {
         let old_manager = OnionServiceManager::new(limits, [old.clone()])?;
         let new_manager = OnionServiceManager::new(limits, [new.clone()])?;
         let old_reserved = old_manager.reserve(&old.id)?;
-        let make_publication = |spec: &OnionServiceSpec, reserved: &Reservation| {
-            crate::publication::PublicationOwner::new_scoped(
-                spec.id.clone(),
-                spec.plane,
-                spec.config
-                    .expected_locator
-                    .clone()
-                    .ok_or("publication pin")?,
-                spec.locator_generation,
-                Some(reserved.publication_claim()),
-                #[cfg(all(unix, feature = "protected-service"))]
-                None,
-            )
-            .map_err(Box::<dyn std::error::Error>::from)
-        };
-        let (old_owner, old_pub) = make_publication(&old, &old_reserved)?;
+        let (old_owner, old_pub) = publication(&old, &old_reserved)?;
         let candidate = new_manager.reserve_candidate(&old_pub, LocatorGeneration::FIRST)?;
-        let (_new_owner, new_pub) = make_publication(&new, &candidate)?;
+        let (_new_owner, new_pub) = publication(&new, &candidate)?;
         let held_stream_owner = old_reserved.clone();
         old_owner.retire();
         drop(old_reserved);
