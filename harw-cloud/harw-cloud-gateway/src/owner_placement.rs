@@ -171,6 +171,50 @@ impl HubRequest {
     }
 }
 
+// Only retain transports returned by successful requests. With two such
+// connections, a report can use the older one while a one-use request
+// takes the fresher one. Never dial to fill the spare slot.
+#[cfg(feature = "hub-owner-onion")]
+#[derive(Default)]
+struct IdleOnion {
+    channels: std::collections::VecDeque<(Instant, NodeTransportClient)>,
+}
+
+#[cfg(feature = "hub-owner-onion")]
+impl IdleOnion {
+    fn retain_live(&mut self, hub_key: [u8; 32]) {
+        self.channels.retain(|(started, transport)| {
+            started.elapsed() < REUSABLE_TRANSPORT_AGE
+                && transport
+                    .owner_process_channel_binding()
+                    .is_some_and(|binding| {
+                        binding.is_dialer()
+                            && binding.verified_peer_key_fingerprint() == Some(hub_key)
+                    })
+        });
+    }
+
+    fn take(
+        &mut self,
+        request: &HubRequest,
+        hub_key: [u8; 32],
+    ) -> Option<(Instant, NodeTransportClient)> {
+        self.retain_live(hub_key);
+        match request {
+            HubRequest::OneUse => self.channels.pop_front(),
+            HubRequest::Report => self.channels.pop_back(),
+        }
+    }
+
+    fn recycle(&mut self, started: Instant, client: NodeTransportClient, hub_key: [u8; 32]) {
+        // Completion order can differ from dial order. Reuse never resets age.
+        let index = self.channels.partition_point(|(other, _)| *other > started);
+        self.channels.insert(index, (started, client));
+        self.retain_live(hub_key);
+        self.channels.truncate(2);
+    }
+}
+
 /// One startup-selected Hub transport. These routes are mutually exclusive:
 /// errors never attempt the other route, DNS or a different destination.
 enum HubPlacementTransport {
@@ -190,7 +234,7 @@ pub struct OwnerPlacementLookupClient {
     hub_key: [u8; 32],
     verifier: TranscriptWrappedVerifier<PinnedPeers>,
     #[cfg(feature = "hub-owner-onion")]
-    idle_onion: std::sync::Mutex<Option<(Instant, NodeTransportClient)>>,
+    idle_onion: std::sync::Mutex<IdleOnion>,
 }
 
 impl OwnerPlacementLookupClient {
@@ -236,7 +280,7 @@ impl OwnerPlacementLookupClient {
         Ok(Self {
             transport, local, hub, hub_key, verifier: TranscriptWrappedVerifier::new(selected),
             #[cfg(feature = "hub-owner-onion")]
-            idle_onion: std::sync::Mutex::new(None),
+            idle_onion: std::sync::Mutex::new(IdleOnion::default()),
         })
     }
 
@@ -253,14 +297,13 @@ impl OwnerPlacementLookupClient {
             ).await.map_err(|_| OwnerPlacementLookupError::Unavailable),
             #[cfg(feature = "hub-owner-onion")]
             HubPlacementTransport::Onion { client, locator } => {
-                let cached = self.idle_onion.lock().ok().and_then(|mut slot| slot.take());
-                if let Some((started, transport)) = cached
-                    && started.elapsed() < REUSABLE_TRANSPORT_AGE
-                    && transport.owner_process_channel_binding().is_some_and(|binding| {
-                        binding.is_dialer() && binding.verified_peer_key_fingerprint() == Some(self.hub_key)
-                    })
-                {
-                    return Ok((started, transport));
+                let cached = self
+                    .idle_onion
+                    .lock()
+                    .ok()
+                    .and_then(|mut idle| idle.take(&request, self.hub_key));
+                if let Some(transport) = cached {
+                    return Ok(transport);
                 }
                 let budget = request.onion_dial_budget(client.progress().ready)?;
                 let stream = client
@@ -281,12 +324,9 @@ impl OwnerPlacementLookupClient {
     fn recycle(&self, started: Instant, client: NodeTransportClient) {
         #[cfg(feature = "hub-owner-onion")]
         if matches!(self.transport, HubPlacementTransport::Onion { .. })
-            && started.elapsed() < REUSABLE_TRANSPORT_AGE
-            && let Ok(mut slot) = self.idle_onion.lock()
+            && let Ok(mut idle) = self.idle_onion.lock()
         {
-            if slot.is_none() {
-                *slot = Some((started, client));
-            }
+            idle.recycle(started, client, self.hub_key);
             return;
         }
         drop((started, client));
@@ -545,6 +585,169 @@ fn host_placement(current: OwnerPlacementLookup) -> Result<harw_session_host::Cu
 #[cfg(all(test, feature = "hub-owner-onion"))]
 mod tests {
     use super::*;
+
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+    use harw_node_transport::{
+        ML_DSA_65_SIGNATURE_LEN, NodeBody, NodeSigner, NodeTransportServer, SignFuture,
+        SignerError, TranscriptWrappedSigner, empty_body,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    struct TestSigner(PqdsaKeyPair);
+
+    impl NodeSigner for TestSigner {
+        fn sign<'a>(&'a self, transcript: &'a [u8]) -> SignFuture<'a> {
+            Box::pin(async move {
+                let mut bytes = vec![0; ML_DSA_65_SIGNATURE_LEN];
+                let written = self
+                    .0
+                    .sign(transcript, &mut bytes)
+                    .map_err(|_| SignerError::new("test signature failed"))?;
+                bytes.truncate(written);
+                Ok(bytes)
+            })
+        }
+    }
+
+    fn node(name: &str, seed: u8) -> TestResult<LocalNode> {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[seed; 32])
+            .map_err(|_| "test key failed")?;
+        let identity = NodeIdentity {
+            node_id: serde_json::from_value(serde_json::json!(name))?,
+            public_key: key.public_key().as_ref().to_vec(),
+            key_ref: String::new(),
+        };
+        Ok(LocalNode::new(
+            identity,
+            Arc::new(TranscriptWrappedSigner::new(TestSigner(key))),
+        ))
+    }
+
+    #[derive(Clone)]
+    struct Hub;
+
+    impl<B> tower_service::Service<Request<B>> for Hub {
+        type Response = http::Response<NodeBody>;
+        type Error = std::convert::Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: Request<B>) -> Self::Future {
+            std::future::ready(Ok(http::Response::new(empty_body())))
+        }
+    }
+
+    async fn exchange(client: &mut NodeTransportClient) -> TestResult {
+        let request = Request::builder()
+            .uri("/")
+            .header(HOST, "localhost")
+            .body(empty_body())?;
+        let response =
+            tokio::time::timeout(CLIENT_DEADLINE, client.send_request(request)).await??;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            http_body_util::BodyExt::collect(response.into_body())
+                .await?
+                .to_bytes()
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    // Exercise authenticated HTTP/1 reuse entirely over in-memory streams.
+    async fn channel() -> TestResult<(NodeTransportClient, [u8; 32])> {
+        let owner = node("owner", 1)?;
+        let hub = node("hub", 2)?;
+        let mut owners = PinnedPeers::new();
+        owners.pin_identity(&owner.identity)?;
+        let mut hubs = PinnedPeers::new();
+        hubs.pin_identity(&hub.identity)?;
+        let server = NodeTransportServer::new(
+            hub.clone(),
+            Arc::new(TranscriptWrappedVerifier::new(owners)),
+            Default::default(),
+        )?;
+        let (dialer, listener) = tokio::io::duplex(64 * 1024);
+        let _server =
+            tokio::spawn(async move { server.serve_io(listener, Hub, CLIENT_DEADLINE).await });
+        let mut client = NodeTransportClient::connect_over(
+            dialer,
+            &owner,
+            hub.node_id(),
+            &TranscriptWrappedVerifier::new(hubs),
+            &Default::default(),
+        )
+        .await?;
+        exchange(&mut client).await?;
+        Ok((
+            client,
+            node_key_fingerprint(&hub.identity.public_key).ok_or("missing test pin")?,
+        ))
+    }
+
+    #[tokio::test]
+    async fn report_leaves_a_second_authenticated_channel_for_one_use() -> TestResult {
+        let (first, key) = channel().await?;
+        let (second, _) = channel().await?;
+        let (third, _) = channel().await?;
+        let newest = Instant::now();
+        let middle = newest
+            .checked_sub(Duration::from_secs(1))
+            .ok_or("test clock")?;
+        let oldest = newest
+            .checked_sub(Duration::from_secs(2))
+            .ok_or("test clock")?;
+        let mut idle = IdleOnion::default();
+        idle.recycle(newest, third, key);
+        idle.recycle(oldest, first, key);
+        idle.recycle(middle, second, key);
+
+        let (report_start, mut report) = idle.take(&HubRequest::Report, key).ok_or("report")?;
+        assert_eq!(report_start, middle);
+        let (status_start, mut status) = idle.take(&HubRequest::OneUse, key).ok_or("status")?;
+        assert_eq!(status_start, newest);
+        assert!(idle.take(&HubRequest::Report, key).is_none());
+        exchange(&mut status).await?;
+        idle.recycle(status_start, status, key);
+        let (lookup_start, mut lookup) = idle.take(&HubRequest::OneUse, key).ok_or("lookup")?;
+        assert_eq!(lookup_start, newest);
+        exchange(&mut lookup).await?;
+        exchange(&mut report).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_channels_require_current_age_and_exact_pin() -> TestResult {
+        let (expired, key) = channel().await?;
+        let (live, _) = channel().await?;
+        let mut idle = IdleOnion::default();
+        let now = Instant::now();
+        idle.recycle(now, live, key);
+        idle.recycle(
+            now.checked_sub(REUSABLE_TRANSPORT_AGE)
+                .ok_or("test clock")?,
+            expired,
+            key,
+        );
+        let (started, live) = idle
+            .take(&HubRequest::Report, key)
+            .ok_or("only live channel")?;
+        assert_eq!(started, now);
+        assert!(idle.take(&HubRequest::OneUse, key).is_none());
+        idle.recycle(started, live, key);
+        let mut wrong = key;
+        wrong[0] ^= 1;
+        assert!(idle.take(&HubRequest::OneUse, wrong).is_none());
+        assert!(idle.take(&HubRequest::Report, key).is_none());
+        Ok(())
+    }
 
     #[test]
     fn only_a_report_can_restart_bootstrap_after_launch_failure() {

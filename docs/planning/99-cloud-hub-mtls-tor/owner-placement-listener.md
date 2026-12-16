@@ -125,8 +125,12 @@ gateway forwarding. The Hub keeps the five-second proof deadline. Once a
 reserved Onion proof is verified, the two one-use placement reads have at
 least three seconds to complete. The Owner still enforces the original
 ten-second reservation deadline and rechecks authorization during both
-reads. The Owner can reuse one recent authenticated HTTP connection to the
-pinned Hub. After accepting an authenticated Owner report, the Hub can
+reads. The Owner can retain up to two authenticated HTTP connections
+from successful requests to the pinned Hub. Each expires for reuse twenty
+seconds after its original dial started. When both are free, a report
+takes the older one and a one-use request takes the newer one. A single
+connection may still be busy. The Owner never dials to fill a spare slot
+or replays a one-use request. After accepting an authenticated Owner report, the Hub can
 prepare one short-lived connection to that exact configured Owner. A status
 request still needs a fresh reservation and signed proof. Cold Tor bootstrap
 or slow rendezvous can still fail the operation without a TCP retry.
