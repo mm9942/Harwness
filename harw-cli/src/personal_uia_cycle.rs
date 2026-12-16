@@ -25,7 +25,8 @@ use harw_protocol::uia::{
     MAX_ASSISTANT_OWNER_WORK_REFERENCE_BYTES,
 };
 use harw_session_host::{
-    HostError, PersonalUiaReceiptRequest, read_persistent_uia_completed_receipt,
+    HostError, PersonalUiaReceiptRequest, membership::VerifiedUserMembership,
+    read_persistent_uia_completed_receipt,
     record::RecordStore, uia_catalog::PersonalUiaRecord,
 };
 use harw_session_store::{
@@ -53,6 +54,7 @@ pub(crate) mod launch;
 mod pending;
 
 const MAX_SPEC_BYTES: u64 = 128 * 1024;
+const DEVICE_APPROVAL_PREFIX: &str = "cycle-device-";
 
 #[derive(Args, Debug)]
 pub struct UiaCycleArgs {
@@ -66,20 +68,26 @@ pub struct UiaCycleArgs {
     command: CycleCommand,
 }
 
+#[derive(Args, Debug)]
+struct CycleReviewArgs {
+    /// Explicitly exported reference to the originating completed Personal UIA turn.
+    #[arg(long)]
+    source: PathBuf,
+    /// Closed JSON document containing the exact work the local Owner reviews.
+    #[arg(long)]
+    spec: PathBuf,
+    /// Confirmation returned by a preview of this command and these exact inputs.
+    #[arg(long)]
+    confirm: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
 enum CycleCommand {
     /// Review or authorize and admit one detached read-only Intent Cycle.
-    Submit {
-        /// Explicitly exported reference to the originating completed Personal UIA turn.
-        #[arg(long)]
-        source: PathBuf,
-        /// Closed JSON document containing the exact work the local Owner reviews.
-        #[arg(long)]
-        spec: PathBuf,
-        /// Confirmation returned by a preview of these exact inputs.
-        #[arg(long)]
-        confirm: Option<String>,
-    },
+    Submit(CycleReviewArgs),
+    /// Approve one read-only cycle for later explicit admission by the originating
+    /// Owner device with DelegateTasks. Preparation creates no trigger, job or ticket.
+    PrepareForDevice(CycleReviewArgs),
     /// Recover the status of an existing occurrence without admitting work.
     Recover {
         #[arg(long)]
@@ -164,18 +172,15 @@ fn run_json_with_launcher(
     let records = RecordStore::new(&target.remote_dir().join("host"));
     let exporting = matches!(&args.command, CycleCommand::Export { .. });
 
+    let prepare_for_device = matches!(&args.command, CycleCommand::PrepareForDevice(_));
     let output = match args.command {
-        CycleCommand::Submit {
-            source,
-            spec,
-            confirm,
-        } => {
+        CycleCommand::Submit(input) | CycleCommand::PrepareForDevice(input) => {
             let instance_dir = target.instance_dir();
             let approvals = ApprovalStore::new(&instance_dir);
             let triggers = TriggerAdmissionStore::new(&instance_dir);
             let cycles = PersonalTriggerCycles::new(&approvals, &triggers, &jobs);
-            let source = read_source(&source)?;
-            let spec = read_spec(&spec)?;
+            let source = read_source(&input.source)?;
+            let spec = read_spec(&input.spec)?;
             let (mut output, launch) = target
                 .with_current_catalog(|catalog, record| {
                     let epoch = records.durable_epoch()?;
@@ -207,40 +212,47 @@ fn run_json_with_launcher(
                                 &home, &target, record, epoch, receipt.witness_digest(),
                                 trust_digest.clone(), (directory.dev(), directory.ino()),
                             )?;
-                            let source = execution.source()?;
+                            let binding_source = execution.source()?;
                             let origin = local_owner();
                             let fence = TriggerFence {
                                 owner_epoch: epoch.get(),
                                 grant_revision: execution.original_grant().get(),
                                 trigger_revision: 1,
                             };
-                            let approval_id = digest(&(
-                                "harw.personal-uia.cycle-approval/v1",
-                                &key,
-                                source,
-                                &spec,
-                                fence,
-                                origin.id(),
-                                &workspace.reference(),
-                            ))?;
+                            let request = if prepare_for_device {
+                                let grant = target.current_delegate_grant()?;
+                                if grant.revision != execution.original_grant()
+                                    || grant.expires_at != execution.original_grant_expiry()
+                                {
+                                    return Err(HostError::Revoked);
+                                }
+                                device_approval_id(&source, target.member(), grant.revision)?
+                            } else {
+                                let approval_id = digest(&(
+                                    "harw.personal-uia.cycle-approval/v1",
+                                    &key,
+                                    binding_source,
+                                    &spec,
+                                    fence,
+                                    origin.id(),
+                                    &workspace.reference(),
+                                ))?;
+                                ItemId::try_from_str(format!("cycle-{approval_id}"))
+                                    .map_err(|_| unavailable())?
+                            };
                             let review = TriggerCycleReview::prepare(
                                 TriggerCycleRequest {
                                     key,
                                     fence,
-                                    source,
+                                    source: binding_source,
                                     source_revision: record.config_revision,
                                     due_at: spec.due_at,
                                     expires_at: spec.expires_at,
                                     approval: TriggerCycleApprovalRef {
                                         session: record.canonical_session.clone(),
-                                        request: ItemId::try_from_str(format!(
-                                            "cycle-{approval_id}"
-                                        ))
-                                        .map_err(|_| unavailable())?,
-                                        call: ToolCallId::try_from_str(format!(
-                                            "cycle-{approval_id}"
-                                        ))
-                                        .map_err(|_| unavailable())?,
+                                        call: ToolCallId::try_from_str(request.as_str())
+                                            .map_err(|_| unavailable())?,
+                                        request,
                                     },
                                     spec: spec.cycle,
                                     token_budget: spec.token_budget,
@@ -257,16 +269,22 @@ fn run_json_with_launcher(
                                 work.clone(),
                             )?;
                             let (token, confirmed_at) =
-                                review_confirmation(&triggers, &review, confirm.as_deref())?;
+                                review_confirmation(&triggers, &review, input.confirm.as_deref())?;
                             let Some(now) = confirmed_at else {
-                                return Ok((json!({
+                                let mut preview = json!({
                                     "state": "preview",
                                     "review": review.approval_payload(),
                                     "model_route": execution.review_route(),
                                     "destination_commitment": execution.review_destination(),
                                     "work_id": work,
                                     "confirmation": token,
-                                }), None));
+                                });
+                                if prepare_for_device {
+                                    preview["action"] = json!("prepare_for_device");
+                                    preview["device"] = json!(target.member().device);
+                                    preview["approval_digest"] = json!(review.schedule().approval);
+                                }
+                                return Ok((preview, None));
                             };
                             revalidate_workspace(
                                 &home,
@@ -277,7 +295,7 @@ fn run_json_with_launcher(
                             let expiry = execution.original_grant_expiry();
                             let revision = execution.original_grant();
                             let admit = || catalog.with_exact_records(&[record], || {
-                                if record.profile_policy.is_some() {
+                                if prepare_for_device || record.profile_policy.is_some() {
                                     execution.current_config(&home, &target)?;
                                 }
                                 if Timestamp::now() >= expiry {
@@ -288,6 +306,22 @@ fn run_json_with_launcher(
                                     Err(SessionStoreError::JobNotFound { .. }) => true,
                                     Err(error) => return Err(error.into()),
                                 };
+                                if prepare_for_device {
+                                    if !is_new || triggers.get(&review.schedule().key)
+                                        .map_err(as_host_error)?.is_some()
+                                    {
+                                        return Err(HostError::Revoked);
+                                    }
+                                    prepare_device_approval(
+                                        &approvals, &review, execution, &jobs, &work, now,
+                                    )?;
+                                    return Ok((json!({
+                                        "state": "prepared_for_device",
+                                        "work_id": work,
+                                        "approval_digest": review.schedule().approval,
+                                        "launch": launch::LaunchOutcome::NotRequested,
+                                    }), None));
+                                }
                                 approve_once(&approvals, &review, now)?;
                                 execution.persist(&jobs, review.schedule(), &work)?;
                                 let authority = OwnerAdmission {
@@ -304,9 +338,11 @@ fn run_json_with_launcher(
                                 let launch = is_new.then(|| (selector.trigger_id.clone(), work.clone()));
                                 Ok((json!({"state": "admitted", "activity": selector, "launch": launch::LaunchOutcome::NotRequested}), launch))
                             });
-                            target.with_current_work_grant(
-                                epoch, revision, expiry, admit,
-                            )
+                            if prepare_for_device {
+                                target.with_current_delegate_grant(epoch, revision, expiry, admit)
+                            } else {
+                                target.with_current_work_grant(epoch, revision, expiry, admit)
+                            }
                         })
                         .ok_or_else(unavailable)?
                 })
@@ -562,6 +598,97 @@ fn instance(record: &PersonalUiaRecord, epoch: NonZeroU64) -> AssistantInstanceR
             epoch,
         },
     }
+}
+
+// One immutable device approval per completed send and exact enrollment.
+// The review payload independently binds the full workload. A changed spec
+// must collide here rather than selecting a second approval for this receipt.
+fn device_approval_id(
+    source: &AssistantOwnerWorkReference,
+    member: &VerifiedUserMembership,
+    grant_revision: NonZeroU64,
+) -> Result<ItemId, HostError> {
+    source.validate().map_err(|_| unavailable())?;
+    if source.instance.key.scope.user_id != member.user_id
+        || source.instance.key.scope.tenant != member.tenant
+        || member.issued_revision == 0
+    {
+        return Err(HostError::Revoked);
+    }
+    let id = digest(&(
+        "harw.personal-uia.cycle-device-approval/v1",
+        source,
+        &member.user_id,
+        &member.tenant,
+        &member.device,
+        &member.node,
+        member.key_fingerprint,
+        member.issued_revision,
+        grant_revision,
+        local_owner().id(),
+    ))?;
+    ItemId::try_from_str(format!("{DEVICE_APPROVAL_PREFIX}{id}")).map_err(|_| unavailable())
+}
+
+fn require_device_approval(
+    approvals: &ApprovalStore,
+    review: &TriggerCycleReview,
+) -> Result<(), HostError> {
+    let request = review.request();
+    let reference = &request.approval;
+    let resolution = approvals
+        .resolution(&reference.session, &reference.request)?
+        .ok_or(HostError::Revoked)?;
+    let now = Timestamp::now();
+    if !reference
+        .request
+        .as_str()
+        .starts_with(DEVICE_APPROVAL_PREFIX)
+        || reference.call.as_str() != reference.request.as_str()
+        || resolution.call_id != reference.call
+        || resolution.tenant.as_ref() != Some(&request.key.tenant)
+        || review.operator() != local_owner().id()
+        || !matches!(&resolution.actor, ApprovalActor::Operator { id } if id == review.operator())
+        || resolution.decision != ReviewDecision::ApprovedOnce
+        || resolution.resolved_at < request.due_at
+        || resolution.resolved_at > now
+        || now >= request.expires_at
+        || approvals
+            .payload(&reference.session, &reference.request)?
+            .as_ref()
+            != Some(review.approval_payload())
+    {
+        return Err(HostError::Revoked);
+    }
+    Ok(())
+}
+
+fn prepare_device_approval(
+    approvals: &ApprovalStore,
+    review: &TriggerCycleReview,
+    execution: execution::Binding,
+    jobs: &JobStore,
+    work: &WorkId,
+    now: Timestamp,
+) -> Result<(), HostError> {
+    let reference = &review.request().approval;
+    if approvals
+        .resolution(&reference.session, &reference.request)?
+        .is_some()
+    {
+        require_device_approval(approvals, review)?;
+    } else if approvals
+        .payload(&reference.session, &reference.request)?
+        .is_some_and(|existing| &existing != review.approval_payload())
+    {
+        return Err(HostError::Revoked);
+    }
+    // A WorkId does not commit to the source or workload. Reserve its exact
+    // immutable binding before issuing a decision. A binding alone never
+    // authorizes admission, even after an interrupted preparation.
+    execution.persist(jobs, review.schedule(), work)?;
+    approve_once(approvals, review, now)?;
+    require_device_approval(approvals, review)
 }
 
 fn approve_once(

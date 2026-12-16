@@ -70,6 +70,8 @@ use crate::{
 mod memory_corrections;
 #[path = "../personal_uia_model/integration.rs"]
 mod profile_model;
+#[path = "prepare_for_device_tests.rs"]
+mod prepare_for_device;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
