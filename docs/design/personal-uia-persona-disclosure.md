@@ -31,6 +31,24 @@ Revocation does not erase prior replies. A changed compiled definition, device b
 
 The shared Recall and Persona processor check includes the exact configured endpoint, API, model, authentication settings and routing headers. The gateway rereads the selected profile before each disclosure. Reload the gateway after changing its model configuration and explicitly review each affected disclosure again. Grants created before processor policy v2 also need one fresh confirmation. The upgrade never carries them forward automatically. Rotate a credential's configured reference if changing accounts. A rotation within the same reference does not identify a different account to this check.
 
+## Read a revision from an authorized device
+
+Discovery exposes the effective name. Even a change to an undisclosed field can advance the revision counter, so the counter requires its own grant. An Owner can preview the following grant on the coordinator.
+
+```sh
+harw uia grant-personal --device DEVICE --instance UIA --expires-at RFC3339 --read-persona-revision
+```
+
+Check the exact device, instance, expiry and complete capability list. Repeat the same arguments with `--confirm TOKEN` using the preview token. This command replaces the device grant. Include any other access that should continue in both calls. The example grants only Discover and ReadPersonaRevision. Older grant records keep their prior fields and permissions. Granting access to a model for `/persona` is a separate decision.
+
+The SDK's `AssistantPresentationClient::persona_revision` uses one negotiated `assistant.persona-revision.v1` visit for the selected presentation. The result binds the display name and numeric revision to the exact instance, compiled definition and configuration revision. A changed name or coordinator epoch requires fresh selection. A refused or unsupported read must not be interpreted as revision zero. Private fields, revision history and edit authority remain outside this projection.
+
+To reproduce the two-reader check, use a temporary home with disposable Tor storage on Linux. Check that exactly one matching test ran.
+
+```sh
+cargo test --locked --offline -p harw-cli --features linux-product --lib live_onion_two_readers_follow_persona_revision_across_restore_and_restart -- --ignored --test-threads=1
+```
+
 ## Review and restore a revision
 
 Use `harw uia persona --device DEVICE --instance UIA show` to read the current revision. Revision `0` inherits the installed Persona. For a descriptive edit, place the exact field operations in a local JSON file.
