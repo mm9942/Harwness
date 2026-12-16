@@ -238,7 +238,8 @@ pub fn record_usage(
 }
 
 /// Completes a non-terminal job exactly once with the current, unexpired
-/// lease; the lease is dropped and the outcome recorded.
+/// lease. Consumes the lease and records the outcome. A worker failure
+/// quoting the store's exact expiry marker is identified as a worker report.
 ///
 /// # Errors
 /// [`StaleLease::TokenMismatch`] if the token names another job,
@@ -247,7 +248,7 @@ pub fn complete(
     record: &mut StoredJob,
     token: &LeaseToken,
     completed_at: Timestamp,
-    outcome: JobOutcome,
+    mut outcome: JobOutcome,
 ) -> StoreResult<JobCompletion> {
     if token.work_id != record.job.id {
         return Err(StoreError::stale(
@@ -264,6 +265,14 @@ pub fn complete(
         ));
     }
     verify_lease(record, token, completed_at)?;
+    // Reserve the exact marker for lease reconciliation. A retry can have
+    // the same timestamp and fence as an exhausted first lease. Older
+    // records with identical fields cannot be disambiguated on read.
+    if let JobOutcome::Failed { reason } = &mut outcome
+        && reason.as_str() == crate::LEASE_EXPIRED_EXHAUSTED_REASON
+    {
+        reason.insert_str(0, "[worker] ");
+    }
     let completion = JobCompletion {
         completed_at,
         outcome,

@@ -398,8 +398,9 @@ fn verified_terminal_transition(job: &StoredJob) -> bool {
             cancel.cancelled_at == completion.completed_at && &cancel.reason == reason
         }
         (JobState::Failed, 1, JobOutcome::Failed { reason }, None) => {
-            // WorkDriver admits immediately. Exhaustion leaves not_before
-            // untouched, whereas /retry sets it to the requeue time.
+            // Keep the scheduling check for older records. Equal timestamps
+            // cannot distinguish a historical worker report from expiry.
+            // New worker completions cannot write this exact store marker.
             job.lease_epoch >= RETIRED_FIRST_ATTEMPT_FENCE
                 && job.not_before == job.submitted_at
                 && reason == LEASE_EXPIRED_EXHAUSTED_REASON
@@ -531,10 +532,28 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         for phase in [JobState::Ready, JobState::Blocked] {
             for pauses in [1, 2, 3] {
-                exercise_observation(AssistantJobState::Cancelled, false, pauses, Some(phase))?;
+                exercise_observation(
+                    AssistantJobState::Cancelled,
+                    false,
+                    pauses,
+                    Some(phase),
+                    SignedDuration::from_secs(1),
+                )?;
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn same_instant_retry_cannot_impersonate_expiry_of_the_first_personal_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        exercise_observation(
+            AssistantJobState::Cancelled,
+            false,
+            1,
+            Some(JobState::Ready),
+            SignedDuration::ZERO,
+        )
     }
 
     fn fixture_payload(
@@ -689,7 +708,13 @@ mod tests {
         plan_only: bool,
         pauses: u8,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        exercise_observation(terminal_state, plan_only, pauses, None)
+        exercise_observation(
+            terminal_state,
+            plan_only,
+            pauses,
+            None,
+            SignedDuration::from_secs(1),
+        )
     }
 
     fn exercise_observation(
@@ -697,6 +722,7 @@ mod tests {
         plan_only: bool,
         pauses: u8,
         cancel_at: Option<JobState>,
+        pause_step: SignedDuration,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
@@ -798,7 +824,7 @@ mod tests {
         assert_eq!(repinned.admission, request.admission);
         let mut now = now;
         for pause in 1..=pauses {
-            now = now.checked_add(SignedDuration::from_secs(1))?;
+            now = now.checked_add(pause_step)?;
             jobs.complete(
                 &work_id,
                 &CompleteRequest {
@@ -817,7 +843,7 @@ mod tests {
             let start = ClaimRequest {
                 worker_id: "resumed-worker".into(),
                 lease_ttl: ttl,
-                now: now.checked_add(SignedDuration::from_secs(1))?,
+                now: now.checked_add(pause_step)?,
             };
             assert!(reopened.claim(&work_id, &start).is_err());
             let stop = cancel_at.filter(|_| pause == pauses);
@@ -874,9 +900,17 @@ mod tests {
                     },
                 )?;
                 assert!(recover().is_err());
-                let next = store.claim(&work_id, &start)?;
+                let store = JobStore::new(&profile);
+                let retried = store.get(&work_id)?;
+                assert_eq!(retried.job.state, JobState::Ready);
+                assert_eq!(retried.job.attempts, 1);
+                assert_eq!(retried.not_before, start.now);
+                if pause_step == SignedDuration::ZERO {
+                    assert_eq!(retried.not_before, retried.submitted_at);
+                }
+                let next = store.claim_exact(&retried, &start)?;
                 assert!(recover().is_err());
-                store.complete(
+                let completion = store.complete(
                     &work_id,
                     &CompleteRequest {
                         token: next.token,
@@ -886,6 +920,13 @@ mod tests {
                         },
                     },
                 )?;
+                let failed = JobStore::new(&profile).get(&work_id)?;
+                assert_eq!(failed.job.state, JobState::Failed);
+                assert_eq!(failed.completion.as_ref(), Some(&completion));
+                assert!(matches!(
+                    completion.outcome,
+                    JobOutcome::Failed { reason } if reason != LEASE_EXPIRED_EXHAUSTED_REASON
+                ));
                 assert!(recover().is_err());
                 return Ok(());
             }
