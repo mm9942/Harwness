@@ -405,6 +405,38 @@ impl Dialer {
     }
 
     #[cfg(feature = "onion")]
+    pub(super) async fn connect_assistant_cycle_start(
+        &self,
+        route: &OptionalOnionRoute,
+        profile: &ValidatedProfile,
+        local: &LocalNode,
+        deadline: tokio::time::Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantCycleStartConnection, ConnectFailure> {
+        #[cfg(all(unix, feature = "android-vpn"))]
+        if let Some(managed) = self.managed_for(profile, local) {
+            return self
+                .connect_managed_assistant_cycle_start(profile, &managed, deadline, cancellation)
+                .await;
+        }
+        let _ = deadline;
+        let target = assistant_target(profile)?;
+        let stream = self
+            .dial_assistant(route, target.locator, cancellation)
+            .await?;
+        harw_session_remote::connect_assistant_cycle_start_over(
+            stream,
+            target,
+            local,
+            &profile.verifier,
+            &onion_transport_options(),
+            cancellation,
+            route.lifetime.clone(),
+        )
+        .await
+    }
+
+    #[cfg(feature = "onion")]
     pub(super) async fn connect_assistant_activity(
         &self,
         route: &OptionalOnionRoute,

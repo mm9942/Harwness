@@ -587,6 +587,25 @@ impl Dialer {
         ).await
     }
 
+    pub(super) async fn connect_managed_assistant_cycle_start(
+        &self,
+        anchor: &ValidatedProfile,
+        managed: &ProfileRollover,
+        deadline: Instant,
+        cancellation: &ConnectCancellation,
+    ) -> Result<harw_session_remote::AssistantCycleStartConnection, ConnectFailure> {
+        let lifetime = self.bind_managed(anchor, managed)?;
+        on_bound_route(
+            &lifetime,
+            cancellation,
+            deadline,
+            managed
+                .owner
+                .connect_assistant_cycle_start(deadline, cancellation),
+        )
+        .await
+    }
+
     pub(super) async fn connect_managed_assistant_activity(
         &self,
         anchor: &ValidatedProfile,

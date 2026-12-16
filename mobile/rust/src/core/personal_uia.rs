@@ -115,6 +115,8 @@ pub struct MobilePersonalUiaReceipt {
     definition: DefinitionRef,
     #[cfg(feature = "onion")]
     handle: AssistantSubmitReceiptHandle,
+    #[cfg(feature = "onion")]
+    cycle: std::sync::Weak<Mutex<cycle::Slot>>,
 }
 
 #[uniffi::export]
@@ -139,7 +141,15 @@ impl MobilePersonalUiaReceipt {
 
     pub fn purge(&self) {
         #[cfg(feature = "onion")]
-        self.handle.purge();
+        {
+            self.handle.purge();
+            if let Some(slot) = self.cycle.upgrade()
+                && let Ok(mut slot) = slot.lock()
+                && slot.matches(self)
+            {
+                *slot = cycle::Slot::default();
+            }
+        }
     }
 }
 
@@ -235,6 +245,9 @@ pub struct MobilePersonalUiaActivityReference {
 
 #[cfg(feature = "onion")]
 mod activity;
+
+mod cycle;
+pub use cycle::{MobilePersonalUiaCyclePreview, MobilePersonalUiaCycleStartResult};
 
 #[derive(uniffi::Record)]
 pub struct MobilePersonalUiaActivityRefresh {
@@ -333,6 +346,8 @@ pub struct MobilePersonalUiaVisit {
     recovery_scope: AssistantReceiptRecoveryScope,
     #[cfg(feature = "onion")]
     history: Arc<Mutex<Option<history::HistoryLane>>>,
+    #[cfg(feature = "onion")]
+    cycle: Arc<Mutex<cycle::Slot>>,
 }
 
 // A cursor or a one-use proof can outlive the operation that obtained it.
@@ -742,6 +757,7 @@ impl MobileCore {
             definition: snapshot.definition,
             recovery_scope,
             history: Arc::default(),
+            cycle: Arc::default(),
         }))
     }
 
@@ -955,6 +971,8 @@ impl MobilePersonalUiaVisit {
             if !self.reader.current() {
                 return Err(MobileError::Disconnected);
             }
+            // Do not change the message between preview validation and dispatch.
+            let _slot = PersonalUiaLane::Conversation.acquire(&self.reader.shared)?;
             let mut history = self.history.lock().map_err(|_| unavailable())?;
             let lane = history.as_ref().ok_or_else(unavailable)?;
             let intent = lane
@@ -962,14 +980,20 @@ impl MobilePersonalUiaVisit {
                 .prepare_submit(&self.reader.expected, self.config_revision, &text)
                 .map_err(|_| unavailable())?;
             let sender = history.take().ok_or_else(unavailable)?.into_sender()?;
+            let receipt = Arc::new(MobilePersonalUiaReceipt {
+                profile: self.reader.profile.profile.clone(),
+                expected: self.reader.expected.clone(),
+                config_revision: self.config_revision,
+                definition: self.definition.clone(),
+                handle: intent.receipt_handle(),
+                cycle: Arc::downgrade(&self.cycle),
+            });
+            self.cycle
+                .lock()
+                .map_err(|_| unavailable())?
+                .replace(&receipt);
             Ok(Arc::new(MobilePersonalUiaPendingSend {
-                receipt: Arc::new(MobilePersonalUiaReceipt {
-                    profile: self.reader.profile.profile.clone(),
-                    expected: self.reader.expected.clone(),
-                    config_revision: self.config_revision,
-                    definition: self.definition.clone(),
-                    handle: intent.receipt_handle(),
-                }),
+                receipt,
                 reader: Arc::clone(&self.reader),
                 send: Mutex::new(Some((sender, intent))),
             }))
@@ -986,6 +1010,9 @@ impl MobilePersonalUiaVisit {
         #[cfg(feature = "onion")]
         {
             self.reader.stop.cancel();
+            if let Ok(mut cycle) = self.cycle.lock() {
+                *cycle = cycle::Slot::default();
+            }
             if let Ok(mut history) = self.history.lock() {
                 *history = None;
             }

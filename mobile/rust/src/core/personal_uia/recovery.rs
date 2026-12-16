@@ -115,7 +115,7 @@ pub(super) fn device_digest(local: &LocalNode) -> ContentDigest {
 }
 
 #[cfg(feature = "onion")]
-fn profile_digest(profile: &ServerProfile) -> Result<ContentDigest, MobileError> {
+pub(super) fn profile_digest(profile: &ServerProfile) -> Result<ContentDigest, MobileError> {
     let mut bytes = b"harw.android.personal-uia.local-profile/v1\0".to_vec();
     serde_json::to_writer(&mut bytes, profile).map_err(|_| unavailable())?;
     Ok(ContentDigest::of(&bytes))
@@ -341,6 +341,7 @@ fn restore_pending(
         config_revision: revision,
         definition: visit.definition.clone(),
         handle,
+        cycle: std::sync::Weak::new(),
     })))
 }
 

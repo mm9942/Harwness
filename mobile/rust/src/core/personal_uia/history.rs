@@ -187,6 +187,7 @@ impl MobilePersonalUiaVisit {
     ) -> Result<MobilePersonalUiaConversationPage, MobileError> {
         let history = Arc::clone(&self.history);
         let revision = self.config_revision;
+        let cycle = Arc::clone(&self.cycle);
         let ((history, lane), _slot) = self
             .reader
             .run_exclusive(
@@ -271,6 +272,10 @@ impl MobilePersonalUiaVisit {
                     if cancellation.is_cancelled() {
                         return Err(MobileError::Disconnected);
                     }
+                    cycle
+                        .lock()
+                        .map_err(|_| unavailable())?
+                        .observe_page(older, &page.messages);
                     let (messages, parts) =
                         PageParts::project(interactive, page.messages, page.continuations)?;
                     let history = MobilePersonalUiaHistoryPage {

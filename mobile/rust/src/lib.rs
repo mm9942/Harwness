@@ -98,7 +98,7 @@ pub use core::personal_uia::{
     MobilePersonalUiaActivityKind, MobilePersonalUiaActivityReference, MobilePersonalUiaActivityRefresh, MobilePersonalUiaActivityState, MobilePersonalUiaActivityStatus,
     MobilePersonalUiaWorkDriverObservation,
     MobilePersonalUiaAvailability, MobilePersonalUiaChoice, MobilePersonalUiaConversationPage,
-    MobilePersonalUiaHistoryPage,
+    MobilePersonalUiaCyclePreview, MobilePersonalUiaCycleStartResult, MobilePersonalUiaHistoryPage,
     MobilePersonalUiaMessage, MobilePersonalUiaMessageRole, MobilePersonalUiaPresentation,
     MobilePersonalUiaPendingSend, MobilePersonalUiaReceipt, MobilePersonalUiaReceiptStatus, MobilePersonalUiaRecovery,
     MobilePersonalUiaSelection, MobilePersonalUiaSubmitResult, MobilePersonalUiaVisit,
