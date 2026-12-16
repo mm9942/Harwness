@@ -133,6 +133,24 @@ where
     }
 }
 
+// A rendezvous must complete within its own cap. Only then can TLS and
+// NodeTransport start their normal handshake timer on that same stream.
+// Both phases are bounded by the original shared selection deadline.
+fn handshake_deadline(
+    now: Instant,
+    dial_until: Instant,
+    selection_until: Instant,
+    options: &ClientOptions,
+) -> Result<Instant, HubIngressError> {
+    if now >= dial_until || now >= selection_until {
+        return Err(HubIngressError::Expired);
+    }
+    let until = now
+        .checked_add(options.handshake_timeout)
+        .ok_or(HubIngressError::Expired)?;
+    Ok(until.min(selection_until))
+}
+
 /// Dial the exact Tor locator selected by trusted Client/observer history
 /// verification, then authenticate the independently enrolled process on it.
 ///
@@ -169,11 +187,19 @@ pub async fn prove_hub_successor<'a>(
     })
     .await?;
     pin.ensure_live().map_err(refused)?;
-    ensure_before(dial_deadline).map_err(|_| HubIngressError::Expired)?;
-    let mut client = tokio::time::timeout_at(dial_deadline.into(),
-        NodeTransportClient::connect_over(stream, local, &identity.node_id, verifier, &ClientOptions::default()))
-        .await.map_err(|_| HubIngressError::Expired)?
-        .map_err(|_| HubIngressError::Unauthenticated)?;
+    let options = ClientOptions::default();
+    let authenticate_until = handshake_deadline(Instant::now(), dial_deadline, deadline, &options)?;
+    let mut client = tokio::time::timeout_at(
+        authenticate_until.into(),
+        NodeTransportClient::connect_over(stream, local, &identity.node_id, verifier, &options),
+    )
+    .await
+    .map_err(|_| HubIngressError::Expired)?
+    .map_err(|_| HubIngressError::Unauthenticated)?;
+    // A ready future may win a timeout poll. Recheck both the effective
+    // deadline and the exact process pin before constructing the challenge.
+    ensure_before(authenticate_until).map_err(|_| HubIngressError::Expired)?;
+    pin.ensure_live().map_err(refused)?;
     let channel = client.owner_process_channel_binding().ok_or(HubIngressError::Unauthenticated)?;
     let binding = peer_binding(&channel, true, &scope.owner_node, scope.owner_transport_key).map_err(refused)?;
     let mut nonce = [0; 32];
@@ -397,6 +423,40 @@ mod tests {
         .await;
         assert_eq!(timed_out, Err(HubIngressError::Expired));
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn slow_successor_dial_leaves_a_separate_bounded_handshake() {
+        let options = ClientOptions::default();
+        let start = Instant::now();
+        let selection = start + Duration::from_secs(30);
+        let dial = start + DIAL_BUDGET;
+        let connected = dial - Duration::from_millis(1);
+        assert_eq!(
+            handshake_deadline(connected, dial, selection, &options),
+            Ok(connected + options.handshake_timeout)
+        );
+        // A second rendezvous still shares the original selection budget.
+        let second = dial + Duration::from_millis(250) + DIAL_BUDGET;
+        assert_eq!(
+            handshake_deadline(
+                second - Duration::from_millis(1),
+                second,
+                selection,
+                &options
+            ),
+            Ok(selection)
+        );
+        for (now, dial, selection) in [
+            (dial, dial, selection),
+            (selection, selection, selection),
+            (selection, selection + DIAL_BUDGET, selection),
+        ] {
+            assert_eq!(
+                handshake_deadline(now, dial, selection, &options),
+                Err(HubIngressError::Expired)
+            );
+        }
     }
 
     #[test]
