@@ -237,6 +237,7 @@ async fn serve_once(
     withdrawal: Withdrawal,
     live: &AtomicBool,
     question: &str,
+    expected: &str,
 ) -> Result {
     let (mut socket, _) = listener.accept().await?;
     let mut bytes = Vec::new();
@@ -265,8 +266,11 @@ async fn serve_once(
     assert_eq!(body["model"], "fixture-model");
     let messages = body["messages"].to_string();
     assert!(messages.contains(question));
-    assert!(messages.contains(PERMITTED));
-    assert_no_foreign_text(&body.to_string());
+    assert!(messages.contains(expected));
+    let wire = body.to_string();
+    for marker in [PERMITTED, SIBLING, FOREIGN] {
+        assert_eq!(wire.contains(marker), marker == expected);
+    }
     if withdrawal == Withdrawal::AfterDispatch {
         // The authorized request has already arrived. Suppress only the reply.
         live.store(false, Ordering::Release);
@@ -361,15 +365,23 @@ fn configured_personal_assembly(
         },
         config_revision: NonZeroU64::MIN,
     };
-    let assembly = builder
+    let assembly = personal_assembly(builder, model, &binding)?;
+    Ok((assembly, binding))
+}
+
+fn personal_assembly(
+    builder: crate::RuntimeAssemblyBuilder,
+    model: &str,
+    binding: &PersonalUiaBinding,
+) -> Result<crate::RuntimeAssembly> {
+    Ok(builder
         .model(ModelSource::Configured)
         .personal_compose(
             binding.clone(),
             ProviderId::from("fixture-provider"),
             ModelId::from(model),
         )
-        .build()?;
-    Ok((assembly, binding))
+        .build()?)
 }
 
 #[tokio::test]
@@ -480,8 +492,7 @@ async fn personal_grok_preserves_long_replies_and_keeps_non_xai_limits() -> Resu
     Ok(())
 }
 
-async fn exercise_question(withdrawal: Withdrawal, question: &str) -> Result {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+fn recall_fixture(listener: &TcpListener) -> Result<super::BuildFixture> {
     let fixture = build_fixture_with_default_provider_effort("low")?;
     let provider_file = fixture
         .home
@@ -493,36 +504,194 @@ async fn exercise_question(withdrawal: Withdrawal, question: &str) -> Result {
             listener.local_addr()?,
         ),
     )?;
-    let (assembly, binding) = configured_personal_assembly(&fixture, "fixture-model")?;
-    let mut composer = assembly.new_personal_composer(binding.clone())?;
-    let live = Arc::new(AtomicBool::new(true));
-    let approval = Arc::new(Approval {
-        live: Arc::clone(&live),
+    Ok(fixture)
+}
+
+fn approval_for(composer: &crate::PersonalUiaComposer, text: &str) -> Result<Arc<Approval>> {
+    Ok(Arc::new(Approval {
+        live: Arc::new(AtomicBool::new(true)),
         route: composer
             .recall_processor_route()
             .ok_or("missing exact HTTP gate")?
             .to_owned(),
-        digest: fact_text_projection_digest(DESCRIPTION, &format!("{PERMITTED}\n"))?,
+        digest: fact_text_projection_digest(DESCRIPTION, &format!("{text}\n"))?,
         checks: AtomicUsize::new(0),
-        selected: PersonalFactNamespace::from_instance(&binding.instance.key),
+        selected: PersonalFactNamespace::from_instance(&composer.binding().instance.key),
         wrong_selector: AtomicBool::new(false),
-    });
+    }))
+}
+
+fn fact_store(
+    fixture: &super::BuildFixture,
+    key: &AssistantInstanceKey,
+    text: &str,
+) -> Result<Arc<FactStore>> {
+    let space = PersonalFactNamespace::from_instance(key).space;
+    let root = fixture.home.canonicalize()?.join(space);
+    let store = Arc::new(FactStore::open(root, FactScope::Project)?);
+    store.write(&Fact {
+        name: FACT.to_owned(),
+        description: DESCRIPTION.to_owned(),
+        fact_type: FactType::Fact,
+        scope: FactScope::Project,
+        created: OffsetDateTime::UNIX_EPOCH,
+        updated: OffsetDateTime::UNIX_EPOCH,
+        confidence: 1.0,
+        sources: Vec::new(),
+        tags: Vec::new(),
+        body: text.to_owned(),
+    })?;
+    Ok(store)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn identical_recall_isolated_across_active_composers_and_tenants() -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fixture = recall_fixture(&listener)?;
+    let (assembly, first) = configured_personal_assembly(&fixture, "fixture-model")?;
+    // Deliberately collide even the canonical session ID across independent
+    // assemblies. Only the instance ID or tenant distinguishes each from A.
+    let mut sibling = first.clone();
+    sibling.instance.key.instance_id = AssistantInstanceId::parse("personal-sibling")?;
+    let mut foreign = first.clone();
+    foreign.instance.key.scope.tenant = TenantId::from_str("foreign-tenant");
+    let build = |binding| {
+        personal_assembly(
+            fixture_builder(EntryKind::OneShot, &fixture),
+            "fixture-model",
+            binding,
+        )
+    };
+    let sibling_assembly = build(&sibling)?;
+    let foreign_assembly = build(&foreign)?;
+    let mut composers = [
+        assembly.new_personal_composer(first)?,
+        sibling_assembly.new_personal_composer(sibling)?,
+        foreign_assembly.new_personal_composer(foreign)?,
+    ];
+    let markers = [PERMITTED, SIBLING, FOREIGN];
+    let mut approvals = Vec::new();
+    let mut stores = Vec::new();
+    for (composer, marker) in composers.iter().zip(markers) {
+        approvals.push(approval_for(composer, marker)?);
+        stores.push(fact_store(
+            &fixture,
+            &composer.binding().instance.key,
+            marker,
+        )?);
+    }
+    let all: Vec<&FactStore> = stores.iter().map(Arc::as_ref).collect();
+    let input = |i: usize| PersonalRecallInput {
+        fact_name: FACT.to_owned(),
+        store: Arc::clone(&stores[i]),
+        authority: approvals[i].clone(),
+    };
+    let head = Cursor::start(1);
+    let purpose = PersonalTurnPurpose::Converse;
+    let question = "/recall selected What is the approved marker?";
+    let id = ItemId::new();
+    let message = || PersonalTurnMessage {
+        id: id.clone(),
+        text: question.to_owned(),
+    };
+
+    for (i, marker) in markers.into_iter().enumerate() {
+        let transcript = Transcript::default();
+        for j in (0..composers.len()).filter(|&j| j != i) {
+            assert_eq!(approvals[i].route, approvals[j].route);
+            // The grant belongs to the source. A different composer must
+            // reject the mount before consulting it or reading any fact.
+            let denied = watch_facts(&all)?;
+            let checks = approvals[j].checks.load(Ordering::Acquire);
+            let result = composers[i]
+                .prepare_recall(head, purpose, &message(), input(j))
+                .await;
+            assert!(matches!(result, Err(CoreError::TurnRejected(_))));
+            assert_eq!(approvals[j].checks.load(Ordering::Acquire), checks);
+            assert!(!observed_read(&denied)?);
+
+            // The very same input works for its owner. Moving the result to
+            // another composer must fail before any second read or HTTP call.
+            let prepared = composers[j]
+                .prepare_recall(head, purpose, &message(), input(j))
+                .await?;
+            assert!(observed_read(&denied)?);
+            let reads = watch_facts(&all)?;
+            let replay = composers[i].compose_with_recall(
+                &transcript,
+                head,
+                purpose,
+                message(),
+                CancelToken::new(),
+                prepared,
+            );
+            tokio::select! {
+                _ = listener.accept() => return Err("foreign recall reached HTTP".into()),
+                outcome = replay => assert!(matches!(outcome, Err(CoreError::TurnRejected(_)))),
+            }
+            assert!(!observed_read(&reads)?);
+            assert_eq!(transcript.send_checks.load(Ordering::Acquire), 0);
+            assert!(
+                transcript
+                    .rows
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            );
+        }
+
+        // Every instance also completes its own real HTTP turn. The other
+        // stores stay unread through provider admission and reply commit.
+        let watches = stores
+            .iter()
+            .map(|store| watch_facts(&[store]))
+            .collect::<Result<Vec<_>>>()?;
+        let prepared = composers[i]
+            .prepare_recall(head, purpose, &message(), input(i))
+            .await?;
+        let turn = composers[i].compose_with_recall(
+            &transcript,
+            head,
+            purpose,
+            message(),
+            CancelToken::new(),
+            prepared,
+        );
+        let serve = serve_once(
+            &listener,
+            Withdrawal::Never,
+            &approvals[i].live,
+            question,
+            marker,
+        );
+        let (outcome, served) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(turn, serve) })
+                .await?;
+        served?;
+        assert!(matches!(outcome?, TurnOutcome::Completed));
+        assert_eq!(transcript.send_checks.load(Ordering::Acquire), 1);
+        assert!(!approvals[i].wrong_selector.load(Ordering::Acquire));
+        for (index, watch) in watches.iter().enumerate() {
+            assert_eq!(observed_read(watch)?, index == i);
+        }
+    }
+    assert!(matches!(
+        listener.into_std()?.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    Ok(())
+}
+
+async fn exercise_question(withdrawal: Withdrawal, question: &str) -> Result {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let fixture = recall_fixture(&listener)?;
+    let (assembly, binding) = configured_personal_assembly(&fixture, "fixture-model")?;
+    let mut composer = assembly.new_personal_composer(binding.clone())?;
+    let approval = approval_for(&composer, PERMITTED)?;
+    let live = Arc::clone(&approval.live);
     let mount = |key: &AssistantInstanceKey, text: &str| -> Result<PersonalRecallInput> {
-        let space = PersonalFactNamespace::from_instance(key).space;
-        let root = fixture.home.canonicalize()?.join(space);
-        let store = Arc::new(FactStore::open(root, FactScope::Project)?);
-        store.write(&Fact {
-            name: FACT.to_owned(),
-            description: DESCRIPTION.to_owned(),
-            fact_type: FactType::Fact,
-            scope: FactScope::Project,
-            created: OffsetDateTime::UNIX_EPOCH,
-            updated: OffsetDateTime::UNIX_EPOCH,
-            confidence: 1.0,
-            sources: Vec::new(),
-            tags: Vec::new(),
-            body: text.to_owned(),
-        })?;
+        let store = fact_store(&fixture, key, text)?;
         Ok(PersonalRecallInput {
             fact_name: FACT.to_owned(),
             store,
@@ -634,7 +803,7 @@ async fn exercise_question(withdrawal: Withdrawal, question: &str) -> Result {
             }
         } else {
             let (result, received) =
-                tokio::join!(turn, serve_once(&listener, withdrawal, &live, question));
+                tokio::join!(turn, serve_once(&listener, withdrawal, &live, question, PERMITTED));
             received?;
             Ok(result)
         }
