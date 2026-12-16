@@ -65,9 +65,13 @@ impl Script {
                             None => model_response(request, send, gate).await,
                             Some(work) => script.propose(request, send, work).await,
                         }
+                        .map_err(|error| std::io::Error::other(error.to_string()))
                     }
                 });
+                // The worker is a separate process. Do not let the first
+                // conversation connection hold the only fixture accept loop.
                 let _ = http1::Builder::new()
+                    .keep_alive(false)
                     .serve_connection(TokioIo::new(stream), service)
                     .await;
             }
