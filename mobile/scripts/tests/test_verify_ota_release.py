@@ -1,9 +1,11 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import runpy
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -63,10 +65,11 @@ class VerifyOtaReleaseTests(unittest.TestCase):
             "beta": self.write_predecessor("beta", "harw-beta", 74, "0.4.20-beta.13"),
         }
         self.signers = {}
+        self.candidate_code = NEXT_CODE
         self.write_candidate(self.generated_library)
         self.patches = patch.dict(MODULE, {
             "command": self.command,
-            "check_checkout": lambda repo, commit: (VERSION, NEXT_CODE, "28.2.13676358", self.lock_hash),
+            "check_checkout": lambda repo, commit: (VERSION, self.candidate_code, "28.2.13676358", self.lock_hash),
             "inspect_apk": self.inspect_apk,
         })
         self.patches.start()
@@ -96,7 +99,7 @@ class VerifyOtaReleaseTests(unittest.TestCase):
         self.provenance = {
             "source": {"commit": COMMIT, "dirty": False},
             "versionName": VERSION,
-            "versionCode": NEXT_CODE,
+            "versionCode": self.candidate_code,
             "channel": "beta",
             "variant": "release",
             "apkSha256": sha(self.apk.read_bytes()),
@@ -113,7 +116,7 @@ class VerifyOtaReleaseTests(unittest.TestCase):
 
     def inspect_apk(self, apk):
         if apk == self.apk:
-            version, code = VERSION, str(NEXT_CODE)
+            version, code = VERSION, str(self.candidate_code)
         else:
             version, code = next((version, code) for path, version, code in self.predecessors.values() if path == apk)
         return ("dev.harw.mobile", version, code, self.signers.get(apk, SIGNER))
@@ -122,16 +125,94 @@ class VerifyOtaReleaseTests(unittest.TestCase):
         self.instrumentation.append(args)
         return b""
 
-    def verify(self):
-        return VERIFY(self.repo, self.apk, self.ota, COMMIT)
+    def verify(self, **pins):
+        return VERIFY(self.repo, self.apk, self.ota, COMMIT, **pins)
 
     def test_accepts_identical_bridge_and_runs_existing_apk_packaging_gate(self):
         report = self.verify()
         self.assertEqual(report["nativePackaging"], "identical")
+        self.assertEqual(report["predecessorEvidence"], "retained-only")
         self.assertEqual(report["previousStableVersionCode"], 61)
         self.assertEqual(report["previousBetaVersionCode"], 74)
         self.assertEqual(report["apkSha256"], sha(self.apk.read_bytes()))
         self.assertIn(("bash", self.repo / "mobile/scripts/verify-apk", "--require-local-uia", self.apk), self.instrumentation)
+
+    def test_cli_preserves_offline_report_and_marks_independently_matched_codes(self):
+        argv = ["verify-ota-release.py", "--apk", str(self.apk), "--commit", COMMIT, "--ota-root", str(self.ota)]
+        offline = self.verify()
+        for channel, filename in (("stable", "latest.json"), ("beta", "latest-beta.json")):
+            prefix = "previous" + channel.title()
+            self.assertEqual(offline[prefix + "ManifestSha256"], sha((self.ota / filename).read_bytes()))
+            self.assertEqual(offline[prefix + "ApkSha256"], sha(self.predecessors[channel][0].read_bytes()))
+        for pins, mode in (
+            ([], "retained-only"),
+            (["--previous-stable-version-code", "61", "--previous-beta-version-code", "74"],
+             "matched-prepublication-codes"),
+        ):
+            with (
+                self.subTest(mode=mode),
+                patch.dict(MODULE, {"REPO": self.repo}),
+                patch.object(sys, "argv", argv + pins),
+                patch.object(sys, "stdout", io.StringIO()) as output,
+            ):
+                MODULE["main"]()
+                self.assertEqual(json.loads(output.getvalue()), {**offline, "predecessorEvidence": mode})
+
+    def test_pins_must_match_each_channel_even_above_the_floor_and_across_version_gaps(self):
+        floor = MODULE["PUBLIC_BETA_FLOOR"]
+        stable, beta = floor + 4, floor + 7
+        self.candidate_code = floor + 12
+        self.write_candidate(self.generated_library)
+        self.predecessors["stable"] = self.write_predecessor("stable", "harw", stable, "new-stable")
+        self.predecessors["beta"] = self.write_predecessor("beta", "harw-beta", beta, "new-beta")
+        report = self.verify(previous_stable_version_code=stable, previous_beta_version_code=beta)
+        self.assertEqual(report["previousStableVersionCode"], stable)
+        self.assertEqual(report["previousBetaVersionCode"], beta)
+        self.assertEqual(report["predecessorEvidence"], "matched-prepublication-codes")
+        for expected_stable, expected_beta, channel in (
+            (stable + 1, beta, "Stable"), (stable, beta + 1, "Beta"), (stable, beta - 1, "Beta"),
+        ):
+            with self.subTest(stable=expected_stable, beta=expected_beta):
+                with self.assertRaisesRegex(ValueError, f"retained {channel} differs"):
+                    self.verify(previous_stable_version_code=expected_stable, previous_beta_version_code=expected_beta)
+
+    def test_partial_or_invalid_prepublication_pins_never_fall_back_to_offline(self):
+        for stable, beta in ((None, 74), (61, None), (0, 74), (61, -1), (True, 74), ("61", 74), (61, 74.0)):
+            with self.subTest(stable=stable, beta=beta):
+                with self.assertRaisesRegex(ValueError, "both previous Stable and Beta"):
+                    self.verify(previous_stable_version_code=stable, previous_beta_version_code=beta)
+
+    def test_matched_pins_still_require_the_exact_signed_predecessor_and_integer_manifest(self):
+        apk, version, _ = self.predecessors["beta"]
+        self.predecessors["beta"] = (apk, version, "73")
+        with self.assertRaisesRegex(ValueError, "predecessor APK identity"):
+            self.verify(previous_stable_version_code=61, previous_beta_version_code=74)
+        path = self.ota / "latest-beta.json"
+        manifest = json.loads(path.read_bytes())
+        for invalid in ("74", 74.0, True):
+            with self.subTest(code=invalid):
+                path.write_text(json.dumps({**manifest, "versionCode": invalid}))
+                with self.assertRaisesRegex(ValueError, "invalid predecessor versionCode"):
+                    self.verify(previous_stable_version_code=61, previous_beta_version_code=74)
+
+    def test_retained_inputs_cannot_change_during_packaging_checks(self):
+        for path, label in (
+            (self.ota / "latest-beta.json", "manifest"),
+            (self.predecessors["stable"][0], "APK"),
+        ):
+            original = path.read_bytes()
+
+            def change_input(*args):
+                if args[0] == "bash":
+                    path.write_bytes(original + b"\n")
+                return self.command(*args)
+
+            with self.subTest(label=label), patch.dict(MODULE, {"command": change_input}):
+                try:
+                    with self.assertRaisesRegex(ValueError, f"predecessor {label} changed"):
+                        self.verify(previous_stable_version_code=61, previous_beta_version_code=74)
+                finally:
+                    path.write_bytes(original)
 
     def test_only_exact_reproduced_strip_is_accepted(self):
         packaged = elf(b"stripped")

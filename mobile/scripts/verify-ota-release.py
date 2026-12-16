@@ -2,11 +2,14 @@
 """Verify one already-built signed Beta release against trusted local build evidence.
 
 Run from the clean release checkout. Retained OTA manifests and their APKs
-must be the trusted current Stable and Beta predecessors. This checks source,
-artifact and signer consistency; device upgrades and public feed delivery are
-separate acceptance evidence. It does not sign, build, install or publish.
+must be the trusted current Stable and Beta predecessors. For release evidence,
+provide both version codes observed independently on the channels immediately
+before publication. Omitting both runs an offline preflight against retained
+files only. This cannot establish public feed freshness, delivery or device
+upgrade success. It does not sign, build, install or publish.
 """
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -87,7 +90,7 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def read_json(path):
+def read_json_record(path):
     require(not path.is_symlink() and path.is_file(), "missing regular verification record")
     with path.open("rb") as stream:
         data = stream.read(MAX_JSON_BYTES + 1)
@@ -102,12 +105,34 @@ def read_json(path):
 
     record = json.loads(data, object_pairs_hook=unique_fields)
     require(isinstance(record, dict), "invalid verification record")
-    return record
+    return record, hashlib.sha256(data).hexdigest()
+
+
+def read_json(path):
+    return read_json_record(path)[0]
 
 
 def check_apk_file(path):
     require(not path.is_symlink() and path.is_file(), "expected a regular APK file")
     require(0 < path.stat().st_size <= MAX_APK_BYTES, "invalid staged APK size")
+
+
+@dataclass(frozen=True)
+class Predecessor:
+    code: int
+    signer: str
+    manifest: Path
+    manifest_sha256: str
+    apk: Path
+    apk_sha256: str
+
+    def recheck(self):
+        check_apk_file(self.apk)
+        require(digest(self.apk) == self.apk_sha256, "predecessor APK changed during verification")
+        require(
+            read_json_record(self.manifest)[1] == self.manifest_sha256,
+            "predecessor manifest changed during verification",
+        )
 
 
 def retained_predecessor(root, channel):
@@ -116,7 +141,7 @@ def retained_predecessor(root, channel):
         "beta": ("latest-beta.json", "harw-beta"),
     }[channel]
     manifest_path = root / manifest_name
-    manifest = read_json(manifest_path)
+    manifest, manifest_hash = read_json_record(manifest_path)
     code = manifest.get("versionCode")
     require(type(code) is int and code > 0, "invalid predecessor versionCode")
     require(manifest.get("channel") == channel, "predecessor channel mismatch")
@@ -138,7 +163,7 @@ def retained_predecessor(root, channel):
         (package, version, apk_code) == (PACKAGE, manifest.get("versionName"), str(code)),
         "predecessor APK identity differs from manifest",
     )
-    return code, signer
+    return Predecessor(code, signer, manifest_path, manifest_hash, apk, manifest["sha256"])
 
 
 def check_arm64(header):
@@ -206,17 +231,29 @@ def same_clean_source(source, commit):
     )
 
 
-def verify_release(repo, apk, ota_root, commit):
+def verify_release(
+    repo, apk, ota_root, commit, *, previous_stable_version_code=None, previous_beta_version_code=None,
+):
+    pins = (previous_stable_version_code, previous_beta_version_code)
+    pinned = any(pin is not None for pin in pins)
+    if pinned:
+        require(
+            all(type(pin) is int and pin > 0 for pin in pins),
+            "provide both previous Stable and Beta version codes as positive integers",
+        )
     version, code, ndk, lock_hash = check_checkout(repo, commit)
     check_apk_file(apk)
     apk_hash = digest(apk)
     package, actual_version, actual_code, signer = inspect_apk(apk)
     require((package, actual_version, actual_code) == (PACKAGE, version, str(code)), "APK differs from committed package version")
-    stable_code, stable_signer = retained_predecessor(ota_root, "stable")
-    beta_code, beta_signer = retained_predecessor(ota_root, "beta")
-    require(beta_code >= PUBLIC_BETA_FLOOR, "retained Beta predecessor is older than the public Beta floor")
-    require(code > max(stable_code, beta_code), "Beta versionCode must exceed both channels")
-    require(signer == stable_signer == beta_signer, "APK breaks the Stable/Beta signing chain")
+    stable = retained_predecessor(ota_root, "stable")
+    beta = retained_predecessor(ota_root, "beta")
+    if pinned:
+        require(stable.code == previous_stable_version_code, "retained Stable differs from pre-publication versionCode")
+        require(beta.code == previous_beta_version_code, "retained Beta differs from pre-publication versionCode")
+    require(beta.code >= PUBLIC_BETA_FLOOR, "retained Beta predecessor is older than the public Beta floor")
+    require(code > max(stable.code, beta.code), "Beta versionCode must exceed both channels")
+    require(signer == stable.signer == beta.signer, "APK breaks the Stable/Beta signing chain")
     check_release_manifest(apk)
 
     generated = repo / "mobile/android/app/build/generated"
@@ -283,6 +320,8 @@ def verify_release(repo, apk, ota_root, commit):
         "generated bridge changed during verification",
     )
     require(check_checkout(repo, commit) == (version, code, ndk, lock_hash), "source changed during verification")
+    stable.recheck()
+    beta.recheck()
     return {
         "sourceCommit": commit,
         "versionName": version,
@@ -290,8 +329,13 @@ def verify_release(repo, apk, ota_root, commit):
         "apkSha256": apk_hash,
         "abi": ABI,
         "nativePackaging": packaging,
-        "previousStableVersionCode": stable_code,
-        "previousBetaVersionCode": beta_code,
+        "predecessorEvidence": "matched-prepublication-codes" if pinned else "retained-only",
+        "previousStableVersionCode": stable.code,
+        "previousBetaVersionCode": beta.code,
+        "previousStableManifestSha256": stable.manifest_sha256,
+        "previousBetaManifestSha256": beta.manifest_sha256,
+        "previousStableApkSha256": stable.apk_sha256,
+        "previousBetaApkSha256": beta.apk_sha256,
     }
 
 
@@ -300,9 +344,21 @@ def main():
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--ota-root", type=Path, default=Path(os.environ.get("HARW_UPD_ROOT") or Path.home() / "harw-updates"))
+    parser.add_argument(
+        "--previous-stable-version-code", type=int,
+        help="Stable versionCode observed before publication, required with the Beta pin",
+    )
+    parser.add_argument(
+        "--previous-beta-version-code", type=int,
+        help="Beta versionCode observed before publication, required with the Stable pin",
+    )
     args = parser.parse_args()
     try:
-        evidence = verify_release(REPO, args.apk.absolute(), args.ota_root.absolute(), args.commit)
+        evidence = verify_release(
+            REPO, args.apk.absolute(), args.ota_root.absolute(), args.commit,
+            previous_stable_version_code=args.previous_stable_version_code,
+            previous_beta_version_code=args.previous_beta_version_code,
+        )
     except (OSError, ValueError, zipfile.BadZipFile) as error:
         # Filesystem exception text can include private local paths; avoid
         # printing it. Deliberate validation errors carry safe field labels.
