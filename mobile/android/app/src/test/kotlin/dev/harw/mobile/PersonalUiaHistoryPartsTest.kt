@@ -27,6 +27,24 @@ class PersonalUiaHistoryPartsTest {
     ) = PersonalUiaHistoryView(MobilePersonalUiaHistoryPage(messages.toList(), true), interactive, permit, slot)
 
     @Test
+    fun reopeningAfterExportRequiresTheLastPairOnTheSameFreshWritablePage() {
+        val question = message("read this", null, user)
+        val reply = message("answer", "next-part")
+        val fresh = PersonalUiaComposerPermit()
+        val page = view(question, reply, interactive = true, permit = fresh)
+        assertEquals("read this", page.verifiedCycleRequest(slot) { it == "read this" })
+        assertNull(page.verifiedCycleRequest(slot) { false })
+        assertNull(page.verifiedCycleRequest(Any()) { error("another selection") })
+        assertNull(view(question, reply).verifiedCycleRequest(slot) { error("read-only") })
+        assertNull(view(question, reply, question, interactive = true, permit = fresh)
+            .verifiedCycleRequest(slot) { error("later user message") })
+        assertNull(view(message("part", "next", user), reply, interactive = true, permit = fresh)
+            .verifiedCycleRequest(slot) { error("incomplete original") })
+        fresh.invalidate()
+        assertNull(page.verifiedCycleRequest(slot) { error("retired") })
+    }
+
+    @Test
     fun onlyAClippedMessageWithALiveIdentifierAllowsReadingOn() {
         val page = view(
             MobilePersonalUiaMessage(assistant, "complete", false, "unexpected"),

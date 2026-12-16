@@ -341,7 +341,7 @@ fn restore_pending(
         config_revision: revision,
         definition: visit.definition.clone(),
         handle,
-        cycle: std::sync::Weak::new(),
+        cycle: None,
     })))
 }
 

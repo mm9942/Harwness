@@ -275,7 +275,7 @@ impl MobilePersonalUiaVisit {
                     cycle
                         .lock()
                         .map_err(|_| unavailable())?
-                        .observe_page(older, &page.messages);
+                        .observe_page(older, can_submit, &page.messages);
                     let (messages, parts) =
                         PageParts::project(interactive, page.messages, page.continuations)?;
                     let history = MobilePersonalUiaHistoryPage {

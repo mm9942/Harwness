@@ -21,7 +21,7 @@ use harw_protocol::uia::{
 #[cfg(feature = "onion")]
 use harw_session_remote::AssistantCycleStartConnection;
 #[cfg(feature = "onion")]
-use harw_types::{ContentDigest, SessionId};
+use harw_types::{ContentDigest, ItemId, SessionId};
 #[cfg(feature = "onion")]
 use jiff::{SignedDuration, Timestamp};
 #[cfg(feature = "onion")]
@@ -72,6 +72,41 @@ impl MobilePersonalUiaVisit {
         #[cfg(not(feature = "onion"))]
         {
             let _ = receipt;
+            false
+        }
+    }
+
+    /// Reopen only an original, unspent in-process receipt after a new
+    /// interactive history read. No old proof or preview migrates between visits.
+    pub fn resume_cycle_request(
+        &self,
+        receipt: Arc<MobilePersonalUiaReceipt>,
+        text: String,
+    ) -> bool {
+        #[cfg(feature = "onion")]
+        {
+            if !self.can_submit()
+                || self.reader.link.backend.host_epoch() != self.reader.expected.coordinator.epoch.get()
+                || self.reader.profile.profile != receipt.profile
+                || self.reader.expected != receipt.expected
+                || self.config_revision != receipt.config_revision
+                || self.definition != receipt.definition
+            {
+                return false;
+            }
+            let (Some(origin), Ok(binding), Ok(source)) = (
+                &receipt.cycle, self.activity_binding(), receipt.handle.export_owner_work_reference(),
+            ) else {
+                return false;
+            };
+            if binding != origin.binding || source.text_digest != ContentDigest::of(text.as_bytes()) {
+                return false;
+            }
+            origin.resume(&self.cycle, &receipt, &source) && self.can_preview_cycle(receipt)
+        }
+        #[cfg(not(feature = "onion"))]
+        {
+            let _ = (receipt, text);
             false
         }
     }
@@ -154,12 +189,15 @@ pub(super) struct Pending {
     _timer: tokio_util::task::AbortOnDropHandle<()>,
 }
 
-/// One original in-memory receipt per visit. A process-restored lookup,
-/// a different visit or even an identical message has a different identity.
+/// One original in-memory receipt per visit. Reopening after the Android
+/// document picker requires a fresh, writable page with the exact last pair.
 #[cfg(feature = "onion")]
 pub(super) struct Slot<R = MobilePersonalUiaReceipt, P = Pending> {
     latest: Weak<R>,
     held: Option<(String, P)>,
+    recent: Option<(ItemId, ItemId, ContentDigest)>,
+    spent: Option<Arc<AtomicBool>>,
+    retired: bool,
 }
 
 #[cfg(feature = "onion")]
@@ -168,6 +206,9 @@ impl<R, P> Default for Slot<R, P> {
         Self {
             latest: Weak::new(),
             held: None,
+            recent: None,
+            spent: None,
+            retired: false,
         }
     }
 }
@@ -176,11 +217,15 @@ impl<R, P> Default for Slot<R, P> {
 impl<R, P> Slot<R, P> {
     pub(super) fn replace(&mut self, receipt: &Arc<R>) {
         self.held = None;
+        self.recent = None;
+        self.spent = None;
         self.latest = Arc::downgrade(receipt);
     }
 
     pub(super) fn matches(&self, receipt: &R) -> bool {
-        self.latest.upgrade().is_some_and(|latest| std::ptr::eq(latest.as_ref(), receipt))
+        !self.retired
+            && self.spent.as_ref().is_none_or(|flag| !flag.load(Ordering::Acquire))
+            && self.latest.upgrade().is_some_and(|latest| std::ptr::eq(latest.as_ref(), receipt))
     }
 
     fn publish(&mut self, receipt: &R, id: String, pending: P) -> Result<(), MobileError> {
@@ -202,6 +247,11 @@ impl<R, P> Slot<R, P> {
             return Err(unavailable());
         }
         let (_, held) = self.held.take().ok_or_else(unavailable)?;
+        if let Some(spent) = self.spent.take()
+            && spent.swap(true, Ordering::AcqRel)
+        {
+            return Err(unavailable());
+        }
         let receipt = std::mem::take(&mut self.latest).upgrade().ok_or_else(unavailable)?;
         Ok((receipt, held))
     }
@@ -244,9 +294,81 @@ impl<R, P> Drop for Confirmation<R, P> {
     }
 }
 
+// This owner is created only during prepare_submit. A restored lookup can
+// never acquire it, and stopping a visit destroys its proof immediately.
+#[cfg(feature = "onion")]
+pub(super) struct Origin<R = MobilePersonalUiaReceipt, P = Pending> {
+    binding: ContentDigest,
+    current: Mutex<Weak<Mutex<Slot<R, P>>>>,
+    spent: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "onion")]
+impl<R, P> Origin<R, P> {
+    pub(super) fn new(binding: ContentDigest, slot: &Arc<Mutex<Slot<R, P>>>) -> Self {
+        Self {
+            binding,
+            current: Mutex::new(Arc::downgrade(slot)),
+            spent: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn resume(
+        &self, next: &Arc<Mutex<Slot<R, P>>>, receipt: &Arc<R>, source: &AssistantOwnerWorkReference,
+    ) -> bool {
+        let Ok(mut current) = self.current.lock() else { return false; };
+        if let Some(previous) = current.upgrade()
+            && !Arc::ptr_eq(&previous, next)
+            && !previous.try_lock().is_ok_and(|slot| slot.retired)
+        {
+            return false;
+        }
+        let Ok(mut slot) = next.try_lock() else { return false; };
+        if self.spent.load(Ordering::Acquire) || slot.retired || slot.held.is_some()
+            || slot.latest.upgrade().is_some_and(|other| !Arc::ptr_eq(&other, receipt))
+            || !slot.recent.as_ref().is_some_and(|(user, answer, text)| {
+                *user == source.user_message && *answer == source.assistant_message && *text == source.text_digest
+            })
+        {
+            return false;
+        }
+        slot.replace(receipt);
+        slot.spent = Some(Arc::clone(&self.spent));
+        *current = Arc::downgrade(next);
+        true
+    }
+
+    pub(super) fn purge(&self, receipt: &R) {
+        if let Ok(current) = self.current.lock() {
+            if let Some(slot) = current.upgrade()
+                && let Ok(mut slot) = slot.lock()
+                && slot.matches(receipt)
+            {
+                *slot = Slot::default();
+            }
+            self.spent.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(feature = "onion")]
+impl<R, P> Slot<R, P> {
+    pub(super) fn retire(&mut self) {
+        *self = Self { retired: true, ..Self::default() };
+    }
+}
+
 #[cfg(feature = "onion")]
 impl Slot {
-    pub(super) fn observe_page(&mut self, older: bool, messages: &[AssistantHistoryMessage]) {
+    pub(super) fn attach_original(&mut self, receipt: &Arc<MobilePersonalUiaReceipt>) {
+        self.replace(receipt);
+        self.spent = receipt.cycle.as_ref().map(|origin| Arc::clone(&origin.spent));
+    }
+
+    pub(super) fn observe_page(&mut self, older: bool, writable: bool, messages: &[AssistantHistoryMessage]) {
+        if self.retired {
+            return;
+        }
         let keep = !older && self.latest.upgrade().is_some_and(|receipt| {
             receipt.handle.export_owner_work_reference().is_ok_and(|source| {
                 latest_pair(messages, &source)
@@ -255,15 +377,26 @@ impl Slot {
         if !keep {
             *self = Self::default();
         }
+        self.recent = recent_pair(!older && writable, messages);
     }
 }
 
 #[cfg(feature = "onion")]
+fn recent_pair(
+    current: bool, messages: &[AssistantHistoryMessage],
+) -> Option<(ItemId, ItemId, ContentDigest)> {
+    let [.., user, answer] = messages else { return None; };
+    (current && !user.truncated && user.role == AssistantHistoryRole::User
+        && answer.role == AssistantHistoryRole::Assistant).then(|| (
+            user.id.clone(), answer.id.clone(), ContentDigest::of(user.text.as_bytes())
+        ))
+}
+
+#[cfg(feature = "onion")]
 fn latest_pair(messages: &[AssistantHistoryMessage], source: &AssistantOwnerWorkReference) -> bool {
-    matches!(messages, [.., user, answer]
-        if user.role == AssistantHistoryRole::User && user.id == source.user_message
-            && !user.truncated && ContentDigest::of(user.text.as_bytes()) == source.text_digest
-            && answer.role == AssistantHistoryRole::Assistant && answer.id == source.assistant_message)
+    recent_pair(true, messages).is_some_and(|(user, answer, text)| {
+        user == source.user_message && answer == source.assistant_message && text == source.text_digest
+    })
 }
 
 #[cfg(feature = "onion")]

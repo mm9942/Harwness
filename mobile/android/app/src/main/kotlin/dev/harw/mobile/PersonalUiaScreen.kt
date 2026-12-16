@@ -428,6 +428,16 @@ private fun PersonalUiaHistoryEffect(
                     state.conversation.retainedDraft = null
                 }
                 state.conversation.history = result
+                val owner = connection.personalUiaSelections.value.selected
+                if (source != null && owner != null && !pending.older &&
+                    connection.personalUiaWorkExportCurrent(source, owner) &&
+                    connection.personalUiaReceipts.value.isEmpty()
+                ) {
+                    pending.access.reopenCycle(owner, result)?.let { reopened ->
+                        state.conversation.cycle?.close()
+                        state.conversation.cycle = reopened
+                    }
+                }
                 state.selection.unavailableHistory = null
                 state.conversation.submitStatus = null
             } else {

@@ -116,7 +116,7 @@ pub struct MobilePersonalUiaReceipt {
     #[cfg(feature = "onion")]
     handle: AssistantSubmitReceiptHandle,
     #[cfg(feature = "onion")]
-    cycle: std::sync::Weak<Mutex<cycle::Slot>>,
+    cycle: Option<cycle::Origin>,
 }
 
 #[uniffi::export]
@@ -143,11 +143,8 @@ impl MobilePersonalUiaReceipt {
         #[cfg(feature = "onion")]
         {
             self.handle.purge();
-            if let Some(slot) = self.cycle.upgrade()
-                && let Ok(mut slot) = slot.lock()
-                && slot.matches(self)
-            {
-                *slot = cycle::Slot::default();
+            if let Some(origin) = &self.cycle {
+                origin.purge(self);
             }
         }
     }
@@ -989,12 +986,15 @@ impl MobilePersonalUiaVisit {
                 config_revision: self.config_revision,
                 definition: self.definition.clone(),
                 handle: intent.receipt_handle(),
-                cycle: Arc::downgrade(&self.cycle),
+                cycle: self
+                    .activity_binding()
+                    .ok()
+                    .map(|binding| cycle::Origin::new(binding, &self.cycle)),
             });
             self.cycle
                 .lock()
                 .map_err(|_| unavailable())?
-                .replace(&receipt);
+                .attach_original(&receipt);
             Ok(Arc::new(MobilePersonalUiaPendingSend {
                 receipt,
                 reader: Arc::clone(&self.reader),
@@ -1014,7 +1014,7 @@ impl MobilePersonalUiaVisit {
         {
             self.reader.stop.cancel();
             if let Ok(mut cycle) = self.cycle.lock() {
-                *cycle = cycle::Slot::default();
+                cycle.retire();
             }
             if let Ok(mut history) = self.history.lock() {
                 *history = None;

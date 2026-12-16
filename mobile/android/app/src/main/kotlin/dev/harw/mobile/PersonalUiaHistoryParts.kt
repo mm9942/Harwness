@@ -8,6 +8,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import uniffi.harw_mobile_ffi.MobilePersonalUiaHistoryPage
 import uniffi.harw_mobile_ffi.MobilePersonalUiaMessage
+import uniffi.harw_mobile_ffi.MobilePersonalUiaMessageRole
 
 internal fun MobilePersonalUiaMessage.hasNextPart() = truncated && !continuation.isNullOrBlank()
 
@@ -72,6 +73,20 @@ internal class PersonalUiaHistoryView(
         private set
 
     fun selected(currentSlot: Any?): Boolean = slot === currentSlot
+
+    /** Text comes from a freshly authorized writable page. Rust matches both
+     * message IDs plus the text digest against the original in-memory receipt. */
+    fun verifiedCycleRequest(currentSlot: Any, verify: (String) -> Boolean): String? {
+        val fresh = permit ?: return null
+        if (!interactive || expired || fresh.used || fresh.invalidated || !selected(currentSlot) || rows.size < 2) {
+            return null
+        }
+        val user = rows[rows.lastIndex - 1]
+        if (user.role != MobilePersonalUiaMessageRole.USER || user.section.message.truncated ||
+            rows.last().role != MobilePersonalUiaMessageRole.ASSISTANT
+        ) return null
+        return user.text.takeIf(verify)
+    }
 
     fun retainedDraft(currentSlot: Any?): PersonalUiaRetainedDraft? {
         val prior = permit ?: return null

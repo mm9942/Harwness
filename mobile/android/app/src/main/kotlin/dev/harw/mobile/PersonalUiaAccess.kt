@@ -48,6 +48,15 @@ internal class PersonalUiaAccess(
         return visit.historyPart(continuation, interactive).takeIf { current() && visit.presentation() != null }
     }
 
+    /** Recreating a foreground visit never brings back a preview or a start proof. */
+    fun reopenCycle(entry: PersonalUiaEntry, page: PersonalUiaHistoryView): PersonalUiaCycle? {
+        val sender = entry.completedReceipt ?: return null
+        val text = page.verifiedCycleRequest(entry.slot) { candidate ->
+            current() && visit.resumeCycleRequest(sender.handle, candidate)
+        } ?: return null
+        return PersonalUiaCycle(sender, text, ::discardCycle)
+    }
+
     fun canPreviewCycle(receipt: MobilePersonalUiaReceipt): Boolean =
         current() && visit.canPreviewCycle(receipt)
 

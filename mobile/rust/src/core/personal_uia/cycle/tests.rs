@@ -202,6 +202,10 @@ fn cycle_source_requires_the_current_unmodified_message_pair() -> TestResult {
         truncated: false,
     };
     assert!(latest_pair(&[user.clone(), answer.clone()], &source));
+    assert!(recent_pair(false, &[user.clone(), answer.clone()]).is_none());
+    user.truncated = true;
+    assert!(recent_pair(true, &[user.clone(), answer.clone()]).is_none());
+    user.truncated = false;
     assert!(!latest_pair(
         &[user.clone(), answer.clone(), user.clone()],
         &source
@@ -211,6 +215,60 @@ fn cycle_source_requires_the_current_unmodified_message_pair() -> TestResult {
     user.text = "review this".into();
     user.id = ItemId::from_str("other");
     assert!(!latest_pair(&[user, answer], &source));
+    Ok(())
+}
+
+#[test]
+fn reopening_after_export_never_migrates_or_rearms_a_confirmation() -> TestResult {
+    let request = request()?;
+    let source = AssistantOwnerWorkReference {
+        version: AssistantOwnerWorkReference::VERSION,
+        instance: request.instance,
+        config_revision: request.config_revision,
+        client_request_id: ItemId::from_str("client"),
+        user_message: ItemId::from_str("original"),
+        assistant_message: ItemId::from_str("reply"),
+        text_digest: ContentDigest::of(b"review this"),
+    };
+    let receipt = Arc::new(1u8);
+    let first = Arc::new(Mutex::new(Slot::<u8, u8>::default()));
+    let next = Arc::new(Mutex::new(Slot::<u8, u8>::default()));
+    let origin = Origin::new(ContentDigest::of(b"binding"), &first);
+    let matching = (
+        source.user_message.clone(),
+        source.assistant_message.clone(),
+        source.text_digest,
+    );
+    {
+        let mut slot = first.lock().map_err(|_| unavailable())?;
+        slot.replace(&receipt);
+        slot.spent = Some(Arc::clone(&origin.spent));
+        slot.publish(&receipt, "old".into(), 1)?;
+    }
+    next.lock().map_err(|_| unavailable())?.recent = Some(matching.clone());
+    assert!(!origin.resume(&next, &receipt, &source));
+    first.lock().map_err(|_| unavailable())?.retire();
+    let mut different = source.clone();
+    different.assistant_message = ItemId::from_str("different");
+    assert!(!origin.resume(&next, &receipt, &different));
+    different = source.clone();
+    different.text_digest = ContentDigest::of(b"changed");
+    assert!(!origin.resume(&next, &receipt, &different));
+    assert!(origin.resume(&next, &receipt, &source));
+    {
+        let mut slot = next.lock().map_err(|_| unavailable())?;
+        assert!(slot.consume("old").is_err());
+        slot.publish(&receipt, "new".into(), 2)?;
+    }
+    // A canceled or lost confirmation spends the original even if no ACK arrives.
+    drop(Confirmation::new(&next, "new".into()));
+    next.lock().map_err(|_| unavailable())?.retire();
+    let after = Arc::new(Mutex::new(Slot {
+        recent: Some(matching),
+        ..Slot::default()
+    }));
+    assert!(!origin.resume(&after, &receipt, &source));
+    assert!(origin.spent.load(Ordering::Acquire));
     Ok(())
 }
 
