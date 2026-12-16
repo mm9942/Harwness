@@ -71,17 +71,20 @@ use harw_protocol::{
     SessionPort, ToolPort,
 };
 use harw_protocol::channel::{
-    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_HISTORY_FEATURE, ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
+    ASSISTANT_ACTIVITY_FEATURE, ASSISTANT_HISTORY_FEATURE, ASSISTANT_HISTORY_PART_FEATURE,
+    ASSISTANT_PRESENTATION_FEATURE, ASSISTANT_SUBMIT_FEATURE,
     ASSISTANT_HISTORICAL_RECEIPT_FEATURE, ASSISTANT_SUBMIT_STATUS_FEATURE,
     ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE, ASSISTANT_DISCOVERY_FEATURE,
     AssistantPresentationRequest, MAX_ASSISTANT_PRESENTATION_MESSAGE_BYTES,
 };
 use harw_protocol::methods::{
-    METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_JOB_STATUS, METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
+    METHOD_ASSISTANT_HISTORY, METHOD_ASSISTANT_HISTORY_PART, METHOD_ASSISTANT_JOB_STATUS,
+    METHOD_ASSISTANT_PRESENTATION, METHOD_ASSISTANT_SUBMIT,
     METHOD_ASSISTANT_SUBMIT_STATUS, METHOD_ASSISTANT_WORK_DRIVER_STATUS, METHOD_ASSISTANT_DISCOVERY,
 };
 use harw_protocol::uia::{
-    AssistantCapability, AssistantHistoryPage, AssistantHistoryRequest, AssistantInstanceId,
+    AssistantCapability, AssistantHistoryPage, AssistantHistoryPart, AssistantHistoryPartRequest,
+    AssistantHistoryRequest, AssistantInstanceId,
     AssistantJobStatusReply, AssistantJobStatusRequest,
     AssistantWorkDriverStatusReply, AssistantWorkDriverStatusRequest,
     AssistantPresentationSnapshot, AssistantSubmitOutcome, AssistantSubmitReply, AssistantSubmitRequest,
@@ -166,6 +169,20 @@ pub trait AssistantPresentationPort: Send + Sync {
         Box::pin(async { Err(PortError::NotFound) })
     }
 
+    /// Optional continuation of a previously truncated history message.
+    fn history_part_available(&self) -> bool {
+        false
+    }
+
+    /// Read one exact segment under a fresh delivery guard. This operation
+    /// does not issue or replace the newest page's submit proof.
+    fn history_part(
+        &self,
+        _request: AssistantHistoryPartRequest,
+    ) -> harw_protocol::PortFuture<'_, PrivateResponse<AssistantHistoryPart>> {
+        Box::pin(async { Err(PortError::NotFound) })
+    }
+
     fn submit_status_available(&self) -> bool {
         false
     }
@@ -237,6 +254,7 @@ struct AssistantFeatures {
     presentation: bool,
     discovery: bool,
     history: bool,
+    history_part: bool,
     submit_status: bool,
     historical_receipt: bool,
     job_status: bool,
@@ -504,10 +522,15 @@ async fn dispatch_assistant(
                 {
                     return Err(PortError::Denied("Assistant feature unavailable".into()));
                 }
+                let history =
+                    requested(ASSISTANT_HISTORY_FEATURE) && carrier.reader.history_available();
                 let mut features = AssistantFeatures {
                     presentation: requested(ASSISTANT_PRESENTATION_FEATURE),
                     discovery: discovery && carrier.reader.discovery_available(),
-                    history: requested(ASSISTANT_HISTORY_FEATURE) && carrier.reader.history_available(),
+                    history,
+                    history_part: history
+                        && requested(ASSISTANT_HISTORY_PART_FEATURE)
+                        && carrier.reader.history_part_available(),
                     submit_status: requested(ASSISTANT_SUBMIT_STATUS_FEATURE)
                         && carrier.bind_gate.is_some() && carrier.reader.submit_status_available(),
                     job_status: requested(ASSISTANT_ACTIVITY_FEATURE)
@@ -553,6 +576,7 @@ async fn dispatch_assistant(
                         ASSISTANT_WORK_DRIVER_ACTIVITY_FEATURE,
                     ),
                     (features.submit, ASSISTANT_SUBMIT_FEATURE),
+                    (features.history_part, ASSISTANT_HISTORY_PART_FEATURE),
                 ].into_iter().filter(|(enabled, _)| *enabled).map(|(_, name)| name.into()).collect();
                 Ok(ack)
             }).await)
@@ -621,6 +645,41 @@ async fn dispatch_assistant(
                     response: encode(id, Ok(value)),
                     guard,
                 },
+                Err(error) => Dispatched::Response(port_error(id, &error)),
+            }
+        }
+        METHOD_ASSISTANT_HISTORY_PART
+            if granted.observe
+                && negotiated.history
+                && negotiated.history_part
+                && carrier.reader.history_available()
+                && carrier.reader.history_part_available() =>
+        {
+            let Ok(request) = serde_json::from_value::<AssistantHistoryPartRequest>(params) else {
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant history part",
+                );
+            };
+            if request.validate().is_err() {
+                return rejected(
+                    id,
+                    error_codes::INVALID_PARAMS,
+                    "invalid Assistant history part",
+                );
+            }
+            let expected = request.clone();
+            match carrier.reader.history_part(request).await {
+                Ok(PrivateResponse { value, guard })
+                    if value.validate().is_ok() && value.matches(&expected) =>
+                {
+                    Dispatched::GuardedResponse {
+                        response: encode(id, Ok(value)),
+                        guard,
+                    }
+                }
+                Ok(_) => Dispatched::Response(port_error(id, &PortError::NotFound)),
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
@@ -752,7 +811,8 @@ async fn dispatch_assistant(
                 Err(error) => Dispatched::Response(port_error(id, &error)),
             }
         }
-        METHOD_ASSISTANT_DISCOVERY | METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY | METHOD_ASSISTANT_SUBMIT
+        METHOD_ASSISTANT_DISCOVERY | METHOD_ASSISTANT_PRESENTATION | METHOD_ASSISTANT_HISTORY
+        | METHOD_ASSISTANT_HISTORY_PART | METHOD_ASSISTANT_SUBMIT
         | METHOD_ASSISTANT_SUBMIT_STATUS | METHOD_ASSISTANT_JOB_STATUS | METHOD_ASSISTANT_WORK_DRIVER_STATUS => {
             rejected(id, error_codes::DENIED, "Assistant method unavailable")
         }
@@ -1624,6 +1684,8 @@ fn internal(id: String, error: &serde_json::Error) -> ResponseEnvelope {
 
 #[cfg(test)]
 mod tests {
+    mod history_part;
+
     use std::sync::Mutex;
 
     use harw_protocol::methods::{MANAGE_METHODS, STEPUP_METHODS};

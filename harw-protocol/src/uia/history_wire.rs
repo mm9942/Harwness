@@ -1,6 +1,9 @@
 //! Read-only personal transcript projection for the dedicated Assistant carrier.
 
-use std::{collections::HashSet, num::{NonZeroU16, NonZeroU64}};
+use std::{
+    collections::HashSet,
+    num::{NonZeroU16, NonZeroU64},
+};
 
 use harw_types::{ContentDigest, ItemId};
 use serde::{Deserialize, Serialize};
@@ -103,9 +106,9 @@ pub struct AssistantHistoryMessage {
 fn valid_item_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
-        && id.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
-        })
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
 // A maximal UTF-8 prefix can stop immediately before a four-byte scalar.
