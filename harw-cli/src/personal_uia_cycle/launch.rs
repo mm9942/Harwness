@@ -67,7 +67,7 @@ pub(super) fn start(
     start_with_spawner(home, target, jobs, trigger, work, explicit_recovery, spawn)
 }
 
-fn start_with_spawner(
+pub(super) fn start_with_spawner(
     home: &Path,
     target: &Target,
     jobs: &JobStore,

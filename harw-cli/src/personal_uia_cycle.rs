@@ -212,6 +212,19 @@ fn run_json_with_launcher(
                                 &home, &target, record, epoch, receipt.witness_digest(),
                                 trust_digest.clone(), (directory.dev(), directory.ino()),
                             )?;
+                            let (execution, device_approval) = if prepare_for_device {
+                                let grant = target.current_delegate_grant()?;
+                                if grant.revision != execution.original_grant()
+                                    || grant.expires_at != execution.original_grant_expiry()
+                                {
+                                    return Err(HostError::Revoked);
+                                }
+                                let approval =
+                                    device_approval_id(&source, target.member(), grant.revision)?;
+                                (execution.for_device(&approval)?, Some(approval))
+                            } else {
+                                (execution, None)
+                            };
                             let binding_source = execution.source()?;
                             let origin = local_owner();
                             let fence = TriggerFence {
@@ -219,14 +232,8 @@ fn run_json_with_launcher(
                                 grant_revision: execution.original_grant().get(),
                                 trigger_revision: 1,
                             };
-                            let request = if prepare_for_device {
-                                let grant = target.current_delegate_grant()?;
-                                if grant.revision != execution.original_grant()
-                                    || grant.expires_at != execution.original_grant_expiry()
-                                {
-                                    return Err(HostError::Revoked);
-                                }
-                                device_approval_id(&source, target.member(), grant.revision)?
+                            let request = if let Some(approval) = device_approval {
+                                approval
                             } else {
                                 let approval_id = digest(&(
                                     "harw.personal-uia.cycle-approval/v1",
@@ -322,8 +329,11 @@ fn run_json_with_launcher(
                                         "launch": launch::LaunchOutcome::NotRequested,
                                     }), None));
                                 }
-                                approve_once(&approvals, &review, now)?;
+                                // A local preview may predate a device reservation of this
+                                // WorkId. Reject a conflicting binding before issuing a
+                                // second approval. The binding itself admits no work.
                                 execution.persist(&jobs, review.schedule(), &work)?;
+                                approve_once(&approvals, &review, now)?;
                                 let authority = OwnerAdmission {
                                     workspace: &workspace,
                                     principal: &origin,

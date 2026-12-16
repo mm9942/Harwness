@@ -21,7 +21,7 @@ use harw_session_host::{
 };
 use harw_session_store::job_store::JobLeaseGuard;
 use harw_session_store::{JobStore, TriggerAdmissionStore, TriggerSchedule};
-use harw_types::{ContentDigest, DeviceId, ModelId, WorkId};
+use harw_types::{ContentDigest, DeviceId, ItemId, ModelId, WorkId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,10 @@ pub(super) struct Binding {
     workspace_directory: (u64, u64),
     route: PersonalUiaModelRoute,
     destination: ContentDigest,
+    // Preserve the exact source digest of existing local Owner submissions.
+    // The device path must retain its stronger grant after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_approval: Option<ItemId>,
 }
 
 impl Binding {
@@ -86,7 +90,26 @@ impl Binding {
             workspace_directory,
             route,
             destination,
+            device_approval: None,
         })
+    }
+
+    /// Include the exact approval in the source commitment before building
+    /// either the device review or its independently reconstructed binding.
+    pub(super) fn for_device(mut self, approval_id: &ItemId) -> Result<Self, HostError> {
+        let suffix = approval_id
+            .as_str()
+            .strip_prefix(super::DEVICE_APPROVAL_PREFIX)
+            .ok_or(HostError::Revoked)?;
+        if self.device_approval.is_some()
+            || !suffix
+                .parse::<ContentDigest>()
+                .is_ok_and(|id| id.to_string() == suffix)
+        {
+            return Err(HostError::Revoked);
+        }
+        self.device_approval = Some(approval_id.clone());
+        Ok(self)
     }
 
     /// Reopen the exact reviewed route. Following a profile never changes
@@ -263,9 +286,22 @@ impl Prepared {
             if !same_coordinator(binding, record, epoch)? {
                 return Err(HostError::Revoked);
             }
-            target.with_current_work_grant(epoch, binding.grant_revision, binding.grant_expiry, || {
-                catalog.with_exact_records(&[record], effect)
-            })
+            let checked = || catalog.with_exact_records(&[record], effect);
+            if binding.device_approval.is_some() {
+                target.with_current_delegate_grant(
+                    epoch,
+                    binding.grant_revision,
+                    binding.grant_expiry,
+                    checked,
+                )
+            } else {
+                target.with_current_work_grant(
+                    epoch,
+                    binding.grant_revision,
+                    binding.grant_expiry,
+                    checked,
+                )
+            }
         })
     }
 
@@ -814,6 +850,7 @@ mod tests {
             workspace_directory: (1, 2),
             route: record.model_route.clone().ok_or("test route")?,
             destination: ContentDigest::of(b"destination"),
+            device_approval: None,
         };
         let schedule = TriggerSchedule {
             key: TriggerKey {
@@ -832,6 +869,34 @@ mod tests {
             due_at: Some(Timestamp::UNIX_EPOCH),
         };
         Ok((record, binding, schedule))
+    }
+
+    #[test]
+    fn device_binding_cannot_be_stripped_or_substituted_on_reopen() -> TestResult {
+        let (_, binding, mut schedule) = fixture()?;
+        let work = schedule.occurrence_id().ok_or("test occurrence")?;
+        let local = serde_json::to_value(&binding)?;
+        assert!(local.get("device_approval").is_none());
+        let local: Binding = serde_json::from_value(local)?;
+        assert_eq!(local.source()?, schedule.source);
+
+        let approval = ItemId::try_from_str(format!("cycle-device-{}", ContentDigest::of(b"a")))?;
+        let other = ItemId::try_from_str(format!("cycle-device-{}", ContentDigest::of(b"b")))?;
+        let delegated = binding.clone().for_device(&approval)?;
+        schedule.source = delegated.source()?;
+        let persisted = Prepared {
+            schedule: schedule.clone(),
+            binding: delegated,
+        };
+        persisted.validate(&work)?;
+        for changed in [local, binding.for_device(&other)?] {
+            let replaced = Prepared {
+                schedule: schedule.clone(),
+                binding: changed,
+            };
+            assert!(replaced.validate(&work).is_err());
+        }
+        Ok(())
     }
 
     #[test]

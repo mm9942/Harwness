@@ -162,6 +162,23 @@ fn inspect(
         trust_digest,
         (metadata.dev(), metadata.ino()),
     )?;
+    let original = if selected
+        .approval
+        .as_str()
+        .starts_with(super::DEVICE_APPROVAL_PREFIX)
+    {
+        let approval = super::device_approval_id(
+            selected.source,
+            target.member(),
+            original.original_grant(),
+        )?;
+        if &approval != selected.approval {
+            return Err(HostError::NotFound);
+        }
+        original.for_device(&approval)?
+    } else {
+        original
+    };
     if original.source()? != schedule.source {
         return Err(HostError::NotFound);
     }
