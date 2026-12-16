@@ -38,7 +38,7 @@ use harw_session_store::{
     HolderKind, RecordKind, SessionLease, SessionStoreError, TranscriptReader, TranscriptRecord,
     TranscriptStore,
 };
-use harw_types::{SessionId, ThreadRef};
+use harw_types::{ItemId, SessionId, ThreadRef};
 use jiff::Timestamp;
 
 use super::{AssistantAdmission, HostConnection, MountedAssistantAuthority, SessionHost, unavailable};
@@ -112,6 +112,12 @@ impl WriterMount {
 
 type TurnRestriction = Arc<dyn Fn() -> bool + Send + Sync>;
 
+struct WriterHead {
+    sequence: u64,
+    // Used only to budget the receipt. Completion still verifies the log.
+    user: Option<ItemId>,
+}
+
 /// Exclusive writer for one admitted turn. Call blocking operations on the
 /// composition's blocking executor. Never hold an authority gate around
 /// model calls. Losing this handle releases the writer, including on error.
@@ -120,7 +126,7 @@ pub struct AssistantTurnWriter {
     admission: AssistantAdmission,
     target: AssistantTurnTarget,
     mount: Arc<WriterMount>,
-    head: Mutex<Option<u64>>,
+    head: Mutex<Option<WriterHead>>,
     restriction: Option<TurnRestriction>,
     _session_lock: SessionLease,
     _claim: Arc<()>,
@@ -258,7 +264,11 @@ impl HostConnection {
             let session_lock = SessionLease::acquire(root, session, HolderKind::Gateway)?;
             match &horizon {
                 WriterHorizon::ExpectedHead => {
-                    mount.horizon(session, target.expected_head.durable, u64::MAX)?;
+                    mount.horizon(
+                        session,
+                        target.expected_head.durable,
+                        history::MAX_TRANSCRIPT_BYTES,
+                    )?;
                 }
                 WriterHorizon::VerifiedSnapshot(snapshot) => {
                     let current = match snapshot {
@@ -274,7 +284,10 @@ impl HostConnection {
             active.insert(session.clone(), Arc::downgrade(&claim));
             Ok((claim, session_lock))
         })?;
-        let head = Mutex::new(Some(target.expected_head.durable));
+        let head = Mutex::new(Some(WriterHead {
+            sequence: target.expected_head.durable,
+            user: None,
+        }));
         Ok(AssistantTurnWriter {
             connection: Arc::clone(self),
             admission,
@@ -403,6 +416,21 @@ impl WriterMount {
         Ok(())
     }
 
+    // Pin the prefix with the exact remaining file budget. The store verifies
+    // this same snapshot under the append lock, including the original length.
+    fn append_horizon(
+        &self,
+        record: &TranscriptRecord,
+        reserve: u64,
+    ) -> Result<Option<TranscriptReader>, HostError> {
+        let bytes = encoded_bytes(record)?;
+        let remaining = history::MAX_TRANSCRIPT_BYTES
+            .checked_sub(bytes)
+            .and_then(|remaining| remaining.checked_sub(reserve))
+            .ok_or_else(transcript_full)?;
+        self.horizon(&record.session_id, record.sequence, remaining)
+    }
+
     fn horizon(
         &self,
         session: &SessionId,
@@ -454,10 +482,12 @@ impl AssistantTurnWriter {
     pub fn revalidate(&self) -> Result<(), HostError> {
         let session = &self.target.canonical_session;
         let head = self.head.lock().map_err(|_| unavailable())?;
-        let expected = head.ok_or(HostError::Revoked)?;
+        let expected = head.as_ref().ok_or(HostError::Revoked)?.sequence;
         self.with_current_send(|| {
-                self.mount.horizon(session, expected, u64::MAX).map(|_| ())
-            })
+            self.mount
+                .horizon(session, expected, history::MAX_TRANSCRIPT_BYTES)
+                .map(|_| ())
+        })
     }
 
     /// Read the already pinned writer's canonical text history. Replay
@@ -466,10 +496,9 @@ impl AssistantTurnWriter {
     pub fn read_history(&self, max_bytes: NonZeroU64) -> Result<Vec<TurnItem>, HostError> {
         let session = &self.target.canonical_session;
         let head = self.head.lock().map_err(|_| unavailable())?;
-        let expected = head.ok_or(HostError::Revoked)?;
-        let snapshot = self.with_current_send(|| {
-            self.mount.horizon(session, expected, max_bytes.get())
-        })?;
+        let expected = head.as_ref().ok_or(HostError::Revoked)?.sequence;
+        let limit = max_bytes.get().min(history::MAX_TRANSCRIPT_BYTES);
+        let snapshot = self.with_current_send(|| self.mount.horizon(session, expected, limit))?;
         let mut history = Vec::new();
         let mut next = 0;
         if let Some(snapshot) = snapshot {
@@ -504,11 +533,7 @@ impl AssistantTurnWriter {
         if next != expected {
             return Err(HostError::Storage("incomplete personal UIA history".into()));
         }
-        self.with_current_send(|| {
-                self.mount
-                    .horizon(session, expected, max_bytes.get())
-                    .map(|_| ())
-            })?;
+        self.with_current_send(|| self.mount.horizon(session, expected, limit).map(|_| ()))?;
         Ok(history)
     }
 
@@ -557,39 +582,54 @@ impl AssistantTurnWriter {
             .map_err(|_| HostError::Protocol("could not encode personal UIA turn item".into()))?;
         let session = &self.target.canonical_session;
         let mut head = self.head.lock().map_err(|_| unavailable())?;
-        let sequence = head.take().ok_or(HostError::Revoked)?;
-        let next = sequence
-            .checked_add(1)
-            .ok_or_else(|| HostError::Storage("personal UIA transcript exhausted".into()))?;
+        let mut current = head.take().ok_or(HostError::Revoked)?;
+        let sequence = current.sequence;
+        current.sequence = sequence.checked_add(1).ok_or_else(transcript_full)?;
+        if let TurnItem::UserMessage(message) = item {
+            current.user = Some(message.id.clone());
+        }
+        let reserve = self.completion_reserve(item, &current)?;
+        let record = TranscriptRecord {
+            session_id: session.clone(),
+            thread: ThreadRef::try_from_str(session.as_str())
+                .map_err(|_| HostError::Storage("invalid personal UIA thread".into()))?,
+            sequence,
+            recorded_at: Timestamp::now(),
+            kind: RecordKind::Item,
+            payload,
+        };
         self.with_current_send(|| {
-                let snapshot = self.mount.horizon(session, sequence, u64::MAX)?;
-                let mut payload = Some(payload);
-                let mut committed = false;
-                gate(&mut || {
-                    self.check_restriction()?;
-                    let payload = payload.take().ok_or(HostError::Revoked)?;
-                    self.mount.transcripts.append_after_snapshot_with_deadline(
-                        &TranscriptRecord {
-                            session_id: session.clone(),
-                            thread: ThreadRef::try_from_str(session.as_str()).map_err(|_| {
-                                HostError::Storage("invalid personal UIA thread".into())
-                            })?,
-                            sequence,
-                            recorded_at: Timestamp::now(),
-                            kind: RecordKind::Item,
-                            payload,
-                        },
-                        snapshot.as_ref(),
-                        deadline,
-                    )?;
-                    committed = true;
-                    Ok(())
-                })?;
-                committed.then_some(()).ok_or(HostError::Revoked)
+            let snapshot = self.mount.append_horizon(&record, reserve)?;
+            let mut record = Some(record);
+            let mut committed = false;
+            gate(&mut || {
+                self.check_restriction()?;
+                let record = record.take().ok_or(HostError::Revoked)?;
+                self.mount.transcripts.append_after_snapshot_with_deadline(
+                    &record,
+                    snapshot.as_ref(),
+                    deadline,
+                )?;
+                committed = true;
+                Ok(())
             })?;
-        *head = Some(next);
+            committed.then_some(()).ok_or(HostError::Revoked)
+        })?;
+        *head = Some(current);
         Ok(())
     }
+}
+
+fn encoded_bytes(record: &TranscriptRecord) -> Result<u64, HostError> {
+    let bytes = record.to_jsonl_line()?.len();
+    if bytes > harw_session_store::reader::MAX_RECORD_BYTES {
+        return Err(transcript_full());
+    }
+    u64::try_from(bytes).map_err(|_| transcript_full())
+}
+
+fn transcript_full() -> HostError {
+    HostError::Storage("personal UIA transcript exhausted".into())
 }
 
 fn valid_item(item: &TurnItem) -> bool {
