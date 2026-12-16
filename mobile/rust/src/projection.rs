@@ -932,8 +932,21 @@ impl SessionState {
 
     /// The session was resumed after a host restart: writable again.
     pub fn mark_resumed(&mut self) {
+        // The host can acknowledge resume without changing a session that
+        // is no longer interrupted. Keep the current attachment authoritative.
+        if !self.ready || !self.granted.steer || self.closed || !self.readonly {
+            return;
+        }
         self.readonly = false;
-        self.restart_hint = true;
+        // Clear the interruption detail set at Presence. A pending approval
+        // notice still belongs to this visit and remains visible.
+        self.detail = None;
+        if self.running_turn.is_none() {
+            self.restart_hint = true;
+            if self.approvals.live(jiff::Timestamp::now()).next().is_none() {
+                self.mission.set_root_state(root_state(&HostedState::Idle));
+            }
+        }
     }
 
     pub fn running_turn_id(&self) -> Option<&TurnId> {
@@ -941,7 +954,7 @@ impl SessionState {
     }
 
     pub fn can_submit(&self) -> bool {
-        self.ready && self.granted.steer && !self.readonly
+        self.ready && self.granted.steer && !self.readonly && !self.closed
     }
 
     pub(super) fn chat_file_attachment(&self) -> Option<(u32, CancellationToken)> {
@@ -1872,6 +1885,102 @@ mod tests {
         feed(&mut state, 0, presence());
         assert!(snapshot(&state).approvals.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn manual_resume_keeps_the_unbound_notice_and_allows_only_a_new_question() -> TestResult {
+        use harw_types::{ApprovalId, ReviewDecision};
+
+        let mut state = SessionState::default();
+        let mut attachment = ack(HostedState::Interrupted, at(0));
+        attachment.granted.steer = true;
+        attachment.granted.approve = true;
+        state.attached(&attachment, true);
+        for (message, retryable) in [
+            (super::UNBOUND_APPROVAL_NOTICE, false),
+            ("session was interrupted by a host restart", true),
+        ] {
+            feed(
+                &mut state,
+                0,
+                SessionFrame::Session(SessionEvent::SessionError {
+                    session_id: attachment.session.session_id.clone(),
+                    message: message.into(),
+                    retryable,
+                }),
+            );
+        }
+        feed(&mut state, 0, presence());
+        let interrupted = snapshot(&state);
+        assert!(interrupted.online && !interrupted.can_submit);
+        assert!(interrupted.approvals.is_empty());
+
+        state.mark_resumed();
+        let resumed = snapshot(&state);
+        assert!(resumed.can_submit && resumed.last_turn_interrupted);
+        assert!(matches!(
+            state.current_submission_head(at(0))?,
+            Ok(head) if head == at(0)
+        ));
+        assert_eq!(
+            resumed.detail.as_deref(),
+            Some(super::UNBOUND_APPROVAL_NOTICE)
+        );
+        assert_eq!(resumed.approval_visit, interrupted.approval_visit);
+        let root = resumed.agents.first().ok_or("missing root")?;
+        assert_eq!(root.state, MobileAgentState::Done);
+        assert!(resumed.approvals.is_empty() && resumed.last_failure.is_none());
+        assert!(
+            state
+                .begin_decision(
+                    &ApprovalId::from_str("legacy"),
+                    ReviewDecision::Approved,
+                    true
+                )
+                .is_err()
+        );
+
+        feed(&mut state, 1, started());
+        let request = question_request();
+        feed(
+            &mut state,
+            2,
+            SessionFrame::ApprovalRequested(request.clone()),
+        );
+        // A second acknowledgement must not mark the new turn interrupted.
+        state.mark_resumed();
+        assert!(!snapshot(&state).last_turn_interrupted);
+        state.begin_decision(&request.id, ReviewDecision::Approved, true)?;
+        feed(
+            &mut state,
+            3,
+            SessionFrame::Session(SessionEvent::SessionClosed {
+                session_id: attachment.session.session_id,
+                reason: None,
+            }),
+        );
+        assert!(!snapshot(&state).can_submit);
+        Ok(())
+    }
+
+    #[test]
+    fn late_resume_confirmation_cannot_reopen_a_closed_or_read_only_visit() {
+        for (hosted, steer) in [
+            (HostedState::Closed, true),
+            (HostedState::Interrupted, false),
+        ] {
+            let mut state = SessionState::default();
+            let mut attachment = ack(hosted, at(0));
+            attachment.granted.steer = steer;
+            state.attached(&attachment, true);
+            feed(&mut state, 0, presence());
+            let before = snapshot(&state);
+            state.mark_resumed();
+            let after = snapshot(&state);
+            assert!(!after.can_submit);
+            assert_eq!(after.detail, before.detail);
+            assert_eq!(after.last_turn_interrupted, before.last_turn_interrupted);
+        }
     }
 
     fn incomplete_notice() -> SessionFrame {
