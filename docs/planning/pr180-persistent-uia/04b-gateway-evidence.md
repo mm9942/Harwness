@@ -112,6 +112,14 @@ Two tests needed fresh publishers. Their initial failures remain recorded above.
 
 These runs cover separate Client and Internal transitions, a test controller and synthetic model responses. Simultaneous traffic across both planes under the shared publisher limit, production Hub service recovery, physical Android reconnection and the terminal VM remain independent gates.
 
+### Lost acknowledgment and dual-source checks on 2207eb13
+
+- `real_detached_cycle_recovers_its_origin_after_losing_the_personal_submit_ack` passed in 56.091 s. An independent authorized observer confirms the committed turn. The submitting fixture discards its reply channel, resolves the original receipt by a read and exports that exact origin. The test continues through independent Owner admission, detached work, another conversation turn, host restart and result discussion. It models loss at the caller, without counting bytes sent by the server.
+- `one_sdk_context_connects_to_two_live_onion_sources` passed in 74.615 s with two disposable publishers. It checks separation within one SDK context when two sources reuse a session identifier.
+- The [candidate proof](../../../harw-node-listener/tests/listener_identity/live_rollover.rs) passed the initial denial and positive probe, then failed at 46.746 s. The test expected the first ACK call to return an error. [The client](../../../harw-session-remote/src/connector/rollover.rs) already recovers a retryable lost response by reading the original receipt on a new authenticated stream. `47026b05` checks the initial miss, one durable write, exact automatic readback and subsequent read-only confirmation, including the bytes on disk.
+
+The live runs used synthetic data. The local suite also exercised two-key collision refusal before the Owner starts and withdrawal while the managed proof opens. No handset participated.
+
 ## Transport and channel acceptance
 
 | ID | Disposition and implemented evidence | What remains for closeout |

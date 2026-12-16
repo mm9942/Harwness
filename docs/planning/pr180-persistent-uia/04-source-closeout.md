@@ -125,6 +125,10 @@ The checked-in PTY runner used `--stream-foreground`, with driver SHA-256 `db91b
 
 The [personal Goal and signed cutover runs](04b-gateway-evidence.md#personal-gateway-runs-on-15-december) add live network evidence. The [16 December matrix](01-integration.md#integrated-checks-on-16-december) repeats the CLI and PTY suites after the blocked-job, late approval and legacy recovery changes. Physical endpoint recovery remains open.
 
+### Foreground and detached tests on 16 December
+
+On `2207eb13`, [the PTY harness](../../../scripts/tests/work_driver_pty.py) passed decline, Goal and Plan. The running phase must appear in the visible LIVE pane even during foreground streaming. The blocked Plan retained its exact wrapped candidate path and publication warning after reopening. The completed Goal moved to the footer. The offline matcher tests reject a phase visible only in Chat. Separate process tests covered submitter exit, one Goal attempt after launcher exit and refusal to replay a killed cycle worker.
+
 ## #178 — Dual-plane Onion, Status Hub, migration and encrypted channels
 
 Use [channel admission](../onion-dual-plane/02-channels.md), [internal work](../onion-dual-plane/03-agent-internal.md), [embedded profiles](../onion-dual-plane/04-embedded-profiles.md), [rotation and VM fixtures](../onion-dual-plane/09-rotation-integration.md), and [E2EE gates](../onion-dual-plane/14-e2ee-delivery-gates.md). The [gateway evidence matrix](04b-gateway-evidence.md) tracks each transport, live and encryption gate.

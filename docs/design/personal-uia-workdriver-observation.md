@@ -32,6 +32,8 @@ harw --home "$STAGE_HOME" --json uia workbench --device "$PHONE_A" \
 
 Supply one to eight distinct IDs. The owner command resolves each original launch or trigger binding and reads its durable job status again after restart. Each entry in `activities` contains only `kind`, `state`, `revision` and `updated_at`, in argument order. The rows are successive observations. If any selection or authorization fails, the command withholds the entire list.
 
+For a controlled pause, observe `blocked`, review the exact request on the Owner and approve only that pending work. A resumed claim receives a new lease fence. The status continues to identify logical attempt 1. The approval record must bind the job and the exact fence it released. An older sidecar without this evidence cannot establish a resumed completion. A retry or stale lease cannot inherit a reviewed success receipt. Reopen the store and confirm that the original admission still resolves, then separately test missing, stale and foreign approvals. The registry stores the latest unblock, so this check establishes the latest release only.
+
 `outcome_unknown` leaves the attempt unresolved. `completed` describes job execution and grants no approval or publication. This read starts no work, creates no reminders and copies no result into memory.
 
 ## Read on a device
