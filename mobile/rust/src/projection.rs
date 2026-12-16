@@ -36,8 +36,8 @@ const UNBOUND_APPROVAL_NOTICE: &str = concat!(
 #[derive(Default, PartialEq, Eq)]
 enum ApprovalReplayRetry {
     #[default]
-    Disabled,
-    OnLiveRequest,
+    RequireMatchingTurn,
+    RunningAtAttach,
     Used,
 }
 
@@ -331,7 +331,7 @@ impl SessionState {
     }
 
     pub fn begin_worker(&mut self) {
-        self.approval_replay_retry = ApprovalReplayRetry::Disabled;
+        self.approval_replay_retry = ApprovalReplayRetry::RequireMatchingTurn;
         self.context = TurnContext::default();
         self.retain_context_on_refresh = false;
         self.begin_attach("Attaching to session");
@@ -376,9 +376,9 @@ impl SessionState {
         if self.approval_replay_retry != ApprovalReplayRetry::Used {
             self.approval_replay_retry =
                 if ack.granted.approve && ack.session.state == HostedState::Running {
-                    ApprovalReplayRetry::OnLiveRequest
+                    ApprovalReplayRetry::RunningAtAttach
                 } else {
-                    ApprovalReplayRetry::Disabled
+                    ApprovalReplayRetry::RequireMatchingTurn
                 };
         }
         self.replay_target = Some(ack.head);
@@ -444,7 +444,7 @@ impl SessionState {
         self.attached_session = None;
         self.invalidate_approval_visit();
         self.approval_replay_incomplete = false;
-        self.approval_replay_retry = ApprovalReplayRetry::Disabled;
+        self.approval_replay_retry = ApprovalReplayRetry::RequireMatchingTurn;
         self.unbound_approval_notice = false;
         self.approvals = PendingApprovalsV1::default();
         self.partial = None;
@@ -501,15 +501,7 @@ impl SessionState {
                     // consume a transcript or live-event cursor.
                     if self.approvals.observe(request.clone(), now) {
                         self.mission.root_waiting(true);
-                        if self.ready
-                            && self.approval_replay_incomplete
-                            && self.approval_replay_retry == ApprovalReplayRetry::OnLiveRequest
-                            && self.approval_visit_id.is_some()
-                            && self
-                                .running_turn
-                                .as_ref()
-                                .is_none_or(|id| id == request.kind.turn_id())
-                        {
+                        if self.can_retry_approval_replay(request.kind.turn_id()) {
                             // A live request is only a signal to reload. The
                             // host replays all pending approvals at any cursor.
                             self.approval_replay_retry = ApprovalReplayRetry::Used;
@@ -573,7 +565,7 @@ impl SessionState {
                 self.ready = true;
                 self.replay = None;
                 if !self.approval_replay_incomplete {
-                    self.approval_replay_retry = ApprovalReplayRetry::Disabled;
+                    self.approval_replay_retry = ApprovalReplayRetry::RequireMatchingTurn;
                 }
                 self.detail = match (self.closed, self.readonly) {
                     (true, _) => Some("Session closed".into()),
@@ -958,6 +950,20 @@ impl SessionState {
         }
         let stop = &self.worker.as_ref()?.stop;
         (!stop.is_cancelled()).then_some((self.head?.generation, stop.clone()))
+    }
+
+    fn can_retry_approval_replay(&self, turn_id: &TurnId) -> bool {
+        // An active turn can be reported as Queued when more input is waiting,
+        // or start after an idle attach. Only Running permits an unknown turn.
+        self.ready
+            && self.granted.approve
+            && self.approval_replay_incomplete
+            && self.approval_visit_id.is_some()
+            && self.approval_replay_retry != ApprovalReplayRetry::Used
+            && self.running_turn.as_ref().map_or(
+                self.approval_replay_retry == ApprovalReplayRetry::RunningAtAttach,
+                |current| current == turn_id,
+            )
     }
 
     pub fn can_approve(&self) -> bool {
@@ -1956,6 +1962,80 @@ mod tests {
     }
 
     #[test]
+    fn queued_or_later_turn_reloads_an_incomplete_roster_only_for_its_own_request() -> TestResult {
+        use harw_protocol::ApprovalKind;
+        use harw_types::{ApprovalId, ReviewDecision};
+
+        use super::FrameAction;
+
+        let tool = |turn_id: &str| ApprovalKind::DynamicTool {
+            turn_id: TurnId::from_str(turn_id),
+            tool_name: "fixture".into(),
+            arguments: serde_json::json!({}),
+        };
+        let incoming = |request| FrameEnvelope {
+            session_id: SessionId::from_str("s1"),
+            cursor: at(3),
+            frame: SessionFrame::ApprovalRequested(request),
+        };
+        for initial in [HostedState::Queued { depth: 1 }, HostedState::Idle] {
+            let mut state = SessionState::default();
+            let mut attachment = ack(initial, at(1));
+            attachment.granted.approve = true;
+            state.attached(&attachment, true);
+            if matches!(attachment.session.state, HostedState::Queued { .. }) {
+                feed(
+                    &mut state,
+                    1,
+                    SessionFrame::Snapshot {
+                        turn_id: TurnId::from_str("t1"),
+                        assistant_text: String::new(),
+                        reasoning_collapsed: false,
+                        reasoning_text: None,
+                    },
+                );
+            }
+            feed(&mut state, 1, incomplete_notice());
+            feed(&mut state, 1, presence());
+            let previous = state.approval_visit().clone();
+            let mut request = question_request();
+            // Neither an unknown turn on an idle attach nor a mismatched
+            // turn on a queued attach may spend the retry.
+            let mut other = request.clone();
+            other.id = ApprovalId::new();
+            other.kind = tool("other");
+            assert!(matches!(
+                state.observe(&incoming(other)),
+                FrameAction::Continue
+            ));
+            assert!(!state.can_approve());
+            if attachment.session.state == HostedState::Idle {
+                feed(&mut state, 2, started());
+                request.kind = tool("t1");
+            }
+            let head = state.head;
+            let live = incoming(request.clone());
+            assert!(matches!(
+                state.observe(&live),
+                FrameAction::Reattach(cursor) if cursor == head
+            ));
+            assert!(previous.is_cancelled());
+            assert!(!state.can_approve());
+
+            attachment.session.state = HostedState::WaitingForApproval;
+            attachment.head = at(3);
+            state.attached(&attachment, false);
+            assert!(matches!(state.observe(&live), FrameAction::Continue));
+            assert!(!state.can_approve());
+            feed(&mut state, 3, presence());
+            assert_eq!(snapshot(&state).approvals.len(), 1);
+            let question = request.kind.question_arguments().is_some();
+            state.begin_decision(&request.id, ReviewDecision::Approved, question)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn incomplete_retry_is_bounded_even_if_the_host_still_reports_a_running_turn() {
         use super::FrameAction;
 
@@ -1996,6 +2076,7 @@ mod tests {
         ));
 
         state.attached(&attachment, false);
+        feed(&mut state, 0, started());
         feed(&mut state, 0, incomplete_notice());
         feed(&mut state, 0, presence());
         for _ in 0..3 {
@@ -2021,6 +2102,7 @@ mod tests {
             let mut attachment = ack(HostedState::Running, at(0));
             attachment.granted.approve = granted;
             state.attached(&attachment, true);
+            feed(&mut state, 0, started());
             let mut request = question_request();
             if granted {
                 feed(
