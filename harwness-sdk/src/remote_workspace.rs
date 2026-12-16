@@ -124,6 +124,8 @@ impl WorkspaceAgentClient {
                 _ => Err(SdkError::RemoteCall(RemoteCallErrorKind::Protocol)),
             })
             .collect::<Result<Vec<_>>>()?;
+        #[cfg(test)]
+        let connection = tests::Connection::Wire(Box::new(connection));
         Ok(WorkspaceAgentConnection { connection, target: self.target.clone(), tools })
     }
 }
@@ -140,7 +142,10 @@ pub enum WorkspaceAgentTool {
 
 /// The authenticated source and grant listing for one direct workspace read.
 pub struct WorkspaceAgentConnection {
+    #[cfg(not(test))]
     connection: AgentToolConnection,
+    #[cfg(test)]
+    connection: tests::Connection,
     target: WorkspaceAgentTarget,
     tools: Vec<WorkspaceAgentTool>,
 }
@@ -258,8 +263,93 @@ impl std::error::Error for WorkspaceAgentError {}
 mod tests {
     use super::*;
     use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+    use harw_protocol::session_wire::ToolCallResultFrame;
+    use harw_protocol::{PortError, PortFuture, ResultTrust, ToolPlacement};
 
     const ONION: &str = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion:443";
+
+    // Inject only at the already authenticated wire boundary. Production
+    // connections continue to use AgentToolConnection directly.
+    pub(super) enum Connection {
+        Wire(Box<AgentToolConnection>),
+        Fixture {
+            session: harw_types::SessionId,
+            calls: std::sync::mpsc::Sender<ToolCallParams>,
+        },
+    }
+
+    impl Connection {
+        pub(super) fn session(&self) -> &harw_types::SessionId {
+            match self {
+                Self::Wire(wire) => wire.session(),
+                Self::Fixture { session, .. } => session,
+            }
+        }
+
+        pub(super) fn call_tool(
+            &self,
+            params: ToolCallParams,
+        ) -> PortFuture<'_, ToolCallResultFrame> {
+            match self {
+                Self::Wire(wire) => wire.call_tool(params),
+                Self::Fixture { calls, .. } => Box::pin(async move {
+                    let call_id = params.call_id.clone();
+                    calls
+                        .send(params)
+                        .map_err(|_| PortError::Protocol("fixture closed".into()))?;
+                    Ok(ToolCallResultFrame {
+                        call_id,
+                        result: ToolCallResult::success(json!("remote-only contents")),
+                        placement: ToolPlacement::Gateway {
+                            node: Some("fixture-listener".into()),
+                        },
+                        duration_ms: 0,
+                        trust: ResultTrust::Untrusted,
+                    })
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_read_uses_the_selected_session_and_only_the_advertised_grant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[17; 32])
+            .map_err(|_| std::io::Error::other("workspace key fixture"))?;
+        let target = WorkspaceAgentTarget::new(
+            ONION,
+            "fixture-listener",
+            key.public_key().as_ref().to_vec(),
+            SessionId::new("exact-session")?,
+        )?;
+        let (calls, received) = std::sync::mpsc::channel();
+        let connect = |tools| WorkspaceAgentConnection {
+            connection: Connection::Fixture {
+                session: target.target.session().clone(),
+                calls: calls.clone(),
+            },
+            target: target.clone(),
+            tools,
+        };
+        let granted = connect(vec![WorkspaceAgentTool::Read]);
+        assert_eq!(granted.target().node_id(), "fixture-listener");
+        assert_eq!(granted.target().session_id().as_str(), "exact-session");
+        let output = granted.read("docs/My Notes.md").await?;
+        assert_eq!(output.value(), &json!("remote-only contents"));
+        let call = received.try_recv()?;
+        assert_eq!(call.session_id.as_str(), "exact-session");
+        assert_eq!(call.tool_name, "fs.read");
+        assert_eq!(call.arguments, json!({"path": "docs/My Notes.md"}));
+        assert!(call.parent_call_id.is_none());
+
+        let denied = connect(vec![WorkspaceAgentTool::ListDirectory]);
+        assert_eq!(
+            denied.read("docs/My Notes.md").await.err(),
+            Some(WorkspaceAgentError::NotGranted),
+        );
+        assert!(received.try_recv().is_err());
+        Ok(())
+    }
 
     struct OfflineSigner;
 

@@ -236,6 +236,78 @@ mod tests {
         assert!(cancel.is_cancelled());
     }
 
+    #[tokio::test]
+    async fn operator_read_shows_the_selected_remote_source_outside_chat() -> TestResult {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use crate::app::{
+            BusyKeyOutcome, LineAction, classify_line, render_viewport, route_busy_command,
+        };
+        use crate::frame_requester::frame_channel;
+        use crate::runtime_root::tests::runtime_backed_app;
+        use crate::spinner::Spinner;
+        use crate::test_support::{TestError, ctx, display_buffer_text};
+
+        let mut fixture = runtime_backed_app()?;
+        let app = &mut fixture.app;
+        let (waker, mut frames) = frame_channel();
+        app.remote_workspace.set_waker(waker);
+        // Only the runner is simulated. The operator, sandbox, command dispatch,
+        // frame delivery and viewport all use the ordinary TUI path.
+        app.install_remote_workspace(Some(Arc::new(|request, cancel| {
+            assert_eq!(request.target, PathBuf::from("My Target.toml"));
+            assert_eq!(
+                request.action,
+                RemoteWorkspaceAction::Read("docs/My Notes.md".into())
+            );
+            assert!(!cancel.is_cancelled());
+            Box::pin(async {
+                Ok(concat!(
+                    "Remote workspace fixture-listener / exact-session [untrusted]\n",
+                    "remote-only contents",
+                )
+                .to_owned())
+            })
+        })));
+        let exported = app.export_entries.len();
+        let LineAction::Command(raw) =
+            classify_line("/remote-workspace read 'My Target.toml' 'docs/My Notes.md'")
+        else {
+            return Err(TestError::Missing("direct workspace command"));
+        };
+        assert_eq!(route_busy_command(app, raw), BusyKeyOutcome::Redraw);
+        assert!(app.remote_workspace.pending.is_some());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), frames.recv())
+                .await
+                .map_err(ctx("workspace response frame"))?,
+            Some(()),
+        );
+        assert!(super::poll(app));
+        assert!(app.remote_workspace.pending.is_none());
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 32))
+            .map_err(ctx("workspace test terminal"))?;
+        terminal
+            .draw(|frame| render_viewport(frame, app, &Spinner::new(), None))
+            .map_err(ctx("draw workspace result"))?;
+        let screen = display_buffer_text(terminal.backend().buffer());
+        assert!(screen.contains("Remote workspace fixture-listener / exact-session [untrusted]"));
+        assert!(screen.contains("remote-only contents"));
+        assert!(app.pending_turns.is_empty());
+        assert!(app.deferred_input.is_empty());
+        assert_eq!(app.export_entries.len(), exported);
+        let history = fixture
+            .assembly
+            .state_store()
+            .load_history(fixture.assembly.root_session_id())
+            .await
+            .map_err(ctx("workspace model history"))?;
+        assert!(history.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn remote_result_is_shown_without_entering_the_export() -> TestResult {
         let mut app = test_chat_app()?;
