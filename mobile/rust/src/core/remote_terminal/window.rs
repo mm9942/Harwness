@@ -459,6 +459,21 @@ async fn ready_after_receipt(
     }
 }
 
+// Output can become readable after the receipt probe or behind a resize reply.
+// Give it one more chance before a queued write can block the same socket.
+// Consume the chance even on a miss, so a busy PTY cannot starve the FIFO.
+async fn ready_before_write(
+    deadline: &mut Option<Instant>,
+    now: Instant,
+    retired: impl Future<Output = ()>,
+    event: impl Future<Output = Result<TerminalEvent>>,
+) -> Result<Option<TerminalEvent>> {
+    if deadline.take().is_some_and(|until| now < until) {
+        return ready_after_receipt(retired, event).await;
+    }
+    Ok(None)
+}
+
 fn frame_after_event(
     echo: &mut VecDeque<Instant>,
     event: &TerminalEvent,
@@ -853,6 +868,7 @@ impl Worker {
         let mut deferred = None;
         let mut frame_due = false;
         let mut prefer_event = false;
+        let mut echo_before_write = None;
         render.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if frame_due {
@@ -914,11 +930,29 @@ impl Worker {
                 }
                 _ => false,
             };
-            if candidate.is_some_and(|command| {
+            let ready = candidate.is_some_and(|command| {
                 command_is_ready(command, immediate, self.pending.is_empty(), frame_due)
-            })
-                && let Some(command) = deferred.take()
+            });
+            if ready
+                && echo_before_write.is_some()
+                && !matches!(candidate, Some(Command::Scroll { .. } | Command::Detach))
+                && let Some(event) = ready_before_write(
+                    &mut echo_before_write,
+                    Instant::now(),
+                    self.control.retired(),
+                    async { self.connection.next_event().await.map_err(Error::from) },
+                )
+                .await?
             {
+                if self.handle_event(event, &mut render).await? {
+                    return Ok(());
+                }
+                // An immediate publication satisfies a due frame. Recheck the
+                // original command against the new VT modes, lease and credits.
+                frame_due &= self.dirty;
+                continue;
+            }
+            if ready && let Some(command) = deferred.take() {
                 self.dispatch(encoded_scroll.unwrap_or(command), immediate, deferred_focus.take())
                     .await?;
                 // Poll a ready receipt or echo before draining further queued input.
@@ -954,6 +988,7 @@ impl Worker {
                             if self.handle_event(event?, &mut render).await? {
                                 return Ok(());
                             }
+                            echo_before_write = self.input_echo.back().copied();
                         }
                     }
                 }
@@ -1557,6 +1592,81 @@ mod tests {
             next_terminal_io(Some(&mut inbox), pending(), false).await,
             TerminalIo::Command(Some(Command::Input { bytes, .. })) if bytes == b"b"
         ));
+    }
+
+    #[tokio::test]
+    async fn echo_that_became_ready_after_a_receipt_or_resize_precedes_the_next_write() {
+        use std::future::{pending, ready};
+        use FrameAfterEvent::{CheckEcho, PublishNow};
+
+        let now = Instant::now();
+        for resize in [false, true] {
+            let mut echo = VecDeque::new();
+            let receipt = TerminalEvent::InputConsumed {
+                offset: 1,
+                bytes: 1,
+            };
+            assert_eq!(frame_after_event(&mut echo, &receipt, now), CheckEcho);
+            if resize {
+                let resized = TerminalEvent::Resized(TerminalSize { rows: 24, cols: 80 });
+                let next = ready_after_receipt(pending(), ready(Ok(resized)))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame_after_event(&mut echo, &next, now), PublishNow);
+            } else {
+                assert!(
+                    ready_after_receipt(pending(), pending())
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+
+            let mut deadline = echo.back().copied();
+            let output = TerminalEvent::Output(harwness_sdk::TerminalOutput::new(0, vec![b'a']));
+            let event = tokio::select! { biased;
+                next = ready_before_write(&mut deadline, now, pending(), ready(Ok(output))) => {
+                    next.unwrap().unwrap()
+                }
+                () = ready(()) => panic!("a ready echo was left behind the next write"),
+            };
+            assert_eq!(frame_after_event(&mut echo, &event, now), PublishNow);
+            assert!(echo.is_empty());
+            let next = ready_before_write(&mut deadline, now, pending(), async {
+                panic!("a second read would delay the queued command")
+            })
+            .await;
+            assert!(matches!(next, Ok(None)));
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_write_never_waits_for_an_echo_or_reads_outside_the_window() {
+        use std::future::{pending, ready};
+
+        let now = Instant::now();
+        let mut deadline = Some(now + ECHO_WINDOW);
+        let miss = tokio::select! { biased;
+            next = ready_before_write(&mut deadline, now, pending(), pending()) => next,
+            () = ready(()) => panic!("an echo-disabled terminal blocked the command"),
+        };
+        assert!(matches!(miss, Ok(None)));
+        assert!(deadline.is_none());
+
+        deadline = Some(now);
+        let expired = ready_before_write(&mut deadline, now, pending(), async {
+            panic!("an expired echo must not trigger a socket read")
+        })
+        .await;
+        assert!(matches!(expired, Ok(None)));
+
+        deadline = Some(now + ECHO_WINDOW);
+        let retired = ready_before_write(&mut deadline, now, ready(()), async {
+            panic!("a retired terminal must not poll the socket")
+        })
+        .await;
+        assert!(matches!(retired, Err(Error::Unknown)));
     }
 
     #[tokio::test]
