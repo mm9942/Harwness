@@ -17,8 +17,8 @@ use harw_extension_api::ExtFuture;
 use harw_local_host::{CatalogPersonalUiaPresentation, build_personal_uia_composer};
 use harw_protocol::{items::TurnItem, uia::AssistantAvailability};
 use harw_runtime::{
-    ModelSource, PersonalTurnAuthority, PersonalTurnFuture, PersonalTurnLease,
-    PersonalTurnMessage, RuntimeError, personal_recall::PersonalRecallInput,
+    ModelSource, PersonalTurnAuthority, PersonalTurnFuture, PersonalTurnLease, PersonalTurnMessage,
+    RuntimeError, personal_recall::PersonalRecallInput,
 };
 use harw_session_host::{AssistantPresentationProvider, uia_catalog::PersonalUiaCatalog};
 
@@ -62,7 +62,11 @@ fn profile_at(profile: &Path, address: SocketAddr) -> TestResult {
     Ok(())
 }
 
-fn fixtures(home: &Path, profile: &Path, policy: &ProcessorRoutePolicy) -> TestResult<[Fixture; 3]> {
+fn fixtures(
+    home: &Path,
+    profile: &Path,
+    policy: &ProcessorRoutePolicy,
+) -> TestResult<[Fixture; 3]> {
     let (config, definitions, _) = harw_runtime::load_config_with_agents(policy.spec())?;
     let digest = definitions
         .executable_agents
@@ -103,7 +107,10 @@ fn fixtures(home: &Path, profile: &Path, policy: &ProcessorRoutePolicy) -> TestR
     // The tenant alone changes in the owner key. Even session, user,
     // instance ID, device, processor, revision and expiry collide with A.
     let foreign = seed(
-        &home.join("profiles/other").join(STATE_DIR_NAME).join("remote"),
+        &home
+            .join("profiles/other")
+            .join(STATE_DIR_NAME)
+            .join("remote"),
         "other",
         "uia-a",
         a.record.canonical_session.clone(),
@@ -281,7 +288,11 @@ fn same_named_foreign_tenant_and_sibling_facts_never_enter_personal_prompts() ->
                             .compose_with_recall(&lease, head, purpose, message, cancel, prepared)
                             .await?
                     }
-                    None => composer.compose(&lease, head, purpose, message, cancel).await?,
+                    None => {
+                        composer
+                            .compose(&lease, head, purpose, message, cancel)
+                            .await?
+                    }
                 };
                 assert!(matches!(outcome, TurnOutcome::Completed));
                 let history = transcript.load_history(&binding.canonical_session).await?;
@@ -303,7 +314,10 @@ fn same_named_foreign_tenant_and_sibling_facts_never_enter_personal_prompts() ->
             // Previous assistant replies contain only the bare marker.
             assert!(messages.contains(&format!("My compass is marked {marker}.")));
         }
-        assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
         head.durable += 2;
     }
     assert_eq!(model.probe.requests.load(Ordering::SeqCst), 3);
@@ -461,9 +475,9 @@ impl PersonalTurnLease for LocalLease<'_> {
                     .poll(&mut Context::from_waker(Waker::noop()))
                 {
                     Poll::Ready(result) => result,
-                    Poll::Pending => Err(SessionStoreError::Io(
-                        io::Error::other("fixture append unexpectedly suspended"),
-                    )
+                    Poll::Pending => Err(SessionStoreError::Io(io::Error::other(
+                        "fixture append unexpectedly suspended",
+                    ))
                     .into()),
                 }
             })

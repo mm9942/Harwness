@@ -26,12 +26,7 @@ fn load_fact(directory: &Path, device: &DeviceId) -> TestResult<MemoryRecord> {
 
 // Read the next question's dedicated memory fragment, independently of any
 // occurrence of the correction in conversation history. No inference is needed.
-fn check_recall(
-    home: &Path,
-    target: &Target,
-    expected: &MemoryRecord,
-    body: &str,
-) -> TestResult {
+fn check_recall(home: &Path, target: &Target, expected: &MemoryRecord, body: &str) -> TestResult {
     let profile = harw_home::profile_dir(home, target.profile_name())?;
     target.with_current_work_directory_at_live_epoch(|directory, _, record, epoch| {
         let send = target.current_send_grant()?;
@@ -183,19 +178,17 @@ fn correction_cursors_survive_a_return_to_prior_text_and_stay_per_device() -> Te
     };
     let before = head()?;
     let file = root.path().join("source.json");
-    let review_for = |device: &str,
-                      row: &AssistantOwnerWorkReference,
-                      text: &str,
-                      confirm: Option<&str>| {
-        fs::write(&file, row.encode_document()?)?;
-        let command = [
-            "correct",
-            "--source",
-            file.to_str().ok_or("source")?,
-            "--allow-canonical-readership",
-        ];
-        memory_for(&home, device, INSTANCE, &command, text, confirm)
-    };
+    let review_for =
+        |device: &str, row: &AssistantOwnerWorkReference, text: &str, confirm: Option<&str>| {
+            fs::write(&file, row.encode_document()?)?;
+            let command = [
+                "correct",
+                "--source",
+                file.to_str().ok_or("source")?,
+                "--allow-canonical-readership",
+            ];
+            memory_for(&home, device, INSTANCE, &command, text, confirm)
+        };
     let review = |row: &AssistantOwnerWorkReference, text: &str, confirm: Option<&str>| {
         review_for(ORIGIN, row, text, confirm)
     };
@@ -238,9 +231,8 @@ fn correction_cursors_survive_a_return_to_prior_text_and_stay_per_device() -> Te
     // A lower sequence is still new for the other device. Its own explicit
     // consent updates its projection without moving the first cursor.
     assert!(load_fact(&directory, &peer)? == untouched);
-    let peer_review = |confirm: Option<&str>| {
-        review_for(OTHER_DEVICE, &peer_turn, &independent, confirm)
-    };
+    let peer_review =
+        |confirm: Option<&str>| review_for(OTHER_DEVICE, &peer_turn, &independent, confirm);
     let peer_change = peer_review(None)?;
     assert!(peer_review(Some(token(&change)?)).is_err());
     let accepted = peer_review(Some(token(&peer_change)?))?;
