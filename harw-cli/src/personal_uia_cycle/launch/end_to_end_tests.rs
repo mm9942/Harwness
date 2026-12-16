@@ -115,6 +115,19 @@ fn real_detached_cycle_continues_through_parallel_personal_onion_chat_and_host_r
 }
 
 #[test]
+#[ignore = "requires live Tor and HARW_DETACHED_TEST_BIN pointing to the Linux harw CLI with onion"]
+fn real_detached_cycle_recovers_its_origin_after_losing_the_personal_submit_ack() -> TestResult {
+    let binary = std::env::var_os("HARW_DETACHED_TEST_BIN")
+        .ok_or("set HARW_DETACHED_TEST_BIN to the exact built harw CLI")?;
+    run_overlap_fixture_with_origin(
+        Some(&PathBuf::from(binary).canonicalize()?),
+        Some(LiveWork::Cycle),
+        WorkerEnding::Complete,
+        Some(onion_overlap::OriginBarrier::default()),
+    )
+}
+
+#[test]
 fn personal_goal_admission_pins_the_reviewed_launch_before_any_worker() -> TestResult {
     run_overlap_fixture(None, Some(LiveWork::Goal), WorkerEnding::Complete)
 }
@@ -168,7 +181,16 @@ fn run_fixture(binary: Option<&Path>, live_overlap: bool) -> TestResult {
 fn run_overlap_fixture(
     binary: Option<&Path>,
     live: Option<LiveWork>,
+    worker_ending: WorkerEnding,
+) -> TestResult {
+    run_overlap_fixture_with_origin(binary, live, worker_ending, None)
+}
+
+fn run_overlap_fixture_with_origin(
+    binary: Option<&Path>,
+    live: Option<LiveWork>,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] worker_ending: WorkerEnding,
+    origin_barrier: Option<onion_overlap::OriginBarrier>,
 ) -> TestResult {
     let cycle_cutover = matches!(live, Some(LiveWork::CycleCutover));
     let goal_overlap = matches!(live, Some(LiveWork::Goal));
@@ -199,7 +221,10 @@ fn run_overlap_fixture(
     let host_root = remote.join("host");
     let (release_first_reply, first_reply_gate) =
         binary.map(|_| tokio::sync::oneshot::channel()).unzip();
-    let foreground = Arc::new(onion_overlap::ForegroundBarrier::default());
+    let foreground = Arc::new(onion_overlap::ForegroundBarrier {
+        origin: origin_barrier,
+        ..Default::default()
+    });
     let goal_model = if goal_overlap {
         Some(
             goal_worker::serve_model(
@@ -463,7 +488,18 @@ fn run_overlap_fixture(
     }
     let requests = requests.ok_or("missing Intent Cycle model receiver")?;
     let document = root.path().join("completed-turn.json");
-    let source = if let Some(host) = overlap.as_ref() {
+    let source = if let Some(barrier) = &foreground.origin {
+        let host = overlap.as_ref().ok_or("missing live origin host")?;
+        let source = host.recover_origin(&authhub, &instance, record.config_revision, barrier)?;
+        assert_eq!(foreground.provider_requests.load(Ordering::Acquire), 1);
+        assert!(
+            JobStore::new(&profile)
+                .list(&JobListQuery::default())?
+                .jobs
+                .is_empty()
+        );
+        source
+    } else if let Some(host) = overlap.as_ref() {
         authhub.block_on(host.export_origin(&instance, record.config_revision))?
     } else {
         write_completed_turn(&state, &record, instance.clone(), &origin)?.encode_document()?
@@ -1153,6 +1189,10 @@ async fn script_reply(
         if script.running_work.get().is_none() {
             if !onion_overlap::latest_user_contains(&value, OBJECTIVE) {
                 return Err("unexpected model request before cycle submission".into());
+            }
+            if let Some(barrier) = &script.foreground.origin {
+                barrier.arrived.notify_one();
+                tokio::time::timeout(onion_overlap::BARRIER, barrier.release.notified()).await?;
             }
             return model_reply(onion_overlap::ORIGIN_REPLY.into());
         }

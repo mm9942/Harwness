@@ -163,10 +163,17 @@ pub(super) fn install_definition(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct OriginBarrier {
+    pub(super) arrived: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+}
+
 /// The model cannot return its answer until the submitting future stops being
 /// polled. The independent history reader observes the durable pair.
 #[derive(Default)]
 pub(super) struct ForegroundBarrier {
+    pub(super) origin: Option<OriginBarrier>,
     pub(super) arrived: tokio::sync::Notify,
     pub(super) release: tokio::sync::Notify,
     pub(super) calls: AtomicUsize,
@@ -384,6 +391,183 @@ impl LiveHost {
         let reference = receipt.export_owner_work_reference()?;
         assert_eq!(reference.user_message, user_message);
         assert_eq!(reference.assistant_message, assistant_message);
+        Ok(reference.encode_document()?)
+    }
+
+    // Keep Arti, the real host and B on their normal runtime. A's authenticated
+    // WebSocket runs only while this test drives its current-thread runtime.
+    pub(super) fn recover_origin(
+        &self,
+        host: &tokio::runtime::Runtime,
+        instance: &AssistantInstanceRef,
+        revision: NonZeroU64,
+        barrier: &OriginBarrier,
+    ) -> TestResult<Vec<u8>> {
+        use harw_node_transport::{ClientOptions, node_key_fingerprint};
+        use harw_onion::rotation::LocatorGeneration;
+        use harw_session_remote::{
+            ChannelLiveness, PinnedOnionPublication, connect_assistant_conversation_over,
+        };
+
+        let cancel = ConnectCancellation::new();
+        let selection = host.block_on(
+            self.connector
+                .connect_assistant_presentation(&self.profile, &cancel),
+        )?;
+        let selected = host.block_on(selection.presentation(instance, &cancel))?;
+        assert!(selected.instance == *instance && selected.config_revision == revision);
+        let scope = selection.receipt_recovery_scope()?;
+        drop(selection);
+        let history = host.block_on(
+            self.observer()?
+                .connect_assistant_history(&self.profile, &cancel),
+        )?;
+        let locator = self.profile.onion().ok_or("missing origin Onion")?;
+        let client = self.connector.onion_client_owner();
+        let stream = host.block_on(Box::pin(client.dial_assistant_retaining_client(
+            locator,
+            TOR_BOOTSTRAP,
+            TOR_STEP,
+        )))?;
+        let target = PinnedOnionPublication {
+            locator,
+            locator_generation: LocatorGeneration::FIRST,
+            node: self.profile.node_id(),
+            key_fingerprint: node_key_fingerprint(self.profile.public_key())
+                .ok_or("missing origin server pin")?,
+        };
+        let mut pins = PinnedPeers::new();
+        pins.pin_identity(&self.node.identity)?;
+        let sender = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let route = ConnectCancellation::new();
+        let mut chat = sender.block_on(Box::pin(connect_assistant_conversation_over(
+            stream,
+            target,
+            &fixture_node(ORIGIN, 31)?,
+            &TranscriptWrappedVerifier::new(pins),
+            &ClientOptions {
+                handshake_timeout: TOR_STEP,
+                ..ClientOptions::default()
+            },
+            &cancel,
+            ChannelLiveness::new(route.clone(), None),
+        )))?;
+        let page =
+            sender.block_on(chat.history(instance, revision, None, NonZeroU16::MIN, &cancel))?;
+        assert!(page.can_submit && page.history.messages.is_empty());
+        let intent = chat.prepare_submit(instance, revision, OBJECTIVE)?;
+        let receipt = intent.receipt_handle();
+        let checkpoint =
+            receipt.encode_recovery_checkpoint(instance, revision, scope.binding_digest())?;
+        assert!(receipt.export_owner_work_reference().is_err());
+
+        let mut submit = Box::pin(chat.submit_prepared(intent, &cancel));
+        let reached_model = sender.block_on(async {
+            tokio::time::timeout(FOREGROUND, async {
+                tokio::select! {
+                    () = barrier.arrived.notified() => true,
+                    _ = &mut submit => false,
+                }
+            })
+            .await
+        })?;
+        if !reached_model {
+            return Err("origin submit ended before the provider barrier".into());
+        }
+        // Both the submit future and A's socket reader are now stopped. Let
+        // the provider finish and require B to see exactly one durable pair.
+        barrier.release.notify_one();
+        let limit = NonZeroU16::new(2).ok_or("origin history limit")?;
+        let committed = host.block_on(async {
+            tokio::time::timeout(FOREGROUND, async {
+                loop {
+                    let page = history
+                        .history(instance, revision, None, limit, &cancel)
+                        .await?;
+                    if page.messages.len() == 2 {
+                        return Ok::<_, PortError>(page);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+        })??;
+        let [user, assistant] = committed.messages.as_slice() else {
+            return Err("missing committed origin pair".into());
+        };
+        assert!(committed.next.is_none() && !user.truncated && !assistant.truncated);
+        assert_eq!(user.role, AssistantHistoryRole::User);
+        assert_eq!(assistant.role, AssistantHistoryRole::Assistant);
+        assert_eq!(user.text, OBJECTIVE);
+        assert_eq!(assistant.text, ORIGIN_REPLY);
+
+        drop(history);
+        // Verify durable completion before retiring the route. Bound the
+        // wait so A's four-minute submit timeout cannot explain the loss.
+        let restored = scope.restore(instance, revision, &checkpoint)?;
+        let status = host.block_on(async {
+            tokio::time::timeout(BARRIER, async {
+                let receipts = self
+                    .connector
+                    .connect_assistant_submit_status(&self.profile, &cancel)
+                    .await?;
+                let status = receipts
+                    .lookup_receipt(instance, revision, &restored, &cancel)
+                    .await?;
+                Ok::<_, Box<dyn std::error::Error>>(status)
+            })
+            .await
+        })??;
+        let expected = AssistantSubmitStatus::Completed {
+            user_message: user.id.clone(),
+            assistant_message: assistant.id.clone(),
+        };
+        assert!(status == expected);
+        // A saved checkpoint alone cannot become a work source.
+        assert!(restored.export_owner_work_reference().is_err());
+        assert!(receipt.export_owner_work_reference().is_err());
+
+        // Retire the transport before A's reader can poll any response.
+        // Leave the submit itself uncancelled and require its actual outcome.
+        route.cancel();
+        let outcome =
+            sender.block_on(async { tokio::time::timeout(FOREGROUND, submit).await })??;
+        assert!(matches!(outcome, AssistantSubmitOutcome::RefreshRequired));
+        assert!(!cancel.is_cancelled() && !chat.can_submit());
+        assert!(matches!(
+            sender.block_on(chat.history(instance, revision, None, NonZeroU16::MIN, &cancel)),
+            Err(PortError::Transport(reason)) if reason == "channel route retired"
+        ));
+        assert!(receipt.is_recoverable() && !receipt.has_owner_work_reference());
+        assert!(receipt.export_owner_work_reference().is_err());
+        drop(chat);
+        drop(sender);
+
+        // A new connection can now confirm the original live handle exactly.
+        let receipts = host.block_on(
+            self.connector
+                .connect_assistant_submit_status(&self.profile, &cancel),
+        )?;
+        let status =
+            host.block_on(receipts.lookup_receipt(instance, revision, &receipt, &cancel))?;
+        assert!(status == expected);
+        assert!(receipt.has_owner_work_reference());
+        assert!(!restored.has_owner_work_reference());
+        let reference = receipt.export_owner_work_reference()?;
+        let original: Value = serde_json::from_slice(&checkpoint)?;
+        assert_eq!(
+            original["request"]["request_id"],
+            reference.client_request_id.as_str()
+        );
+        assert!(reference.instance == *instance && reference.config_revision == revision);
+        assert_eq!(reference.user_message, user.id);
+        assert_eq!(reference.assistant_message, assistant.id);
+        assert_eq!(
+            reference.text_digest,
+            ContentDigest::of(OBJECTIVE.as_bytes())
+        );
         Ok(reference.encode_document()?)
     }
 
