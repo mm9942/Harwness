@@ -45,6 +45,8 @@ mod managed_observer;
 #[cfg(all(test, feature = "owner-placement-hub-onion"))]
 pub(crate) mod managed_status_fixture;
 mod preparation;
+#[cfg(test)]
+mod replay;
 
 const CONFIG_MAX: u64 = 512 * 1024;
 const PEERS_MAX: u64 = 1024 * 1024;
@@ -338,6 +340,14 @@ pub(crate) fn read_exact_peers(
 }
 
 pub(crate) fn prepare_session(home_override: Option<PathBuf>, path: &Path) -> Result<(), String> {
+    prepare_session_to(home_override, path, std::io::stdout())
+}
+
+fn prepare_session_to(
+    home_override: Option<PathBuf>,
+    path: &Path,
+    mut output: impl std::io::Write,
+) -> Result<(), String> {
     let source = read_private(path, CONFIG_MAX)
         .ok_or("Owner Hub: select an operator-private absolute session configuration file")?;
     let selected = SessionSelection::parse(&source)?;
@@ -393,15 +403,18 @@ pub(crate) fn prepare_session(home_override: Option<PathBuf>, path: &Path) -> Re
     let report = serde_json::json!({
         "tenant": tenant, "session": session, "generation": fence.generation,
     });
+    let mut emit = |result: serde_json::Value| {
+        writeln!(output, "{result}").and_then(|()| output.flush())
+            .map_err(|_| "Owner Hub: output failed after preparation. Verify the assignment before retrying.".to_owned())
+    };
     if selected.refresh.is_some() {
         // An existing assignment is not evidence that Observe is still granted.
-        println!("{}", serde_json::json!({
+        return emit(serde_json::json!({
             "owner_epoch": next_epoch,
             "report_assignment": report,
         }));
-        return Ok(());
     }
-    println!("{}", serde_json::json!({
+    emit(serde_json::json!({
         "owner_epoch": next_epoch,
         "report_assignment": report,
         "observe_grant": {
@@ -409,8 +422,7 @@ pub(crate) fn prepare_session(home_override: Option<PathBuf>, path: &Path) -> Re
             "node": member.node.as_str(), "key_fingerprint": member.key_fingerprint,
             "membership_revision": member.issued_revision,
         },
-    }));
-    Ok(())
+    }))
 }
 
 pub(crate) fn run(home_override: Option<PathBuf>, path: &Path) -> Result<(), String> {
