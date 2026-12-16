@@ -7,10 +7,9 @@ use std::{
     sync::Arc,
 };
 
-use harw_job_runtime::{
-    JobState, StoredJob,
-    detached::{LOCAL_CYCLE_TICKET, spawn_local_intent_cycle},
-};
+#[cfg(not(test))]
+use harw_job_runtime::detached::spawn_local_intent_cycle;
+use harw_job_runtime::{JobState, StoredJob, detached::LOCAL_CYCLE_TICKET};
 use harw_job_store::{RecordStore, StoreError};
 use harw_plan_bridge::cycle_job::IntentCycleJobInput;
 use harw_session_host::HostError;
@@ -341,6 +340,14 @@ fn read_state(store: &RecordStore<()>, work: &WorkId) -> Result<Option<LaunchSta
         .transpose()
 }
 
+#[cfg(test)]
+mod fixture;
+#[cfg(test)]
+use fixture::spawn;
+#[cfg(test)]
+pub(crate) use fixture::{Fixture, fixture_enabled};
+
+#[cfg(not(test))]
 fn spawn(
     home: &Path,
     profile: &str,
