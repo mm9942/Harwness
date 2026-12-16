@@ -20,4 +20,6 @@
     <string name="chat_reply_choose_model">Choisir le modèle</string>
     <string name="chat_reply_stop">Arrêter la réponse</string>
     <string name="chat_reply_waiting_stop">Impossible d’arrêter la réponse pour le moment</string>
+    <string name="chat_reply_incomplete">Réponse incomplète</string>
+    <string name="chat_reply_live_window">L’aperçu en direct affiche jusqu’à 1 Mio de la fin de la réponse.</string>
 </resources>

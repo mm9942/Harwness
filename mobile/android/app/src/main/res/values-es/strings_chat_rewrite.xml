@@ -20,4 +20,6 @@
     <string name="chat_reply_choose_model">Elegir modelo</string>
     <string name="chat_reply_stop">Detener la respuesta</string>
     <string name="chat_reply_waiting_stop">No se puede detener la respuesta ahora</string>
+    <string name="chat_reply_incomplete">Respuesta incompleta</string>
+    <string name="chat_reply_live_window">La vista previa en directo muestra hasta el último MiB de la respuesta.</string>
 </resources>

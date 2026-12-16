@@ -706,8 +706,8 @@ internal fun SessionConversation(
                     modifier = Modifier.padding(horizontal = 15.dp, vertical = 5.dp),
                 )
             }
-            // Failure records remain in the source journal for diagnosis. Only
-            // the failure of the latest run is surfaced, as a dismissible notice.
+            // Only the latest failure gets a dismissible notice. A retained partial
+            // reply keeps a generic label without exposing older failure details.
             titleFallback?.let { ChatTitleFallbackButton(it, Modifier.padding(horizontal = 15.dp)) }
             val detailedFailure = currentFailure?.text?.takeIf { !replyRunning && isIncompleteResponseNotice(it) }
             val localNotice = if (state.local && !replyRunning) {
@@ -1569,6 +1569,34 @@ internal fun chatReplyStatus(
 internal fun isIncompleteResponseNotice(text: String): Boolean =
     text.startsWith("Antwort unvollständig:") || text.equals("model output was truncated", ignoreCase = true)
 
+/** Only a durable stop immediately after this answer can mark it as incomplete. */
+internal fun incompleteReplyLabel(entries: List<TranscriptEntry>, index: Int): Int? {
+    if (entries.getOrNull(index)?.kind != TranscriptKind.ASSISTANT) return null
+    val next = entries.getOrNull(index + 1) ?: return null
+    return if (next.kind == TranscriptKind.ERROR && isIncompleteResponseNotice(next.text)) {
+        R.string.chat_reply_incomplete
+    } else null
+}
+
+// Both LiveRing and mobile projection keep the last 1 MiB on a UTF-8 boundary.
+// A snapshot cannot distinguish exactly-full text from a clipped tail. Explain
+// the window without claiming that the provider stopped or the answer was cut.
+internal fun liveReplyPreviewLabel(text: String): Int? {
+    val shortestTail = 1024 * 1024 - 3
+    if (text.length < (shortestTail + 2) / 3) return null
+    var bytes = text.length
+    if (bytes >= shortestTail) return R.string.chat_reply_live_window
+    for (unit in text) {
+        bytes += when {
+            unit.code < 0x80 -> 0
+            unit.code < 0x800 || unit.isSurrogate() -> 1
+            else -> 2
+        }
+        if (bytes >= shortestTail) return R.string.chat_reply_live_window
+    }
+    return null
+}
+
 private fun isInterruptedResponseNotice(text: String): Boolean =
     text.startsWith("Antwort unvollständig: Der Antwortstream endete vor der Abschlussmeldung") ||
         text.startsWith("Antwort unvollständig: Die Übertragung der Anbieterantwort wurde unterbrochen")
@@ -1687,7 +1715,10 @@ private fun ConversationFeed(
         verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         if (visibleReply != null) {
-            item(key = "live-reply") { MessageBlock("$agentName · Streaming", visibleReply, TranscriptKind.ASSISTANT) }
+            item(key = "live-reply") {
+                val preview = remember(visibleReply) { liveReplyPreviewLabel(visibleReply) }
+                MessageBlock("$agentName · Streaming", visibleReply, TranscriptKind.ASSISTANT, replyLabel = preview)
+            }
         }
         if (visibleStatus != null) {
             item(key = "live-reply-status") { InlineReplyMetadata(visibleStatus) }
@@ -1775,8 +1806,11 @@ private fun ConversationFeed(
                 )
                 return@items
             }
-            MessageBlock(label, entry.text, entry.kind,
-                onFork = fork.takeIf { entry.kind == TranscriptKind.ASSISTANT })
+            MessageBlock(
+                label, entry.text, entry.kind,
+                onFork = fork.takeIf { entry.kind == TranscriptKind.ASSISTANT },
+                replyLabel = incompleteReplyLabel(shown, index),
+            )
         }
     }
 }
@@ -1825,6 +1859,7 @@ private fun MessageBlock(
     onEdit: ((String) -> Unit)? = null,
     nav: VersionNav? = null,
     oldVersion: Boolean = false,
+    replyLabel: Int? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val user = kind == TranscriptKind.USER
@@ -1858,6 +1893,9 @@ private fun MessageBlock(
                             fontFamily = if (kind == TranscriptKind.TOOL) FontFamily.Monospace else null,
                         )
                     }
+                }
+                if (replyLabel != null) {
+                    Text(stringResource(replyLabel), style = MaterialTheme.typography.labelMedium)
                 }
                 if (!user && onFork != null) {
                     IconButton(onClick = onFork, modifier = Modifier.align(Alignment.End).size(36.dp)) {

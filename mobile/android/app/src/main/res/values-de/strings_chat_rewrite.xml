@@ -20,4 +20,6 @@
     <string name="chat_reply_choose_model">Modell wählen</string>
     <string name="chat_reply_stop">Antwort stoppen</string>
     <string name="chat_reply_waiting_stop">Stoppen ist gerade nicht verfügbar</string>
+    <string name="chat_reply_incomplete">Antwort unvollständig</string>
+    <string name="chat_reply_live_window">Die Live-Vorschau zeigt bis zu 1 MiB vom Ende der Antwort.</string>
 </resources>

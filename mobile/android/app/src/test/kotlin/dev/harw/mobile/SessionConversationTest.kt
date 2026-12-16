@@ -84,6 +84,34 @@ class SessionConversationTest {
     }
 
     @Test
+    fun partialReplyKeepsItsLabelAfterAnotherQuestionWithoutShowingOldErrors() {
+        val user = TranscriptEntry("q", TranscriptKind.USER, "Question", null, emptyList(), null)
+        val partial = user.copy(id = "a", kind = TranscriptKind.ASSISTANT, text = "Partial answer")
+        val stop = user.copy(id = "e", kind = TranscriptKind.ERROR, text = "Antwort unvollständig: details")
+        val next = user.copy(id = "q2")
+        val complete = partial.copy(id = "a2", text = "Complete answer")
+        val history = listOf(user, partial, stop, next, complete)
+        assertNull(latestReplyError(history))
+        assertEquals(R.string.chat_reply_incomplete, incompleteReplyLabel(history, 1))
+        assertNull(incompleteReplyLabel(history, 4))
+        assertNull(incompleteReplyLabel(listOf(user, stop), 0))
+        assertNull(incompleteReplyLabel(listOf(partial, stop.copy(kind = TranscriptKind.USER)), 0))
+        assertNull(incompleteReplyLabel(listOf(partial, stop.copy(text = "Connection lost")), 0))
+        assertNull(incompleteReplyLabel(listOf(partial, next, stop), 0))
+    }
+
+    @Test
+    fun livePreviewWindowUsesUtf8BytesIncludingSnapshotBoundaryRounding() {
+        val cap = 1024 * 1024
+        assertNull(liveReplyPreviewLabel("Ordinary answer"))
+        assertNull(liveReplyPreviewLabel("x".repeat(cap - 4)))
+        assertNull(liveReplyPreviewLabel("🧭".repeat(cap / 4 - 1)))
+        assertEquals(R.string.chat_reply_live_window, liveReplyPreviewLabel("x".repeat(cap)))
+        assertEquals(R.string.chat_reply_live_window, liveReplyPreviewLabel("🧭".repeat(cap / 4)))
+        assertEquals(R.string.chat_reply_live_window, liveReplyPreviewLabel("界".repeat((cap - 4) / 3) + "a"))
+    }
+
+    @Test
     fun originalHistoricalIdsRemainSelectableThroughTheLaterRows() {
         fun user(id: String, text: String = id) = TranscriptEntry(id, TranscriptKind.USER, text, null, emptyList(), null)
         val current = listOf(user("prefix"), user("replacement"), user("current-later"))
