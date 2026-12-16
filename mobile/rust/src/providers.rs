@@ -1231,22 +1231,7 @@ pub(crate) fn build_model_provider(
     let selection = home.active_route()?.ok_or_else(|| MobileError::Session {
         detail: "no active provider route".to_owned(),
     })?;
-    Ok(build_model_provider_for_route(home, resolver, &selection)?.model)
-}
-
-/// Bind the output policy to the same resolved route as the credential and
-/// provider. The active profile may use a different model than this chat.
-#[cfg(feature = "local-host")]
-#[derive(Clone)]
-pub(crate) struct ChatRoute {
-    pub(crate) model: Arc<dyn harw_core::ModelProvider>,
-    pub(crate) provider_sized_replies: bool,
-}
-
-#[cfg(feature = "local-host")]
-fn provider_sized_replies(id: &str, api: &str, base_url: &str) -> bool {
-    (matches!(api, API_OPENAI_CHAT | API_OPENAI_RESPONSES) && id.eq_ignore_ascii_case("xai"))
-        || harw_provider_http::is_direct_xai(api, base_url)
+    build_model_provider_for_route(home, resolver, &selection)
 }
 
 /// Build against an in-memory route selection, never by rewriting config.toml.
@@ -1255,7 +1240,7 @@ pub(crate) fn build_model_provider_for_route(
     home: &AppHome,
     resolver: &KeystoreSecretResolver,
     selection: &(String, String),
-) -> Result<ChatRoute, MobileError> {
+) -> Result<Arc<dyn harw_core::ModelProvider>, MobileError> {
     if selection.1.is_empty() {
         return Err(MobileError::Session { detail: "no active model".into() });
     }
@@ -1278,8 +1263,6 @@ pub(crate) fn build_model_provider_for_route(
         .providers
         .get(&selection.0)
         .ok_or_else(unknown_route)?;
-    let provider_sized_replies =
-        provider_sized_replies(&selection.0, &active.api, &active.base_url);
     // The Android "without streaming" switch covers the whole route.
     // Keep imported model preferences on disk so turning it off restores
     // their previous behavior, including aliases and provider defaults.
@@ -1294,39 +1277,23 @@ pub(crate) fn build_model_provider_for_route(
     }
     config.harness.default_provider = Some(selection.0.clone());
     config.harness.default_model = Some(selection.1.clone());
-    let (provider, _load) = harw_provider_http::build_provider_with_load_registry_and_home(
-        &config,
-        home.home(),
-        Some(resolver),
-    )
-    .map_err(|e| MobileError::Internal {
-        detail: e.to_string(),
-    })?;
-    Ok(ChatRoute {
-        model: Arc::from(provider),
-        provider_sized_replies,
-    })
+    // The HTTP backend knows the final endpoint for each credential attempt.
+    harw_provider_http::build_device_chat_provider(&config, home.home(), resolver)
+        .map(Arc::from)
+        .map_err(|e| MobileError::Internal {
+            detail: e.to_string(),
+        })
 }
 
 #[cfg(all(test, feature = "local-host"))]
 #[test]
 fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
+    use harw_provider_http::is_direct_xai;
+
     for api in [API_OPENAI_CHAT, API_OPENAI_RESPONSES] {
-        assert!(provider_sized_replies(
-            "xai",
-            api,
-            "http://127.0.0.1:8080/v1"
-        ));
-        assert!(provider_sized_replies(
-            "personal",
-            api,
-            "https://api.x.ai/v1/"
-        ));
-        assert!(provider_sized_replies(
-            "personal",
-            api,
-            "https://api.x.ai:443/v1/"
-        ));
+        assert!(!is_direct_xai(api, "http://127.0.0.1:8080/v1"));
+        assert!(is_direct_xai(api, "https://api.x.ai/v1/"));
+        assert!(is_direct_xai(api, "https://api.x.ai:443/v1/"));
         for url in [
             "https://api.x.ai/./v1",
             "https://api.x.ai:0443/v1",
@@ -1334,7 +1301,7 @@ fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
         ] {
             assert!(check_base_url(url, ProviderKind::OpenAiCompatible).is_ok());
             assert!(harw_provider_http::validate_endpoint(url).is_ok());
-            assert!(provider_sized_replies("personal", api, url));
+            assert!(is_direct_xai(api, url));
         }
         for url in [
             "https://api.x.ai:8443/v1",
@@ -1343,24 +1310,12 @@ fn xai_reply_policy_follows_the_route_including_user_named_destinations() {
             "https://user@api.x.ai/v1",
             "http://api.x.ai/v1",
         ] {
-            assert!(!provider_sized_replies("personal", api, url));
+            assert!(!is_direct_xai(api, url));
         }
-        assert!(!provider_sized_replies(
-            "personal",
-            api,
-            "https://api.x.ai.invalid/v1"
-        ));
-        assert!(!provider_sized_replies(
-            "other",
-            api,
-            "https://example.invalid/v1"
-        ));
+        assert!(!is_direct_xai(api, "https://api.x.ai.invalid/v1"));
+        assert!(!is_direct_xai(api, "https://example.invalid/v1"));
     }
-    assert!(!provider_sized_replies(
-        "xai",
-        "anthropic",
-        "https://example.invalid/v1"
-    ));
+    assert!(!is_direct_xai("anthropic-messages", "https://api.x.ai/v1"));
 }
 
 /// Replace only the value of the top-level setting. Aliases, transport

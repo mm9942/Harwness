@@ -411,8 +411,35 @@ fn build_provider_with_optional_resolver(
     home: Option<&Path>,
     budgets: &budget::ProviderBudgetRegistry,
 ) -> HttpProviderResult<(Box<dyn ModelProvider>, ProviderLoadRegistry)> {
-    build_routing_provider_with_optional_resolver(config, resolver, home, budgets)
-        .map(|(router, load_controls)| (Box::new(router) as Box<dyn ModelProvider>, load_controls))
+    build_routing_provider_with_optional_resolver(
+        config,
+        resolver,
+        home,
+        budgets,
+        BackendDispatch::Conversation,
+    )
+    .map(|(router, load_controls)| (Box::new(router) as Box<dyn ModelProvider>, load_controls))
+}
+
+/// Builds the phone's local chat router. A foreground turn's output reserve
+/// is a compaction estimate and can describe a different profile model.
+/// Only a request sent directly to xAI can omit this estimate on the wire.
+///
+/// # Errors
+/// As for [`build_provider_with_home`].
+pub fn build_device_chat_provider(
+    config: &harw_config::ResolvedConfig,
+    home: &Path,
+    resolver: &dyn SecretResolver,
+) -> HttpProviderResult<Box<dyn ModelProvider>> {
+    let (router, _) = build_routing_provider_with_optional_resolver(
+        config,
+        Some(resolver),
+        Some(home),
+        &budget::ProviderBudgetRegistry::global(),
+        BackendDispatch::DeviceChat,
+    )?;
+    Ok(Box::new(router))
 }
 
 /// Wie [`build_provider_with_load_registry_and_home`], liefert aber den
@@ -436,6 +463,7 @@ pub fn build_routing_provider_with_load_registry_and_home(
         resolver,
         Some(home),
         &budget::ProviderBudgetRegistry::global(),
+        BackendDispatch::Conversation,
     )
 }
 
@@ -668,6 +696,7 @@ fn build_routing_provider_with_optional_resolver(
     resolver: Option<&dyn SecretResolver>,
     home: Option<&Path>,
     budgets: &budget::ProviderBudgetRegistry,
+    dispatch: BackendDispatch<'_>,
 ) -> HttpProviderResult<(RoutingModelProvider, ProviderLoadRegistry)> {
     let sources = SecretSources {
         env_layer: &config.env_layer,
@@ -695,7 +724,7 @@ fn build_routing_provider_with_optional_resolver(
         .filter(|(_, provider)| provider.enabled)
         .collect::<BTreeMap<_, _>>()
     {
-        match build_named_provider(name, provider, config, model, sources, budgets, BackendDispatch::Conversation) {
+        match build_named_provider(name, provider, config, model, sources, budgets, dispatch) {
             Ok((backend, load_control)) => {
                 if let Some(load_control) = load_control {
                     load_controls.insert(name.to_owned(), load_control);
@@ -798,6 +827,7 @@ type NamedProviderBuild = (
 #[derive(Clone, Copy)]
 enum BackendDispatch<'a> {
     Conversation,
+    DeviceChat,
     OneShot {
         account_scope: Option<&'a str>,
         admission: Option<&'a ExactRequestAdmission>,
@@ -987,6 +1017,8 @@ fn build_named_provider(
         sources,
         budgets,
     )?;
+    http_provider.device_chat_api =
+        matches!(dispatch, BackendDispatch::DeviceChat).then(|| provider.api.clone());
     // Beide `Arc`s werden geklont, *bevor* `http_provider` unten per Wert in
     // `RetryingProvider::new` verschoben wird — siehe [`ProviderLoadHandle`]-Doku.
     let load_control: std::sync::Arc<dyn ProviderLoadControl> =
@@ -1882,6 +1914,7 @@ pub struct OpenAiResponsesProvider {
     client: reqwest::Client,
     base_url: String,
     provider_id: String,
+    device_chat_api: Option<String>,
     model: String,
     api_key: SecretString,
     codex_route: Option<codex::CodexRoute>,
@@ -2026,6 +2059,7 @@ impl OpenAiResponsesProvider {
             client: http_client_for_endpoint(&base_url)?,
             base_url,
             provider_id: "openai".to_owned(),
+            device_chat_api: None,
             model: model.into(),
             api_key,
             codex_route: None,
@@ -2411,6 +2445,17 @@ impl OpenAiResponsesProvider {
     /// Limits the requested output after resolving the actual deployment, before
     /// serializing the body or accounting for its output in quota admission.
     fn apply_chat_output_limit(&self, request: &mut ModelRequest, base_url: &str, model: &str) {
+        // A pool entry may override the route URL. Each attempt starts with
+        // its original reserve, including retries to another destination.
+        if let Some(api) = self.device_chat_api.as_deref()
+            && request
+                .identity
+                .as_ref()
+                .is_some_and(|id| id.agent == id.session)
+            && is_direct_xai(api, base_url)
+        {
+            request.max_output_tokens = None;
+        }
         if self.transport == Transport::Chat
             && let Some(requested) = request.max_output_tokens
             && let Some(limits) =
@@ -4853,6 +4898,13 @@ impl OpenAiResponsesProvider {
     }
 }
 
+// Capture the final request without dispatching it. Only the scoped test
+// future sees the synthetic rejection, including its credential failover.
+#[cfg(test)]
+tokio::task_local! {
+    static REJECT_TEST_REQUESTS: std::sync::mpsc::Sender<reqwest::Request>;
+}
+
 /// Runde 7, Teil L4: Sendet `builder` mit dem passenden Zeitlimit.
 ///
 /// # Description
@@ -4875,6 +4927,16 @@ pub(crate) async fn send_with_timeout(
 ) -> Result<reqwest::Response, ModelError> {
     ExactRequestAdmission::check_for_request(admission).await?;
     harw_core::model::check_model_context_freshness()?;
+    #[cfg(test)]
+    if let Ok(requests) = REJECT_TEST_REQUESTS.try_with(Clone::clone) {
+        let request = builder
+            .build()
+            .map_err(|error| model_error_for_transport(error, false))?;
+        let _ = requests.send(request);
+        return Err(ModelError::Auth {
+            message: "fixture rejection".into(),
+        });
+    }
     let transport_error = |error: reqwest::Error| {
         if error.is_redirect()
             && let Err(stale) = harw_core::model::check_model_context_freshness()
@@ -7524,6 +7586,118 @@ mod tests {
             next_raw.len() - first_raw.len(),
             new_data.len() - old_data.len()
         );
+        Ok(())
+    }
+
+    fn check_device_chat_request(
+        sent: &reqwest::Request,
+        endpoint: &str,
+        api: &str,
+        streaming: bool,
+        omit: bool,
+    ) -> TestResult {
+        let path = if api == "openai-chat" {
+            "chat/completions"
+        } else {
+            "responses"
+        };
+        assert_eq!(sent.url().as_str(), format!("{endpoint}/{path}"));
+        let bytes = sent
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .ok_or(TestError::Missing("serialized request body"))?;
+        let json: Value = serde_json::from_slice(bytes).map_err(ctx("wire JSON"))?;
+        assert_eq!(json["model"], "grok-4.6");
+        assert_eq!(json["stream"].as_bool().unwrap_or(false), streaming);
+        let expected: &[&str] = if omit {
+            &[]
+        } else if api == "openai-chat" {
+            &["max_tokens", "max_completion_tokens"]
+        } else {
+            &["max_output_tokens"]
+        };
+        let limit = Value::from(128);
+        for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+            assert_eq!(
+                json.get(field),
+                expected.contains(&field).then_some(&limit),
+                "{api} {field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn device_chat_grok_46_omits_output_limits_only_on_direct_foreground_requests()
+    -> TestResult {
+        const DIRECT: &str = "https://api.x.ai/v1";
+        const OTHER: &str = "https://gateway.example.invalid/v1";
+        let home = tempfile::tempdir().map_err(ctx("fixture home"))?;
+        let resolver = FakeSecretResolver {
+            result: Ok(SecretString::new("fixture-only".into())),
+        };
+        for api in ["openai-chat", "openai-responses"] {
+            for streaming in [false, true] {
+                for (id, primary, fallback, agent, device) in [
+                    ("my-grok", DIRECT, None, Some("root"), true),
+                    ("my-grok", DIRECT, None, Some("child"), true),
+                    ("my-grok", DIRECT, None, None, true),
+                    ("my-grok", DIRECT, None, Some("root"), false),
+                    ("xai", OTHER, Some(DIRECT), Some("root"), true),
+                    ("xai", DIRECT, Some(OTHER), Some("root"), true),
+                ] {
+                    let mut config = harw_config::ResolvedConfig::default();
+                    config.harness.default_provider = Some(id.into());
+                    config.harness.default_model = Some("grok-4.6".into());
+                    let mut route =
+                        configured_provider(id, primary.into(), vec!["old-model"], "unused");
+                    route.api = api.into();
+                    route.auth = Some(harw_config::SecretRef::Secrets("fixture-primary".into()));
+                    route.stream = Some(streaming);
+                    route.max_tokens_field = Some(harw_config::MaxTokensField::Both);
+                    config.providers.insert(id.into(), route);
+                    if let Some(url) = fallback {
+                        let entry = harw_config::CredentialEntry {
+                            secret: harw_config::SecretRef::Secrets("fixture-secondary".into()),
+                            label: None,
+                            priority: 0,
+                            base_url: Some(url.into()),
+                        };
+                        config.auth.credential_pool.insert(id.into(), vec![entry]);
+                    }
+                    let provider = if device {
+                        build_device_chat_provider(&config, home.path(), &resolver)
+                    } else {
+                        build_provider_with_home(&config, home.path(), Some(&resolver))
+                    }
+                    .map_err(ctx("build configured chat router"))?;
+                    // SwitchingModel clears the request IDs after selecting the chat route.
+                    let mut request =
+                        request_with_ids(None, None).with_max_output_tokens(Some(128));
+                    request
+                        .history
+                        .push_user_text("Reply from the selected model");
+                    request.identity = agent.map(|agent| RequestIdentity {
+                        session: "root".into(),
+                        agent: agent.into(),
+                        role: "user-interface".into(),
+                    });
+                    request.stream = Some(harw_core::StreamSink::new(|_| {}));
+                    let (tx, rx) = mpsc::channel();
+                    let result = REJECT_TEST_REQUESTS
+                        .scope(tx, provider.respond(request))
+                        .await;
+                    assert!(matches!(result, Err(ModelError::Auth { .. })));
+                    let mut attempts = rx.try_iter();
+                    for endpoint in std::iter::once(primary).chain(fallback) {
+                        let sent = attempts.next().ok_or(TestError::Missing("HTTP request"))?;
+                        let omit = device && agent == Some("root") && endpoint == DIRECT;
+                        check_device_chat_request(&sent, endpoint, api, streaming, omit)?;
+                    }
+                    assert!(attempts.next().is_none());
+                }
+            }
+        }
         Ok(())
     }
 

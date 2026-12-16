@@ -212,7 +212,7 @@ enum ModelCacheKey {
 #[cfg(feature = "local-host")]
 #[derive(Clone)]
 enum CachedProvider {
-    Api(crate::providers::ChatRoute),
+    Api(Arc<dyn harw_core::ModelProvider>),
     Unavailable,
     Local {
         model: Arc<harw_llama::LocalGgufProvider>,
@@ -225,7 +225,7 @@ enum CachedProvider {
 impl CachedProvider {
     fn for_chat(&self) -> Arc<dyn harw_core::ModelProvider> {
         match self {
-            Self::Api(route) => Arc::clone(&route.model),
+            Self::Api(model) => Arc::clone(model),
             Self::Unavailable => Arc::new(NoModel),
             Self::Local { model, .. } => model.clone(),
         }
@@ -902,17 +902,8 @@ impl harw_core::ModelProvider for SwitchingModel {
                     response
                 }
                 CachedProvider::Unavailable => harw_core::ModelProvider::respond(&NoModel, request).await,
-                CachedProvider::Api(route) => {
-                    // A chat's context reserve is a local compaction estimate.
-                    // It may even describe a different profile model. Let xAI
-                    // decide the length of ordinary replies. Keep explicit
-                    // budgets on child, summary and other internal requests.
-                    if route.provider_sized_replies
-                        && request.identity.as_ref().is_some_and(|id| id.agent == id.session)
-                    {
-                        request.max_output_tokens = None;
-                    }
-                    let model = Arc::clone(&route.model);
+                CachedProvider::Api(model) => {
+                    let model = Arc::clone(model);
                     drop(current);
                     model.respond(request).await
                 }
@@ -1601,13 +1592,17 @@ mod tests {
         format!("{}Schluss der Antwort.", "Ein ausführlicher Absatz mit Beispielen.\n".repeat(512))
     }
 
-    fn assert_xai_reply_is_uncapped(request: &serde_json::Value) {
+    fn assert_loopback_reply_keeps_its_budget(request: &serde_json::Value) {
         let messages = request["messages"].to_string();
         assert!(!messages.contains("Keep your reasoning and answers short"));
         assert!(!messages.contains("Keep answers short."));
-        for field in ["max_completion_tokens", "max_tokens", "max_output_tokens"] {
-            assert!(request.get(field).is_none(), "unexpected xAI output ceiling in {field}");
-        }
+        // The route is called xai, but its destination is a loopback server.
+        assert!(
+            ["max_completion_tokens", "max_tokens"]
+                .into_iter()
+                .any(|field| request[field].as_u64().is_some_and(|tokens| tokens > 0))
+        );
+        assert!(request.get("max_output_tokens").is_none());
     }
 
     async fn run_fixture_api_turn(
@@ -1626,7 +1621,7 @@ mod tests {
         })
         .await??;
         assert_eq!(request["model"], "grok-4.6");
-        assert_xai_reply_is_uncapped(&request);
+        assert_loopback_reply_keeps_its_budget(&request);
         assert_eq!(request["stream"], true);
         let sent = request["messages"].to_string();
         assert!(sent.contains(prompt));
@@ -1808,7 +1803,7 @@ mod tests {
                 .is_none_or(|stream| stream.as_bool() == Some(false))
         );
         assert_eq!(request["model"], "grok-4.6");
-        assert_xai_reply_is_uncapped(&request);
+        assert_loopback_reply_keeps_its_budget(&request);
         assert_eq!(reply?, "Synchronous reply");
         store.set_route_synchronous("xai".into(), false)?;
         assert_eq!(std::fs::read_to_string(model_path)?, imported);
@@ -1822,8 +1817,8 @@ mod tests {
             FixtureReply::LongAnswer,
         )
         .await?;
-        // The profile file still describes a 128-token output reserve. It
-        // must neither constrain this wire request nor clip the committed item.
+        // Even when a test server ignores the requested output reserve,
+        // the phone must commit the complete response without clipping it.
         let expected = long_fixture_reply();
         assert_eq!(expected.len(), 21_524);
         assert_eq!(reply?, expected);
