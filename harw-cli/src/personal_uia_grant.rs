@@ -38,6 +38,10 @@ use crate::{
 };
 
 const MAX_GRANT_TTL: SignedDuration = SignedDuration::from_secs(24 * 60 * 60);
+// Grant rows, proofs and the installed gateway share the v1 timestamp
+// representation. Reserve its upper bound for explicitly reviewed owner chat.
+// The ordinary --expires-at path must never accept this value.
+const UNTIL_REVOKED: Timestamp = Timestamp::MAX;
 const DISCOVER: &[AssistantCapability] = &[AssistantCapability::Discover];
 const READ_CONVERSATION: &[AssistantCapability] = &[
     AssistantCapability::Discover,
@@ -65,13 +69,14 @@ enum Action<'a> {
         expires_at: Timestamp,
         capabilities: &'a [AssistantCapability],
     },
+    OwnerChatUntilRevoked,
     Revoke,
 }
 
 impl<'a> Action<'a> {
     fn label(self) -> &'static str {
         match self {
-            Self::Grant { .. } => "grant",
+            Self::Grant { .. } | Self::OwnerChatUntilRevoked => "grant",
             Self::Revoke => "revoke",
         }
     }
@@ -79,6 +84,7 @@ impl<'a> Action<'a> {
     fn expiry(self) -> Option<Timestamp> {
         match self {
             Self::Grant { expires_at, .. } => Some(expires_at),
+            Self::OwnerChatUntilRevoked => Some(UNTIL_REVOKED),
             Self::Revoke => None,
         }
     }
@@ -86,6 +92,7 @@ impl<'a> Action<'a> {
     fn capabilities(self) -> &'a [AssistantCapability] {
         match self {
             Self::Grant { capabilities, .. } => capabilities,
+            Self::OwnerChatUntilRevoked => SEND_MESSAGES,
             Self::Revoke => &[],
         }
     }
@@ -97,7 +104,14 @@ impl<'a> Action<'a> {
     }
 
     fn requires_catalog_review(self) -> bool {
-        matches!(self, Self::Grant { capabilities, .. } if capabilities != DISCOVER)
+        !matches!(self, Self::Revoke) && self.capabilities() != DISCOVER
+    }
+
+    fn check_lifetime(self, now: Timestamp) -> Result<(), HostError> {
+        match self {
+            Self::Grant { expires_at, .. } => check_expiry(now, expires_at),
+            Self::OwnerChatUntilRevoked | Self::Revoke => Ok(()),
+        }
     }
 }
 
@@ -147,29 +161,33 @@ impl GrantPermissions {
     }
 }
 
-/// Preview or confirm an explicit device grant ending within 24 hours.
+/// Preview or confirm a timed grant or an explicit Owner chat grant.
 pub(crate) fn grant(
     global: &GlobalArgs,
     device: &str,
     instance: Option<&str>,
-    expires_at: &str,
+    expires_at: Option<&str>,
+    until_revoked: bool,
     permissions: GrantPermissions,
     confirm: Option<&str>,
 ) -> Result<(), String> {
-    let expires_at = expires_at
-        .parse::<Timestamp>()
-        .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?;
     let capabilities = permissions.capabilities()?;
-    run(
-        global,
-        device,
-        instance,
-        Action::Grant {
-            expires_at,
+    let action = match (expires_at, until_revoked) {
+        (Some(value), false) => Action::Grant {
+            expires_at: value
+                .parse::<Timestamp>()
+                .map_err(|_| "Gib einen absoluten RFC-3339-Ablaufzeitpunkt mit Zeitzone an.")?,
             capabilities: &capabilities,
         },
-        confirm,
-    )
+        (None, true) if instance.is_some() && capabilities == SEND_MESSAGES => {
+            Action::OwnerChatUntilRevoked
+        }
+        _ => return Err(
+            "Wähle --expires-at oder --until-revoked für den reinen Chat mit einer genauen Instanz."
+                .into(),
+        ),
+    };
+    run(global, device, instance, action, confirm)
 }
 
 /// Preview or confirm a revocation against the current exact device binding.
@@ -260,9 +278,9 @@ fn run(
     }) {
         return Err(INVALID_CONFIRMATION.into());
     }
-    if let Some(expires_at) = action.expiry() {
-        check_expiry(Timestamp::now(), expires_at).map_err(|error| error.to_string())?;
-    }
+    action
+        .check_lifetime(Timestamp::now())
+        .map_err(|error| error.to_string())?;
     let home = crate::home::resolve_home(global.home.clone())?;
     let device = DeviceId::try_from_str(device)
         .map_err(|_| "Ungültige Geräte-ID für die bestehende Mitgliedschaft.")?;
@@ -307,7 +325,7 @@ fn run(
         previous_capabilities: current.as_ref().map(|state| state.capabilities.as_slice()),
         reviewed_catalog: action.requires_catalog_review().then_some(&target.record),
         grant_revision: applied,
-        expires_at: action.expiry(),
+        term: GrantTerm::new(action.expiry()),
         capabilities: action.capabilities(),
         delegation_scope: action.delegation_scope(),
         confirmation: confirm.is_none().then_some(token.as_str()),
@@ -690,13 +708,33 @@ impl Target {
         )
     }
 
+    // Called with the remote device policy locked for both preview and commit.
+    fn check_owner_policy(&self, action: Action<'_>) -> Result<(), HostError> {
+        if matches!(action, Action::OwnerChatUntilRevoked) {
+            if !self.explicit_instance {
+                return Err(HostError::Revoked);
+            }
+            if active_device(&self.remote_dir, &self.member)?.tier != PermissionTier::Owner {
+                return Err(HostError::Denied(
+                    "Die Freigabe erfordert ein aktives Owner-Gerät.".into(),
+                ));
+            }
+        } else if action.delegation_scope().is_some() {
+            if !exact_delegate_capabilities(action.capabilities()) {
+                return Err(HostError::Revoked);
+            }
+            require_delegate_owner(&self.remote_dir, &self.member)?;
+        }
+        Ok(())
+    }
+
     fn confirmation(
         &self,
         action: Action<'_>,
         current: Option<&PersonalUiaGrantState>,
     ) -> Result<String, String> {
-        if action.delegation_scope().is_some() {
-            self.with_current_catalog(|_, _| require_delegate_owner(&self.remote_dir, &self.member))
+        if matches!(action, Action::OwnerChatUntilRevoked) || action.delegation_scope().is_some() {
+            self.with_current_catalog(|_, _| self.check_owner_policy(action))
                 .map_err(|error| error.to_string())?;
         }
         let remote = directory_identity(&self.remote).map_err(|_| STORAGE_ERROR)?;
@@ -763,17 +801,11 @@ impl Target {
             lock_current_remote(&self.remote_dir, &self.remote).map_err(HostError::Storage)?;
         let catalog = self.verify_layout()?;
         match action {
-            Action::Grant {
-                expires_at,
-                capabilities,
-            } => {
-                check_expiry(Timestamp::now(), expires_at)?;
-                if action.delegation_scope().is_some() {
-                    if !exact_delegate_capabilities(capabilities) {
-                        return Err(HostError::Revoked);
-                    }
-                    require_delegate_owner(&self.remote_dir, &self.member)?;
-                }
+            Action::Grant { .. } | Action::OwnerChatUntilRevoked => {
+                let capabilities = action.capabilities();
+                let expires_at = action.expiry().ok_or(HostError::Revoked)?;
+                action.check_lifetime(Timestamp::now())?;
+                self.check_owner_policy(action)?;
                 if !action.requires_catalog_review() {
                     return self
                         .store
@@ -812,16 +844,16 @@ impl Target {
 
 /// The caller holds the remote policy guard. Membership and the pinned
 /// peer key are checked independently by the registry and grant store.
-pub(crate) fn require_delegate_owner(
+fn active_device(
     remote: &Path,
     member: &VerifiedUserMembership,
-) -> Result<(), HostError> {
+) -> Result<harw_node_listener::DeviceRecord, HostError> {
     let scan = DeviceRegistry::new(remote)
         .scan_bounded(1024 * 1024)
         .map_err(|_| HostError::Revoked)?;
     let mut records = scan
         .records
-        .iter()
+        .into_iter()
         .filter(|row| row.device == member.device || row.node_id == member.node);
     let row = records.next().ok_or(HostError::Revoked)?;
     if !scan.rejected.is_empty()
@@ -833,6 +865,14 @@ pub(crate) fn require_delegate_owner(
     {
         return Err(HostError::Revoked);
     }
+    Ok(row)
+}
+
+pub(crate) fn require_delegate_owner(
+    remote: &Path,
+    member: &VerifiedUserMembership,
+) -> Result<(), HostError> {
+    let row = active_device(remote, member)?;
     if row.tier != PermissionTier::Owner || !row.approve_optin {
         return Err(HostError::Denied(
             "Der Aufgabenstart erfordert ein aktives Owner-Gerät mit approve.".into(),
@@ -860,7 +900,10 @@ fn review_token(
 }
 
 fn check_expiry(now: Timestamp, expires_at: Timestamp) -> Result<(), HostError> {
-    if expires_at <= now || expires_at.duration_since(now) > MAX_GRANT_TTL {
+    if expires_at == UNTIL_REVOKED
+        || expires_at <= now
+        || expires_at.duration_since(now) > MAX_GRANT_TTL
+    {
         return Err(HostError::Denied(
             "Die Freigabe muss in der Zukunft und spätestens in 24 Stunden ablaufen.".into(),
         ));
@@ -885,6 +928,33 @@ fn directory_identity(directory: &File) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
+/// Shared projection for a reviewed change and the exact device inventory.
+/// A revocation has no proposed expiry and must not look like a new grant.
+#[derive(Serialize)]
+pub(crate) struct GrantTerm {
+    expires_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until_revoked: Option<bool>,
+}
+
+impl GrantTerm {
+    pub(crate) fn new(expiry: Option<Timestamp>) -> Self {
+        let until_revoked = expiry == Some(UNTIL_REVOKED);
+        Self {
+            expires_at: expiry.filter(|_| !until_revoked),
+            until_revoked: until_revoked.then_some(true),
+        }
+    }
+
+    pub(crate) fn label(&self) -> Option<String> {
+        if self.until_revoked.is_some() {
+            Some("bis zum Widerruf".to_owned())
+        } else {
+            self.expires_at.map(|time| format!("Ablauf {time}"))
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Report<'a> {
     version: u8,
@@ -898,7 +968,8 @@ struct Report<'a> {
     expected_grant_revision: Option<NonZeroU64>,
     previous_grant_revoked: Option<bool>,
     grant_revision: Option<NonZeroU64>,
-    expires_at: Option<Timestamp>,
+    #[serde(flatten)]
+    term: GrantTerm,
     capabilities: &'a [AssistantCapability],
     #[serde(skip_serializing_if = "Option::is_none")]
     delegation_scope: Option<&'static str>,
@@ -975,8 +1046,9 @@ impl Report<'_> {
             )
         });
         let expiry = self
-            .expires_at
-            .map_or_else(String::new, |time| format!("\nAblauf: {time}"));
+            .term
+            .label()
+            .map_or_else(String::new, |label| format!("\nGültigkeit: {label}"));
         let revision = self
             .grant_revision
             .or(self.expected_grant_revision)
@@ -1013,7 +1085,7 @@ mod tests {
             expected_grant_revision: None,
             previous_grant_revoked: None,
             grant_revision: None,
-            expires_at: None,
+            term: GrantTerm::new(None),
             capabilities,
             delegation_scope: capabilities
                 .contains(&AssistantCapability::DelegateTasks)
@@ -1312,7 +1384,7 @@ mod tests {
             expected_grant_revision: Some(NonZeroU64::MIN),
             previous_grant_revoked: Some(false),
             grant_revision: None,
-            expires_at: None,
+            term: GrantTerm::new(None),
             capabilities: &[Discover, ObserveActivity],
             delegation_scope: None,
             confirmation: Some("review-token"),
@@ -1372,6 +1444,7 @@ mod tests {
             .map_err(ctx("outside expiry limit"))?;
         assert!(check_expiry(now, now).is_err());
         assert!(check_expiry(now, limit).is_ok());
+        assert!(check_expiry(now, UNTIL_REVOKED).is_err());
         assert!(check_expiry(now, past_limit).is_err());
         assert!(check_expiry(now, Timestamp::UNIX_EPOCH).is_err());
         assert_eq!(DISCOVER, &[AssistantCapability::Discover]);

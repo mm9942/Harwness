@@ -1431,6 +1431,7 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 device,
                 instance,
                 expires_at,
+                until_revoked,
                 read_conversation,
                 send_messages,
                 observe_activity,
@@ -1441,7 +1442,8 @@ fn dispatch(cli: Cli) -> Result<(), String> {
                 &global,
                 &device,
                 instance.as_deref(),
-                &expires_at,
+                expires_at.as_deref(),
+                until_revoked,
                 personal_uia_grant::GrantPermissions {
                     read_conversation,
                     send_messages,

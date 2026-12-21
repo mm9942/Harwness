@@ -81,7 +81,7 @@ pub enum UiaAction {
         #[arg(long)]
         confirm: Option<String>,
     },
-    /// Gewährt einem ausgewählten Gerät vorübergehend Zugriff auf die UIA-Ansicht.
+    /// Erteilt einem ausgewählten Gerät eine widerrufbare Personal-UIA-Freigabe.
     #[cfg(all(target_os = "linux", feature = "onion"))]
     GrantPersonal {
         #[arg(long)]
@@ -89,9 +89,20 @@ pub enum UiaAction {
         /// Exakte Personal-UIA-Instanz-ID bei mehreren Instanzen.
         #[arg(long)]
         instance: Option<String>,
-        /// Ende der Freigabe als RFC-3339-Zeitstempel.
-        #[arg(long)]
-        expires_at: String,
+        /// Ende der Freigabe als RFC-3339-Zeitstempel, höchstens 24 Stunden ab jetzt.
+        #[arg(
+            long,
+            required_unless_present = "until_revoked",
+            conflicts_with = "until_revoked"
+        )]
+        expires_at: Option<String>,
+        /// Auswahl, Gesprächsverlauf und Senden für ein Owner-Gerät bis zum Widerruf.
+        #[arg(
+            long,
+            requires_all = ["instance", "read_conversation", "send_messages"],
+            conflicts_with_all = ["observe_activity", "delegate_tasks", "read_persona_revision"]
+        )]
+        until_revoked: bool,
         /// Schließt den lesenden Zugriff auf den Gesprächsverlauf ein.
         #[arg(long)]
         read_conversation: bool,
@@ -279,6 +290,53 @@ mod tests {
         for flag in ["--send-messages", "--delegate-tasks"] {
             let args = base.into_iter().chain(["--read-persona-revision", flag]);
             assert!(Cli::try_parse_from(args).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owner_chat_requires_one_explicit_lifetime_and_exact_chat_rights() -> TestResult {
+        let base = ["harw", "uia", "grant-personal", "--device", "phone"];
+        let chat = [
+            "--instance",
+            "studio",
+            "--read-conversation",
+            "--send-messages",
+        ];
+        let args = base.into_iter().chain(chat);
+        assert!(Cli::try_parse_from(args.clone()).is_err());
+        let complete = args.chain(["--until-revoked"]);
+        let cli = Cli::try_parse_from(complete.clone()).map_err(ctx("owner chat"))?;
+        assert!(matches!(
+            cli.command,
+            Some(crate::cli::Command::Uia {
+                action: super::UiaAction::GrantPersonal {
+                    expires_at: None,
+                    until_revoked: true,
+                    ..
+                }
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(
+                complete
+                    .clone()
+                    .chain(["--expires-at", "2027-01-01T10:00:00Z",])
+            )
+            .is_err()
+        );
+        for extra in [
+            "--observe-activity",
+            "--read-persona-revision",
+            "--delegate-tasks",
+        ] {
+            assert!(Cli::try_parse_from(complete.clone().chain([extra])).is_err());
+        }
+        let indefinite = base.into_iter().chain(["--until-revoked"]);
+        for incomplete in [&chat[2..], &chat[..3], &chat[..2]] {
+            assert!(
+                Cli::try_parse_from(indefinite.clone().chain(incomplete.iter().copied())).is_err()
+            );
         }
         Ok(())
     }

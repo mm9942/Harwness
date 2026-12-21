@@ -564,6 +564,143 @@ async fn one_owner_phone_sets_up_three_profile_followers_alongside_shared_sessio
     Ok(())
 }
 
+async fn owner_phone(home: &Path) -> TestResult<(JoinHandle<()>, String)> {
+    let profile = harw_home::profile_dir(home, "default")?;
+    let remote = profile.join("session-host/remote");
+    enroll(&remote, &[(PHONE, false)])?;
+    install(&profile)?;
+    select_model(&profile, "offline")?;
+    let socket = coordinator(home, "")?;
+    RecordStore::new(&remote.join("host")).next_epoch()?;
+    membership(home, "issue", PHONE, None).await?;
+    let provisioned = provision(home, PHONE, STUDIO).await?;
+    let instance = provisioned["instance_id"].as_str().ok_or("instance")?;
+    Ok((socket, instance.to_owned()))
+}
+
+fn messaging_grant(instance: &str) -> [&str; 7] {
+    [
+        "grant-personal",
+        "--device",
+        PHONE,
+        "--instance",
+        instance,
+        "--read-conversation",
+        "--send-messages",
+    ]
+}
+
+#[tokio::test]
+async fn owner_messaging_until_revoked_binds_lifetime_and_revision_to_review() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = &temp.path().join("home");
+    let (socket, instance) = owner_phone(home).await?;
+    let grant = messaging_grant(&instance);
+    let persistent = [&grant[..], &["--until-revoked"]].concat();
+    let until = Timestamp::now().checked_add(SignedDuration::from_secs(3600))?;
+    let expiry = until.to_string();
+    let timed = [&grant[..], &["--expires-at", &expiry]].concat();
+
+    // Review identical permissions and the same missing grant with different lifetimes.
+    let marker = Timestamp::MAX.to_string();
+    let invalid = [&grant[..], &["--expires-at", &marker]].concat();
+    refused(home, &invalid, "24 Stunden").await?;
+    let limited = uia(home, &timed).await?;
+    assert!(limited.get("until_revoked").is_none());
+    let preview = uia(home, &persistent).await?;
+    let timed_token = limited["confirmation"].as_str().ok_or("timed review")?;
+    let token = preview["confirmation"].as_str().ok_or("owner review")?;
+    assert_eq!(limited["expires_at"], json!(until));
+    assert_ne!(timed_token, token);
+    let permissions = json!(["discover", "read_conversation", "send_message"]);
+    assert_eq!(preview["state"], "preview");
+    assert_eq!(preview["until_revoked"], true);
+    assert_eq!(preview.get("expires_at"), Some(&Value::Null));
+    assert_eq!(preview["capabilities"], permissions);
+    let wrong = [&persistent[..], &["--confirm", timed_token]].concat();
+    refused(home, &wrong, "Bestätigung ungültig").await?;
+    let wrong = [&timed[..], &["--confirm", token]].concat();
+    refused(home, &wrong, "Bestätigung ungültig").await?;
+    let before = details(home, PHONE, &instance).await?;
+    assert_eq!(before.get("grant"), Some(&Value::Null));
+
+    let apply = [&persistent[..], &["--confirm", token]].concat();
+    let issued = uia(home, &apply).await?;
+    assert_eq!(issued["state"], "applied");
+    assert_eq!(issued["grant_revision"], 1);
+    assert_eq!(issued["until_revoked"], true);
+    assert_eq!(issued.get("expires_at"), Some(&Value::Null));
+    assert_eq!(issued["capabilities"], permissions);
+    assert!(issued.get("confirmation").is_none());
+    refused(home, &apply, "Bestätigung ungültig").await?;
+    let active = details(home, PHONE, &instance).await?;
+    assert_eq!(active["device_grant"], "messages");
+    assert_eq!(
+        active["grant"],
+        json!({
+            "revision": 1, "until_revoked": true, "expires_at": null, "permissions": permissions
+        })
+    );
+
+    let renewal = uia(home, &persistent).await?;
+    assert_eq!(renewal["expected_grant_revision"], 1);
+    let list = cli(
+        home,
+        &["uia", "list", "--device", PHONE, "--instance", &instance],
+    )
+    .await?;
+    assert!(list.status.success());
+    let display = String::from_utf8(list.stdout)?;
+    assert!(display.contains("bis zum Widerruf"));
+    assert!(!display.contains("9999-"));
+    let token = renewal["confirmation"].as_str().ok_or("renewal review")?;
+    let revoke = [
+        "revoke-personal",
+        "--device",
+        PHONE,
+        "--instance",
+        &instance,
+    ];
+    let revoked = confirmed(home, &revoke).await?;
+    assert_eq!(revoked["grant_revision"], 2);
+    assert!(revoked.get("until_revoked").is_none());
+    let replay = [&persistent[..], &["--confirm", token]].concat();
+    refused(home, &replay, "Bestätigung ungültig").await?;
+    let after = details(home, PHONE, &instance).await?;
+    assert_eq!(after["device_grant"], "revoked");
+    assert_eq!(after["grant"]["revision"], 2);
+    assert_eq!(after["grant"]["permissions"], json!([]));
+    socket.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn messaging_until_revoked_requires_owner_at_preview_and_confirmation() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let home = &temp.path().join("home");
+    let (socket, instance) = owner_phone(home).await?;
+    let grant = messaging_grant(&instance);
+    let persistent = [&grant[..], &["--until-revoked"]].concat();
+    let preview = uia(home, &persistent).await?;
+    let token = preview["confirmation"].as_str().ok_or("owner review")?;
+    let apply = [&persistent[..], &["--confirm", token]].concat();
+
+    let profile = harw_home::profile_dir(home, "default")?;
+    let registry = DeviceRegistry::new(&profile.join("session-host/remote"));
+    let phone = DeviceId::try_from_str(PHONE)?;
+    assert!(
+        registry
+            .set_tier(&phone, PermissionTier::Maintainer)?
+            .written
+    );
+    refused(home, &persistent, "Owner").await?;
+    refused(home, &apply, "Owner").await?;
+    let after = details(home, PHONE, &instance).await?;
+    assert_eq!(after.get("grant"), Some(&Value::Null));
+    socket.abort();
+    Ok(())
+}
+
 #[tokio::test]
 async fn personal_task_delegation_needs_approval_and_rejects_replay_after_revoke() -> TestResult {
     let temp = tempfile::tempdir()?;

@@ -4,9 +4,9 @@ use std::num::NonZeroU64;
 
 use super::{
     AssistantCapability, AssistantInstanceId, DeviceSetup, Grant, Instance, PersonalUiaGrantState,
-    PersonalUiaRecord, Serialize, Timestamp,
+    PersonalUiaRecord, Serialize,
 };
-use crate::personal_uia_grant::{capability_labels, exact_delegate_capabilities};
+use crate::personal_uia_grant::{GrantTerm, capability_labels, exact_delegate_capabilities};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,7 +48,8 @@ impl Details {
 #[derive(Serialize)]
 pub(super) struct GrantDetails {
     revision: NonZeroU64,
-    expires_at: Timestamp,
+    #[serde(flatten)]
+    term: GrantTerm,
     permissions: Vec<AssistantCapability>,
 }
 
@@ -89,7 +90,7 @@ impl GrantDetails {
         }
         Some(Self {
             revision: row.revision,
-            expires_at: row.expires_at,
+            term: GrantTerm::new(Some(row.expires_at)),
             permissions,
         })
     }
@@ -168,10 +169,13 @@ impl InstanceView<'_> {
                     capability_labels(&grant.permissions)
                 ));
             }
-            lines.push(format!(
-                "Freigaberevision {} · Ablauf {}",
-                grant.revision, grant.expires_at
-            ));
+            let revision = format!("Freigaberevision {}", grant.revision);
+            lines.push(match grant.term.label() {
+                Some(label) if !matches!(self.entry.device_grant, Grant::Revoked) => {
+                    format!("{revision} · {label}")
+                }
+                _ => revision,
+            });
         } else {
             lines.push(self.entry.device_grant.label().to_owned());
         }
