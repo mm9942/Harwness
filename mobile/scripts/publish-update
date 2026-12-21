@@ -4,7 +4,7 @@
 set -euo pipefail
 ROOT="${HARW_UPD_ROOT:-$HOME/harw-updates}"
 BASE="${HARW_UPD_BASE:-https://upd.harw.dev}"
-APK="${1:?apk}"; NOTES="${2:-}"
+SOURCE_APK="${1:?apk}"; NOTES="${2:-}"
 CHANNEL="${HARW_UPD_CHANNEL:-stable}"
 case "$CHANNEL" in
     stable) MANIFEST=latest.json; PREFIX=harw ;;
@@ -14,6 +14,11 @@ esac
 [ -f "$NOTES" ] && NOTES="$(cat "$NOTES")"
 AAPT="$(ls "${ANDROID_HOME:-$HOME/Android/Sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)"
 [ -x "$AAPT" ] || { echo "aapt2 nicht gefunden"; exit 1; }
+# Metadaten und Signatur genau der Kopie prüfen, die später veröffentlicht wird.
+mkdir -p "$ROOT/apk"
+APK=$(mktemp "$ROOT/apk/.upload.XXXXXXXX.apk")
+trap 'if [[ -f "$APK" ]]; then rm -- "$APK"; fi' EXIT
+cp --reflink=auto -- "$SOURCE_APK" "$APK"
 B="$("$AAPT" dump badging "$APK" | grep '^package:' || true)"
 CODE="$(sed -E "s/.*versionCode='([0-9]+)'.*/\1/" <<<"$B")"
 NAME="$(sed -E "s/.*versionName='([^']*)'.*/\1/" <<<"$B")"
@@ -30,6 +35,9 @@ if [[ -f "${HARW_FCM_KEY:-$ROOT/fcm-service-account.json}" ]]; then
         fi
     done
 fi
+# Signierer und Versionsgrenze müssen zur selben Stable-Ausgabe gehören.
+exec 9>"$ROOT/.publish.lock"
+flock 9
 if [[ "$CHANNEL" == beta && -f "$ROOT/latest.json" ]]; then
     python3 -I - "$ROOT" "$SIGNER" "$APK" <<'PY_SIGN'
 import json, pathlib, re, subprocess, sys
@@ -46,9 +54,6 @@ if len(expected) != 1 or certs(apk) != expected:
     sys.exit("Beta-APK muss denselben Signierer wie Stabil verwenden.")
 PY_SIGN
 fi
-mkdir -p "$ROOT/apk"
-exec 9>"$ROOT/.publish.lock"
-flock 9
 python3 -I - "$ROOT" "$MANIFEST" "$CODE" <<'PY_CHECK'
 import json, pathlib, sys
 root, manifest, code = sys.argv[1:]
@@ -60,11 +65,9 @@ if manifest == "latest-beta.json" and stable.exists() and int(code) <= json.load
     sys.exit("Beta-Versioncode muss höher als Stabil sein.")
 PY_CHECK
 FILE="$PREFIX-$CODE.apk"
-staged_apk=$(mktemp "$ROOT/apk/.$FILE.XXXXXXXX")
-trap 'if [[ -f "$staged_apk" ]]; then rm -- "$staged_apk"; fi' EXIT
-cp --reflink=auto -- "$APK" "$staged_apk"
-chmod 0644 "$staged_apk"
-mv -- "$staged_apk" "$ROOT/apk/$FILE"
+chmod 0644 "$APK"
+mv -T -- "$APK" "$ROOT/apk/$FILE"
+trap - EXIT
 python3 -I - "$ROOT" "$BASE" "$FILE" "$CODE" "$NAME" "$NOTES" "$CHANNEL" "$MANIFEST" <<'PY'
 import hashlib, json, os, sys, time
 root, base, file, code, name, notes, channel, manifest = sys.argv[1:]
