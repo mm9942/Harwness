@@ -1,6 +1,6 @@
 # Android native interface
 
-The generated Kotlin package is `uniffi.harw_mobile_ffi` and its native library is `libharw_mobile_ffi.so`. Keep one `MobileCore` per app process. Methods are synchronous. Invoke them on `Dispatchers.IO`, including identity generation, and render immutable typed records. The Rust runtime receives events independently of the app. The app may register `setListener(CoreListener)` for push hints and still reads all state through `status()`, `snapshot()` and `listSessions()`.
+The generated Kotlin package is `uniffi.harw_mobile_ffi` and its native library is `libharw_mobile_ffi.so`. Share one `MobileCore` across windows for each backend. Android keeps separate connections for the on-device and remote hosts. Run synchronous calls, including identity generation, on `Dispatchers.IO`. Call suspending methods from a coroutine. The Rust runtime receives events independently of the app. The app may register `setListener(CoreListener)` for push hints and still reads all state through `status()`, `snapshot()` and `listSessions()`.
 
 ## Kotlin methods
 
@@ -28,6 +28,17 @@ class MobileCore(privateKey: ByteArray, label: String) {
                clientMessageId: String): SubmitReceipt
     fun interrupt(sessionId: String, turnId: String)
     fun decide(sessionId: String, approvalId: String, decision: ApprovalDecision): ApprovalReceipt
+    fun answerQuestion(sessionId: String, approvalId: String, reply: String,
+                       approvalVisit: String): ApprovalReceipt
+    fun pinApprovalAuthorizationForVisit(sessionId: String, approvalId: String,
+                                        decision: ApprovalDecision, reply: String?,
+                                        approvalVisit: String): MobileApprovalAuthorization
+    fun respondPinnedApproval(authorization: MobileApprovalAuthorization): ApprovalReceipt
+    fun canReadFencedOwnerStatus(expected: ServerProfile, sessionId: String): Boolean
+    suspend fun fencedOwnerStatus(expected: ServerProfile, sessionId: String): MobileOwnerStatus
+    suspend fun discoverPersonalUias(expectedProfile: ServerProfile): List<MobilePersonalUiaChoice>
+    suspend fun openDiscoveredPersonalUiaVisit(expectedProfile: ServerProfile,
+                                              selection: MobilePersonalUiaSelection): MobilePersonalUiaVisit
     fun setTorDirectories(stateDir: String, cacheDir: String)
     fun setRoutePreference(preference: RoutePreference)
     fun setListener(listener: CoreListener)
@@ -39,19 +50,43 @@ class MobileCore(privateKey: ByteArray, label: String) {
 
 `openSession` shares an attachment across windows showing the same session. It can return before the replay is complete. While waiting, the snapshot is read-only and `detail` describes the state. Each other session has its own replay and snapshot. `detachSession` releases a process attachment when the last window stops using it. It leaves the hosted session running.
 
-`connect` completes the pinned handshake and `session.hello`. `disconnect` cancels the connection and marks retained snapshots read-only. `reconnect` reuses the selected profile and restarts open attachments. A transport failure after connecting also triggers bounded background reconnect. The connection identity consists of the normalized endpoint, node ID and pinned key. Editing the label preserves cached sessions and submission IDs. Changing the connection identity clears these caches. The Rust client never replays a mutating RPC after disconnect.
+`connect` completes the pinned handshake and `session.hello`. `disconnect` cancels the connection and marks retained snapshots read-only. `reconnect` reuses the selected profile and restarts open attachments. A transport failure after connecting also triggers bounded background reconnect. The connection identity includes the direct endpoint, Onion locator, node ID and pinned key. Editing the label preserves cached sessions and submission IDs. Changing the connection identity clears these caches. The Rust client never replays a mutating RPC after disconnect.
 
 `networkAvailable()` signals that the platform reports a usable network again. The app calls it from a `ConnectivityManager.NetworkCallback` on a platform thread, never from the Tokio runtime thread. It first applies a pending revocation. While `CONNECTING` or `RECONNECTING` with an active background run, it ends the current backoff pause, resets the attempt counter and dials at once. In `FAILED` after exhausted or transient retryable dial failures, it restarts the connection like `reconnect`. It does nothing in `REVOKED`, `DISCONNECTED` or `CONNECTED`, in `CONNECTING`/`RECONNECTING` without an active run, or in `FAILED` after a final error such as a pin, handshake or route-plan failure or HTTP 403. It never lifts a revocation, never overrides a user-chosen `disconnect` and never resends a mutating RPC.
 
 `status().attempt` counts reconnect attempts since the last successful connection and is 0 while connected or idle. `status().nextRetryAtMs` is the Unix time in milliseconds of the next scheduled dial while waiting in backoff, and `null` otherwise.
 
-A refused upgrade such as HTTP 403 sets the connection to `FAILED` and preserves the enrollment and read-only view. An explicit revocation RPC error, session frame or revoked WebSocket close code sets `REVOKED`, clears session content and stops automatic reconnect. The host can use this signal after invalidating connection policy. Keep the enrolled identity, profile and submission ID protection. Clear visible session content and drafts, then let the user reconnect explicitly after the operator restores access.
+A refused upgrade such as HTTP 401 or 403 sets the connection to `FAILED` and preserves the enrollment and read-only view. A connection revocation reported by RPC, session frame or WebSocket close code sets `REVOKED`, clears session content and stops automatic reconnect. The host can use this signal after invalidating connection policy. Keep the enrolled identity, profile and submission ID protection. Clear visible session content and drafts, then let the user reconnect explicitly after the operator restores access.
 
 The bridge resumes from the observed durable position and reconstructs the live text from the host's replay. At turn completion and approval pauses, it refreshes the authoritative transcript tail to reconcile provisional chat entries with stored messages and tool outcomes.
 
 Capture the displayed `head` and a fresh UUID when the user submits a draft. Reuse the UUID for any repeated callback for that action. A stale receipt means the displayed durable position must catch up before the user tries again. A lost reply can be reported as `MobileException.Ambiguous` even if the server accepted the prompt. Keep the draft and its UUID until the user can check the transcript. A repeated UUID never resends a known or uncertain submission within the selected profile in this process.
 
-`decide` requires a live attachment, the host's approval grant and a current pending request that offers the selected decision. The server decides among racing responses. The app must call `interrupt` only for the currently displayed running turn. The current server treats the wire interrupt as session-wide.
+Call `interrupt` only when `canInterrupt` is true, using the displayed `runningTurnId`. The host must support exact turn interruption.
+
+## Chat approvals and questions
+
+`SessionSnapshot.approvalVisit` identifies one live attachment. Reopening a detached chat or reconnecting creates a new visit even if the request ID and transcript head are unchanged. The host replays pending requests independently of the transcript cursor. Reopening one chat leaves other attachments running.
+
+Show pending requests read-only unless the snapshot is online and `canApprove` is true. An observer can have a visit ID. Even an Owner device needs the separate `approve` grant. The host derives the responder from the authenticated connection and accepts only the first valid answer. An approval denial alone leaves the connection usable.
+
+1. For a pending, unexpired request, call `pinApprovalAuthorizationForVisit` with its session, ID, offered decision, optional reply and displayed visit before Android authentication. Replies are limited to 32 KiB of UTF-8.
+2. After authentication, check that the same `HarwConnection` still owns the selected chat. The profile, device, window generation, session reset epoch, request and visit must still match. Destroy the authorization on cancellation or any mismatch.
+3. Call `respondPinnedApproval` once on that same core. Release the handle afterwards. If the result is ambiguous, reload the request and review it again before another attempt.
+
+`decide` handles ordinary approvals only. For `isQuestion`, send a JSON `reply` with an `answers` array in form order. Each answer carries the original `question`, the `selected` option labels and optional `other` text. Choose exactly one answer per question unless `multiSelect` allows more. Android prefers `APPROVED_ONCE` when offered. The `answerQuestion` shortcut uses `APPROVED`. To skip, pin `REJECTED` with a null reply if offered.
+
+An oversized or unreadable request can leave replay incomplete. Show `detail` and disable decisions and interruption until a complete replay. Reload that chat without reconnecting the other windows. A tool preview cut off at 8,000 characters or an undecodable question form permits only an offered rejection. A notice about an older record missing its details leaves that record unanswered and allows review of new, complete requests.
+
+The optional Owner status check also uses the attachment visit. Publish a `fencedOwnerStatus` result only while the same Onion chat, profile, device and visit are current. This read uses the separately pinned Status Hub and grants no approval rights.
+
+## Personal UIA discovery
+
+On the active Onion profile, `discoverPersonalUias` lists up to eight server instances visible to this device. Keep on-device choices separate. Pass the selected row's `selection` to `openDiscoveredPersonalUiaVisit` on the same live connection. The bridge verifies the exact owner, instance, coordinator and configuration again. Equal display names may identify different instances. Close discarded picker handles and rediscover after reconnecting.
+
+Discovery alone grants no chat access. Use `visit.history(false)` to read or `visit.conversation(false)` to request the latest page for writing. Enable sending only when `page.canSubmit` and `visit.canSubmit()` are both true. Call `visit.retire()` when leaving the foreground visit.
+
+## Connection routes
 
 `setTorDirectories(stateDir, cacheDir)` takes absolute app-private directories. Call it once after constructing `MobileCore`, before any onion dial. The Android app uses `noBackupFilesDir/tor/state` and `cacheDir/tor`. The core creates them with mode 0700. Changing them after Tor has started throws `MobileException.Internal`. If they are unset, an onion dial fails with `Connect` detail `tor: Tor storage is not configured`. Tor starts lazily on the first onion dial, not at construction. Its first connection can take up to about two minutes while the network bootstraps. `status().tor` reports the bootstrap progress while it runs.
 
@@ -179,9 +214,12 @@ Details are fixed literals and never contain server bytes or token material. `DE
 | `TorBootstrap` | `percent: UInt`, `ready: Boolean`, `blocked: String?`, `summary: String` |
 | `MobileSession` | `sessionId: String`, `title: String?`, `state: MobileSessionState`, `attached: UInt`, `updatedAt: String`, `model: String?` |
 | `SessionCursor` | `generation: UInt`, `durable: ULong`, `live: UInt` |
-| `SessionSnapshot` | `sessionId: String`, `head: SessionCursor?`, `online: Boolean`, `canSubmit: Boolean`, `canApprove: Boolean`, `canInterrupt: Boolean`, `runningTurnId: String?`, `transcript: List<TranscriptEntry>`, `liveText: String?`, `approvals: List<MobileApproval>`, `lastFailure: String?`, `lastSyncMillis: Long?`, `detail: String?`, `agents: List<MobileAgent>`, `jobs: List<MobileJob>`, `reasoning: List<ReasoningLine>`, `finished: List<FinishedCategory>` |
+| `SessionSnapshot` | `sessionId: String`, `head: SessionCursor?`, `online: Boolean`, `canSubmit: Boolean`, `canApprove: Boolean`, `approvalVisit: String?`, `canInterrupt: Boolean`, `runningTurnId: String?`, `lastTurnInterrupted: Boolean`, `turnContext: MobileTurnContext?`, `transcript: List<TranscriptEntry>`, `liveText: String?`, `liveReasoning: String?`, `approvals: List<MobileApproval>`, `lastFailure: String?`, `lastSyncMillis: Long?`, `detail: String?`, `agents: List<MobileAgent>`, `jobs: List<MobileJob>`, `reasoning: List<ReasoningLine>`, `finished: List<FinishedCategory>` |
 | `TranscriptEntry` | `id: String`, `kind: TranscriptKind`, `text: String`, `toolState: MobileToolState?` |
-| `MobileApproval` | `id: String`, `summary: String`, `risk: ApprovalRisk`, `requestedAt: String`, `timeoutAt: String`, `decisions: List<ApprovalDecision>` |
+| `MobileApproval` | `id: String`, `summary: String`, `risk: ApprovalRisk`, `requestedAt: String`, `timeoutAt: String`, `decisions: List<ApprovalDecision>`, `isQuestion: Boolean`, `questions: List<MobileApprovalQuestion>`, `details: String?` |
+| `MobileApprovalQuestion` | `question: String`, `header: String?`, `options: List<MobileApprovalQuestionOption>`, `multiSelect: Boolean` |
+| `MobileApprovalQuestionOption` | `label: String`, `description: String?` |
+| `MobilePersonalUiaChoice` | `displayName: String`, `instanceId: String`, `availability: MobilePersonalUiaAvailability`, `selection: MobilePersonalUiaSelection` |
 | `SubmitReceipt` | `outcome: SubmitOutcome`, `position: UInt?`, `head: SessionCursor?`, `detail: String?` |
 | `ApprovalReceipt` | `outcome: ApprovalOutcome`, `detail: String?` |
 | `ChatgptProviderCredential` | `clientId: String`, `accessToken: String`, `refreshToken: String`, `idToken: String`, `scope: String`, `expiresAt: ULong`, `earliestRefreshAt: ULong?`, `subject: String`, `email: String?` |
@@ -208,6 +246,8 @@ Details are fixed literals and never contain server bytes or token material. `DE
 | `ApprovalRisk` | `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` |
 | `ApprovalDecision` | `APPROVED`, `REJECTED`, `APPROVED_ONCE` |
 | `SubmitOutcome` | `ACCEPTED`, `STALE`, `QUEUE_FULL`, `DENIED`, `IN_FLIGHT` |
+| `MobileOwnerStatus` | `IDLE`, `ACTIVE`, `INTERRUPTED`, `FAILED` |
+| `MobilePersonalUiaAvailability` | `AVAILABLE`, `CONNECTING`, `OFFLINE` |
 | `ApprovalOutcome` | `RESOLVED`, `ALREADY_RESOLVED`, `EXPIRED`, `DENIED` |
 | `RoutePreference` | `AUTO`, `ONION`, `DIRECT` |
 | `ConnectionRoute` | `DIRECT`, `ONION` |
