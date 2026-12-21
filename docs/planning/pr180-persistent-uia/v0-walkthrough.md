@@ -80,7 +80,9 @@ harw --home "$STAGE_HOME" gateway
 
 Wait for the intended Client Onion listener and Personal UIA mount. The history, send and activity grants below require the profile's durable coordinator epoch. Check both pinned connections. On each phone open **Personal UIA** (**Persönliche UIA**) from either home tab. Before granting access, verify that the newly provisioned instance is absent from the live list under **On the server** (**Auf dem Server**).
 
-Choose the start path explicitly. Review the intended device, instance, expiry and **all** permissions before pasting each confirmation. Every grant includes `discover`. With no permission flags, that is the only permission. Replacing a grant replaces its entire scope and changes its revision. Use an absolute future expiry within 24 hours. Keep A's original grant unchanged until the work finishes.
+Choose the start path explicitly. Review the intended device, instance, expiry and **all** permissions before pasting each confirmation. Every grant includes `discover`. With no permission flags, that is the only permission. Replacing a grant replaces its entire scope and changes its revision. For this staging procedure use an absolute future expiry within 24 hours. Keep A's original grant unchanged until the work finishes.
+
+Exercise [Owner chat until revocation](../../cli.md#manage-personal-instances-on-the-gateway) in a separate trial. Review one exact instance, device and chat permission set. Check the duration and revision after restarting the gateway. Require search, history and sending to work, with no activity, persona revision or delegation access. Try substituting a timed preview, changing the Owner role before confirmation and replaying the old review after revocation. A fresh chat grant requires a new review. A prior send proof must fail and a separately enrolled observer must keep its own scope.
 
 ```bash
 read -r -p 'Choose phone or owner for this run ' START_MODE </dev/tty

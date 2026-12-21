@@ -198,7 +198,7 @@ existing rollover enrollment and checkpoint. There is no direct or local fallbac
 `display_name` and `availability` for each visible instance. Use the ID to
 distinguish identical names. Discovery opens no conversation and grants no
 additional access. An empty array means no instance is visible to this device.
-Check its membership and unexpired Discover grants on the gateway. If the
+Check its membership and active Discover grants on the gateway. If the
 command fails, check the selected profile, alias, pin and gateway support for
 `assistant.discovery.v1`. A failed page discards the entire list.
 
@@ -244,8 +244,8 @@ The following operations require a Linux build with `onion` and the account
 that owns the gateway state. First verify the [device membership](setup/cloud-device-membership.md).
 Use its device ID for `A` and the provisioned instance ID for `I`.
 Preview each change without `--confirm`, review the exact target and repeat
-the same arguments with `--confirm TOKEN` from that preview. For a grant, keep the
-same absolute expiry when confirming.
+the same arguments with `--confirm TOKEN` from that preview. For a timed grant, keep
+the same absolute expiry when confirming.
 
 | Command after `harw uia` | Effect |
 |---|---|
@@ -254,9 +254,23 @@ same absolute expiry when confirming.
 | `configure-personal-model --device A --instance I --from-profile` | Review a one-time copy of the gateway profile's UIA model. Confirm with the same flag, then start or restart the gateway. |
 | `configure-personal-model --device A --instance I --follow-profile [--allow-profile-provider P]` | Let this instance follow the saved UIA role within the approved provider destinations. Review and confirm on the gateway with the same arguments. |
 | `grant-personal --device A --instance I --expires-at TIME` | Grant discovery to this device until an absolute RFC 3339 timestamp within 24 hours. Include every intended permission on each grant. Add `--read-conversation` for history, both `--read-conversation --send-messages` for writing, and `--observe-activity` for job status as needed. Sending also requires gateway steering permission. |
+| `grant-personal --device A --instance I --until-revoked --read-conversation --send-messages` | Opt in to chat without a time limit for the registered Owner device `A` on this exact instance. This replaces the previous grant with discovery, conversation history and sending only. |
 | `revoke-personal --device A --instance I` | Revoke this device's grant on the selected instance. |
 | `capabilities --device A --instance I --purpose converse` | Read the configured conversation surface. `configured_conversation` reports stored model metadata only. |
 | `export-personal-reference --device A --instance I` | Optionally obtain an exact selector for diagnostics or an SDK client with a current grant. The selector conveys no authority. |
+
+For `--until-revoked`, use both chat flags and omit `--expires-at`. Activity,
+task delegation and Persona revision access require a timed grant. Check
+`"until_revoked": true` and `"expires_at": null` in the JSON preview and
+confirmed output. Verify the same fields under `grant` with
+`harw --json uia list --device A --instance I`. To end access, preview and
+confirm `revoke-personal` for the same device and instance. The CLI checks
+the active Owner at preview and commit. The resulting device grant has its own
+revision. Revoke it explicitly before handing over a device or changing its role.
+An enrollment change can narrow the available actions without deleting that
+grant. A new membership or key cannot inherit it. Existing v1 gateways accept
+the stored upper-bound timestamp. Older administration tools may display it
+as a date in year 9999.
 
 `--from-profile` and `--follow-profile` use the saved UIA role selection from the gateway profile
 (`uia_provider` and `uia_model`). Only when both fields are absent does it
