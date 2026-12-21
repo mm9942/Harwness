@@ -21,6 +21,25 @@ python3 -IB docs/planning/pr180-persistent-uia/integration_paths.py --check
 
 The check compares mode and object ID, both parents, merge base, complete ranges and the recorded three-way preview. The initial review column stays pinned to `3d5200d1`. Rebuilding this table for a later candidate would erase the distinction between the integration choice and subsequent repairs. See [the decision matrix](01a-merge-decisions.md) for all 110 content and 75 add/add conflicts, associated changes through `faa14273` and the remaining tests. Of these 185 paths, 33 retained the first parent, 47 the second, and 105 combine changes. The 67 clean automatic merges still need behavioral verification wherever authority, recovery or compatibility crosses modules.
 
+### Source recheck on 21 December
+
+The GitHub PR records and Git refs agreed on the following open heads on 21 December 2026. All three source heads passed `git merge-base --is-ancestor` against the published #180 snapshot `65cd737521acfeb591509887e81602a5f7a0fe5b`, tree `e4ac864d9e074274e56d679b04774742bde193c6`. The two merge commits and their original path inventory still apply.
+
+| PR | Comparison base | Reviewed tip | Direct paths | Remaining obligations |
+| --- | --- | --- | ---: | --- |
+| [#177](https://github.com/mm9942/Harwness/pull/177) draft | `a6da2591` | `6066f611` | 392 | [DoD, Terminal, Jobs and CLI](04f-177-closeout.md) and [Wave 2](04-source-closeout.md#wave-2-context-and-session-closeout) |
+| [#178](https://github.com/mm9942/Harwness/pull/178) draft | `6066f611` | `cbb0dcce` | 178 | [Publishers, channels, recovery and custody](04e-onion-closeout.md) |
+| [#179](https://github.com/mm9942/Harwness/pull/179) | `85f8ce9b` | `bd234d17` | 156 | [Android, DoD, mobile approvals and release](04d-android-closeout.md) |
+| [#180](https://github.com/mm9942/Harwness/pull/180) draft | `42b85317` | `65cd7375` | 1,684 | [Shared release dependencies](20-unified-delivery-ledger.md#source-release-dependencies) and [AC-01–29](20a-acceptance.md) |
+
+Counts refer to each PR's own base. Do not sum overlapping ranges. To repeat the live comparison, fetch the integration branch and check out the published tip or a descendant with full history. Use the configured GitHub remote name in place of `github`.
+
+```sh
+python3 -IB docs/planning/pr180-persistent-uia/integration_paths.py --check --remote github
+```
+
+This optional read compares the three pull refs, their baseline branches and `dev` with the pinned revisions. It checks that #180 and its branch agree, retain the reviewed integration and are included in the checkout. The default `--check` remains offline. Confirm actual PR targets, open state, required checks and independent review on GitHub separately. When a base or source changes, review its new diff and update the dispositions before refreshing any pin. A linear transfer to `dev` needs the [separate landing check](#wave-i3--pr-structure).
+
 ## Wave I1 — Cross-cutting behavior
 
 | Area | Paths / ownership | Required behavior |

@@ -4,7 +4,7 @@ This matrix applies the original [Onion transport and channel plan](../onion-dua
 
 The tests named in the matrices are fixture anchors. Only the results in the evidence table below are recorded as executed here. The [source closeout](04-source-closeout.md) retains the signing, independent review and required CI gates for landing. Git signature verification and the signed protocol handover are separate checks. Record the full commit and tree, platform and features, fixture, command and result for each integrated run. Record explicit owner decisions on exclusions together with their release consequences.
 
-The [integrated Onion closeout](04e-onion-closeout.md) maps the original requirements to source at `6a85b598`, including publisher combinations, the installed Internal controller, Owner restart and multi-profile enrollment.
+The [integrated Onion closeout](04e-onion-closeout.md) maps the original requirements to source through `65cd7375`, including publisher combinations, the installed Internal controller, Owner restart and multi-profile enrollment.
 
 ## Executed evidence
 
@@ -168,7 +168,7 @@ The [same product CLI](01-integration.md#repeat-on-991a1075) ran temporary, isol
 | [Interrupted handoff](../../../harw-cli/src/personal_uia_cycle/launch/interrupted_admission_tests.rs) | Passed in 121.242 s. A second SDK client distinguished the outbox-only state from a stored job missing its acknowledgment. This revision reopened the host after an orderly stop at each boundary. No worker ran. |
 | [Retained Internal receipt](../../../harw-cli/src/session_listener_internal_probe/child_info_recipient/authorized_read.rs) and [signed Internal rotation](../../../harw-cli/src/onion_rollover/internal/live.rs) | Passed in 19.903 s and 74.754 s respectively. |
 | [Two Persona readers](../../../harw-cli/src/session_serve_remote/tests/recall_tests/persona_revision.rs) and [approved recall](../../../harw-cli/src/session_serve_remote/tests/recall_tests.rs) | Passed in 68.016 s and 117.975 s respectively. |
-| [Workspace alongside Chat](../../../harw-cli/src/session_serve_remote/agent_tools/live.rs) | Passed in 104.522 s, including withdrawal during an outstanding read. |
+| [Workspace alongside Chat](../../../harw-cli/src/session_serve_remote/agent_tools/live.rs) | Passed in 104.522 s. The read completed before withdrawal. The [in-flight withdrawal test](../../../harw-cli/src/session_serve_remote/agent_tools/withdrawal.rs) uses an in-memory transport. Repeat with an outstanding read over real Tor. |
 | [Original device confirmation and lost start reply](../../../harw-cli/src/session_serve_remote/personal_uia/cycle_admission.rs) | Two tests passed in 110.317 s with the matching CLI and detached worker. |
 | [Chat while waiting for approval](../../../harw-cli/src/personal_uia_cycle/launch/approval_process.rs) | Two failures before the overlap assertion. The first run exceeded the 60 s dial limit and the second publication failed its reachability check. The earlier success on `6c6a1508` remains separate. |
 | [Reviewed correction](../../../harw-cli/src/session_serve_remote/tests/recall_tests/correction/live.rs) | Fixture setup failed before any Tor connection. [The correction](https://github.com/mm9942/Harwness/commit/dc44845b157b5f335e722b611adfdee691a259c4) mounts the coordinator before issuing conversation grants. |

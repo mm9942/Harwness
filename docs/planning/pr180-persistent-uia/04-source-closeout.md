@@ -2,6 +2,8 @@
 
 This is the acceptance checklist for consolidation. The original source plans remain the specification for their lanes. Record each row as open, implemented with verification pending, verified on a named source commit, verified on the integrated commit, or deferred by an explicit owner decision. Record the full SHA and tree, features and platform, fixture or redacted device identity, command and result. Transfer tests from source branches into the baseline. Treat source-branch and release evidence as comparison points for the integrated run. See the [#178 gateway evidence](04b-gateway-evidence.md) and [#177 DoD and #179 Android evidence](04c-dod-android-evidence.md) for individual gate dispositions and execution provenance.
 
+The [21 December recheck](01-integration.md#source-recheck-on-21-december) confirms the source heads are still included. Use [the current dependency table](20-unified-delivery-ledger.md#source-release-dependencies) to join inherited tests with the UIA acceptance work. Keep earlier run results tied to their own checkout.
+
 ## Source evidence at the planning freeze
 
 The heads below are ancestors of `0338a78e`. [The path inventory](01-integration.md#wave-i0--freeze-and-inventory) records their comparison bases. Later integration fixes are listed with their own commit IDs. Evidence collected on a source branch keeps its original scope.
@@ -14,7 +16,7 @@ The heads below are ancestors of `0338a78e`. [The path inventory](01-integration
 
 ## #177 — DoD, terminal, remote tools and session/runtime
 
-The [#177 fixture review at `6a85b598`](04f-177-closeout.md) separates earlier runs from current source coverage for Terminal, commands, remote tools, WorkDriver, Jobs, approvals and read-only DoD.
+The [#177 fixture review at `65cd7375`](04f-177-closeout.md) separates earlier runs from current source coverage for Terminal, commands, remote tools, WorkDriver, Jobs, approvals and read-only DoD.
 
 Use [the original work packages](../dod-onion-terminal/README.md), [their VM matrix](../dod-onion-terminal/05-verification.md#mandatory-acceptance), [Wave 2](../tui-context-wave-2/04-ledger.md) and [H23](../../plans/h23-full-plan-workdriver-contract.md). The [DoD evidence matrix](04c-dod-android-evidence.md#177-d1-sensor-truth) records F1/F3/F6/F7/F8, D2/D3/U1 and D4/O10 against the integrated source.
 

@@ -21,7 +21,7 @@ Die Einzelansicht hat den JSON-Bereich `scope=local_personal_uia_instance` und `
 | `device_grant` | `selection`, `history` und `messages` stehen für Auswahl, zusätzlich Verlauf und zusätzlich Nachrichtenversand. `missing`, `revoked`, `expired` und `stale` kennzeichnen eine fehlende, widerrufene, abgelaufene oder an eine frühere Gerätebindung gebundene Freigabe. |
 | `grant.revision` | Revision der Freigabe. Ganz ohne Eintrag oder nach einer Änderung der Gerätebindung ist `grant` gleich `null`. |
 | `grant.until_revoked`, `grant.expires_at` | Bei einer Freigabe bis zum Widerruf steht `until_revoked` auf `true` und `expires_at` auf `null`. Bei einer befristeten Freigabe zeigt `expires_at` den Ablaufzeitpunkt. |
-| `grant.permissions` | Geräterechte für die aktuelle Bindung, einschließlich der getrennten Rechte `observe_activity` und gegebenenfalls `delegate_tasks`. Bei Widerruf oder Ablauf ist die Liste leer. |
+| `grant.permissions` | Geräterechte für die aktuelle Bindung, einschließlich der getrennten Rechte `observe_activity` und gegebenenfalls `delegate_tasks`. Bei Widerruf oder Ablauf ist die Liste leer. Die gespeicherte Gültigkeitsdauer bleibt auch nach dem Widerruf sichtbar. Für den aktuellen Zugriff zählen `device_grant` und `grant.permissions`. |
 
 Vor einer erneuten Freigabe für Nachrichten die Instanz-ID, die Modellbindung, die Gültigkeitsdauer und die Rechte prüfen. Für den reinen Chat lauten sie `discover`, `read_conversation` und `send_message`. Eine erneute Freigabe ersetzt den bisherigen Umfang. Bei einer passenden bestehenden Freigabe ist kein neuer Schreibvorgang nötig.
 

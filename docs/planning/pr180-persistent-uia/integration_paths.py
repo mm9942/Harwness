@@ -19,6 +19,7 @@ REVIEW = "3d5200d1995caf57f15e8cf0c68ab80dd451bf35"
 PR177 = "6066f611e657aa2255490c3cec7cdcc481623427"
 PR178 = "cbb0dcce7fddcccd93abc597c90fd3091d4b0d11"
 OWNER = "85f8ce9b2e56906b0c3827f808799c9129e2d4dc"
+DEV = "42b85317b15bc2baef362ebd00b51239d7c89324"
 ADD_ADD = "add/add"
 RANGES = {
     "177": ("a6da2591d5f6de605b2a994f6061d95d794c90d9", PR177),
@@ -35,6 +36,39 @@ def git(*args, expected=0):
     if result.returncode != expected:
         raise RuntimeError(f"git {args[0]} returned {result.returncode}, expected {expected}")
     return result.stdout.decode("utf-8")
+
+
+def check_remote(remote):
+    """Compare the live GitHub refs to the reviewed ranges without changing local refs."""
+    if remote.startswith("-") or remote not in git("remote").splitlines():
+        raise ValueError("Select an existing Git remote by name")
+    pinned = {
+        "refs/heads/dev": DEV,
+        "refs/heads/feature/onion-cloud-files": RANGES["177"][0],
+        "refs/heads/feature/dod-onion-terminal": PR177,
+        "refs/heads/feature/owner-mobile52": OWNER,
+        **{f"refs/pull/{n}/head": RANGES[n][1] for n in ("177", "178", "179")},
+    }
+    candidate = "refs/pull/180/head"
+    branch = "refs/heads/feature/pr180-persistent-uia-integration"
+    refs = git("ls-remote", "--refs", remote, *pinned, candidate, branch)
+    actual = {}
+    for line in refs.splitlines():
+        sha, name = line.split("\t")
+        if name in actual or not re.fullmatch(r"[a-f0-9]{40}", sha):
+            raise ValueError("Invalid or duplicate Git ref")
+        actual[name] = sha
+    for name, expected in pinned.items():
+        if actual.get(name) != expected:
+            raise ValueError(f"{name} moved or disappeared. Review the source range before continuing")
+    tip = actual.get(candidate)
+    if not tip or tip != actual.get(branch):
+        raise ValueError("PR 180 and its published branch must have the same head")
+    # REVIEW descends from both merges, already checked during generation.
+    # A missing object requires a fetch. Never resolve a stale tracking branch.
+    git("merge-base", "--is-ancestor", REVIEW, tip)
+    git("merge-base", "--is-ancestor", tip, "HEAD")
+    print(f"PR 177–179 heads and baseline refs match. Published PR 180 {tip} is included locally.")
 
 
 def tree(rev):
@@ -236,6 +270,9 @@ def check_acceptance():
     )
     if anchors != numbers or headings != numbers or [r[0] for r in rows] != numbers:
         raise ValueError("Each of the 29 acceptance chains needs a unique anchor, heading and status")
+    matrix = re.findall(r"^\| \[AC-(\d\d)\]\(#ac-\1\) \|", source, re.M)
+    if matrix != numbers:
+        raise ValueError("Each acceptance chain needs its own matching evidence matrix row")
     for doc in HERE.glob("*.md"):
         check_links(doc)
     print("20 merge decisions, 29 acceptance chains and local document paths verified")
@@ -244,12 +281,17 @@ def check_acceptance():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="compare against the committed inventory")
+    parser.add_argument("--remote", help="with --check, also compare live GitHub refs on this Git remote")
     args = parser.parse_args()
+    if args.remote is not None and not args.check:
+        parser.error("--remote requires --check")
     rendered = generate()
     if args.check:
         if LEDGER.read_bytes() != rendered.encode("utf-8"):
             raise SystemExit("Integration paths differ from the pinned snapshots")
         check_decisions(rendered)
         check_acceptance()
+        if args.remote is not None:
+            check_remote(args.remote)
     else:
         LEDGER.write_bytes(rendered.encode("utf-8"))

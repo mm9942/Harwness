@@ -1,6 +1,8 @@
 # PR 180 — Runtime, transport, Android and the persistent personal UIA
 
-**Draft integration, 2026-12-16.** All three selected source heads are ancestors of the reviewed PR snapshot `0338a78e`. The branch still targets `dev`. Source integration, functional acceptance and release are tracked separately.
+**Draft integration, 21 December 2026.** The [GitHub and ancestry check](01-integration.md#source-recheck-on-21-december) found the open heads of #177, #178 and #179 in #180 at `65cd7375`. The branch targets `dev`. All 29 final acceptance chains remain open.
+
+Use the [release dependencies](20-unified-delivery-ledger.md#source-release-dependencies) to schedule [#177 server and CLI](04f-177-closeout.md), [#178 gateway and Onion](04e-onion-closeout.md) and [#179 Android](04d-android-closeout.md). The source plans still require independent review, disposable Linux VM and physical phone evidence. The first combined trial uses [two devices and separate Owner and phone starts](20a-acceptance.md#ac-02).
 
 Start with [the outstanding work for #177–#179](04-source-closeout.md), [the conflict decisions](01a-merge-decisions.md) and [the delivery ledger](20-unified-delivery-ledger.md). The [29 acceptance chains](20a-acceptance.md) require evidence on the integrated revision. [The first working-assistant milestone](v0-walkthrough.md) is a normal conversation with explicitly authorized recall, one independently approved background job, conversation during execution, restart recovery and review of the same result from two authorized clients.
 
