@@ -3184,11 +3184,13 @@ fn probe_argv(node: &CommandNode) -> Vec<String> {
         }
         #[cfg(not(all(target_os = "linux", feature = "onion")))]
         argv.extend(subcommands.iter().cloned());
-        // Clap does not mark arguments guarded by required_unless_present_any
-        // as mandatory. Choose one valid model source for this JSON probe.
+        // Clap omits conditionally required alternatives from is_required_set().
+        // Choose one explicit model source or grant duration for this JSON probe.
         #[cfg(all(target_os = "linux", feature = "onion"))]
         if command == "uia" && subcommands == ["configure-personal-model"] {
             argv.push("--from-profile".to_owned());
+        } else if command == "uia" && subcommands == ["grant-personal"] {
+            argv.extend(["--expires-at", "2027-01-01T10:00:00Z"].map(str::to_owned));
         }
     }
     for arg in node.command.get_arguments() {
