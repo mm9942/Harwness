@@ -25,6 +25,57 @@ impl Drop for Worker {
     }
 }
 
+/// Run the actual Owner CLI against the mounted temporary gateway while the
+/// worker is parked. Preview and commit have separate processes and reload all state.
+pub(super) async fn review_chat_access(
+    binary: &Path,
+    home: &Path,
+    instance: &str,
+    action: &str,
+    options: &[&str],
+) -> TestResult<Value> {
+    let invoke = |token: Option<&str>| {
+        let mut command = isolated_process(binary, home);
+        command.args([
+            "--json",
+            "uia",
+            action,
+            "--device",
+            ORIGIN,
+            "--instance",
+            instance,
+        ]);
+        command.args(options);
+        if let Some(token) = token {
+            command.args(["--confirm", token]);
+        }
+        async move {
+            let output = tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice::<Value>(&output.stdout).map_err(std::io::Error::from)
+        }
+    };
+    let review = invoke(None).await?;
+    assert_eq!(review["state"], "preview");
+    assert_eq!(review["device"], ORIGIN);
+    assert_eq!(review["instance_id"], instance);
+    let token = review["confirmation"]
+        .as_str()
+        .ok_or("missing Owner review")?;
+    let result = invoke(Some(token)).await?;
+    assert_eq!(result["state"], "applied");
+    assert_eq!(result["capabilities"], review["capabilities"]);
+    assert_eq!(result["until_revoked"], review["until_revoked"]);
+    Ok(result)
+}
+
 pub(super) fn run(
     runtime: &tokio::runtime::Runtime,
     binary: &Path,
@@ -175,7 +226,8 @@ pub(super) fn run(
             let selector = AssistantWorkDriverStatusRequest::decode_document(&export.stdout)?;
             assert_eq!(selector.work_id, *work);
             assert_eq!(selector.instance.coordinator.epoch, epoch);
-            let transcript = runtime.block_on(live.chat_during_approval(home, &selector))?;
+            let transcript =
+                runtime.block_on(live.chat_during_approval(binary, home, &selector))?;
             requests += 1;
             assert_eq!(model.probe.requests.load(Ordering::SeqCst), requests);
             assert_eq!(model.probe.first_requests.load(Ordering::SeqCst), 1);

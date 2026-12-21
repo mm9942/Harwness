@@ -651,10 +651,11 @@ impl LiveHost {
 
     pub(super) async fn chat_during_approval(
         &self,
+        binary: &Path,
         home: &Path,
         selector: &AssistantWorkDriverStatusRequest,
     ) -> TestResult<ApprovalTranscript> {
-        use AssistantCapability::{Discover, ReadConversation, SendMessage};
+        use super::approval_process::review_chat_access;
 
         let device = DeviceId::try_from_str(ORIGIN)?;
         let work = &selector.work_id;
@@ -677,15 +678,25 @@ impl LiveHost {
             Err(PortError::NotFound)
         ));
         assert!(!visits.chat.can_submit());
-        owner.apply_fixture_grant(
-            Timestamp::now().checked_add(SignedDuration::from_secs(1800))?,
-            &[Discover, ReadConversation, SendMessage],
-        )?;
+        let grant = review_chat_access(
+            binary,
+            home,
+            id,
+            "grant-personal",
+            &["--read-conversation", "--send-messages", "--until-revoked"],
+        )
+        .await?;
+        assert_eq!(grant["until_revoked"], true);
+        assert_eq!(grant.get("expires_at"), Some(&Value::Null));
+        assert_eq!(
+            grant["capabilities"],
+            serde_json::json!(["discover", "read_conversation", "send_message"])
+        );
 
         // complete_foreground checks both message IDs, roles and exact text
         // on a second authenticated connection under a single response deadline.
         let started = Instant::now();
-        let chat = visits.complete_foreground(&selected, revision).await?;
+        let mut chat = visits.complete_foreground(&selected, revision).await?;
         let elapsed = started.elapsed();
         let [user, reply] = chat.original.as_slice() else {
             return Err("missing approval-time chat pair".into());
@@ -697,7 +708,6 @@ impl LiveHost {
             "blocked Goal {work}, foreground user {}, reply {}, read back in {elapsed:?}",
             user.id, reply.id
         );
-        drop(chat);
         let cancel = ConnectCancellation::new();
         self.denied_reader(&selected, revision, &cancel).await?;
         // Even the original device and exact Owner export cannot turn the
@@ -710,6 +720,17 @@ impl LiveHost {
             activity.work_driver_status(selector.clone(), &cancel).await,
             Err(PortError::NotFound)
         ));
+        // The grant is independent of the parked job. Withdrawal must block
+        // the next read on the very connection that completed the message.
+        let removed = review_chat_access(binary, home, id, "revoke-personal", &[]).await?;
+        assert_eq!(removed["expected_grant_revision"], grant["grant_revision"]);
+        assert!(matches!(
+            chat.chat
+                .history(&selected, revision, None, NonZeroU16::MIN, &chat.cancel)
+                .await,
+            Err(PortError::NotFound)
+        ));
+        assert!(!chat.chat.can_submit());
         let after = harw_session_store::head(&store, &session)?;
         assert_eq!(after.next_sequence, before.next_sequence + 3);
         let snapshot = store.snapshot_reader(&session, after.len)?;
