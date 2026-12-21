@@ -22,7 +22,9 @@ The [15 December CLI run](04-source-closeout.md#repeated-on-15-december) exercis
 
 The [16 December runs](04b-gateway-evidence.md#personal-gateway-runs-on-16-december) demonstrate two authorized clients reading the same Goal and Intent Cycle outcomes after restart, denial on a third device and independent static Hub status. [Further cutover runs](04b-gateway-evidence.md#further-signed-cutover-and-recovery-runs) passed signed Internal rotation and a Client switch during detached work on separate revisions. [Recovery checks](04b-gateway-evidence.md#recovery-checks-on-0de71191) passed managed status, recall, lost acknowledgment and Internal attempt binding on `0de71191`. [Desktop replay and Internal cutover](04b-gateway-evidence.md#paired-cutover-checks-on-0223f844) both passed using the `0223f844` build. The candidate proof fixture still lacked a signed offer. [SonarCloud](https://github.com/mm9942/Harwness/runs/153127093877) passed on `d2fc3ffd`.
 
-## Source pins rechecked on 2026-12-16
+The [21 December Owner chat trial](04b-gateway-evidence.md#owner-conversation-grant-on-21-december) exercised a grant until revocation during a parked Goal over Tor. The [offline updater trial](04c-dod-android-evidence.md#offline-publisher-check-on-21-december) used signed packages in a disposable feed. The public manifests still offered Stable 61 and Beta 78 when checked.
+
+## Source pins rechecked on 2026-12-21
 | Ref | exact inspected head | role |
 | --- | --- | --- |
 | dev | 42b85317b15bc2baef362ebd00b51239d7c89324 | final integration target |
@@ -33,7 +35,7 @@ The [16 December runs](04b-gateway-evidence.md#personal-gateway-runs-on-16-decem
 | #179 base | 85f8ce9b2e56906b0c3827f808799c9129e2d4dc | owner-mobile52 |
 | #178/#179 merge base | 530c0bda9a365e1bcaef6aa211656a522ecd0c0f | three-way integration |
 
-On 16 December, GitHub still advertised the three selected PR heads below. Each was an ancestor of the open PR #180 head `47746be4` and the later local integration `3503083d`. The branch still targeted the recorded `dev` commit. All three source PRs remained open.
+The [21 December check](01-integration.md#source-recheck-on-21-december) found the same source heads and bases as the 16 December review of `47746be4`. The selected tips also remain ancestors of `65cd7375`.
 
 The selected #178 tip contains exact #177 and entered #180 in signed merge `34724298`. The four plan documents are present at `ebd104fe`. Merge `e4ad06ee` integrated the full #179 head using base `530c0bda`. The three-way preview identified 185 conflicting paths (110 content, 75 add/add). Full Git diffs of the source PR ranges count 392 / 178 / 156 paths and 66 direct overlaps. The path-overlap measure uses the PR bases. The conflict measure uses the actual merge base and includes divergent #179 ancestry.
 

@@ -184,6 +184,12 @@ On 16 December 2026 the signed ARM64 package `dev.harw.mobile` version `0.4.20-b
 
 At 16:48 UTC the public updater still offered Beta 78 and Stable 61. No Beta 79 OTA event or public delivery is claimed here. The [V1 release decision](04f-177-closeout.md#v1-release-decision) and [physical procedure](../../../mobile/PHONE-TEST-BETA-79-DE.md) remain open. No attached handset was available. Test each upgrade, direct xAI replies, two saved Onion routes and Hub verification, pending approvals, TalkBack and visible PTY echo separately on hardware.
 
+### Offline publisher check on 21 December
+
+The live HTTPS manifests still matched Stable 61 and Beta 78. On the [publisher from `3900ff85`](../../../mobile/scripts/publish-update), a separate network-isolated Linux test mounted the signed Stable 61, Beta 78 and candidate 79 APKs as read-only inputs. Only the disposable feed was writable. Android Build Tools 37.0.0 checked package metadata and signing on the staged copy. The private test feed advanced from 78 to 79, the candidate matched the release hash above, Stable stayed byte-identical and a second publication of 79 was refused. No public manifest, app installation or push delivery changed.
+
+The [copy failure test](../../../mobile/scripts/tests/test_publish_update.py) uses simulated Android tools. It caught an earlier path that verified the input before copying, allowing a successful exit on a truncated copy. Both the failed partial copy and the truncated copy with a successful exit now leave both feeds unchanged. The staging name ends in `.part` and is ineligible for [the public APK path](../../../mobile/update-service/updsrv.py). This evidence is separate from signed device installation and the production event stream.
+
 ## Beta 74 and inherited Android device acceptance
 
 The [handset procedure](android-walkthrough.md) pins the published source and the two upgrade paths. The earlier **native** ARM64 build with local UIA, VPN, Fleet Hub publisher and the local model engine completed on `e0402ca5b08a43978dbc8658e1d0ba111c2d0c45` (tree `106f509adede1b4c1e5eec748da57414aea57d6e`). This stage generated the UniFFI bindings. Later changes `de4c86d7` and `757c894e` address an empty terminal stream and local failure visibility across restarts. The rebuild and preflight for these changes are recorded above. The device run remains open.
