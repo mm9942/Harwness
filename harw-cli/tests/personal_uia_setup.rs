@@ -697,6 +697,41 @@ async fn messaging_until_revoked_requires_owner_at_preview_and_confirmation() ->
     refused(home, &apply, "Owner").await?;
     let after = details(home, PHONE, &instance).await?;
     assert_eq!(after.get("grant"), Some(&Value::Null));
+
+    // The operator must remain able to withdraw a previously issued grant
+    // after a role change. Never require re-elevation to revoke it.
+    assert!(registry.set_tier(&phone, PermissionTier::Owner)?.written);
+    let issued = confirmed(home, &persistent).await?;
+    assert_eq!(issued["grant_revision"], 1);
+    let export = [
+        "export-personal-reference",
+        "--device",
+        PHONE,
+        "--instance",
+        &instance,
+    ];
+    let reference = uia(home, &export).await?;
+    assert_eq!(reference["key"]["instance_id"], instance);
+    assert!(
+        registry
+            .set_tier(&phone, PermissionTier::Maintainer)?
+            .written
+    );
+    refused(home, &persistent, "Owner").await?;
+    let revoke = [
+        "revoke-personal",
+        "--device",
+        PHONE,
+        "--instance",
+        &instance,
+    ];
+    let removed = confirmed(home, &revoke).await?;
+    assert_eq!(removed["grant_revision"], 2);
+    let revoked = details(home, PHONE, &instance).await?;
+    assert_eq!(revoked["device_grant"], "revoked");
+    assert_eq!(revoked["grant"]["until_revoked"], true);
+    assert_eq!(revoked["grant"]["permissions"], json!([]));
+    refused(home, &export, "keine aktuelle UIA-Ansicht").await?;
     socket.abort();
     Ok(())
 }
