@@ -16,7 +16,7 @@ AAPT="$(ls "${ANDROID_HOME:-$HOME/Android/Sdk}"/build-tools/*/aapt2 2>/dev/null 
 [ -x "$AAPT" ] || { echo "aapt2 nicht gefunden"; exit 1; }
 # Metadaten und Signatur genau der Kopie prüfen, die später veröffentlicht wird.
 mkdir -p "$ROOT/apk"
-APK=$(mktemp "$ROOT/apk/.upload.XXXXXXXX.apk")
+APK=$(mktemp "$ROOT/apk/.upload.XXXXXXXX.part")
 trap 'if [[ -f "$APK" ]]; then rm -- "$APK"; fi' EXIT
 cp --reflink=auto -- "$SOURCE_APK" "$APK"
 B="$("$AAPT" dump badging "$APK" | grep '^package:' || true)"

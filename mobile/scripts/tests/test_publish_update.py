@@ -66,7 +66,8 @@ fi
 source_file=${@: -2:1}
 target=${!#}
 [[ "$source_file" == "$HOME/candidate.apk" && "${target%/*}" == "$HARW_UPD_ROOT/apk" ]]
-[[ -f "$target" && ! -s "$target" ]]
+# Only completed files may match the update service's public .apk route.
+[[ -f "$target" && ! -s "$target" && "$target" != *.apk ]]
 head -c 7 -- "$source_file" > "$target"
 [[ ! -e "$HARW_UPD_ROOT/apk/harw-beta-3.apk" ]]
 cat -- "$target" > "$HOME/written-prefix"
